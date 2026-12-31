@@ -101,10 +101,6 @@ def _authorization_fields(table):
     return {field.name for field in fields}
 
 
-def authorization_columns(table, read_type, predicate=None, partition_predicate=None):
-    return query_auth_columns(read_type, predicate, partition_predicate, _authorization_fields(table))
-
-
 def authorize(table, query_auth_fn, read_type, predicate=None, partition_predicate=None):
     if query_auth_fn is None:
         return None

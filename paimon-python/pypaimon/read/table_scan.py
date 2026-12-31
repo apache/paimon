@@ -15,14 +15,17 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from copy import copy
 from dataclasses import replace
-from typing import Optional, Tuple, TYPE_CHECKING
+from typing import Optional, Tuple, TYPE_CHECKING, Union
 
+import pyarrow as pa
+
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
 from pypaimon.table.source.plan import ScanPlan
-from pypaimon.read.file_scanner import FileScanner
-from pypaimon.read.scan_request import ScanOptions, ScanRequest, scan_option
+from pypaimon.read.scan_request import ScanRequest
+from pypaimon.utils.arrow_utils import as_array
+from pypaimon.utils.sharding import validate_shard, validate_slice
 from pypaimon.diagnostics.scan_stats import ScanStats
 from pypaimon.table import source
 
@@ -31,65 +34,80 @@ if TYPE_CHECKING:
     from pypaimon.table.table import Table
 
 
-class TableScan(ScanOptions, source.TableScan):
+class TableScan(source.TableScan):
     """Public scan facade selecting the configured execution backend."""
-
-    _read_type = scan_option('read_type')
-    partition_predicate = scan_option('partition_filter')
 
     def __init__(
         self,
         table,
         predicate: Optional[Predicate],
         limit: Optional[int],
-        partition_predicate: Optional[Predicate] = None,
+        partition_predicate: Optional[Union[Predicate, dict]] = None,
         update_read: bool = False,
         read_type=None,
     ):
         self.table: "Table" = table
-        self._file_scanner = None
-        self._scan_configuration = ScanRequest(
-            read_predicate=predicate, read_limit=limit, partition_filter=partition_predicate, read_type=read_type,
-            update_read=update_read)
+        if isinstance(partition_predicate, dict):
+            partition_predicate = dict(partition_predicate)
+        self._request = ScanRequest(
+            read_predicate=predicate, read_limit=limit, update_read=update_read,
+            partition_filter=partition_predicate,
+            read_type=tuple(read_type) if read_type is not None else None)
         self._execution = table._read_builder_type.create_scan(self)
 
     def __copy__(self):
         scan = type(self).__new__(type(self))
         scan.__dict__ = vars(self).copy()
-        scan._scan_configuration = self._scan_request()
-        if self._borrowed_scanner:
-            scan._file_scanner = None
-        elif isinstance(self._file_scanner, FileScanner):
-            scan._file_scanner = copy(self._file_scanner)
-            scan._file_scanner._scan = scan
         scan._execution = scan.table._read_builder_type.create_scan(scan)
         return scan
 
-    @property
-    def file_scanner(self):
-        """Return file-level configuration using the selected execution backend."""
-        if self._file_scanner is None:
-            self._file_scanner = self._create_file_scanner()
-        return self._file_scanner
+    def _configure(self, **options):
+        self._request = replace(self._request, **options)
+        return self
 
-    @file_scanner.setter
-    def file_scanner(self, scanner):
-        self._file_scanner = scanner
+    def with_shard(self, idx_of_this_subtask, number_of_para_subtasks):
+        validate_shard(idx_of_this_subtask, number_of_para_subtasks)
+        if self._request.row_slice is not None:
+            raise ValueError("with_shard and with_slice cannot be used simultaneously")
+        return self._configure(shard=(idx_of_this_subtask, number_of_para_subtasks))
 
-    @property
-    def _borrowed_scanner(self):
-        return isinstance(self._file_scanner, FileScanner) and self._file_scanner._scan is not self
+    def with_slice(self, start_pos, end_pos):
+        validate_slice(start_pos, end_pos)
+        if self.table.is_primary_key_table:
+            raise NotImplementedError("Primary key tables do not support with_slice(); use with_shard instead")
+        if self._request.shard is not None:
+            raise ValueError("with_slice and with_shard cannot be used simultaneously")
+        return self._configure(row_slice=(start_pos, end_pos))
 
-    @property
-    def _active_request(self) -> ScanRequest:
-        local = self._scan_configuration
-        if not self._borrowed_scanner:
-            return local
-        # The receiving scan owns its projection and update mode.
-        return replace(self._file_scanner._active_request, read_type=local.read_type, update_read=local.update_read)
+    def with_global_index_result(self, result):
+        if self._request.row_ranges is not None:
+            raise ValueError("with_global_index_result and with_row_ranges are mutually exclusive")
+        return self._configure(global_index_result=result)
 
-    def _scan_request(self) -> ScanRequest:
-        return self._active_request.snapshot()
+    def with_row_ranges(self, row_ranges):
+        """Capture inclusive ranges or an Arrow int64 array of individual row IDs."""
+        if not self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
+            raise ValueError("Row ranges are only supported for data evolution tables")
+        if row_ranges is None:
+            raise ValueError("row_ranges cannot be None")
+        if self._request.global_index_result is not None:
+            raise ValueError("with_row_ranges and with_global_index_result are mutually exclusive")
+        if isinstance(row_ranges, (pa.Array, pa.ChunkedArray)):
+            if row_ranges.type != pa.int64():
+                raise TypeError("Expected int64 row IDs")
+            if row_ranges.null_count:
+                raise ValueError("Row IDs cannot contain nulls")
+            ranges = as_array(row_ranges)
+        else:
+            ranges = tuple((r.from_, r.to) for r in row_ranges)
+        return self._configure(row_ranges=ranges)
+
+    def with_chunk_shuffle(self, seed: int, chunk_size: int):
+        if not isinstance(seed, int):
+            raise ValueError("chunk_shuffle seed must be an int")
+        if not isinstance(chunk_size, int) or chunk_size <= 0:
+            raise ValueError("chunk_shuffle chunk_size must be a positive int")
+        return self._configure(chunk_shuffle=(seed, chunk_size))
 
     def plan(self) -> ScanPlan:
         return self._execution.plan()
@@ -116,15 +134,3 @@ class TableScan(ScanOptions, source.TableScan):
         returns the shared ScanStats representation for both backends.
         """
         return self._execution.scan_with_stats()
-
-    def _configure(self, **options):
-        current = self._active_request
-        borrowed = self._borrowed_scanner
-        self._scan_configuration = replace(current.snapshot() if borrowed else current, **options)
-        if borrowed:
-            # Detach only after validation succeeds. Hooks belong to the original scan.
-            self._file_scanner = None
-        return self
-
-    def _create_file_scanner(self) -> FileScanner:
-        return FileScanner(self)

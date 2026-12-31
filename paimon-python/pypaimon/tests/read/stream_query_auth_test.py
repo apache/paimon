@@ -256,7 +256,8 @@ def test_empty_timestamp_windows_cannot_bypass_authorization(source, method, win
     })
     with patch.object(server, '_table_query_auth_handle', return_value=denied):
         scan = selected.new_read_builder().new_scan()
-        with patch.object(scan, '_create_file_scanner', side_effect=AssertionError('Python scanner ran')):
+        with patch('pypaimon.execution.python.read.table_scan.FileScanner',
+                   side_effect=AssertionError('Python scanner ran')):
             with pytest.raises(Exception, match='403|permission|denied'):
                 getattr(scan, method)()
 

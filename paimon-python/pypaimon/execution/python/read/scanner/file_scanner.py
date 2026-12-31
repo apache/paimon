@@ -269,8 +269,7 @@ class FileScanner:
         self.only_read_real_buckets = options.get(CoreOptions.BUCKET) == BucketMode.POSTPONE_BUCKET.value
         self.data_evolution = options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
         self.deletion_vectors_enabled = options.get(CoreOptions.DELETION_VECTORS_ENABLED)
-        self._default_real_buckets = self.only_read_real_buckets
-        self._default_skip_level0 = self.skip_level0 = skip_level0
+        self.skip_level0 = skip_level0
         self.level_filter: Optional[Callable[[int], bool]] = None
         self.is_streaming = is_streaming
         self._row_ranges = None
@@ -401,10 +400,10 @@ class FileScanner:
             return Plan([], snapshot_id=self._scanned_snapshot_id)
 
         # Configure sharding if needed
-        if self._request.idx_of_this_subtask is not None:
-            split_generator.with_shard(self._request.idx_of_this_subtask, self._request.number_of_para_subtasks)
-        elif self._request.start_pos_of_this_subtask is not None:
-            split_generator.with_slice(self._request.start_pos_of_this_subtask, self._request.end_pos_of_this_subtask)
+        if self._request.shard is not None:
+            split_generator.with_shard(*self._request.shard)
+        elif self._request.row_slice is not None:
+            split_generator.with_slice(*self._request.row_slice)
 
         # Generate splits
         splits = split_generator.create_splits(entries)
@@ -553,8 +552,7 @@ class FileScanner:
         # Position selection counts the complete candidate row-id space. Early
         # range pruning would renumber later files; the split generator applies
         # the range intersection after assigning slice/shard positions.
-        positional = (self._request.idx_of_this_subtask is not None
-                      or self._request.start_pos_of_this_subtask is not None)
+        positional = self._request.shard is not None or self._request.row_slice is not None
         early_row_ranges = None if positional else row_ranges
         if early_row_ranges is not None:
             manifest_files = _filter_manifest_files_by_row_ranges(manifest_files, early_row_ranges)
@@ -732,8 +730,7 @@ class FileScanner:
         return self
 
     def bind_request(self, request):
-        """Bind one captured selection, including changes made by a scan hook."""
-        request.validate_selection(self.table)
+        """Bind one captured selection before planning."""
         self._request = request
         ranges = request.row_ranges
         if isinstance(ranges, tuple):
@@ -741,9 +738,6 @@ class FileScanner:
         elif ranges is not None:
             ranges = Range.to_ranges(ranges.to_pylist())
         self._row_ranges = ranges
-        self.skip_level0 = self._default_skip_level0 if request.skip_level0 is None else request.skip_level0
-        self.only_read_real_buckets = (self._default_real_buckets if request.only_read_real_buckets is None
-                                       else request.only_read_real_buckets)
 
     def scan_with_stats(self) -> Tuple[Plan, ScanStats]:
         """Run one scan pass while recording :class:`ScanStats` counters.
@@ -763,7 +757,7 @@ class FileScanner:
     def _validate_chunk_shuffle_compat(self) -> None:
         validate_chunk_shuffle_compat(
             is_primary_key_table=self.table.is_primary_key_table,
-            start_pos_of_this_subtask=self._request.start_pos_of_this_subtask,
+            row_slice=self._request.row_slice,
             limit=self.limit,
             global_index_result=self._request.global_index_result,
             row_ranges=self._row_ranges,
@@ -1067,12 +1061,12 @@ def apply_push_down_limit(
 
 
 def validate_chunk_shuffle_compat(
-        *, is_primary_key_table, start_pos_of_this_subtask, limit,
+        *, is_primary_key_table, row_slice, limit,
         global_index_result, row_ranges, auth_has_non_partition_filter,
         user_predicate, partition_keys) -> None:
     if is_primary_key_table:
         raise ValueError("chunk_shuffle only supports append tables")
-    if start_pos_of_this_subtask is not None:
+    if row_slice is not None:
         raise ValueError("chunk_shuffle cannot combine with with_slice")
     if limit is not None:
         raise ValueError("chunk_shuffle cannot combine with limit")

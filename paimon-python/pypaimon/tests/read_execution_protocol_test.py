@@ -20,8 +20,7 @@
 import pickle
 from copy import copy
 from inspect import signature
-from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
@@ -32,9 +31,7 @@ from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon.execution.native.read.table_read import NativeTableRead
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.execution.python.read.table_scan import PythonTableScan
-from pypaimon.read.file_scanner import FileScanner
 from pypaimon.execution.python.read.plan import Plan
-from pypaimon.read.scan_request import ScanRequest
 from pypaimon.read.table_read import TableRead
 from pypaimon.utils.range import Range
 
@@ -75,29 +72,22 @@ def _table(tmp_path, native, options=None, primary_keys=None):
 
 
 @pytest.mark.parametrize('native', [False, True])
-@pytest.mark.parametrize('scanner_first', [False, True])
-def test_scan_round_trip_keeps_only_the_configured_selection(tmp_path, native, scanner_first):
+def test_scan_round_trip_keeps_only_the_configured_selection(tmp_path, native):
     table = _table(tmp_path, native, options={
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'bucket': '-1'})
     builder = table.new_read_builder().with_projection(['id'])
     scan = builder.new_scan()
-    scanner = scan.file_scanner
     ranges = [Range(0, 0)]
-    assert scanner.with_row_ranges(ranges) is scanner
+    assert scan.with_row_ranges(ranges) is scan
     ranges[0].to = 2
     ranges.clear()
-    scanner.plan_files()
-    plan, stats = scanner.scan_with_stats()
+    plan, stats = scan.scan_with_stats()
     assert stats is not None
     assert builder.new_read().to_arrow(plan).to_pydict() == {'id': [1]}
-    assert not {'_row_ranges', '_scanned_snapshot', '_scanned_snapshot_id', 'scan_stats'} & vars(scanner).keys()
-    restored = pickle.loads(pickle.dumps(scanner if scanner_first else scan))
-    if scanner_first:
-        assert restored is restored._scan.file_scanner
-        restored = restored._scan
-    assert restored._scan_request().read_type == tuple(builder.read_type())
+    restored = pickle.loads(pickle.dumps(scan))
+    assert restored._request.read_type == tuple(builder.read_type())
     assert builder.new_read().to_arrow(restored.plan()).to_pydict() == {'id': [1]}
-    restored.file_scanner.with_row_ranges([Range(1, 2)])
+    restored.with_row_ranges([Range(1, 2)])
     assert builder.new_read().to_arrow(restored.plan()).to_pydict() == {'id': [2, 3]}
     restored.with_row_ranges([])
     assert builder.new_read().to_arrow(restored.plan()).num_rows == 0
@@ -111,12 +101,30 @@ def test_scan_uses_the_request_captured_before_authorization(table):
     def authorize(select):
         # A configuration change during authorization belongs to the next plan.
         assert list(select) == ['id']
-        assert scan.file_scanner.with_slice(1, 2) is scan.file_scanner
+        assert scan.with_slice(1, 2) is scan
 
     scan._execution._query_auth_fn = authorize
     reader = builder.new_read()
     assert reader.to_arrow(scan.plan()).to_pydict() == {'id': [1]}
     assert reader.to_arrow(scan.plan()).to_pydict() == {'id': [2]}
+
+
+@pytest.mark.parametrize('native', [False, True])
+def test_scan_needs_no_public_file_scanner(tmp_path, native):
+    from importlib.util import find_spec
+
+    builder = _table(tmp_path, native).new_read_builder()
+    scan = builder.new_scan()
+    assert find_spec('pypaimon.read.file_scanner') is None
+    assert not hasattr(scan, 'file_scanner')
+    if native:
+        assert not hasattr(scan._execution, 'plan_files')
+    scan.with_slice(0, 1)
+    first = scan.plan()
+    second, stats = scan.with_slice(1, 2).scan_with_stats()
+    assert stats is not None
+    assert builder.new_read().to_arrow(first).to_pydict() == {'id': [1]}
+    assert builder.new_read().to_arrow(second).to_pydict() == {'id': [2]}
 
 
 def test_empty_python_plan_does_not_open_a_native_reader(tmp_path):
@@ -229,78 +237,19 @@ def test_copied_scan_applies_slice_independently(tmp_path, native):
 
 
 @pytest.mark.parametrize('native', [False, True])
-def test_borrowed_scanner_keeps_update_mode_on_the_receiver(tmp_path, native):
+def test_scan_captures_update_mode_independently_of_later_builder_changes(tmp_path, native):
     builder = _table(tmp_path, native).new_read_builder()
     ordinary = builder.new_scan()
     update = builder.for_update().new_scan()
-    update.file_scanner = ordinary.file_scanner
-    assert update._scan_request().update_read
-    assert update.with_shard(0, 1)._scan_request().update_read
-    ordinary.file_scanner = update.file_scanner
-    assert not ordinary._scan_request().update_read
+    assert update.with_shard(0, 1)._request.update_read
+    assert not ordinary._request.update_read
     assert builder.new_read().update_read
-
-
-@pytest.mark.parametrize('native', [False, True])
-def test_borrowed_scanner_applies_local_distribution(tmp_path, native):
-    builder = _table(tmp_path, native).new_read_builder()
-    owner = builder.new_scan()
-    read = builder.new_read()
-
-    def borrow():
-        scan = builder.new_scan()
-        scan.file_scanner = owner.file_scanner
-        return scan
-
-    shards = [read.to_arrow(borrow().with_shard(i, 2).plan())['id'].to_pylist() for i in range(2)]
-    assert shards == [[1, 2], [3]]
-    assert read.to_arrow(borrow().with_slice(0, 1).plan())['id'].to_pylist() == [1]
-    assert read.to_arrow(owner.plan())['id'].to_pylist() == [1, 2, 3]
-
-
-@pytest.mark.parametrize('native', [False, True])
-def test_borrowed_scanner_keeps_row_selection_local(tmp_path, native):
-    table = _table(tmp_path, native, options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'})
-    builder = table.new_read_builder()
-    owner = builder.new_scan()
-    scan = builder.new_scan()
-    scan.file_scanner = owner.file_scanner
-    scan.with_row_ranges([Range(0, 0)])
-    read = builder.new_read()
-    assert read.to_arrow(scan.plan())['id'].to_pylist() == [1]
-    assert read.to_arrow(owner.plan())['id'].to_pylist() == [1, 2, 3]
-
-
-def test_detached_scan_does_not_call_a_hook_bound_to_the_owner(table):
-    builder = table.new_read_builder()
-    owner = builder.new_scan()
-    base = owner.file_scanner.scan
-    owner.file_scanner.scan = lambda: base()
-    scan = builder.new_scan()
-    scan.file_scanner = owner.file_scanner
-    read = builder.new_read()
-    assert read.to_arrow(scan.with_slice(0, 1).plan())['id'].to_pylist() == [1]
-    assert read.to_arrow(owner.plan())['id'].to_pylist() == [1, 2, 3]
-
-
-def test_copied_scan_rebinds_its_scanner_subclass(table):
-    class SlicedScanner(FileScanner):
-        def scan(self):
-            self.with_slice(0, 1)
-            return super().scan()
-
-    builder = table.new_read_builder()
-    scan = builder.new_scan()
-    scan.file_scanner = SlicedScanner(scan)
-    assert builder.new_read().to_arrow(copy(scan).plan())['id'].to_pylist() == [1]
-    assert scan._scan_request().start_pos_of_this_subtask is None
 
 
 def test_cached_scanner_does_not_modify_previous_plan_statistics(table):
     scan = table.new_read_builder().new_scan()
-    plan, stats = scan.file_scanner.scan_with_stats()
+    plan, stats = scan.scan_with_stats()
     assert stats.entries_total == 1
-    scan.file_scanner = None
     scan.plan()
     assert plan.stats().entries_total == 1
 
@@ -312,34 +261,6 @@ def test_failed_statistics_scan_restores_regular_planning(table):
         with pytest.raises(OSError, match='scan failed'):
             scan.scan_with_stats()
     assert scanner.scan_stats is None
-
-
-@pytest.mark.parametrize('initial,updated,all_files', [(False, True, True), (True, None, False)])
-def test_hook_file_filter_changes_survive_the_current_scan(tmp_path, initial, updated, all_files):
-    table = _table(tmp_path, False, options={'bucket': '1'}, primary_keys=['id'])
-    scan = table.new_read_builder().new_scan()
-    scanner = scan.file_scanner
-    scanner.skip_level0 = initial
-    base = scanner.scan
-
-    def hook():
-        scanner.skip_level0 = updated
-        return base()
-
-    scanner.scan = hook
-    assert (scan.plan_all() if all_files else scan.plan()).splits()
-    del scanner.scan
-    assert bool(scan.plan().splits()) == (not updated)
-
-
-def test_replacing_scanner_drops_hooks_even_if_the_request_is_unchanged(table):
-    scan = table.new_read_builder().new_scan()
-    scanner = scan.file_scanner
-    scanner.scan = Mock(wraps=scanner.scan)
-    scan.plan()
-    scan.file_scanner = None
-    scan.plan()
-    scanner.scan.assert_called_once_with()
 
 
 @pytest.mark.parametrize('backend', ['python', 'native'])
@@ -422,24 +343,26 @@ def test_empty_native_arrow_read_uses_rust_schema_without_polling(tmp_path):
 
 
 @pytest.mark.parametrize('failure', [False, True])
-def test_python_bound_all_files_restores_scanner_configuration_on_success_or_failure(table, failure):
-    scanner = SimpleNamespace(skip_level0=True)
+def test_python_all_files_leaves_the_batch_scanner_unchanged(table, failure):
+    execution = table.new_read_builder().new_scan()._execution
+    scanner = execution._file_scanner()
+    scanner.skip_level0 = True
     expected = Plan([], 9)
 
-    def scan():
-        assert scanner.skip_level0 is False
+    def scan(current):
+        assert current.skip_level0 is False
+        assert scanner.skip_level0 is True
         if failure:
             raise OSError('planning failed')
         return expected
 
-    scanner.scan = scan
-    execution = PythonTableScan(table.new_read_builder().new_scan())
-    with patch.object(execution, '_file_scanner', return_value=scanner):
+    with patch.object(type(scanner), 'scan', scan):
         if failure:
             with pytest.raises(OSError, match='planning failed'):
                 execution.plan_all()
         else:
             assert execution.plan_all() is expected
+    assert execution._file_scanner() is scanner
     assert scanner.skip_level0 is True
 
 
@@ -448,15 +371,15 @@ def test_bound_scan_uses_live_configuration_without_creating_a_python_scanner(ta
     scan = table.new_read_builder().new_scan()
     execution = NativeTableScan(scan)
     from pypaimon_rust import Plan as NativePlan
-    scan.limit = 1
+    scan.with_shard(0, 2)
     expected = NativePlan(9, [])
     with patch('pypaimon.execution.native.read.plan.native_plan', return_value=expected) as native, \
-            patch.object(scan, '_create_file_scanner', side_effect=AssertionError('Python scanner created')):
+            patch.object(PythonTableScan, '_create_file_scanner', side_effect=AssertionError('Python scanner created')):
         result = getattr(execution, method)()
     assert (result[0] if method == 'scan_with_stats' else result) is expected
-    assert native.call_args[0][1].read_limit == 1
+    assert native.call_args[0][1].shard == (0, 2)
     assert bool(native.call_args[1].get('all_files')) is (method == 'plan_all')
-    assert scan._file_scanner is None
+    assert not hasattr(scan, 'file_scanner')
 
 
 @pytest.mark.parametrize('method', ['plan', 'plan_all', 'scan_with_stats'])
@@ -464,10 +387,10 @@ def test_bound_scan_does_not_turn_preparation_failure_into_an_empty_plan(table, 
     scan = table.new_read_builder().new_scan()
     execution = NativeTableScan(scan)
     with patch('pypaimon.execution.native.read.plan.native_plan', side_effect=OSError('prepare failed')), \
-            patch.object(scan, '_create_file_scanner', side_effect=AssertionError('Python scanner created')):
+            patch.object(PythonTableScan, '_create_file_scanner', side_effect=AssertionError('Python scanner created')):
         with pytest.raises(OSError, match='prepare failed'):
             getattr(execution, method)()
-    assert scan._file_scanner is None
+    assert not hasattr(scan, 'file_scanner')
 
 
 @pytest.mark.parametrize('ordered', [False, True])
@@ -482,33 +405,17 @@ def test_bound_batches_preserve_the_requested_order_mode(tmp_path, ordered):
 
 
 def test_python_scanner_uses_private_cache_and_captured_configuration(table):
-    request = ScanRequest(idx_of_this_subtask=1, number_of_para_subtasks=3,
-                          row_ranges=((7, 9),))
-
-    class Scan:
-        _file_scanner = None
-        _query_auth_fn = None
-
-        @property
-        def file_scanner(self):
-            raise AssertionError('Python execution entered public scanner dispatch')
-
-        def _scan_request(self):
-            return request
-
-    scan = Scan()
-    scan.table = table
-    scanner = Mock(skip_level0=True)
-    execution = PythonTableScan(scan)
-    with patch.object(PythonTableScan, '_create_file_scanner', return_value=scanner) as create:
-        assert execution._file_scanner() is scanner
-        assert execution._file_scanner() is scanner
-    create.assert_called_once()
-    scanner.bind_request.assert_called_once_with(request)
-    assert request.idx_of_this_subtask == 1 and request.number_of_para_subtasks == 3
-    assert request.row_ranges == ((7, 9),)
+    scan = table.new_read_builder().new_scan().with_shard(1, 3)
+    request = scan._request
+    execution = scan._execution
+    scanner = execution._file_scanner()
+    assert execution._file_scanner() is scanner
+    assert scanner._request is request
+    assert request.shard == (1, 3)
     assert '_python_file_scanner' not in vars(scan)
-    assert execution._file_scanner_cache is scanner
+    scan.with_shard(0, 3)
+    assert execution._file_scanner() is not scanner
+    assert scanner._request.shard == (1, 3)
 
 
 def test_row_kind_is_separate_from_projected_fields(tmp_path):
@@ -621,38 +528,27 @@ def test_scanner_rejects_invalid_arrow_ids_without_changing_selection(tmp_path, 
     scan = table.new_read_builder().new_scan()
     scan.with_row_ranges([Range(0, 0)])
     with pytest.raises(error, match='int64 row IDs|cannot contain nulls'):
-        scan.file_scanner.with_row_ranges(ids)
+        scan.with_row_ranges(ids)
     assert table.new_read_builder().new_read().to_arrow(scan.plan()).to_pydict() == {'id': [1]}
 
 
 @pytest.mark.parametrize('native', [False, True])
-def test_borrowed_scanner_uses_the_receiving_bucket_layout(tmp_path, native):
-    source = _table(tmp_path / 'source', native=not native, options={'bucket': '2', 'bucket-key': 'id'})
-    target = _table(tmp_path / 'target', native=native, options={'bucket': '1', 'bucket-key': 'id'})
-    builder = target.new_read_builder()
-    scan = builder.new_scan()
-    scan.file_scanner = source.new_read_builder().new_scan().file_scanner
-    buckets = scan._execution.group_by_bucket()
-    assert list(buckets) == [0]
-    assert builder.new_read().to_arrow(buckets[0]).to_pydict() == {'id': [1, 2, 3]}
+def test_index_and_distribution_checks_leave_the_previous_request_intact(tmp_path, native):
+    table = _table(tmp_path, native, options={'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true'})
+    builder = table.new_read_builder()
+    scan = builder.new_scan().with_row_ranges([Range(1, 2)]).with_shard(0, 1)
+    with pytest.raises(ValueError, match='mutually exclusive'):
+        scan.with_global_index_result(object())
+    with pytest.raises(ValueError, match='with_shard'):
+        scan.with_slice(0, 1)
+    assert builder.new_read().to_arrow(scan.plan()).to_pydict() == {'id': [2, 3]}
 
 
 @pytest.mark.parametrize('native', [False, True])
-def test_borrowed_slice_is_rejected_by_primary_key_receiver(tmp_path, native):
-    source = _table(tmp_path / 'source', native=not native)
-    target = _table(tmp_path / 'target', native=native, primary_keys=['id'], options={'bucket': '1'})
-    scan = target.new_read_builder().new_scan()
-    scan.file_scanner = source.new_read_builder().new_scan().with_slice(0, 1).file_scanner
+def test_table_scan_validates_selection_for_each_table_type(tmp_path, native):
+    table = _table(tmp_path / 'pk', native, primary_keys=['id'], options={'bucket': '1'})
     with pytest.raises(NotImplementedError, match='Primary key tables'):
-        scan.plan()
-
-
-@pytest.mark.parametrize('native', [False, True])
-def test_borrowed_row_ids_require_data_evolution_on_receiver(tmp_path, native):
-    options = {'row-tracking.enabled': 'true', 'bucket': '-1'}
-    source = _table(tmp_path / 'source', native=True, options={**options, 'data-evolution.enabled': 'true'})
-    target = _table(tmp_path / 'target', native=native, options=options)
-    scan = target.new_read_builder().new_scan()
-    scan.file_scanner = source.new_read_builder().new_scan().with_row_ranges([Range(0, 1)]).file_scanner
+        table.new_read_builder().new_scan().with_slice(0, 1)
+    table = _table(tmp_path / 'tracked', native, options={'row-tracking.enabled': 'true', 'bucket': '-1'})
     with pytest.raises(ValueError, match='data evolution'):
-        scan.plan()
+        table.new_read_builder().new_scan().with_row_ranges([Range(0, 1)])

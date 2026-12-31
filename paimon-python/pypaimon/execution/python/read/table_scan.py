@@ -17,23 +17,19 @@
 
 """Python file scanner construction for the public TableScan."""
 
+from copy import copy
 from dataclasses import replace
+from functools import partial
 
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.execution.python.common.table_options import ChangelogProducer
 from pypaimon.execution.python.common.table_options import IncrementalBetweenScanMode
-from contextlib import contextmanager
-from functools import partial
-from threading import local
-
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.execution.python.read.auth_support import (
-    authorization_columns, authorize, prune_scanner_by_auth, wrap_plan_with_auth)
+    authorize, prune_scanner_by_auth, wrap_plan_with_auth)
 
-from pypaimon.read.file_scanner import FileScanner as PublicFileScanner
-from pypaimon.common.predicate_utils import predicate_field_names
 from pypaimon.execution.python.read.scan_config import resolve_incremental_snapshot_range
 from pypaimon.execution.python.read.scanner.file_scanner import FileScanner
 from pypaimon.utils.range import Range
@@ -58,15 +54,14 @@ class PythonTableScan:
         self._scan = scan
         self._query_auth_fn = query_auth_fn
         self._file_scanner_cache = None
-        self._configuration = None
 
     def __getstate__(self):
         # Cached scanners close over local manifest loaders. Rebuild from the request.
-        return dict(vars(self), _file_scanner_cache=None, _configuration=None)
+        return dict(vars(self), _file_scanner_cache=None)
 
     def _request(self):
-        request = self._scan._scan_request()
-        # Bind textual partition specs against the receiving table before authorization.
+        request = self._scan._request
+        # Bind textual partition specs before authorizing and planning the same request.
         if isinstance(request.partition_filter, dict):
             from pypaimon.execution.python.partition_spec import partition_spec_filter
             return replace(request, partition_filter=partition_spec_filter(self._scan.table, request.partition_filter))
@@ -74,8 +69,6 @@ class PythonTableScan:
 
     def _authorize(self, all_columns=False, *, request=None):
         scan = self._scan
-        if self._query_auth_fn is None:
-            return None
         if request is None:
             request = self._request()
         return authorize(scan.table, self._query_auth_fn, None if all_columns else request.read_type,
@@ -179,102 +172,49 @@ class PythonTableScan:
 
         return scanner(all_manifests, skip_level0=skip_level0)
 
-    def file_scanner_call(self, scanner, method):
-        """Delegate an explicit public base method without invoking its hook again."""
-        hook = getattr(_file_scanner_calls, 'hook', None)
-        if hook is not None and hook[0] is scanner and hook[1] == method:
-            for configuration, delegate in reversed(getattr(_file_scanner_calls, 'delegates', ())):
-                if configuration is scanner:
-                    return delegate(method)
-        # Calling a different public operation is a new authorization boundary:
-        # a projected-row grant must never authorize an explicit raw-file request.
-        return self._run_file_scan(method, base=True)
-
     def _file_scanner(self, request=None):
-        """Return the private Python scanner without entering public dispatch."""
-        scan = self._scan
-        public_scanner = getattr(scan, '_file_scanner', None)
-        if public_scanner is not None and not isinstance(public_scanner, PublicFileScanner):
-            return public_scanner
+        """Private reader for this plan or for writer metadata restoration."""
         if request is None:
             request = self._request()
         scanner = self._file_scanner_cache
-        if scanner is None or self._configuration != request:
+        if scanner is None or scanner._request != request:
             scanner = self._create_file_scanner(request)
             scanner.bind_request(request)
             self._file_scanner_cache = scanner
-            self._configuration = request
         return scanner
 
-    def _run_file_scan(self, method, *, base=False, all_files=False):
-        scan = self._scan
+    def _prepare(self, *, unrestricted=False):
         request = self._request()
-        unrestricted = all_files or method == 'plan_files'
-        auth_result = self._authorize(all_columns=unrestricted, request=request)
-        if unrestricted and auth_result is not None:
-            raise TableNoPermissionException(scan.table.identifier)
+        auth = self._authorize(all_columns=unrestricted, request=request)
+        if unrestricted and auth is not None:
+            raise TableNoPermissionException(self._scan.table.identifier)
         scanner = self._file_scanner(request)
-        configuration = scan._file_scanner
-        public = isinstance(configuration, PublicFileScanner)
-
-        def auth_scope(request):
-            if self._query_auth_fn is None or unrestricted:
-                return None
-            columns = authorization_columns(scan.table, request.read_type,
-                                            request.read_predicate, request.partition_filter)
-            return (tuple(columns) if columns is not None else None,
-                    frozenset(predicate_field_names(request.partition_filter))
-                    if request.partition_filter is not None else None)
-
-        authorized_scope = auth_scope(request) if public else None
-
-        skip_level0 = scanner.skip_level0 if all_files else None
-
-        def delegate(method):
-            # Only a public hook calling its base method can have changed the
-            # active request. Ordinary scans use the configuration captured above.
-            nonlocal auth_result, authorized_scope, skip_level0
-            request = self._request()
-            scope = auth_scope(request)
-            if scope != authorized_scope:
-                auth_result = self._authorize(request=request)
-                authorized_scope = scope
-            if self._configuration != request:
-                # Nested hooks share the scanner already executing scan()/stats;
-                # replacing it would lose its snapshot and active counters.
-                scanner._user_predicate = request.read_predicate
-                scanner._partition_predicate = request.partition_filter
-                scanner._explicit_partition_filter = request.partition_filter is not None
-                scanner._set_predicate(request.read_predicate)
-                scanner.limit = request.read_limit
-                scanner.bind_request(request)
-                self._configuration = request
-                if all_files:
-                    skip_level0 = scanner.skip_level0
-            return run(method, base=True)
-
-        def run(method, base):
-            if self._query_auth_fn is not None:
-                prune_scanner_by_auth(scan.table, scanner, auth_result)
-            if all_files:
-                scanner.skip_level0 = False
-            return getattr(FileScanner, method)(scanner) if base else getattr(scanner, method)()
-
-        try:
-            with file_scanner_execution(scanner, configuration, delegate):
-                result = run(method, base)
-        finally:
-            if all_files:
-                scanner.skip_level0 = skip_level0
-        if method == 'scan':
-            return wrap_plan_with_auth(auth_result, result)
-        if method == 'scan_with_stats':
-            plan, stats = result
-            return wrap_plan_with_auth(auth_result, plan), stats
-        return result
+        if self._query_auth_fn is not None:
+            prune_scanner_by_auth(self._scan.table, scanner, auth)
+        return scanner, auth
 
     def plan(self):
-        return self._run_file_scan('scan')
+        scanner, auth = self._prepare()
+        return wrap_plan_with_auth(auth, scanner.scan())
+
+    def scan_with_stats(self):
+        scanner, auth = self._prepare()
+        plan, stats = scanner.scan_with_stats()
+        return wrap_plan_with_auth(auth, plan), stats
+
+    def _metadata_scanner(self, *, include_level0):
+        scanner, _ = self._prepare(unrestricted=True)
+        if include_level0 and scanner.skip_level0:
+            # Writers and catalog listings must leave batch visibility unchanged.
+            scanner = copy(scanner)
+            scanner.skip_level0 = False
+        return scanner
+
+    def plan_all(self):
+        return self._metadata_scanner(include_level0=True).scan()
+
+    def plan_files(self, *, include_level0=False):
+        return self._metadata_scanner(include_level0=include_level0).plan_files()
 
     def group_by_bucket(self):
         bucket_count = self._scan.table.options.get(CoreOptions.BUCKET)
@@ -301,66 +241,10 @@ class PythonTableScan:
                              max(file.non_null_row_id_range().to for file in group))
                        for group in groups), key=lambda item: item.from_)
 
-    def plan_all(self):
-        return self._run_file_scan('scan', all_files=True)
-
-    def scan_with_stats(self):
-        return self._run_file_scan('scan_with_stats')
-
     def explain(self):
         from pypaimon.execution.python.read.explain import explain
         return explain(self)
 
-    def list_partition_entries(self):
+    def list_partition_entries(self, *, include_level0=False):
         from pypaimon.execution.python.manifest.partition_listing import partition_entries
-        return partition_entries(self._scan.table, self.plan_files())
-
-    def plan_files(self):
-        return self._run_file_scan('plan_files')
-
-
-_file_scanner_calls = local()
-
-
-@contextmanager
-def file_scanner_execution(scanner, configuration, delegate):
-    """Bind public hooks only for the duration of this authorized call."""
-    if not isinstance(configuration, PublicFileScanner):
-        yield
-        return
-    previous = getattr(_file_scanner_calls, 'delegates', ())
-    _file_scanner_calls.delegates = previous + ((configuration, delegate),)
-    overrides = {}
-    try:
-        for name in PublicFileScanner._EXECUTION_HOOKS:
-            if (name in vars(configuration)
-                    or getattr(type(configuration), name) is not getattr(PublicFileScanner, name)):
-                overrides[name] = vars(scanner).get(name)
-                setattr(scanner, name, _file_scanner_hook(configuration, name))
-        yield
-    finally:
-        for name, prior in overrides.items():
-            if prior is None:
-                vars(scanner).pop(name, None)
-            else:
-                setattr(scanner, name, prior)
-        _file_scanner_calls.delegates = previous
-
-
-def _file_scanner_hook(configuration, name):
-    hook = getattr(configuration, name)
-
-    def call():
-        with file_scanner_hook(configuration, name):
-            return hook()
-    return call
-
-
-@contextmanager
-def file_scanner_hook(configuration, method):
-    previous = getattr(_file_scanner_calls, 'hook', None)
-    _file_scanner_calls.hook = (configuration, method)
-    try:
-        yield
-    finally:
-        _file_scanner_calls.hook = previous
+        return partition_entries(self._scan.table, self.plan_files(include_level0=include_level0))
