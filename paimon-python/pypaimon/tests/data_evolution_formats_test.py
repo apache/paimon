@@ -1419,6 +1419,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
 
         from pypaimon.execution.native.runtime import native_runtime_available
         from pypaimon.read.split import DataSplit
+        from pypaimon.tests.split_utils import python_split
 
         native = is_rust_table(table) and native_runtime_available()
 
@@ -1444,7 +1445,6 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         # streaming flag. The dedicated files still define the row-ID range.
         if native:
             delta = table.copy({'incremental-between': '2,3'})
-            from pypaimon.tests.split_utils import python_split
             source, = delta.new_read_builder().new_scan().plan().splits()
             source = python_split(source)
             for fields in (['embedding'], ['image'], ['embedding', 'image']):

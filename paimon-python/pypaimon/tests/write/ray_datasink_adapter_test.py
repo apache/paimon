@@ -23,7 +23,7 @@ import pickle
 import subprocess
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pyarrow as pa
 import pytest
@@ -259,7 +259,6 @@ def test_ray_filters_each_file_store_message_once(tmp_path):
     sink = PaimonDatasink(table)
     messages = sink.write([pa.table({'id': [1]})], None)
     message, = messages
-    from unittest.mock import patch
     with patch.object(type(message), 'is_empty', wraps=message.is_empty) as is_empty:
         sink.on_write_complete([messages])
     is_empty.assert_called_once_with()

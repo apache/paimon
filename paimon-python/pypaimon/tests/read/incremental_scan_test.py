@@ -816,10 +816,10 @@ def test_incremental_scan_mode(catalog, selector, window, producer, mode):
     for timestamp, value in ((100, '1'), (200, '2'), (300, '1')):
         _write(table, timestamp, [{'k': 1, 'v': value}])
     options = {selector: window, 'incremental-between-scan-mode': mode}
-    from pypaimon.table.table_factory import is_rust_table
-    if mode == 'diff' and is_rust_table(table):
-        # Both ends contain the same key and value despite the intermediate change.
-        _, rows = _read_incremental_options(table, options)
+    if mode == 'diff' and isinstance(table, RustTable):
+        # The intermediate update is undone by the last commit.
+        plan, rows = _read_incremental_options(table, options)
+        assert plan_snapshot_id(plan) == 3
         assert rows == []
         return
     if mode in ('diff', 'invalid'):

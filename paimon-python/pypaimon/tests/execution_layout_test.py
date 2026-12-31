@@ -138,6 +138,32 @@ assert not any(name.startswith("pypaimon.execution.python.read.system") for name
     subprocess.run([sys.executable, '-c', source], check=True, timeout=30)
 
 
+def test_file_io_managers_require_an_explicit_backend(tmp_path):
+    from inspect import isabstract
+
+    from pypaimon import TagManager
+    from pypaimon.consumer import Consumer, ConsumerManager
+    from pypaimon.execution.python.consumer_manager import PythonConsumerManager
+    from pypaimon.execution.python.tag_manager import PythonTagManager
+    from pypaimon.filesystem.local_file_io import LocalFileIO
+
+    path = str(tmp_path)
+    file_io = LocalFileIO(path)
+    for interface in (ConsumerManager, TagManager):
+        assert isabstract(interface)
+        with pytest.raises(TypeError):
+            interface(file_io, path)
+
+    consumers = PythonConsumerManager(file_io, path)
+    assert isinstance(consumers, ConsumerManager)
+    consumers.reset_consumer('job', Consumer(3))
+    assert consumers.consumer('job') == Consumer(3)
+    tags = PythonTagManager(file_io, path)
+    assert isinstance(tags, TagManager)
+    assert tags.tag_path('saved') == path + '/tag/tag-saved'
+    assert tags.get('saved') is None
+
+
 def test_bucket_indexes_preserve_literal_escapes_in_file_uris():
     from types import SimpleNamespace
 

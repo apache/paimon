@@ -23,6 +23,7 @@ import pytest
 
 import pypaimon.multimodal as pm
 from pypaimon.multimodal.query import ScanQuery
+from pypaimon.read.plan import plan_snapshot_id
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.table.source.search_types import FullTextScanPlan
 from pypaimon.table.source.full_text_search_split import RawFullTextSearchSplit

@@ -34,6 +34,7 @@ from pypaimon.execution.python.catalog.filesystem_catalog import FileSystemCatal
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions
+from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.data.timestamp import Timestamp
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
@@ -304,12 +305,9 @@ class ManifestFileManagerTest(_ManifestManagerSetup):
     def test_partition_and_bucket_filters_skip_file_decoding(self):
         import pypaimon.execution.python.manifest.manifest_file_manager as manager_module
 
-        _, manager, entries = self._partitioned_manifest()
+        table, manager, entries = self._partitioned_manifest()
         name = 'selective-manifest.avro'
         manager.write(name, entries)
-
-        from pypaimon.common.predicate import Predicate
-        keep = Predicate('equal', 0, 'pt', ['keep'])
 
         with mock.patch.object(
                 manager_module, '_read_record',
@@ -320,7 +318,7 @@ class ManifestFileManagerTest(_ManifestManagerSetup):
             actual = manager.read(
                 name,
                 early_entry_filter=lambda bucket, _: bucket == 1,
-                partition_filter=keep)
+                partition_filter=PredicateBuilder(table.partition_keys_fields).equal('pt', 'keep'))
 
         self.assertEqual([entry.file.file_name for entry in actual],
                          ['selected.parquet'])
@@ -396,11 +394,8 @@ class ManifestFileManagerTest(_ManifestManagerSetup):
         with table.file_io.new_output_stream('{}/{}'.format(manager.manifest_path, name)) as output:
             output.write(buffer.getvalue())
 
-        from pypaimon.common.predicate import Predicate
-        keep = Predicate('equal', 0, 'pt', ['keep'])
-
         actual = manager.read(name, early_entry_filter=lambda bucket, _: bucket == 1,
-                              partition_filter=keep)
+                              partition_filter=PredicateBuilder(table.partition_keys_fields).equal('pt', 'keep'))
         self.assertEqual([entry.file.file_name for entry in actual], ['selected.parquet'])
 
     def test_manifest_bucket_and_level_stats(self):

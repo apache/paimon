@@ -331,7 +331,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
 
         def track(scan):
             plan = original(scan)
-            planned.append({tuple(split_partition(split).values) for split in plan.splits()})
+            planned.append({tuple(split.partition.values) for split in plan.splits()})
             return plan
 
         with patch.object(TableScan, 'plan_all', new=track), patch(
@@ -345,9 +345,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
     def test_recovery_reuses_scoped_complete_routing_groups(self):
         from pypaimon.common.predicate_builder import PredicateBuilder
         from pypaimon.ray.update_by_row_id import _commit_update_messages
-        from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
-        from pypaimon.table.table_factory import is_rust_table
-        plan_type = PythonRowIdPlan
+        from pypaimon.read.plan import is_native_plan
 
         target = 'default.tbl_' + uuid.uuid4().hex[:8]
         self.catalog.create_table(target, Schema.from_pyarrow_schema(
@@ -377,9 +375,10 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         finally:
             commit.close()
         plan = table.new_read_builder().new_scan().plan_all()
-        if is_rust_table(table):
+        if is_native_plan(plan):
             from pypaimon_rust import RowIdPlan
-            plan_type = RowIdPlan
+        else:
+            from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan as RowIdPlan
         expected_files = {}
         for split in plan.splits():
             expected_files.setdefault(tuple(split_partition(split).values), set()).update(
@@ -392,7 +391,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         routed = []
 
         def track_put(value, *args, **kwargs):
-            if isinstance(value, plan_type):
+            if isinstance(value, RowIdPlan):
                 partitions = {tuple(split_partition(split).values) for _, _, split in value.groups()}
                 self.assertEqual(value.snapshot_id(), latest)
                 self.assertEqual(len(partitions), 1)

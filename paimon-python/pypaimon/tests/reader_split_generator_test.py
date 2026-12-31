@@ -31,9 +31,9 @@ import pyarrow as pa
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon import CatalogFactory, Schema
+from pypaimon.execution.python.common.table_options import MergeEngine
 from pypaimon.read.split import split_files
 from pypaimon.tests.split_utils import split_raw, split_rows
-from pypaimon.execution.python.common.table_options import MergeEngine
 
 
 class SplitGeneratorTest(unittest.TestCase):
@@ -135,26 +135,29 @@ class SplitGeneratorTest(unittest.TestCase):
             self.assertGreater(len(file_names), 0)
 
     def test_split_raw_convertible(self):
+        def check_splits(splits):
+            for split in splits:
+                files = split_files(split)
+                if len(files) == 1 and not files[0].delete_row_count:
+                    self.assertTrue(split_raw(split))
+
         table = self._create_table('test_raw_convertible')
         self._write_data(table, [{'id': [1, 2], 'value': ['a', 'b']}])
-        splits = table.new_read_builder().new_scan().plan().splits()
+        check_splits(table.new_read_builder().new_scan().plan().splits())
+        
         table_dv = self._create_table('test_dv', deletion_vectors_enabled=True)
         self._write_data(table_dv, [
             {'id': [1, 2], 'value': ['a', 'b']},
             {'id': [3, 4], 'value': ['c', 'd']},
         ])
-        splits_dv = table_dv.new_read_builder().new_scan().plan().splits()
+        check_splits(table_dv.new_read_builder().new_scan().plan().splits())
         
         table_first_row = self._create_table('test_first_row', merge_engine='first-row')
         self._write_data(table_first_row, [
             {'id': [1, 2], 'value': ['a', 'b']},
             {'id': [3, 4], 'value': ['c', 'd']},
         ])
-        splits_first_row = table_first_row.new_read_builder().new_scan().plan().splits()
-        for split in [*splits, *splits_dv, *splits_first_row]:
-            files = split_files(split)
-            if len(files) == 1 and not files[0].delete_row_count:
-                self.assertTrue(split_raw(split))
+        check_splits(table_first_row.new_read_builder().new_scan().plan().splits())
 
     def test_merge_tree_split_raw_convertible(self):
         table = self._create_table('test_mixed_levels')
