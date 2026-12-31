@@ -21,7 +21,7 @@ import shutil
 import threading
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import pyarrow.fs as pafs
 
@@ -31,6 +31,10 @@ from pypaimon.common.uri_reader import UriReaderFactory
 from pypaimon.execution.python.file_io import PythonFileIO
 from pypaimon.execution.python.filesystem.local import PaimonLocalFileSystem
 from pypaimon.common.uri_utils import _file_uri_path, local_path  # noqa: F401 (legacy import)
+
+# Escape only characters consumed by urlparse or unquote. Quoting the whole name
+# would reject undecodable bytes in local filenames.
+_FILE_URI_NAME_ESCAPES = str.maketrans({c: quote(c) for c in "%#?\t\r\n"})
 
 
 class LocalFileIO(PythonFileIO):
@@ -240,6 +244,23 @@ class LocalFileIO(PythonFileIO):
             if not success and temp_path.exists():
                 self.delete_quietly(str(temp_path))
         return success
+
+    def copy_files(self, source_directory: str, target_directory: str, overwrite: bool = False):
+        """Preserve literal filenames when copying local files to a file URI."""
+        if (not self._is_plain_local or not isinstance(target_directory, str)
+                or not target_directory.lower().startswith("file:")):
+            return super().copy_files(source_directory, target_directory, overwrite)
+
+        self._copy_files_to_uri(source_directory, target_directory, overwrite, self.copy_file)
+
+    def _copy_files_to_uri(self, source_directory, target_directory, overwrite, copy_file):
+        # Preserve the caller's single-file copy and overwrite behavior.
+        directory = target_directory.partition("?")[0].partition("#")[0].rstrip("/")
+        for status in self.list_status(source_directory):
+            if status.type == pafs.FileType.File:
+                # Keep the original URI spelling until the child is joined, including drive roots.
+                name = status.path.rsplit("/", 1)[-1].translate(_FILE_URI_NAME_ESCAPES)
+                copy_file(status.path, f"{directory}/{name}", overwrite)
 
     def copy_file(self, source_path: str, target_path: str, overwrite: bool = False):
         if not overwrite and self.exists(target_path):
