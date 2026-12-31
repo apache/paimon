@@ -21,7 +21,7 @@ import struct
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
-from typing import Any, List, Union
+from typing import Any, List, Tuple, Union
 
 from pypaimon.common.time_utils import submicrosecond_nanos
 from pypaimon.data.decimal import Decimal as PaimonDecimal
@@ -80,6 +80,14 @@ def _parse_type_precision_scale(data_type):
 _EPOCH = datetime(1970, 1, 1)
 
 
+def _normalize_timestamp(value: datetime) -> Tuple[datetime, int]:
+    # astimezone() can construct a new datetime without the original sub-microsecond digits.
+    tail = submicrosecond_nanos(value)
+    if value.tzinfo is not None:
+        value = value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value, tail
+
+
 def _datetime_to_millis_and_nanos(value: datetime):
     """Convert datetime to (epoch_millis, nano_of_millisecond) without float arithmetic.
 
@@ -87,16 +95,11 @@ def _datetime_to_millis_and_nanos(value: datetime):
     Timestamp values for nanosecond arrays, carrying the remaining three
     digits separately in nanosecond.
     """
+    value, tail = _normalize_timestamp(value)
     epoch_seconds = calendar.timegm(value.timetuple())
     millis = epoch_seconds * 1000 + value.microsecond // 1000
-    nano_of_millisecond = (value.microsecond % 1000) * 1000 + submicrosecond_nanos(value)
+    nano_of_millisecond = (value.microsecond % 1000) * 1000 + tail
     return millis, nano_of_millisecond
-
-
-def _normalize_ltz(value: datetime) -> datetime:
-    if value.tzinfo is None:
-        return value
-    return value.astimezone(timezone.utc).replace(tzinfo=None)
 
 
 def _is_ltz_type(type_name: str) -> bool:
@@ -486,11 +489,8 @@ class GenericRowSerializer:
             is_high_precision_decimal = is_decimal_type and precision > 18
             is_non_compact_timestamp = is_timestamp_type and precision > 3
 
-            if is_timestamp_type:
-                if is_ltz_type:
-                    value = _normalize_ltz(value)
-                elif value.tzinfo is not None:
-                    raise RuntimeError("datetime tzinfo not supported yet")
+            if is_timestamp_type and not is_ltz_type and value.tzinfo is not None:
+                raise RuntimeError("datetime tzinfo not supported yet")
 
             if is_decimal_type and value is not None:
                 d = value if isinstance(value, Decimal) else Decimal(str(value))
@@ -684,8 +684,6 @@ class GenericRowSerializer:
 
     @classmethod
     def _serialize_timestamp(cls, value: datetime) -> bytes:
-        if value.tzinfo is not None:
-            raise RuntimeError("datetime tzinfo not supported yet")
         millis, _ = _datetime_to_millis_and_nanos(value)
         return struct.pack('<q', millis)
 

@@ -17,8 +17,6 @@
 
 """Java text used by Python partition paths, schema validation and system tables."""
 
-from pypaimon.common.time_utils import submicrosecond_nanos
-
 
 def is_null_or_whitespace_only(value) -> bool:
     if value is None:
@@ -68,8 +66,8 @@ def render_value(value, data_type=None) -> str:
     if _is_ltz_type(type_name):
         from pypaimon.execution.python.utils.temporal_utils import format_timestamp_millis, metadata_local_millis
         from pypaimon.table.row.generic_row import (
-            _datetime_to_millis_and_nanos, _normalize_ltz, _parse_type_precision_scale)
-        millis, nanos = _datetime_to_millis_and_nanos(_normalize_ltz(value))
+            _datetime_to_millis_and_nanos, _parse_type_precision_scale)
+        millis, nanos = _datetime_to_millis_and_nanos(value)
         precision, _ = _parse_type_precision_scale(data_type)
         return format_timestamp_millis(metadata_local_millis(millis), nanos, precision)
     return cast_value_to_string(value, data_type)
@@ -87,9 +85,9 @@ def render_object(value, data_type=None) -> str:
     if type_name.startswith('TIME') and not type_name.startswith('TIMESTAMP'):
         return str(((value.hour * 60 + value.minute) * 60 + value.second) * 1000 + value.microsecond // 1000)
     if type_name.startswith('TIMESTAMP'):
-        from pypaimon.table.row.generic_row import _normalize_ltz
-        value = _normalize_ltz(value)
-        nanos = value.microsecond * 1000 + submicrosecond_nanos(value)
+        from pypaimon.table.row.generic_row import _normalize_timestamp
+        value, tail = _normalize_timestamp(value)
+        nanos = value.microsecond * 1000 + tail
         text = '{:04d}-{:02d}-{:02d}T{:02d}:{:02d}'.format(
             value.year, value.month, value.day, value.hour, value.minute)
         if value.second or nanos:

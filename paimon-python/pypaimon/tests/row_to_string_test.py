@@ -18,10 +18,10 @@
 """Tests that cast_row_to_string reproduces the Java cast-to-string rules."""
 
 import unittest
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 
-from pypaimon.execution.python.utils.string_utils import render_object
+from pypaimon.execution.python.utils.string_utils import render_object, render_value
 from pypaimon.utils.row_to_string import cast_row_to_string, cast_value_to_string
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.generic_row import GenericRow
@@ -132,6 +132,16 @@ class RowToStringTest(unittest.TestCase):
         value = FullNanosecondDatetime(1970, 1, 1, microsecond=123456)
         self.assertEqual("1970-01-01 00:00:00.123456789", _cast("TIMESTAMP(9)", value))
         self.assertEqual("1970-01-01T00:00:00.123456789", render_object(value, AtomicType("TIMESTAMP(9)")))
+
+    def test_timestamp_ltz_preserves_nanoseconds_across_utc_conversion(self):
+        class NanoDatetime(datetime):
+            pass
+
+        value = NanoDatetime(2025, 7, 19, 12, 34, 56, 123456, tzinfo=timezone(timedelta(hours=8)))
+        value.nanosecond = 123456789
+        data_type = AtomicType("TIMESTAMP_LTZ(9)")
+        self.assertEqual("2025-07-19T04:34:56.123456789", render_object(value, data_type))
+        self.assertTrue(render_value(value, data_type).endswith(".123456789"))
 
     def test_timestamp_trailing_zeros_are_stripped_down_to_precision(self):
         value = datetime(2024, 1, 2, 3, 4, 5, 120000)

@@ -170,7 +170,7 @@ def _render_partition(partition, default_name) -> str:
 def _normalize_partition(partition, default_name, legacy):
     """Java reconstructs one typed spec row for both display and deletion lookup."""
     from pypaimon.table.row.generic_row import (
-        GenericRow, _parse_type_precision_scale, _is_ltz_type, _normalize_ltz,
+        GenericRow, _parse_type_precision_scale, _is_ltz_type,
         _datetime_to_millis_and_nanos, _millis_nanos_to_datetime)
     values = []
     for index, field in enumerate(partition.fields):
@@ -183,7 +183,7 @@ def _normalize_partition(partition, default_name, legacy):
                 value = text.encode('utf-8')
             elif str(field.type).upper().startswith('TIMESTAMP'):
                 precision, _ = _parse_type_precision_scale(field.type)
-                millis, nanos = _datetime_to_millis_and_nanos(_normalize_ltz(value))
+                millis, nanos = _datetime_to_millis_and_nanos(value)
                 if _is_ltz_type(str(field.type).upper()):
                     wall_millis = millis if legacy else metadata_local_millis(millis)
                     millis = metadata_epoch_millis(wall_millis)
