@@ -95,6 +95,13 @@ filesystem and REST snapshot publication. This includes fixed-bucket append writ
 VARIANT writes and updates. Set `native.enabled=false` when creating the catalog
 to use Python for both writing and committing.
 
+For primary-key tables with `merge-engine=aggregation` and
+`aggregation.remove-record-on-delete=true`, open the catalog or table with
+`native.enabled=false` for writing as well as reading. The native writer does
+not yet preserve a `DELETE` reset across a delete followed by a reinsert in the
+same write batch, and switching only the reader is insufficient for data already
+written with `native.enabled=true`.
+
 For Data Evolution commits that retain row IDs, Rust validates written field
 IDs against the current schema on each snapshot attempt.
 Batch and stream writers retain the same

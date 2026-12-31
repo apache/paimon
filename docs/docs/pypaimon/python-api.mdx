@@ -175,5 +175,12 @@ configuration: for example, partial-update sequence groups and field aggregators
 are not supported, and some delete/retract options are rejected. Do not assume
 that every Java merge-engine option is available in Python.
 
+For primary-key tables with `merge-engine=aggregation` and
+`aggregation.remove-record-on-delete=true`, open the catalog or table with
+`native.enabled=false` for **writing** as well as reading. The default native
+writer does not yet preserve a `DELETE` reset before same-batch inserts or
+updates against earlier files, so switching only the reader is insufficient for
+data already written by the native writer.
+
 For media and column updates, use [data-evolution tables](./data-evolution).
 For optional file formats and compute engines, see [Installation](./installation).
