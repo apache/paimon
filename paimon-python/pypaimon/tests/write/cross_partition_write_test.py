@@ -21,13 +21,12 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.tests.commit_utils import message_files, python_messages
+from pypaimon.tests.commit_utils import is_native_writer, message_files, python_messages
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.row_kind import RowKind
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 pytestmark = pytest.mark.execution_defaults
 _SCHEMA = pa.schema([('tenant', pa.string()), ('p', pa.string()),
@@ -98,10 +97,10 @@ def test_cross_partition_engines_rebuild_full_primary_keys(
                  [('x', 'b', 1, 20), ('y', 'b', 1, 200)]):
         builder = table.new_batch_write_builder()
         writer, commit = builder.new_write(), builder.new_commit()
-        assert isinstance(writer, NativeTableWrite)
+        assert is_native_writer(writer)
         try:
             writer.write_arrow_batch(_batch(data))
-            assert writer._native_writer is not None
+            assert is_native_writer(writer)
             messages = writer.prepare_commit()
             # Global index is rebuilt from data, not the HASH index of local dynamic buckets.
             assert all(not m.added_index_count() and not m.index_deletes for m in python_messages(messages))
@@ -130,10 +129,10 @@ def test_cross_partition_historical_writer_restores_latest_locations(
     def append(view, data):
         builder = view.new_batch_write_builder()
         writer, commit = builder.new_write(), builder.new_commit()
-        assert isinstance(writer, NativeTableWrite)
+        assert is_native_writer(writer)
         try:
             writer.write_arrow_batch(_batch(data))
-            assert writer._native_writer is not None
+            assert is_native_writer(writer)
             _commit(commit, writer.prepare_commit())
         finally:
             writer.close()
@@ -156,7 +155,7 @@ def test_cross_partition_migration_event_order(tmp_path, chunk_size, stream):
     table = _table(tmp_path)
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     data = [('x', 'a/b', 1, 10), ('x', 'c=d', 1, 20),
             ('x', 'a/b', 1, 30), ('x', 'a/b', 1, 40)]
     try:
@@ -180,13 +179,13 @@ def test_cross_partition_rowkind_and_row_input(tmp_path):
     table = _table(tmp_path, {'rowkind.field': 'op'}, rowkind=True)
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         writer.write_row(GenericRow(['x', 'a', 1, 10, '+I'], table.fields))
         writer.write_arrow_batch(_batch([
             ('x', 'b', 1, 20, '+U'), ('x', 'a', 1, 30, '+U'),
             ('x', 'a', 2, 40, '+I'), ('x', 'b', 2, 50, '-D')], True))
-        assert writer._native_writer is not None
+        assert is_native_writer(writer)
         commit.commit(writer.prepare_commit())
     finally:
         writer.close()
@@ -198,7 +197,7 @@ def test_cross_partition_internal_row_kinds_and_migration_deletes(tmp_path):
     table = _table(tmp_path, {'changelog-producer': 'input'})
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         for values, kind in [
             (['x', 'a', 1, 10], RowKind.INSERT),
@@ -207,7 +206,7 @@ def test_cross_partition_internal_row_kinds_and_migration_deletes(tmp_path):
             (['x', 'b', 1, 40], RowKind.DELETE),
         ]:
             writer.write_row(GenericRow(values, table.fields, kind))
-        assert writer._native_writer is not None
+        assert is_native_writer(writer)
         commit.commit(writer.prepare_commit())
     finally:
         writer.close()
@@ -239,7 +238,7 @@ def test_cross_partition_abort_preserves_prepared_and_committed_files(tmp_path, 
     table = _table(tmp_path)
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         writer.write_arrow_batch(_batch([('x', 'a', 1, 10), ('x', 'b', 1, 20)]))
         messages = writer.prepare_commit()
@@ -263,7 +262,7 @@ def test_cross_partition_dynamic_overwrite_keeps_migration_deletes(tmp_path):
         if overwrite:
             builder.overwrite()
         writer, commit = builder.new_write(), builder.new_commit()
-        assert isinstance(writer, NativeTableWrite)
+        assert is_native_writer(writer)
         try:
             writer.write_arrow_batch(_batch(data))
             commit.commit(writer.prepare_commit())

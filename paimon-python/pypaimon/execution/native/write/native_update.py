@@ -19,14 +19,11 @@
 
 import json
 
-import pyarrow as pa
-
 from pypaimon.execution.native.read.builder import _with_snapshot
 from pypaimon.schema.arrow_schema import runtime_read_type
-from pypaimon.schema.data_types import AtomicType, RowType, is_blob_file_field
+from pypaimon.schema.data_types import AtomicType, RowType
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.native.table import _native_table
-from pypaimon.execution.common.row_input import row_to_named_values
 
 
 def create_native_update(table, commit_user, columns=None, *, stream=False, plan=None, owner=None):
@@ -52,11 +49,7 @@ def create_native_update_by_row_id(table, commit_user, commit_identifier, plan=N
     if stream is None:
         stream = commit_identifier != BATCH_COMMIT_IDENTIFIER
     update = create_native_update(table, commit_user, stream=stream, plan=plan, owner=owner)
-    from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
-    encoder = NativeBlobRows.update_encoder(table)
-    if stream:
-        return update.new_update_by_row_id(commit_identifier, blob_row_encoder=encoder)
-    return update.new_update_by_row_id(blob_row_encoder=encoder)
+    return update.new_update_by_row_id(commit_identifier) if stream else update.new_update_by_row_id()
 
 
 def _simple_projection(table, names):
@@ -88,33 +81,8 @@ def create_native_shard_updator(table, commit_user, projection, columns, shard, 
 
 
 def upsert_by_key(table, commit_user, data, keys, columns, *, owner=None, stream=False):
-    """The SDK validates keys before inspecting an iterator or invoking the row adapter."""
-    from pypaimon.table.row.internal_row import InternalRow
-
     writer = create_native_update(table, commit_user, columns, owner=owner, stream=stream)
-    if isinstance(data, (pa.Table, pa.RecordBatch)):
-        return writer.upsert_by_key(data, keys)
-    if isinstance(data, InternalRow):
-        data = (data,)
-    fields = [f for f in table.fields if is_blob_file_field(f) and f.name not in keys]
-    if not fields:
-        if isinstance(data, dict):
-            return writer.upsert_by_key(data, keys)
-        return writer.upsert_by_key(data, keys, row_adapter=lambda row: row_to_named_values(row, table.fields))
-
-    from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
-    blobs = NativeBlobRows(table.file_io)
-    encode = blobs.row_encoder(table, fields)
-
-    def adapt(row):
-        return encode(row.copy() if isinstance(row, dict) else row_to_named_values(row, table.fields))
-
-    writer.with_blob_uri_reader_factory(blobs)
-    try:
-        return writer.upsert_by_key(data, keys, row_adapter=adapt)
-    finally:
-        writer.with_blob_uri_reader_factory(None)
-        blobs.clear()
+    return writer.upsert_by_key(data, keys)
 
 
 def create_native_predicate_update(table, commit_user, predicate, *, stream=False, owner=None):
