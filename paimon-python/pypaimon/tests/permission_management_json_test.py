@@ -92,13 +92,18 @@ class PermissionManagementJsonTest(unittest.TestCase):
         self.assertEqual({"kind": "CATALOG"}, value.to_dict())
         self.assertEqual(value, Resource.from_dict(value.to_dict()))
 
-    def test_listing_validates_access_for_the_resource_used_by_both_backends(self):
-        class ViewRequest(ListPermissionsRequest):
-            def resource(self):
-                return PermissionResource(ResourceType.VIEW, "sales", view="recent")
+    def test_listing_subclass_can_initialize_resource_after_super(self):
+        class Request(ListPermissionsRequest):
+            def __init__(self):
+                super().__init__(ResourceType.TABLE, "sales", "orders", access="select")
+                self.target = super().resource()
 
-        with self.assertRaisesRegex(ValueError, "not valid for VIEW"):
-            ViewRequest(ResourceType.TABLE, "sales", table="orders", access="update")
+            def resource(self):
+                return self.target
+
+        request = Request().with_page_token("next")
+        self.assertEqual("orders", request.resource().get_table())
+        self.assertEqual("SELECT", request.get_access())
 
     def test_assignment_deserializes(self):
         self.assert_assignment(JSON.from_json(ASSIGNMENT_JSON, PermissionAssignment))

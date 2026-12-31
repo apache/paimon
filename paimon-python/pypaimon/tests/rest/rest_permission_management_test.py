@@ -178,7 +178,8 @@ class RESTPermissionManagementTest(unittest.TestCase):
 
         class Request(ListPermissionsRequest):
             def resource(self):
-                return Resource(ResourceType.TABLE, "sales", table="orders")
+                return Resource(self.get_resource_type(), self.get_database(), self.get_table(),
+                                self.get_function(), self.get_view())
 
         request = Request(ResourceType.TABLE, "sales", table="orders", access="select")
         self.assertEqual({"kind": "TABLE", "dbName": "sales", "tableName": "orders"},

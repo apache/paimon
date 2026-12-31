@@ -78,6 +78,19 @@ On a Data Evolution table, an update to an indexed column in the rows being
 indexed can cause a source conflict at commit. Rebuild the index from the
 latest snapshot. An unrelated append can still commit alongside the build.
 
+When upgrading a deployment that shares Bitmap indexes between Python and
+Native, upgrade Python readers before Python writers. New Python writers
+order dictionary keys by column type, as Native does. Updated Python readers
+can also read older byte-ordered dictionaries. Native can skip an older
+Bitmap index if its build schema is unknown. To enable indexed lookups for
+those files, drop and recreate the Bitmap index after upgrading.
+
+Older Python writers truncated timestamps with more than six fractional
+digits to microseconds. Drop and rebuild Python-created Bitmap and BTree
+indexes on those columns before using them with Native. In particular, an
+older BTree can miss rows when two keys differ by less than a microsecond.
+During migration, set `global-index.enabled` to `false` for affected reads.
+
 ### Centroid shards and Bitmap filters
 
 On a Parquet Data Evolution append table, set `ivf-flat.sharding=centroid`

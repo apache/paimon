@@ -73,6 +73,22 @@ def rest(tmp_path):
         server.shutdown()
 
 
+def test_listing_validates_the_resolved_resource_once(rest):
+    catalog, _ = rest
+
+    class ViewRequest(ListPermissionsRequest):
+        calls = 0
+
+        def resource(self):
+            self.calls += 1
+            return PermissionResource(ResourceType.VIEW, 'default', view='recent')
+
+    request = ViewRequest(ResourceType.TABLE, 'default', table='users', access='update')
+    with pytest.raises(ValueError, match='not valid for VIEW'):
+        catalog.permission_management().list_permissions(request)
+    assert request.calls == 1
+
+
 def _table(name):
     return PermissionResource(ResourceType.TABLE, 'default', name)
 

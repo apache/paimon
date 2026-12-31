@@ -30,7 +30,7 @@ ray = pytest.importorskip("ray")
 pytest.importorskip("paimon_vindex")
 
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
-from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
+from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder, _IndexBuildContext
 from pypaimon.tests import ray_vector_search_test as fixtures
 from pypaimon.tests.index.sorted_index_build_test import _assert_index_source
 from pypaimon.tests.ray_vector_search_test import add_rows, VECTORS
@@ -160,11 +160,13 @@ def _inspect_jindo_context(context_refs):
     # Nested object refs postpone deserialization until the worker has installed
     # the SDK stand-in. Only Config/connect are replaced, not serialization.
     with _jindo_sdk_stub():
-        builder, field, table_read = ray.get(context_refs[0])
+        context = ray.get(context_refs[0])
+        builder = context.builder
         assert isinstance(builder, PythonGlobalIndexBuilder)
         handler = builder._table.file_io.filesystem.handler
-        assert table_read.table.file_io is builder._table.file_io
-        assert field.name == "embedding"
+        assert context.table_read.table.file_io is builder._table.file_io
+        assert context.index_field.name == "embedding"
+        assert context.source_meta == b"source"
         assert handler._known_file_size("oss://bucket/object") is None
         handler.register_file_size("object", 456)
         return (os.getpid(), handler._jindo_fs.pid, handler._known_file_size("oss://bucket/object"),
@@ -189,8 +191,7 @@ def test_jindo_build_context_reconstructs_on_worker(table, ray_cluster):
     original = file_io.filesystem.handler
     original.register_file_size("object", 123)
     with patch.object(table.raw_table, "file_io", file_io):
-        # This is the exact tuple broadcast by build_vector_index.
-        context = ray.put((PythonGlobalIndexBuilder(builder), field, reader))
+        context = ray.put(_IndexBuildContext(PythonGlobalIndexBuilder(builder), field, reader, b"source"))
         result = ray.get(ray.remote(_inspect_jindo_context).remote([context]))
     worker_pid, client_pid, size, root, token = result
     assert worker_pid != os.getpid()

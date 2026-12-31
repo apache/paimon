@@ -148,8 +148,10 @@ When listing permissions or policies, set `max_results` to an integer from
 listings preserve the access string and expiration timestamp returned by the
 server. New grants still require millisecond precision.
 
-Use `ListPermissionsRequest.resource()` to access the target resource. The
-individual resource getters remain available. Custom JSON field names on a
+Use `ListPermissionsRequest.resource()` to access the target resource.
+Subclasses can implement it using the individual getters, which return the
+original constructor values. Both backends resolve the resource and validate
+the access filter before listing. Custom JSON field names on a
 `PermissionResource` subclass leave REST query parameter names unchanged.
 
 If you called `to_dict()` or `from_dict()` directly on `PermissionColumns`,

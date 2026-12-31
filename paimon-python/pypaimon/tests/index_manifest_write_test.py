@@ -113,7 +113,10 @@ class IndexManifestWriteTest(unittest.TestCase):
 
     def test_delete_accepts_annotated_metadata_but_checks_persisted_fields(self):
         class AnnotatedFile(IndexFileMeta):
-            pass
+            def __eq__(self, other):
+                # A client may still compare just the four original fields.
+                return (self.index_type, self.file_name, self.file_size, self.row_count) == (
+                    other.index_type, other.file_name, other.file_size, other.row_count)
 
         original = self._entry('index', 3)
         manifest = IndexManifestFile(self._table())
@@ -122,9 +125,34 @@ class IndexManifestWriteTest(unittest.TestCase):
         annotated.note = 'client annotation'
         delete = replace(original, kind=1, index_file=annotated)
         self.assertIsNone(manifest.combine_deletes(previous, [delete]))
-        annotated.external_path = '/other/index'
-        with self.assertRaisesRegex(RuntimeError, 'metadata does not match'):
-            manifest.combine_deletes(previous, [delete])
+        for changed in (replace(annotated, external_path='/other/index'),
+                        replace(annotated, global_index_meta=replace(annotated.global_index_meta, source_meta=b'new')),
+                        replace(annotated, dv_ranges={'data': DeletionVectorMeta('data', 0, 1, 1)})):
+            with self.assertRaisesRegex(RuntimeError, 'metadata does not match'):
+                manifest.combine_deletes(previous, [replace(delete, index_file=changed)])
+
+    def test_delete_compares_nested_records_by_persisted_fields(self):
+        class ClientMeta(GlobalIndexMeta):
+            def __eq__(self, other):
+                return self.index_field_id == other.index_field_id
+
+        class ClientRange(DeletionVectorMeta):
+            def __eq__(self, other):
+                return self.data_file_name == other.data_file_name
+
+        original = self._entry('nested', 3, source_meta=b'current')
+        original.index_file.dv_ranges = {'data': DeletionVectorMeta('data', 0, 1, 1)}
+        manifest = IndexManifestFile(self._table())
+        previous = manifest.write([original])
+        meta = ClientMeta(**vars(original.index_file.global_index_meta))
+        dv = ClientRange('data', 0, 1, 1)
+        candidate = replace(original.index_file, global_index_meta=meta, dv_ranges={'data': dv})
+        delete = replace(original, kind=1, index_file=candidate)
+        self.assertIsNone(manifest.combine_deletes(previous, [delete]))
+        for changed in (replace(candidate, global_index_meta=replace(meta, source_meta=b'stale')),
+                        replace(candidate, dv_ranges={'data': replace(dv, offset=1)})):
+            with self.assertRaisesRegex(RuntimeError, 'metadata does not match'):
+                manifest.combine_deletes(previous, [replace(delete, index_file=changed)])
 
     def test_file_equality_includes_path_ranges_and_source(self):
         original = self._entry('index', 3)

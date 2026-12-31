@@ -28,6 +28,7 @@ from pypaimon.manifest.reader import IndexManifestFileReader
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
+from pypaimon.common.metadata import same_fields
 from pypaimon.execution.python.globalindex.index_file_utils import index_field_ids
 from pypaimon.execution.python.manifest.centroid_index_groups import (
     centroid_routers, check_centroid_deletes,
@@ -349,9 +350,28 @@ def _validate_global_index_deletes(previous_entries, deleted_entries) -> None:
             raise RuntimeError(
                 'Trying to delete global index file %s which does not exist.' % meta.file_name)
         if (previous.partition != deleted.partition or previous.bucket != deleted.bucket
-                or previous.index_file != meta):
+                or not _same_file_metadata(previous.index_file, meta)):
             raise RuntimeError(
                 'Index file %s metadata does not match the current entry.' % meta.file_name)
+
+
+def _same_file_metadata(current: IndexFileMeta, deleted: IndexFileMeta) -> bool:
+    # Type and name already matched. Neither the file nor its nested records
+    # may delegate a persisted-field check to a client subclass's __eq__.
+    if (current.file_size != deleted.file_size or current.row_count != deleted.row_count
+            or current.external_path != deleted.external_path):
+        return False
+    meta = current.global_index_meta
+    if meta is None:
+        if deleted.global_index_meta is not None:
+            return False
+    elif not same_fields(GlobalIndexMeta, meta, deleted.global_index_meta):
+        return False
+    ranges, other = current.dv_ranges, deleted.dv_ranges
+    if ranges is None or other is None:
+        return ranges is other
+    return ranges.keys() == other.keys() and all(
+        same_fields(DeletionVectorMeta, dv, other[name]) for name, dv in ranges.items())
 
 
 def _validate_retained_global_index_files(

@@ -38,28 +38,34 @@ class ListPermissionsRequest(_ListRequest):
         self._resource = _exact_resource(resource_type, database, table, function, view)
         super().__init__(principal, page_token, max_results)
         self._access = (None if is_blank(access)
-                        else PermissionAccess.canonicalize_for(self.resource(), access))
+                        else PermissionAccess.canonicalize_for(self._resource, access))
 
     def get_resource_type(self) -> ResourceType:
-        return self.resource().get_type()
+        return self._resource.get_type()
 
     def get_database(self) -> Optional[str]:
-        return self.resource().get_database()
+        return self._resource.get_database()
 
     def get_table(self) -> Optional[str]:
-        return self.resource().get_table()
+        return self._resource.get_table()
 
     def get_function(self) -> Optional[str]:
-        return self.resource().get_function()
+        return self._resource.get_function()
 
     def get_view(self) -> Optional[str]:
-        return self.resource().get_view()
+        return self._resource.get_view()
 
     def get_access(self) -> Optional[str]:
         return self._access
 
     def resource(self) -> PermissionResource:
         return self._resource
+
+    def _resolve_target(self):
+        # Subclasses can build the effective resource from the original getters.
+        resource = self.resource()
+        access = self.get_access()
+        return resource, None if access is None else PermissionAccess.canonicalize_for(resource, access)
 
 
 def _exact_resource(resource_type, database, table, function, view) -> PermissionResource:

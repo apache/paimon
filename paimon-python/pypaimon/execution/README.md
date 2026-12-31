@@ -430,6 +430,21 @@ to it through the Native adapters.
 * Rebuild uncommitted Python vector or full-text shards produced by older
   workers before publishing them. Those messages lack the scan metadata
   needed to detect concurrent column updates.
+* Python local and Ray builds plan shards on the driver. Custom scan
+  implementations must supply the scan snapshot ID for nonempty plans.
+  Keep that snapshot available until commit. Upgrade drivers and workers
+  together so they use the same build context.
+* Upgrade Python readers before writing new Bitmap indexes. Readers accept
+  both legacy byte order and the logical key order used by Native. A legacy
+  Python Bitmap index with no build schema can still require a full scan
+  in Native. Drop and rebuild it to enable ordered probes. If you tested an
+  earlier build that recorded a schema ID on a byte-ordered dictionary,
+  rebuild that index before using it with Native.
+* Rebuild Python Bitmap and BTree indexes on timestamps with precision
+  greater than six. Old Python builds lost sub-microsecond digits. Python
+  skips scalar indexes for the affected field if any shard has snapshot-only
+  source metadata. Native can still use an old BTree, so disable global
+  indexes for affected reads until the rebuild completes.
 * `IndexFileMeta` equality includes deletion vector ranges, the external
   path and global index metadata. To group files by type and name alone,
   use `(file.index_type, file.file_name)`.
@@ -443,8 +458,9 @@ to it through the Native adapters.
   selection, including an empty selection.
 * `IndexFileMeta`, `DeletionVectorMeta`, `GlobalIndexMeta` and `GlobalIndexIOMeta`
   compare their declared fields across subclasses. A client can annotate a
-  staged delete without changing its identity. Changing a persisted field,
-  such as the external path, still invalidates the delete.
+  staged delete without changing its identity. The manifest checks persisted
+  fields independently of a custom `IndexFileMeta.__eq__`. A changed
+  external path, deletion vector range or index source invalidates the delete.
 * Internal readers that prepend a row-kind column should import
   `_add_row_kind_to_schema` from `pypaimon.common.read_projection`.
   `pypaimon.common.read_support` now handles cleanup without loading Arrow.
@@ -453,10 +469,11 @@ to it through the Native adapters.
 
 ## Migrating management code
 
-REST and Native list permissions against `request.resource()`. If a
-`ListPermissionsRequest` subclass overrides this method, it must return the
-same target during access validation in `__init__` and when listing. The five
-getters for resource type, database, table, function and view still work.
+REST and Native call `request.resource()` once when listing permissions and
+validate the access filter against that target. The constructor validates
+the original resource without calling the override. Subclasses can set up
+their target after `super().__init__()` or build it from the five getters
+for the original resource type, database, table, function and view.
 Custom JSON field names on a `PermissionResource` subclass affect its JSON
 representation only. The REST query uses `resourceType`, `database`, `table`,
 `function` and `view` for the target.
