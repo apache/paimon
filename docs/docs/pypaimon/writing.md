@@ -168,21 +168,28 @@ Choose a [bucket mode](../primary-key-table/data-distribution) before writing.
   assignment. Native writes to pending buckets require Parquet, the deduplicate
   merge engine and no BLOB columns.
 
-To assign buckets during a batch write, use
+To make rows visible immediately on a postpone-bucket table, use
 `new_postpone_fixed_bucket_write_builder()` with `bucket-function.type=default`.
-Set `postpone.default-bucket-num` or supply a plan covering every input
-partition. This example assigns a different bucket count to each date.
+The writer reuses existing partition counts on append. For new or overwritten
+partitions it estimates the count from the target rows or size per bucket.
+Set `postpone.default-bucket-num` to choose a fixed count instead.
 
 ```python
-from pypaimon.write.postpone_bucket import PostponeBucketPlan
-
-plan = PostponeBucketPlan({("2026-10-01",): 3, ("2026-10-02",): 5})
-builder = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan(plan)
+# Use three buckets for each new partition.
+fixed = table.copy({"postpone.default-bucket-num": "3"})
+write_builder = fixed.new_postpone_fixed_bucket_write_builder()
 ```
 
-Share the plan across workers and assign each partition and bucket pair
-to a single writer. Native writes with this builder do not support BLOB
-columns or deletion vectors.
+Assign each partition and bucket pair to a single writer. Native writes
+with this builder do not support BLOB columns or deletion vectors.
+
+Jobs that already have a complete partition layout can use
+`with_bucket_plan(PostponeBucketPlan(counts))`. Import `PostponeBucketPlan`
+from `pypaimon.write.postpone_bucket`. Each key is a tuple in partition key
+order, or `()` for an unpartitioned table. For example, a table partitioned
+by a string column can use `{("2026-10-01",): 3, ("2026-10-02",): 5}`.
+On append, keep the existing count for each partition. Local and Ray writes
+reject input partitions missing from the plan.
 
 ### Sparse Updates on Primary-key Tables
 

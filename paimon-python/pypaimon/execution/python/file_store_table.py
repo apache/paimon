@@ -36,7 +36,6 @@ from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.table.metadata_reader import TableMetadataReader
 from pypaimon.table.table import Table
-from pypaimon.write.write_builder import BatchWriteBuilder
 
 
 class PythonReadBuilder(ReadBuilder):
@@ -451,8 +450,8 @@ class FileStoreTable(Table):
         from pypaimon.execution.python.write import builder
         return builder
 
-    def new_batch_write_builder(self) -> BatchWriteBuilder:
-        return BatchWriteBuilder(self)
+    def new_batch_write_builder(self):
+        return self._write.PythonBatchWriteBuilder(self)
 
     def copy(self, options: dict) -> 'FileStoreTable':
         table = self._copy(options, resolve_time_travel=True)

@@ -23,13 +23,14 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.tests.commit_utils import is_native_writer, message_files
+from pypaimon.tests.commit_utils import message_files
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon_rust import TableUpdateByRowId as RustTableUpdateByRowId
-from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
+from pypaimon.execution.native.write.builder import NativeTableWrite
 from pypaimon.execution.native.runtime import native_runtime_available
 
 pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
@@ -47,7 +48,7 @@ def test_row_sidecar_options_keep_batch_and_stream_writes_native(tmp_path, strea
     table = catalog.get_table('default.t')
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     writer = builder.new_write()
-    assert is_native_writer(writer)
+    assert isinstance(writer, NativeTableWrite)
     try:
         writer.write_arrow(pa.Table.from_pydict({'id': [1, 2], 'value': ['a', 'b']}, schema=schema))
         messages = writer.prepare_commit(7) if stream else writer.prepare_commit()
@@ -157,7 +158,8 @@ def test_escaped_partition_sidecar_reads_do_not_require_the_primary_file(tmp_pat
 @pytest.mark.python_only
 @pytest.mark.parametrize('file_uri', [False, True])
 def test_serialized_abort_deletes_escaped_data_and_sidecars_but_preserves_committed_files(tmp_path, file_uri):
-    from pypaimon.write.commit_message_serializer import deserialize_commit_message, serialize_commit_message
+    from pypaimon.execution.common.commit_rows import serialize_commit_message
+    from pypaimon.execution.python.write.commit_message_serializer import deserialize_commit_message
 
     schema = pa.schema([('id', pa.int32()), ('value', pa.string()), ('p', pa.string())])
     table = _table(tmp_path.as_uri() if file_uri else tmp_path, schema=schema, partition_keys=['p'])
@@ -201,7 +203,7 @@ def test_sidecars_keep_updates_native_and_apply_deletion_vectors(tmp_path, strea
         assert isinstance(updater, RustTableUpdateByRowId)
         messages = updater.update_columns(data, ['value'])
     else:
-        with patch.object(TableUpdateByRowId, 'update_columns',
+        with patch.object(PythonTableUpdateByRowId, 'update_columns',
                           side_effect=AssertionError('Python update')):
             messages = (update.update_by_arrow_with_row_id(data, 1) if stream
                         else update.update_by_arrow_with_row_id(data))
@@ -252,7 +254,7 @@ def test_sidecars_store_logical_nested_map_and_variant_values(tmp_path, layout):
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
     assert is_rust_table(table)
-    assert is_native_writer(writer)
+    assert isinstance(writer, NativeTableWrite)
     try:
         writer.write_arrow(data)
         messages = writer.prepare_commit()
@@ -305,7 +307,7 @@ def test_dedicated_blob_writers_keep_java_sidecar_exclusion(tmp_path, blob_type)
         values = [b'a', None]
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
-    assert is_native_writer(writer)
+    assert isinstance(writer, NativeTableWrite)
     try:
         writer.write_arrow(pa.table({'id': [1, 2], 'payload': values}, schema=schema))
         messages = writer.prepare_commit()
@@ -402,7 +404,7 @@ def test_sidecars_materialize_inline_blob_references(tmp_path, option):
     reference = BlobDescriptor(str(source), 6, len(payload)).serialize()
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
-    assert is_native_writer(writer)
+    assert isinstance(writer, NativeTableWrite)
     try:
         writer.write_arrow(pa.table({
             'id': list(range(100)), 'value': ['v%d' % i for i in range(100)],
@@ -417,7 +419,7 @@ def test_sidecars_materialize_inline_blob_references(tmp_path, option):
     read = descriptor_table.new_read_builder().with_projection(['payload'])
     assert read.new_read().to_arrow(read.new_scan().plan().splits())['payload'][5].as_py() == reference
     update_builder = table.new_batch_write_builder()
-    with patch.object(TableUpdateByRowId, 'update_columns', side_effect=AssertionError('Python update')):
+    with patch.object(PythonTableUpdateByRowId, 'update_columns', side_effect=AssertionError('Python update')):
         updates = update_builder.new_update().update_by_arrow_with_row_id(
             pa.table({'_ROW_ID': [5], 'value': ['changed-5']}))
     _commit(update_builder, updates)

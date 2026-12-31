@@ -40,7 +40,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 from pypaimon.table.source.split import split_files, split_partition
-from pypaimon.write import commit_options
+from pypaimon.execution.common import commit_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.ray import process_row_id_ranges, update_by_row_id
 from pypaimon.tests.commit_utils import message_files, python_commit, python_messages
@@ -122,8 +122,8 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
             self.assertEqual(len(messages[0].new_files), 1)
             messages[0].new_files = [messages[0].new_files[0].assign_first_row_id(first_row_id)]
             messages[0].deleted_files.extend(old_files)
-            original_try_commit = python_commit(commit).file_store_commit._try_commit
-            python_commit(commit).file_store_commit._try_commit = (
+            original_try_commit = python_commit(commit)._try_commit
+            python_commit(commit)._try_commit = (
                 lambda commit_kind, *args, **kwargs: original_try_commit('COMPACT', *args, **kwargs)
             )
             commit.commit(messages)
@@ -422,7 +422,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
     def _check_recovery_deadline(self, expire):
         from pypaimon.ray import row_id_conflict_rewriter as rewriter
         from pypaimon.ray.update_by_row_id import _commit_update_messages
-        from pypaimon.write.write_builder import BatchWriteBuilder
+        from pypaimon.execution.common.write import BatchWriteBuilder
 
         target = self._create_table()
         self._write(target, self._source(ids=(1, 2)))
@@ -455,7 +455,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         def open_publisher(write_builder):
             self.assertEqual(write_builder.table.table_schema.id, current_schema_id)
             publisher = original_commit(write_builder)
-            timeouts.append(python_commit(publisher).file_store_commit.commit_timeout)
+            timeouts.append(python_commit(publisher).commit_timeout)
             return publisher
 
         with patch.object(rewriter, 'time', clock), patch.object(
@@ -790,7 +790,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
 
     def test_row_id_update_rebases_again_after_second_compaction(self):
         from pypaimon.ray import row_id_conflict_rewriter as rewriter_module
-        from pypaimon.write.write_builder import BatchWriteBuilder
+        from pypaimon.execution.common.write import BatchWriteBuilder
 
         update_module = importlib.import_module('pypaimon.ray.update_by_row_id')
         target = self._create_table({

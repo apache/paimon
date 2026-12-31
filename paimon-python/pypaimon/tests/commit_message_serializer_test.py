@@ -27,9 +27,9 @@ from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.commit_message_serializer import (
-    deserialize_commit_message, serialize_commit_message)
+from pypaimon.execution.common.commit_message import CommitMessage
+from pypaimon.execution.common.commit_rows import serialize_commit_message
+from pypaimon.execution.python.write.commit_message_serializer import deserialize_commit_message
 
 
 # Captured from Java CommitMessageSerializer v14 with an empty partition,

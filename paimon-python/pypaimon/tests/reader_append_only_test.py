@@ -501,7 +501,7 @@ class AoReaderTest(unittest.TestCase):
                     file=file
                 ))
         # mock retry
-        success = python_commit(table_commit).file_store_commit._try_commit_once(
+        success = python_commit(table_commit)._try_commit_once(
             CommitFailRetryResult(None),
             "APPEND",
             commit_entries,

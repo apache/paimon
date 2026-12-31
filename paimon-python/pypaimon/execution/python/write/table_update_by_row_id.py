@@ -44,10 +44,10 @@ from pypaimon.schema.data_types import (
 from pypaimon.table.row.blob import Blob
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
-from pypaimon.execution.python.write.row_input import (
-    inline_blob_value, require_columns, row_to_named_values, value_for_arrow)
+from pypaimon.execution.common.commit_message import CommitMessage
+from pypaimon.execution.python.write.row_utils import (
+    inline_blob_value, require_columns, row_to_named_values, value_for_arrow,
+)
 from pypaimon.execution.python.write.file_store_write import FileStoreWrite
 from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
 from pypaimon.execution.python.write.writer.blob_writer import BlobWriter
@@ -211,14 +211,16 @@ class _RowIdUpdateFileWriter:
         self._data_writer.close()
 
 
-class PythonTableUpdateByRowId(TableUpdateByRowId):
+class PythonTableUpdateByRowId:
+    FIRST_ROW_ID_COLUMN = '_FIRST_ROW_ID'
+
     @property
     def commit_messages(self):
         return self._messages
 
     def __init__(
             self, table, commit_user: str, commit_identifier: int,
-            _precomputed_files_info: Optional[RowIdFileIndex] = None,
+            files_info: Optional[RowIdFileIndex] = None,
     ):
         from pypaimon.execution.python.file_store_table import FileStoreTable
 
@@ -226,7 +228,7 @@ class PythonTableUpdateByRowId(TableUpdateByRowId):
         self.commit_user = commit_user
         self.commit_identifier = commit_identifier
 
-        info = _precomputed_files_info or self._load_existing_files_info()
+        info = files_info or self._load_existing_files_info()
         self.snapshot_id = info.snapshot_id
         self.first_row_ids = info.first_row_ids
         self._first_row_id_index = info.first_row_id_index
@@ -269,6 +271,9 @@ class PythonTableUpdateByRowId(TableUpdateByRowId):
                 raise ValueError(f"Column {col_name} not found in table schema")
 
         return self._stage_columns(data, column_names)
+
+    def update_row_columns(self, row, row_ids, column_names):
+        return self.update_rows_columns([row], [row_ids], column_names)
 
     def update_rows_columns(self, rows, row_ids_by_row, column_names):
         values = _row_update_values(self.table, rows, row_ids_by_row, column_names)

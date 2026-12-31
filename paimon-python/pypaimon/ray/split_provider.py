@@ -260,6 +260,9 @@ class CatalogSplitProvider(SplitProvider):
             table = catalog.get_table(self._table_identifier)
             dynamic_options = {}
             if self._snapshot_id is not None:
+                if self._for_merge:
+                    from pypaimon.snapshot.time_travel_util import full_snapshot_options
+                    dynamic_options = full_snapshot_options(table.options(), None)
                 dynamic_options["scan.snapshot-id"] = str(self._snapshot_id)
             if self._tag_name is not None:
                 dynamic_options["scan.tag-name"] = self._tag_name
