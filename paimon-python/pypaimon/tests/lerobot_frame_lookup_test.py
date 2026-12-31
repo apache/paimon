@@ -74,6 +74,29 @@ def test_indexed_frame_lookup_skips_initial_scan_and_split_expansion(frames):
 
 @pytest.mark.execution_defaults
 @pytest.mark.skipif(not native_runtime_available(), reason="native reader required")
+def test_required_index_distinguishes_pruned_files_from_empty_index_hits(tmp_path):
+    table = pm.connect(options={"warehouse": str(tmp_path), "native.enabled": "true"}).create_table(
+        "frames", data=pa.table({"index": [10, 20, 30]}),
+        options={"row-tracking.enabled": "true", "data-evolution.enabled": "true",
+                 "global-index.enabled": "true", "bucket": "-1"}).raw_table
+
+    def read(key):
+        current = _PaimonTableFrameReader(table, columns=["index"], require_index=True)
+        try:
+            return current.read_indices([key], ["index"])["index"].to_pylist()
+        finally:
+            current.close()
+
+    for key in (20, 999):
+        with pytest.raises(RuntimeError, match="requires a readable global index"):
+            read(key)
+    table.create_global_index("index", index_type="btree")
+    assert read(20) == [20]
+    assert read(15) == read(999) == []
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.skipif(not native_runtime_available(), reason="native reader required")
 def test_frame_lookup_keeps_residual_and_snapshot(frames):
     # The index covers the original rows, not this append.
     frames.add(pa.table({"index": [40, 50], "value": [4, 5]}))

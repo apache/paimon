@@ -98,6 +98,20 @@ def test_offset_preserves_native_ranking_and_restored_scores():
     assert source._bitmap is None
 
 
+def test_inspecting_bitmap_does_not_shift_discarded_hits():
+    GlobalIndexResult = pytest.importorskip('pypaimon_rust').GlobalIndexResult
+    from pypaimon.execution.native.read.native_search_plan import NativeScoredResult, to_native_scored_result
+
+    hits = NativeScoredResult(GlobalIndexResult.from_scored_row_ids({1: 1.0, (1 << 63) - 1: 0.25}))
+    best = hits.top_k(1).offset(1)
+    assert list(best.results()) == [2]
+    assert to_native_scored_result(best).row_ids() == {2: 1.0}
+    shifted = pickle.loads(pickle.dumps(best.offset(-1)))
+    assert isinstance(shifted, NativeScoredResult)
+    assert list(shifted.results()) == [1]
+    assert shifted.score_getter()(1) == 1.0
+
+
 def test_top_k_keeps_live_scores_and_respects_edited_selection(docs):
     single = query(docs).select(["id"]).with_score().order_by_score()._for_execution()
     hits = single._execute_vector(single)

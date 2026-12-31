@@ -195,7 +195,7 @@ class FrameReader:
         from pypaimon.multimodal.lerobot.reader import _MISSING_FRAME_INDEX
         builder = builder.with_filter(predicate)
         plan = self._plan(builder)
-        if require_index and not plan.is_indexed():
+        if require_index and not plan.used_global_index():
             raise RuntimeError(_MISSING_FRAME_INDEX)
         return builder.new_read().to_arrow(plan)
 

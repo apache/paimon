@@ -102,6 +102,18 @@ _SENSOR_PATHS = (
 
 class TestVariantSetReplace(unittest.TestCase):
 
+    def test_missing_replace_preserves_java_object_order_and_buffers(self):
+        column = _variants([{'z': 2, 'a': 1}, None, {'z': 4, 'a': 3}])
+        result = variant_replace(column, '$.missing', pa.scalar(10))
+        self.assertTrue(column.equals(result))
+        for child in range(2):
+            self.assertEqual(result.field(child).buffers()[2].address,
+                             column.field(child).buffers()[2].address)
+        mixed = _variants([{'z': 2, 'a': 1}, {'missing': 7}])
+        changed = variant_replace(mixed, '$.missing', pa.scalar(10))
+        self.assertEqual(changed[0].as_py(), mixed[0].as_py())
+        self.assertEqual(_decode(changed)[1], {'missing': 10})
+
     def test_existing_paths_match_variant_replace(self):
         column = _variants(_sensor_rows(100) + [None])
         current = variant_get(

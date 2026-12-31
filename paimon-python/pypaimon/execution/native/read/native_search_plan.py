@@ -172,16 +172,12 @@ def _capture_builder(builder, *, vector_scan=False):
 class NativeScoredResult(ScoredGlobalIndexResult):
     """Only expose a mutable bitmap when a caller asks for it."""
 
-    def __init__(self, native, source=None, offset=0):
+    def __init__(self, native):
         self._native_result = native
         self._bitmap = None
-        self._source = native if source is None else source
-        self._offset = offset
 
     def score_getter(self):
-        if not self._offset:
-            return self._source.score
-        return lambda row_id: self._source.score(row_id - self._offset)
+        return self._native_result.score
 
     def results(self):
         from pypaimon.utils.roaring_bitmap import RoaringBitmap64
@@ -192,8 +188,7 @@ class NativeScoredResult(ScoredGlobalIndexResult):
     def _selected(self, default_score=None):
         if self._bitmap is None:
             return self._native_result
-        source = self._source.offset(self._offset) if self._offset else self._source
-        return source.select_row_ids(self._bitmap.serialize(), default_score=default_score)
+        return self._native_result.select_row_ids(self._bitmap.serialize(), default_score=default_score)
 
     def is_empty(self):
         return self._bitmap.is_empty() if self._bitmap is not None else not len(self._native_result)
@@ -206,9 +201,7 @@ class NativeScoredResult(ScoredGlobalIndexResult):
     def offset(self, offset):
         if not offset:
             return self
-        if offset < 0:
-            return super().offset(offset)
-        return NativeScoredResult(self._selected().offset(offset), self._source, self._offset + offset)
+        return NativeScoredResult(self._selected().offset(offset))
 
     def top_k(self, k):
         if k < 0:
@@ -216,8 +209,7 @@ class NativeScoredResult(ScoredGlobalIndexResult):
         native = self._selected()
         if len(native) <= k:
             return self
-        # The public bitmap may later restore a hit excluded from the top k.
-        return NativeScoredResult(native.top_k(k), self._source, self._offset)
+        return NativeScoredResult(native.top_k(k))
 
 
 def to_native_scored_result(result, *, default_score=None):
