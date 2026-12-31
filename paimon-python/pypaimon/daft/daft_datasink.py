@@ -316,10 +316,8 @@ def make_fixed_bucket_udf(table: Table):
     import daft
     from daft import DataType, Series
 
-    from pypaimon.write.input_adapter import create_input_router
-
     schema = table_arrow_schema(table)
-    router = create_input_router(table)
+    router = table._write.create_input_router(table)
 
     @daft.func.batch(return_dtype=DataType.int32())
     def _fixed_bucket(*columns) -> Series:
@@ -341,10 +339,8 @@ def make_dynamic_routing_udf(
     import daft
     from daft import DataType, Series
 
-    from pypaimon.write.input_adapter import create_dynamic_bucket_assigner_router
-
     schema = table_arrow_schema(table)
-    router = create_dynamic_bucket_assigner_router(table, num_channels, num_assigners)
+    router = table._write.create_dynamic_bucket_assigner_router(table, num_channels, num_assigners)
     return_fields = {
         assigner_column: DataType.int32(),
         key_hash_column: DataType.int32(),
@@ -389,8 +385,6 @@ def make_dynamic_bucket_assignment_udf(
     import daft
     from daft import DataType, Series
 
-    from pypaimon.write.input_adapter import create_dynamic_bucket_assigner
-
     schema = table_arrow_schema(table)
     data_column_count = len(schema)
     partition_names = set(table.partition_keys)
@@ -429,7 +423,7 @@ def make_dynamic_bucket_assignment_udf(
         arrow_table = _series_to_arrow_table(
             columns[:data_column_count], schema
         ).combine_chunks()
-        assigner = create_dynamic_bucket_assigner(
+        assigner = table._write.create_dynamic_bucket_assigner(
             table, num_channels, num_assigners, assign_id,
             ignore_existing=ignore_existing, base_snapshot_id=base_snapshot_id)
         buckets = assigner.assign(arrow_table, key_hashes=columns[data_column_count + 1].to_arrow())

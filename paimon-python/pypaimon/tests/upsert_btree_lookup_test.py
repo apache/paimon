@@ -50,8 +50,8 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
     }
 
     def _lookup(self, table, keys, key_set, partition=None):
-        update = table.new_stream_write_builder().new_update()
-        return PythonTableUpsert(update, commit_identifier=1)._build_key_to_row_ids_map(keys, partition or {}, key_set)
+        return PythonTableUpsert(table, 'lookup', 1)._build_key_to_row_ids_map(
+            keys, partition or {}, key_set)
 
     def _counted_lookup(self, table, keys, key_set):
         read_batches = TableRead.to_arrow_batch_reader

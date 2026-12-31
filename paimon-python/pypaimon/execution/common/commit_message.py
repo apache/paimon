@@ -15,6 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
+"""Mutable file-store increments for Python writers and explicit native imports."""
+
 from dataclasses import dataclass, field
 from typing import List, Tuple, Optional, TYPE_CHECKING
 
@@ -23,6 +25,10 @@ from pypaimon.table.sink import BatchCommitMessage, WrittenFile
 
 if TYPE_CHECKING:
     from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+
+
+# Java CommitMessageSerializer body version, supplied separately from the bytes.
+VERSION = 14
 
 
 @dataclass
@@ -50,8 +56,8 @@ class CommitMessage(BatchCommitMessage):
         return len(self.index_deletes)
 
     def new_files_row_count(self):
-        from pypaimon.execution.common.commit import new_files_row_count
-        return new_files_row_count(self)
+        return sum(f.row_count for f in self.new_files
+                   if not DataFileMeta.is_blob_file(f.file_name) and not DataFileMeta.is_vector_file(f.file_name))
 
     def written_files(self) -> List[WrittenFile]:
         return [WrittenFile(f.file_name, f.row_count, f.file_size) for f in self.new_files]

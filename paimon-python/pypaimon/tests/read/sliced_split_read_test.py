@@ -50,7 +50,7 @@ from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.table.source.deletion_file import DeletionFile
 from pypaimon.utils.range import Range
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 
 
 _SCHEMA = pa.schema([('id', pa.int32()), ('p', pa.string()), ('text', pa.string())])

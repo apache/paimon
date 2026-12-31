@@ -344,7 +344,7 @@ class DynamicBucketTest(unittest.TestCase):
             table = self._create_table(root, 'regular_dynamic')
             writer = table.new_batch_write_builder().new_write()
 
-            self.assertIs(table, writer._execution.row_key_extractor._table)
+            self.assertIs(table, writer.row_key_extractor._table)
             writer.write_arrow_batch(pa.RecordBatch.from_pydict({
                 'id': [1],
                 'value': ['v-1'],
@@ -374,9 +374,9 @@ class DynamicBucketTest(unittest.TestCase):
             writer = table.new_batch_write_builder().new_write()
             writer.write_arrow(pa.table({'id': [3], 'value': ['new-3']}))
 
-            partition_index = writer._execution.row_key_extractor._assigner._partition_indexes[()]
+            partition_index = writer.row_key_extractor._assigner._partition_indexes[()]
             self.assertEqual(1, len(partition_index.hash_to_bucket))
-            self.assertEqual({}, writer._execution.row_key_extractor._index_maintainer._states)
+            self.assertEqual({}, writer.row_key_extractor._index_maintainer._states)
 
     @pytest.mark.python_only
     def test_legacy_dynamic_data_without_hash_index_fails_fast(self):
@@ -384,7 +384,7 @@ class DynamicBucketTest(unittest.TestCase):
             table = self._create_table(root, 'legacy_no_index')
             builder = table.new_batch_write_builder()
             writer = builder.new_write()
-            writer._execution.row_key_extractor = DynamicBucketRowKeyExtractor(
+            writer.row_key_extractor = DynamicBucketRowKeyExtractor(
                 table.table_schema
             )
             writer.write_arrow(pa.table({'id': [1], 'value': ['old']}))
@@ -447,7 +447,7 @@ class DynamicBucketTest(unittest.TestCase):
                 data = pa.table({'id': [1, 2, 3], 'value': ['v-1', 'v-2', 'v-3']})
                 try:
                     writer.write_arrow(data)
-                    maintainer = writer._execution.row_key_extractor._index_maintainer
+                    maintainer = writer.row_key_extractor._index_maintainer
                     bucket_count = len(maintainer._states)
                     self.assertGreaterEqual(bucket_count, 2)
                     write_index = maintainer._write_index
@@ -492,7 +492,7 @@ class DynamicBucketTest(unittest.TestCase):
             index_path = table.path_factory().bucket_index_path(
                 tuple(entry.partition.values), entry.bucket, entry.index_file)
             self.assertEqual(
-                [], writer._execution.row_key_extractor._index_maintainer._new_paths
+                [], writer.row_key_extractor._index_maintainer._new_paths
             )
 
             commit.commit(messages, 1)
@@ -674,7 +674,7 @@ class DynamicBucketTest(unittest.TestCase):
                 for message in messages
                 for entry in message.index_adds
             ]
-            original_snapshot_commit = python_commit(commit).file_store_commit.snapshot_commit
+            original_snapshot_commit = python_commit(commit).snapshot_commit
             snapshot_commit = original_snapshot_commit.commit
             calls = 0
 
@@ -697,7 +697,7 @@ class DynamicBucketTest(unittest.TestCase):
                 'commit',
                 side_effect=lose_first_compare_and_set,
             ), patch.object(
-                python_commit(commit).file_store_commit,
+                python_commit(commit),
                 '_commit_retry_wait',
             ):
                 commit.commit(messages)

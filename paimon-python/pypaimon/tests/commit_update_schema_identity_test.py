@@ -30,7 +30,7 @@ from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.tests.global_index_update_action_test import _index_entry
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 from pypaimon.execution.python.write.global_index_update_checker import scan_global_index_entries
 
 pytestmark = pytest.mark.execution_defaults

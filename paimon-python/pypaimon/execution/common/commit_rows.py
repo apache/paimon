@@ -26,7 +26,7 @@ from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.execution.common.generic_row_codec import GenericRowSerializer
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 
 
 def _fields(types):

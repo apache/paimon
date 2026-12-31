@@ -32,7 +32,6 @@ from pypaimon.multimodal.rosbag.staging import (
     _verify_manifest_members,
 )
 from pypaimon.multimodal.table import _target_schema
-from pypaimon.execution.common.commit import SnapshotIdRecorder
 
 
 class _BoundedStagingOutput(io.RawIOBase):
@@ -334,6 +333,8 @@ def _close_transform_iterator(iterator):
 
 
 def _write_spool(table, spool_path):
+    from pypaimon.execution.common.commit import SnapshotIdRecorder
+
     write_builder = table.raw_table.new_batch_write_builder()
     table_write = None
     table_commit = None

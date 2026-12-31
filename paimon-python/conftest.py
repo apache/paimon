@@ -79,8 +79,6 @@ def _track(cls, method, operation, exercised):
 def _track_operations():
     """Observe successful operations without changing the selected backend."""
     import pypaimon_rust as sdk
-    from pypaimon.execution.native.write import builder, native_merge_into
-    from pypaimon.write.table_update import BatchTableUpdate, StreamTableUpdate
 
     def prepared(owner, result, *args, **kwargs):
         return result is not None
@@ -90,9 +88,6 @@ def _track_operations():
 
     def written(owner, result, batch, *args, **kwargs):
         return batch.num_rows
-
-    def native_row_update(owner, messages, *args, **kwargs):
-        return messages and owner.table._write is builder
 
     def updated(_receiver, messages, *args, **kwargs):
         return messages
@@ -104,14 +99,14 @@ def _track_operations():
     for cls in (sdk.BatchTableWrite, sdk.StreamTableWrite):
         _track(cls, 'write_arrow', 'write', written)
         _track(cls, 'write_arrow_batch', 'write', written)
-    _track(builder, 'prepare_commit', 'commit', prepared)
-    for cls in (BatchTableUpdate, StreamTableUpdate):
-        _track(cls, 'update_by_arrow_with_row_id', 'update.row_id', native_row_update)
-    _track(BatchTableUpdate, 'update_by_arrow_batches_with_row_id', 'update.grouped', native_row_update)
+    for cls in (sdk.BatchTableCommit, sdk.StreamTableCommit):
+        _track(cls, 'commit', 'commit', lambda *args, **kwargs: True)
     for cls in (sdk.BatchTableUpdate, sdk.StreamTableUpdate):
+        _track(cls, 'update_by_arrow_with_row_id', 'update.row_id', updated)
         _track(cls, 'update_by_predicate', 'update.predicate', updated)
-    _track(builder, 'upsert', 'update.upsert', updated)
-    _track(native_merge_into, 'create_native_merge_into', 'update.merge', updated)
+        _track(cls, 'upsert_by_key', 'update.upsert', updated)
+        _track(cls, 'merge_from', 'update.merge', updated)
+    _track(sdk.BatchTableUpdate, 'update_by_arrow_batches_with_row_id', 'update.grouped', updated)
     _track(sdk.TableUpdateByRowId, 'update_columns', 'update.incremental', updated)
     _track(sdk.ShardTableUpdator, 'prepare_commit', 'update.shard', updated)
 

@@ -174,6 +174,10 @@ BRANCH: ConfigOption[str] = ConfigOption(
     "branch", str, default_value="main",
     description="The branch name of this table.")
 
+COMMIT_USER_PREFIX: ConfigOption[str] = ConfigOption(
+    "commit.user-prefix", str,
+    description="The prefix for commit user.")
+
 POSTPONE_BATCH_WRITE_FIXED_BUCKET_MAX_PARALLELISM: ConfigOption[int] = ConfigOption(
     "postpone.batch-write-fixed-bucket.max-parallelism", int, default_value=2048,
     description="Maximum bucket number inferred for a postpone batch write.")

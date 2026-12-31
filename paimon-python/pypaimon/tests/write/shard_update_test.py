@@ -27,7 +27,7 @@ import pytest
 from pypaimon import Schema
 
 from pypaimon.tests.commit_utils import message_files, python_message
-from pypaimon.write.row_id_conflict import message_snapshot
+from pypaimon.execution.common.row_id import message_snapshot
 
 pytestmark = pytest.mark.execution_defaults
 
@@ -74,9 +74,7 @@ def _rows(table):
 @pytest.mark.parametrize('operation', ['update', 'delete', 'shard'])
 def test_direct_public_mutation_constructors_select_native(rest_client, operation):
     from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-    from pypaimon.write.table_delete import TableDeleteByRowId
     from pypaimon.execution.common.row_id import create_shard_update_execution
-    from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 
     table, _ = _table(rest_client, [
         dict(p='a', id=1, value=10), dict(p='a', id=2, value=20)])
@@ -84,14 +82,14 @@ def test_direct_public_mutation_constructors_select_native(rest_client, operatio
     if operation == 'update':
         with patch('pypaimon.execution.python.write.table_update_by_row_id.PythonTableUpdateByRowId.__init__',
                    side_effect=AssertionError('Direct update initialized Python')):
-            update = TableUpdateByRowId(table, builder.commit_user, BATCH_COMMIT_IDENTIFIER)
+            update = table._write.create_row_id_update(table, builder.commit_user, BATCH_COMMIT_IDENTIFIER, None)
             messages = update.update_columns(pa.table({'_ROW_ID': [0], 'value': [11]}), ['value'])
             assert len(update.commit_messages) == len(messages)
         expected = dict(p=['a', 'a'], id=[1, 2], value=[11, 20])
     elif operation == 'delete':
         with patch('pypaimon.execution.python.write.table_delete.PythonTableDeleteByRowId.__init__',
                    side_effect=AssertionError('Direct delete initialized Python')):
-            messages = TableDeleteByRowId(table).delete([0, 0])
+            messages = table.new_batch_write_builder().new_update().delete_by_row_id([0, 0])
         expected = dict(p=['a'], id=[2], value=[20])
     else:
         with patch('pypaimon.execution.python.write.table_update.ShardTableUpdator.__init__',
@@ -393,3 +391,11 @@ def test_shard_read_type_preserves_variant_extraction(rest_client, stream):
     assert result['value'] == [1.5, None, 3.0]
     assert [GenericVariant.from_arrow_struct(value).to_python() if value is not None else None
             for value in result['payload']] == payloads
+
+
+def test_python_shard_ranges_merge_overlap_but_keep_adjacent_groups():
+    from types import SimpleNamespace
+    from pypaimon.utils.range import Range
+    from pypaimon.execution.python.write.table_update import compute_from_files
+    files = [SimpleNamespace(row_id_range=lambda r=r: r) for r in (Range(3, 4), Range(0, 1), Range(1, 2))]
+    assert compute_from_files(files) == [Range(0, 2), Range(3, 4)]

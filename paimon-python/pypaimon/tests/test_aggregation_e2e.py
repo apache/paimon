@@ -275,8 +275,6 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
 
     @pytest.mark.usefixtures("python_catalog")
     def test_dynamic_bucket_rejected_before_index_creation(self):
-        from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite
-
         for streaming in (False, True):
             table = self._create_pk_table(
                 'agg_dynamic_reject_{}'.format(streaming), extra_options={
@@ -285,15 +283,11 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
                 })
             builder = (table.new_stream_write_builder() if streaming
                        else table.new_batch_write_builder())
-            writer_class = StreamTableWrite if streaming else BatchTableWrite
-            # A rejected writer must never create the bucket index maintainer,
-            # including callers that construct TableWrite directly.
             with patch('pypaimon.execution.python.write.row_key_extractor.create_row_key_extractor') as extractor:
-                for create in (builder.new_write, lambda: writer_class(table, 'test')):
-                    with self.subTest(streaming=streaming, create=create):
-                        with self.assertRaisesRegex(
-                                NotImplementedError, 'aggregation.remove-record-on-delete'):
-                            create()
+                with self.subTest(streaming=streaming):
+                    with self.assertRaisesRegex(
+                            NotImplementedError, 'aggregation.remove-record-on-delete'):
+                        builder.new_write()
                 extractor.assert_not_called()
             self.assertIsNone(table.snapshot_manager().get_latest_snapshot())
             self.assertEqual(glob.glob(os.path.join(table.table_path, 'index', '*')), [])

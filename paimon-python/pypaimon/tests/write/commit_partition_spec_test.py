@@ -128,7 +128,7 @@ def test_partition_specs_parse_declared_types(rest_catalog, operation, name, dat
                           'FileStoreCommit.' + method,
                           side_effect=AssertionError('Python fallback'))
         else:
-            guard = patch('pypaimon.execution.native.write.builder.prepare_commit',
+            guard = patch('pypaimon.execution.native.write.native_commit.create_native_commit',
                           side_effect=AssertionError('Unexpected native commit'))
         with guard:
             if operation == 'truncate':

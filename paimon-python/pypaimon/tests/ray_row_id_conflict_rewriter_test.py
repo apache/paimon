@@ -28,7 +28,7 @@ from pypaimon.execution.python.write.row_id_rewrite import (
 from pypaimon.ray.row_id_conflict_rewriter import commit_updates_with_compaction_retry
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.schema.table_schema import TableSchema
-from pypaimon.write.row_id_conflict import RowIdExistenceConflict
+from pypaimon.execution.common.row_id import RowIdExistenceConflict
 
 
 class RayRowIdConflictRewriterTest(unittest.TestCase):
@@ -111,7 +111,8 @@ class RayRowIdConflictRewriterTest(unittest.TestCase):
             first_row_id=0,
             row_count=1,
         )
-        return RowIdExistenceConflict(entry)
+        return RowIdExistenceConflict(
+            entry.file.file_name, entry.file.first_row_id, entry.file.row_count, entry.bucket, entry=entry)
 
     @staticmethod
     def _table(commits, snapshots, max_retries=3):
@@ -136,7 +137,8 @@ class RayRowIdConflictRewriterTest(unittest.TestCase):
             first_row_id=0,
             row_count=1,
         )
-        conflict = RowIdExistenceConflict(entry)
+        conflict = RowIdExistenceConflict(
+            entry.file.file_name, entry.file.first_row_id, entry.file.row_count, entry.bucket, entry=entry)
         commit_error = RuntimeError('commit failed')
         commit_error.__cause__ = conflict
 

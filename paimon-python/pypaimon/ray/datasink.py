@@ -15,17 +15,21 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Ray worker and driver callbacks for the public Paimon datasink."""
+"""Ray datasink, worker writes and coordinator commits."""
 
 import logging
-from typing import Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from ray.data.block import BlockAccessor
+from ray.data.datasource.datasink import Datasink
 
+from pypaimon.execution.common.commit import SnapshotIdRecorder
+from pypaimon.execution.common.commit_options import SNAPSHOT_IGNORE_EMPTY_COMMIT
+from pypaimon.execution.common.write import require_format_columns
 from pypaimon.ray.write_schema import _cast_to_table_schema
 from pypaimon.common.read_projection import table_arrow_schema
 from pypaimon.table.table import Table
-from pypaimon.execution.common.commit import SnapshotIdRecorder, messages_for_commit
 
 logger = logging.getLogger(__name__)
 
@@ -38,13 +42,47 @@ class _TaskCommitMessages(list):
         self.row_count = row_count
 
 
-class DatasinkTasks:
-    """Reconstruct Ray workers and normalize results across Ray versions."""
+if TYPE_CHECKING:
+    from pypaimon.table.sink import BatchCommitMessage, BatchWriteBuilder
+
+
+@dataclass(frozen=True)
+class PaimonWriteResult:
+    """Metadata reported by the exact coordinator commit."""
+
+    row_count: int
+    snapshot_id: int
+
+
+# Python 3.8 / Ray 2.10: Datasink is not subscriptable at runtime
+try:
+    _DatasinkBase = Datasink[List["BatchCommitMessage"]]
+except TypeError:
+    _DatasinkBase = Datasink
+
+
+class PaimonDatasink(_DatasinkBase):
+    def __init__(
+        self,
+        table: "Table",
+        overwrite: bool = False,
+        static_partition: Optional[Dict[str, Any]] = None,
+        postpone_bucket_plan=None,
+    ):
+        self.table = table
+        self.overwrite = overwrite
+        self.static_partition = static_partition
+        self._postpone_bucket_plan = postpone_bucket_plan
+        self._table_name = table.identifier.get_full_name()
+        self._writer_builder: Optional["BatchWriteBuilder"] = None
+        self.commit_result: Optional[PaimonWriteResult] = None
 
     def on_write_start(self, schema=None) -> None:
         logger.info(f"Starting write job for table {self._table_name}")
 
-        self._writer_builder = self._new_builder(schema=schema)
+        if schema is not None and self.table._table_type_name == Table.FORMAT_TABLE:
+            require_format_columns(self.table, schema.names)
+        self._writer_builder = self._new_builder()
 
     def write(self, blocks, ctx):
         builder = self._writer_builder
@@ -66,29 +104,11 @@ class DatasinkTasks:
     def _is_overwrite(self) -> bool:
         return self.overwrite or self.static_partition is not None
 
-    def __getstate__(self) -> dict:
-        return self.__dict__.copy()
-
-    def __setstate__(self, state: dict) -> None:
-        self.__dict__.update(state)
-        writer_builder = getattr(self, '_writer_builder', None)
-        if writer_builder is not None and not hasattr(writer_builder, 'table'):
-            self._writer_builder = None
-        if not hasattr(self, '_table_name'):
-            self._table_name = self.table.identifier.get_full_name()
-        if not hasattr(self, 'static_partition'):
-            self.static_partition = None
-        if not hasattr(self, '_postpone_bucket_plan'):
-            self._postpone_bucket_plan = None
-
-    def _new_builder(self, schema=None, bucket_plan=None):
+    def _new_builder(self, bucket_plan=None):
         if bucket_plan is None:
             builder = self.table.new_batch_write_builder()
         else:
-            builder = self.table.new_postpone_fixed_bucket_write_builder()
-            builder.with_bucket_plan(bucket_plan)
-        if schema is not None:
-            builder.validate_input_columns(schema.names)
+            builder = self.table._write.postpone_write_builder(self.table, bucket_plan)
         return builder.overwrite(self.static_partition) if self._is_overwrite() else builder
 
     @staticmethod
@@ -126,8 +146,8 @@ def write_blocks(table, builder, blocks):
             if data.num_rows:
                 writer.write_arrow(_cast_to_table_schema(data, schema))
                 row_count += data.num_rows
-            elif data.num_columns:
-                builder.validate_input_columns(data.column_names)
+            elif data.num_columns and table._table_type_name == Table.FORMAT_TABLE:
+                require_format_columns(table, data.column_names)
         messages = _TaskCommitMessages(writer.prepare_commit(), row_count)
         writer.close()
         return messages
@@ -142,12 +162,17 @@ def write_blocks(table, builder, blocks):
 
 
 def commit_results(sink, result):
-    from pypaimon.write.ray_datasink import PaimonWriteResult
-
     returns = sink._extract_write_returns(result)
-    messages = messages_for_commit(sink.table, (message for batch in returns for message in batch))
-    if not messages and not sink._is_overwrite():
-        return
+    messages = [message for batch in returns for message in batch]
+    if not sink._is_overwrite():
+        if not messages:
+            return
+        # Ray skips empty appends even on tables configured to publish them.
+        # Otherwise the committer filters the full batch in its own backend.
+        if (sink.table._table_type_name != Table.FORMAT_TABLE
+                and not sink.table.options.get(SNAPSHOT_IGNORE_EMPTY_COMMIT, True)
+                and all(message.is_empty() for message in messages)):
+            return
 
     # Ray may skip on_write_start for an empty overwrite.
     if sink._writer_builder is None:

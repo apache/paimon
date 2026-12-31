@@ -23,7 +23,7 @@ import pytest
 
 from pypaimon import Schema
 from pypaimon.tests.commit_utils import python_messages
-from pypaimon.write.row_id_conflict import message_snapshot
+from pypaimon.execution.common.row_id import message_snapshot
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
@@ -203,7 +203,7 @@ def test_prepared_delete_rejects_concurrent_dv_changes_and_keeps_files(rest_clie
 def test_unavailable_native_operation_does_not_replay_in_python(rest_client):
     table = _table(rest_client)
     predicate = table.new_read_builder().new_predicate_builder().equal('id', 0)
-    with patch('pypaimon.execution.native.write.native_update.create_native_predicate_update',
+    with patch('pypaimon.execution.native.write.native_update._predicate_to_native',
                side_effect=NotImplementedError):
         builder = table.new_batch_write_builder()
         with pytest.raises(NotImplementedError, match='native.enabled=false'):

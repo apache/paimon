@@ -170,7 +170,9 @@ class PostponeFixedBucketInputRouter(PartitionKeyExtractor):
         self._bucket_plan = bucket_plan
 
     def num_buckets(self, partition: Tuple) -> int:
-        return self._bucket_plan.num_buckets(partition)
+        if partition not in self._bucket_plan:
+            raise ValueError("Missing bucket plan for partition {}".format(partition))
+        return self._bucket_plan[partition]
 
     def route(self, data) -> pa.Int32Array:
         """Return bucket IDs in input order, as the Native router does."""

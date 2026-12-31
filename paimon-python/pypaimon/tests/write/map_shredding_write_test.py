@@ -62,7 +62,7 @@ def _write(table, schema, rows, stream=False):
     writer, commit = builder.new_write(), builder.new_commit()
     assert is_native_writer(writer)
     try:
-        with patch('pypaimon.execution.python.write.builder.create_write_execution',
+        with patch('pypaimon.execution.python.write.builder.new_writer',
                    side_effect=AssertionError('Python writer fallback')):
             for row in rows:
                 writer.write_arrow(pa.Table.from_pylist([row], schema=schema))

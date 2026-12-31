@@ -40,7 +40,7 @@ from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.python.read.scan_distribution import java_file_name_shard
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.utils.range import Range
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 
 
 class _DistributionFixture:

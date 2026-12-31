@@ -723,7 +723,10 @@ class PyarrowFieldParser:
                 )
             )
         elif isinstance(data_type, VectorType):
-            return pyarrow.list_(PyarrowFieldParser.from_paimon_type(data_type.element), data_type.length)
+            element_type = PyarrowFieldParser.from_paimon_type(data_type.element)
+            # Keep Arrow's default child name so Avro vectors also match the read schema on Arrow 6.
+            element = pyarrow.field("item", element_type, nullable=data_type.element.nullable)
+            return pyarrow.list_(element, data_type.length)
         elif isinstance(data_type, MapType):
             key_type = PyarrowFieldParser.from_paimon_type(data_type.key, array_element_name)
             value_type = PyarrowFieldParser.from_paimon_type(data_type.value, array_element_name)

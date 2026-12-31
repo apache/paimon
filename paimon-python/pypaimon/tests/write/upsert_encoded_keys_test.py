@@ -20,7 +20,7 @@
 from contextlib import ExitStack
 from pathlib import Path
 from urllib.parse import unquote, urlparse
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
@@ -28,7 +28,6 @@ import pytest
 from pypaimon import Schema
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
-from pypaimon.execution.native.write.native_update import upsert_by_key
 
 
 _KINDS = [
@@ -268,11 +267,10 @@ def test_all_null_key_columns_select_native_even_with_an_unrelated_physical_type
     keys = _typed_null_keys(kind, value_type)
     source = pa.table({'key': keys, 'p': ['a'] * 3, 'value': pa.array([90, 91, 92], type=pa.int32())})
     source = pa.concat_tables([source.slice(0, 1), source.slice(1)])
-    native_table = MagicMock()
-    with patch('pypaimon.execution.native.write.native_update._native_table', return_value=native_table):
-        selected = upsert_by_key(table, 'null-keys', source, ['key'], ['value'])
-    assert selected is not None
-    native_table.new_batch_write_builder.assert_called_once()
+    from pypaimon_rust import BatchTableUpdate
+    with patch.object(BatchTableUpdate, 'upsert_by_key', return_value=[]) as execute:
+        table.new_batch_write_builder().new_update().with_update_type(['value']).upsert_by_key(source, ['key'])
+    execute.assert_called_once_with(source, ['key'])
 
 
 @pytest.mark.parametrize('kind', ['plain', 'dictionary', 'nested_dictionary'])

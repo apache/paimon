@@ -340,7 +340,7 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
         messages[0].deleted_files.extend(old_files)
 
         commit = wb.new_commit()
-        file_store_commit = python_commit(commit).file_store_commit
+        file_store_commit = python_commit(commit)
         original_try_commit = file_store_commit._try_commit
         file_store_commit._try_commit = (
             lambda commit_kind, *args, **kwargs:
@@ -683,8 +683,6 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
 
     @pytest.mark.usefixtures("python_catalog")
     def test_failed_commit_rewrite_preserves_prepared_groups_and_can_retry(self):
-        from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
-
         for fail_after_prepare in (False, True):
             with self.subTest(fail_after_prepare=fail_after_prepare):
                 table = self._create_table()
@@ -727,7 +725,8 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
 
                 commit = wb.new_commit()
                 try:
-                    with mock.patch.object(TableUpdateByRowId, '__init__',
+                    public_update = type(wb.new_update())
+                    with mock.patch.object(public_update, 'new_update_by_row_id',
                                            side_effect=AssertionError('re-entered public update')), \
                             mock.patch.object(PythonTableUpdateByRowId, 'update_columns', fail_second_group):
                         with self.assertRaisesRegex(RuntimeError, 'second rewrite group failed'):

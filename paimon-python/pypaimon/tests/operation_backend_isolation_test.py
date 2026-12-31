@@ -118,8 +118,7 @@ def test_shard_state_stays_in_the_executor_through_a_real_update(search_table):
     with _forbid_native():
         updater = create_shard_update_execution(table, ['id'], ['id'], 'shard', 0, 1)
         try:
-            from pypaimon.execution.python.write.table_update import ShardTableUpdator
-            assert isinstance(updater, ShardTableUpdator)
+            assert not hasattr(updater, '_execution')
             for batch in updater.arrow_reader():
                 updater.update_by_arrow_batch(pa.record_batch(
                     [pa.array([value + 10 for value in batch.column('id').to_pylist()], pa.int32())], names=['id']))
@@ -207,7 +206,6 @@ def test_hybrid_route_bound_execution_hook_keeps_its_own_builder(search_table):
 def test_disabled_native_row_id_plan_and_python_liveness_never_import_native(search_table):
     from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
     from pypaimon.execution.common.row_id import capture_row_id_plan
-    from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
     from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 
     table = search_table.copy_without_time_travel({})
@@ -216,8 +214,8 @@ def test_disabled_native_row_id_plan_and_python_liveness_never_import_native(sea
         captured = capture_row_id_plan(table)
         assert captured.route(row_ids).to_pylist() == [0, 0]
         assert captured.select(row_ids).snapshot_id == captured.snapshot_id()
-        updater = TableUpdateByRowId(table, 'row-id', BATCH_COMMIT_IDENTIFIER, captured)
-        assert isinstance(updater._execution, PythonTableUpdateByRowId)
+        updater = table._write.create_row_id_update(table, 'row-id', BATCH_COMMIT_IDENTIFIER, captured)
+        assert isinstance(updater, PythonTableUpdateByRowId)
 
 
 @pytest.mark.parametrize('method', ['plan', 'plan_all', 'scan_with_stats', 'list_partition_entries',
