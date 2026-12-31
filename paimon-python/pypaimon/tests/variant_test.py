@@ -97,6 +97,7 @@ from pypaimon.table.row.generic_row import (
     GenericRowDeserializer,
     GenericRowSerializer,
 )
+from pypaimon.table.sink import BatchTableWrite
 
 
 # ---------------------------------------------------------------------------
@@ -1649,8 +1650,7 @@ class TestVariantPaimonTable(unittest.TestCase):
             table = self.catalog.get_table(name)
             builder = table.new_batch_write_builder()
             writer = builder.new_write()
-            self.assertEqual(type(writer).__name__,
-                             'BatchTableWrite')
+            self.assertIsInstance(writer, BatchTableWrite)
             commit = builder.new_commit()
             try:
                 for start in range(0, len(gvs), 3):
