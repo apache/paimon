@@ -18,7 +18,7 @@
 """End-to-end coverage of the optional native batch row-ID update bridge."""
 
 from pypaimon.tests.commit_utils import message_files
-from pypaimon.write.row_id_conflict import message_snapshot
+from pypaimon.execution.common.row_id import message_snapshot
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 from unittest.mock import patch
@@ -30,9 +30,8 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.execution.native.write.native_update import create_native_update
-from pypaimon.write.table_delete import TableDeleteByRowId
+from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 from pypaimon.read.table_read import TableRead
-from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 from pypaimon_rust import TableUpdateByRowId as RustTableUpdateByRowId
 
 
@@ -178,7 +177,7 @@ def test_batch_row_id_update_uses_rust_and_python_commit(tmp_path):
             pa.array([11], type=pa.int32()),
         ], names=['_ROW_ID', 'name', 'age']),
     ])
-    with patch.object(TableUpdateByRowId, 'update_columns',
+    with patch.object(PythonTableUpdateByRowId, 'update_columns',
                       side_effect=AssertionError('Python update was selected')):
         messages = update.update_by_arrow_with_row_id(changed)
     assert messages
@@ -218,7 +217,7 @@ def test_batch_row_id_delete_uses_rust_deletion_vectors(tmp_path):
     })
     assert create_native_update(pinned, builder.commit_user) is not None
 
-    with patch.object(TableDeleteByRowId, 'delete',
+    with patch.object(PythonTableDeleteByRowId, 'delete',
                       side_effect=AssertionError('Python delete was selected')):
         delete_builder = table.new_batch_write_builder()
         messages = delete_builder.new_update().delete_by_row_id([0, 2, 2])
@@ -261,7 +260,7 @@ def test_stream_update_and_delete_use_native_writers(tmp_path):
     stream = table.new_stream_write_builder()
     committer = stream.new_commit()
     update = stream.new_update()
-    with patch.object(TableUpdateByRowId, 'update_columns',
+    with patch.object(PythonTableUpdateByRowId, 'update_columns',
                       side_effect=AssertionError('Python row-ID update selected')):
         messages = update.update_by_arrow_with_row_id(
             pa.Table.from_pydict({'_ROW_ID': [0], 'age': [11]}), 10)
@@ -276,7 +275,7 @@ def test_stream_update_and_delete_use_native_writers(tmp_path):
             predicate.equal('id', 2), {'age': 22}, 20)
     committer.commit(messages, 20)
 
-    with patch.object(TableDeleteByRowId, 'delete',
+    with patch.object(PythonTableDeleteByRowId, 'delete',
                       side_effect=AssertionError('Python row-ID delete selected')):
         messages = update.delete_by_row_id([2], 30)
         committer.commit(messages, 30)
@@ -855,7 +854,7 @@ def test_row_id_input_conversion_matches_python(
     else:
         # Ensure a native case does not silently exercise the Python fallback.
         if isinstance(table, RustTable):
-            with patch.object(TableUpdateByRowId, 'update_columns',
+            with patch.object(PythonTableUpdateByRowId, 'update_columns',
                               side_effect=AssertionError('Python update selected')):
                 messages = prepare()
         else:

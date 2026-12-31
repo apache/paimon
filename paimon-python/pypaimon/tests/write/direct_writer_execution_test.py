@@ -28,19 +28,16 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.common.bucket_plan import PostponeBucketPlan
-from pypaimon.write.postpone_batch_table_write import PostponeFixedBucketBatchTableWrite
 from pypaimon.write.table_commit import BatchTableCommit, StreamTableCommit
 from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite, TableWrite
 
 
-WRITERS = [TableWrite, BatchTableWrite, StreamTableWrite, PostponeFixedBucketBatchTableWrite]
+WRITERS = [TableWrite, BatchTableWrite, StreamTableWrite]
 
 pytestmark = pytest.mark.python_only
 
 
-def _table(tmp_path, writer_class, primary_key=False, native=True):
-    postpone = issubclass(writer_class, PostponeFixedBucketBatchTableWrite)
+def _table(tmp_path, primary_key=False, native=True, postpone=False):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
@@ -49,12 +46,6 @@ def _table(tmp_path, writer_class, primary_key=False, native=True):
             'bucket': '-2' if postpone else '1' if primary_key else '-1', 'postpone.default-bucket-num': '2',
         }), False)
     return catalog.get_table('default.direct'), schema
-
-
-def _construct(writer_class, table):
-    if issubclass(writer_class, PostponeFixedBucketBatchTableWrite):
-        return writer_class(table, 'direct-writer', bucket_plan=PostponeBucketPlan({(): 2}))
-    return writer_class(table, 'direct-writer')
 
 
 def _prepare(writer):
@@ -70,10 +61,9 @@ def _native_backend(forbid_python=True):
     """Use the real thin Native adapter without loading or building the SDK."""
     native_table, builder, core = Mock(), Mock(), Mock()
     core.input_schema.return_value = pa.schema([('id', pa.int32()), ('value', pa.int32())])
-    for name in ('new_batch_write_builder', 'new_stream_write_builder',
-                 'new_postpone_fixed_bucket_write_builder'):
+    for name in ('new_batch_write_builder', 'new_stream_write_builder'):
         getattr(native_table, name).return_value = builder
-    for name in ('with_commit_user', 'with_bucket_plan', 'with_overwrite'):
+    for name in ('with_commit_user', 'with_overwrite'):
         getattr(builder, name).return_value = builder
     builder.new_write.return_value = core
     core.prepare_commit.return_value = ['message']
@@ -89,10 +79,10 @@ def _native_backend(forbid_python=True):
 
 @pytest.mark.parametrize('writer_class', WRITERS)
 def test_direct_writer_selects_native_without_python_initialization(tmp_path, writer_class):
-    table, schema = _table(tmp_path, writer_class)
+    table, schema = _table(tmp_path)
     batch = pa.record_batch([[1], [10]], schema=schema)
     with _native_backend() as (core, create):
-        writer = _construct(writer_class, table)
+        writer = writer_class(table, 'direct-writer')
         try:
             assert type(writer) is writer_class
             writer.write_arrow_batch(batch)
@@ -107,9 +97,9 @@ def test_direct_writer_selects_native_without_python_initialization(tmp_path, wr
 
 @pytest.mark.parametrize('writer_class', WRITERS)
 def test_direct_writer_metadata_inspection_does_not_select_python(tmp_path, writer_class):
-    table, _ = _table(tmp_path, writer_class)
+    table, _ = _table(tmp_path)
     with _native_backend() as (core, create):
-        writer = _construct(writer_class, table)
+        writer = writer_class(table, 'direct-writer')
         try:
             assert writer.table is table
             assert writer.commit_user == 'direct-writer'
@@ -131,11 +121,11 @@ def test_direct_writer_metadata_inspection_does_not_select_python(tmp_path, writ
 @pytest.mark.parametrize('writer_class', WRITERS)
 @pytest.mark.parametrize('native', [False, True])
 def test_direct_writer_public_api_is_backend_independent(tmp_path, writer_class, native):
-    table, _ = _table(tmp_path, writer_class, native=native)
+    table, _ = _table(tmp_path, native=native)
     with ExitStack() as stack:
         if native:
             stack.enter_context(_native_backend())
-        writer = _construct(writer_class, table)
+        writer = writer_class(table, 'direct-writer')
         try:
             assert type(writer) is writer_class
             assert writer.table is table
@@ -163,11 +153,11 @@ def test_direct_writer_public_api_is_backend_independent(tmp_path, writer_class,
 
 @pytest.mark.parametrize('writer_class', WRITERS)
 def test_direct_writer_native_write_failure_is_not_replayed(tmp_path, writer_class):
-    table, schema = _table(tmp_path, writer_class)
+    table, schema = _table(tmp_path)
     failure = OSError('file write may already have succeeded')
     with _native_backend() as (core, create):
         core.write_arrow.side_effect = failure
-        writer = _construct(writer_class, table)
+        writer = writer_class(table, 'direct-writer')
         try:
             with pytest.raises(OSError) as caught:
                 writer.write_arrow_batch(pa.record_batch([[1], [10]], schema=schema))
@@ -180,9 +170,9 @@ def test_direct_writer_native_write_failure_is_not_replayed(tmp_path, writer_cla
 
 @pytest.mark.parametrize('writer_class', WRITERS)
 def test_direct_native_writer_configuration_keeps_public_receiver(tmp_path, writer_class):
-    table, _ = _table(tmp_path, writer_class)
+    table, _ = _table(tmp_path)
     with _native_backend() as (core, _):
-        writer = _construct(writer_class, table)
+        writer = writer_class(table, 'direct-writer')
         try:
             assert writer.with_write_type(['id', 'value']) is writer
             assert writer.with_blob_consumer(None) is writer
@@ -195,10 +185,10 @@ def test_direct_native_writer_configuration_keeps_public_receiver(tmp_path, writ
 
 @pytest.mark.parametrize('writer_class', WRITERS)
 def test_direct_writer_python_selection_is_not_revisited(tmp_path, writer_class):
-    table, schema = _table(tmp_path, writer_class, native=False)
+    table, schema = _table(tmp_path, native=False)
     data = pa.table({'id': [1], 'value': [10]}, schema=schema)
     with patch('pypaimon.execution.native.write.native_write.create_native_write') as prepare:
-        writer = _construct(writer_class, table)
+        writer = writer_class(table, 'direct-writer')
         try:
             assert type(writer) is writer_class
             writer.write_arrow(data)
@@ -217,10 +207,10 @@ def test_direct_writer_python_selection_is_not_revisited(tmp_path, writer_class)
 
 
 def test_pandas_reuses_native_layout_across_batches(tmp_path):
-    table, schema = _table(tmp_path, BatchTableWrite)
+    table, schema = _table(tmp_path)
     data = pa.table({'id': [1], 'value': [10]}, schema=schema).to_pandas()
     with _native_backend() as (core, create):
-        writer = _construct(BatchTableWrite, table)
+        writer = BatchTableWrite(table, 'direct-writer')
         try:
             writer.write_pandas(data)
             writer.write_pandas(data)
@@ -234,7 +224,7 @@ def test_pandas_reuses_native_layout_across_batches(tmp_path):
 @pytest.mark.parametrize('writer_class', WRITERS)
 @pytest.mark.parametrize('pandas', [False, True])
 def test_direct_native_writer_preserves_public_batch_override(tmp_path, writer_class, pandas):
-    table, schema = _table(tmp_path, writer_class)
+    table, schema = _table(tmp_path)
 
     class ObservingWriter(writer_class):
         def write_arrow_batch(self, data, bucket=None):
@@ -242,7 +232,7 @@ def test_direct_native_writer_preserves_public_batch_override(tmp_path, writer_c
             return super().write_arrow_batch(data, bucket)
 
     with _native_backend() as (core, _):
-        writer = _construct(ObservingWriter, table)
+        writer = ObservingWriter(table, 'direct-writer')
         writer.observed = []
         data = pa.table({'id': [1, 2], 'value': [10, 20]}, schema=schema)
         try:
@@ -258,14 +248,14 @@ def test_direct_native_writer_preserves_public_batch_override(tmp_path, writer_c
 @pytest.mark.parametrize('writer_class', WRITERS)
 @pytest.mark.parametrize('pandas', [False, True])
 def test_direct_writer_pk_subset_rejection_preserves_outer_batch_override(tmp_path, writer_class, pandas):
-    table, schema = _table(tmp_path, writer_class, primary_key=True)
+    table, schema = _table(tmp_path, primary_key=True)
 
     class ObservingWriter(writer_class):
         def write_arrow_batch(self, data, bucket=None):
             self.observed.append(data)
             return super().write_arrow_batch(data, bucket)
 
-    writer = _construct(ObservingWriter, table)
+    writer = ObservingWriter(table, 'direct-writer')
     writer.observed = []
     try:
         with pytest.raises(ValueError, match='sparse-update'):
@@ -283,11 +273,12 @@ def test_direct_writer_pk_subset_rejection_preserves_outer_batch_override(tmp_pa
 
 @pytest.mark.parametrize('overwrite', [False, True])
 def test_selected_python_postpone_reuses_its_distributed_planner(tmp_path, overwrite):
-    table, _ = _table(tmp_path, PostponeFixedBucketBatchTableWrite, native=False)
+    table, _ = _table(tmp_path, native=False, postpone=True)
+    from pypaimon.execution.common.bucket_plan import PostponeBucketPlan
     with patch('pypaimon.execution.native.write.native_write.create_native_write'):
-        writer = _construct(PostponeFixedBucketBatchTableWrite, table)
+        writer = table._write.postpone_write_builder(table, PostponeBucketPlan({(): 2})).new_write()
         try:
-            planner = writer._execution._planner
+            planner = writer._planner
             with patch.object(table._write, 'create_postpone_bucket_planner',
                               side_effect=AssertionError('distributed write selected a second planner')):
                 options = writer._distributed_write_options(overwrite=overwrite)
@@ -296,10 +287,9 @@ def test_selected_python_postpone_reuses_its_distributed_planner(tmp_path, overw
             writer.close()
 
 
-@pytest.mark.parametrize('writer_class', [BatchTableWrite, PostponeFixedBucketBatchTableWrite])
-def test_direct_native_batch_preparation_failure_consumes_one_attempt(tmp_path, writer_class):
-    table, _ = _table(tmp_path, writer_class)
-    writer = _construct(writer_class, table)
+def test_direct_native_batch_preparation_failure_consumes_one_attempt(tmp_path):
+    table, _ = _table(tmp_path)
+    writer = BatchTableWrite(table, 'direct-writer')
     try:
         writer._execution._native_writer.close()
         with pytest.raises(TypeError):
@@ -313,7 +303,7 @@ def test_direct_native_batch_preparation_failure_consumes_one_attempt(tmp_path, 
 
 
 def test_direct_native_stream_preparation_validates_before_io_and_supports_multiple_rounds(tmp_path):
-    table, _ = _table(tmp_path, StreamTableWrite)
+    table, _ = _table(tmp_path)
     with _native_backend() as (core, _):
         writer = StreamTableWrite(table, 'direct-writer')
         try:
@@ -345,30 +335,23 @@ class BlockPythonExecution(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, BlockPythonExecution())
 import pyarrow as pa
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.common.bucket_plan import PostponeBucketPlan
-from pypaimon.write.postpone_batch_table_write import PostponeFixedBucketBatchTableWrite
 from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite, TableWrite
 
 writer_class = globals()[sys.argv[1]]
-postpone = writer_class is PostponeFixedBucketBatchTableWrite
 catalog = CatalogFactory.create({'warehouse': sys.argv[2], 'native.enabled': True})
 catalog.create_database('default', True)
 schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
 catalog.create_table('default.direct', Schema.from_pyarrow_schema(
-    schema, primary_keys=['id'] if postpone else [], options={
-        'bucket': '-2' if postpone else '-1', 'postpone.default-bucket-num': '2',
-    }), False)
+    schema, options={'bucket': '-1'}), False)
 table = catalog.get_table('default.direct')
 native_table, builder, core = Mock(), Mock(), Mock()
-for name in ('new_batch_write_builder', 'new_stream_write_builder', 'new_postpone_fixed_bucket_write_builder'):
+for name in ('new_batch_write_builder', 'new_stream_write_builder'):
     getattr(native_table, name).return_value = builder
-for name in ('with_commit_user', 'with_bucket_plan'):
-    getattr(builder, name).return_value = builder
+builder.with_commit_user.return_value = builder
 builder.new_write.return_value = core
 core.prepare_commit.return_value = []
 with patch('pypaimon.execution.native.write.native_write._native_table', return_value=native_table):
-    kwargs = {'bucket_plan': PostponeBucketPlan({(): 2})} if postpone else {}
-    writer = writer_class(table, 'native-direct', **kwargs)
+    writer = writer_class(table, 'native-direct')
     try:
         assert type(writer) is writer_class
         writer.write_arrow(pa.table({'id': [1], 'value': [10]}, schema=schema))

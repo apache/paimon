@@ -186,12 +186,12 @@ def test_video_placeholder_preserves_older_frames_but_null_stops_them(tmp_path):
 
 
 def test_video_deletion_vectors_filter_both_arrow_readers(tmp_path, rest_client):
-    from pypaimon.write.table_delete import TableDeleteByRowId
+    from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 
     table = _table(tmp_path, True, catalog=rest_client).copy(
         {'deletion-vectors.enabled': 'true'})
     builder = table.new_batch_write_builder()
-    with patch.object(TableDeleteByRowId, 'delete',
+    with patch.object(PythonTableDeleteByRowId, 'delete',
                       side_effect=AssertionError('Python delete fallback')):
         messages = builder.new_update().delete_by_row_id([0, 2])
     commit = builder.new_commit()

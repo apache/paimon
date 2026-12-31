@@ -26,8 +26,6 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.data_evolution_merge_into import merge_into
 from pypaimon.write.table_update import StreamTableUpdate
-from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
-from pypaimon.write.table_upsert_by_key import TableUpsertByKey
 
 pytestmark = pytest.mark.python_only
 
@@ -38,7 +36,7 @@ _OPERATIONS = [
     ('upsert_by_key', 'upsert', None),
     ('update_by_predicate', 'predicate_update', 3),
     ('delete_by_predicate', 'predicate_delete', 2),
-    ('delete_by_row_id', 'row_update', 1),
+    ('delete_by_row_id', 'delete_by_row_id', 2),
     ('merge_into', 'merge_into', 6),
 ]
 _INVALID_IDENTIFIERS = [(1 << 63, OverflowError), (-(1 << 63) - 1, OverflowError),
@@ -103,9 +101,9 @@ def test_stream_update_preserves_long_bounds_and_normalizes_index_values(identif
 def test_standalone_update_entries_reject_invalid_identifiers_before_loading_execution(identifier, error, operation):
     with pytest.raises(error):
         if operation == 'row-id':
-            TableUpdateByRowId(object(), 'writer', identifier)
+            StreamTableUpdate(object(), 'writer').new_update_by_row_id(identifier)
         elif operation == 'upsert':
-            TableUpsertByKey(object(), 'writer', identifier)
+            StreamTableUpdate(object(), 'writer').upsert_by_key([], ['id'], identifier)
         else:
             merge_into(object(), object(), on=['id'], commit_user='writer', commit_identifier=identifier)
 

@@ -29,10 +29,9 @@ from pypaimon.common.options.core_options import (
     GlobalIndexSearchMode,
 )
 from pypaimon.common.predicate import Predicate
-from pypaimon.execution.common.row_id import compute_from_files
 from pypaimon.common.predicate_builder import _fold_constants
 from pypaimon.execution.python.read.predicate import evaluate
-from pypaimon.globalindex import Range
+from pypaimon.utils.range import Range
 from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
@@ -61,6 +60,11 @@ from pypaimon.execution.python.utils.arrow_utils import zero_column_batch
 from pypaimon.execution.python.read.auth_support import _authorize_update
 
 logger = logging.getLogger(__name__)
+
+
+def compute_from_files(files):
+    """Merge overlapping ranges without joining adjacent file groups."""
+    return Range.sort_and_merge_overlap([file.row_id_range() for file in files], merge=True, adjacent=False)
 
 
 def _filter_by_whole_file_shard(splits: List[DataSplit], sub_task_id: int, total_tasks: int) -> List[DataSplit]:
@@ -160,10 +164,10 @@ class PythonTableUpdate:
     def delete(self):
         return self._execute_predicate_delete(self._predicate, self._commit_identifier)
 
-    def _new_row_id_updater(self, commit_identifier, _precomputed_files_info=None):
+    def _new_row_id_updater(self, commit_identifier, files_info=None):
         from pypaimon.execution.python.write.builder import create_row_id_update
         context = self._context
-        return create_row_id_update(context.table, context.commit_user, commit_identifier, _precomputed_files_info)
+        return create_row_id_update(context.table, context.commit_user, commit_identifier, files_info)
 
     def _matched_delete_row_ids(
             self, predicate: Optional[Predicate]) -> List[int]:
@@ -660,7 +664,7 @@ class ShardTableUpdator:
             from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
             self.writer = PythonTableUpdateByRowId(
                 self.table, self.commit_user, BATCH_COMMIT_IDENTIFIER,
-                _precomputed_files_info=self._files_info)
+                files_info=self._files_info)
 
     def _flush_group(self):
         if self._group_batches:

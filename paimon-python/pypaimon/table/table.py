@@ -321,10 +321,7 @@ class Table(ABC):
 
     def new_postpone_fixed_bucket_write_builder(self):
         self._require_file_store("postponed bucket writes")
-        from pypaimon.write.postpone_batch_table_write import (
-            PostponeFixedBucketWriteBuilder,
-        )
-        return PostponeFixedBucketWriteBuilder(self)
+        return self._write.postpone_write_builder(self)
 
     def create_global_index(self, index_column, index_type: str = "btree",
                             partition_filter=None, partitions=None,

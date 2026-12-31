@@ -26,9 +26,7 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.common.row_id import capture_row_id_plan
-from pypaimon.write.table_delete import TableDeleteByRowId
-from pypaimon.write.table_update import ShardTableUpdator
-from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+from pypaimon.execution.common.row_id import create_shard_update_execution
 
 pytestmark = pytest.mark.python_only
 
@@ -60,7 +58,7 @@ def test_explicit_python_factory_keeps_captured_state_and_committable_results(ta
                side_effect=AssertionError('Selected Python operation reopened Native')):
         if operation == 'row-id':
             captured = capture_row_id_plan(table)
-            updater = TableUpdateByRowId(table, 'writer', BATCH_COMMIT_IDENTIFIER, captured)
+            updater = table._write.create_row_id_update(table, 'writer', BATCH_COMMIT_IDENTIFIER, captured)
             messages = updater.update_columns(pa.table({'_ROW_ID': [0], 'value': [11]}), ['value'])
             # Different columns of the same file group share the captured
             # snapshot and append to the same executor's accumulated messages.
@@ -69,12 +67,11 @@ def test_explicit_python_factory_keeps_captured_state_and_committable_results(ta
             expected = [{'id': 1, 'value': 11}, {'id': 3, 'value': 20}]
         elif operation == 'delete':
             captured = capture_row_id_plan(table)
-            worker = TableDeleteByRowId(table, captured)
-            messages = worker.delete([0, 0])
+            messages = table._write.delete_planned_rows(table, captured, [0, 0])
             assert all(message.check_from_snapshot == captured.snapshot_id() for message in messages)
             expected = [{'id': 2, 'value': 20}]
         else:
-            shard = ShardTableUpdator(table, ['value'], ['value'], 'writer', 0, 1)
+            shard = create_shard_update_execution(table, ['value'], ['value'], 'writer', 0, 1)
             try:
                 reader = shard.arrow_reader()
                 for batch in reader:

@@ -59,9 +59,8 @@ def _rows(table):
 
 
 def _write(table, rows, plan=None, overwrite=False):
-    builder = table.new_postpone_fixed_bucket_write_builder()
-    if plan is not None:
-        builder.with_bucket_plan(plan)
+    builder = (table._write.postpone_write_builder(table, plan) if plan is not None
+               else table.new_postpone_fixed_bucket_write_builder())
     if overwrite:
         builder.overwrite()
     writer, commit = builder.new_write(), builder.new_commit()
@@ -82,9 +81,8 @@ def test_fixed_buckets_are_visible_to_both_readers(
         tmp_path, rest_client, explicit_plan):
     table = _table(tmp_path, {}, rest_client)
     plan = PostponeBucketPlan({('a/b',): 3, ('b',): 5}) if explicit_plan else None
-    builder = table.new_postpone_fixed_bucket_write_builder()
-    if plan is not None:
-        builder.with_bucket_plan(plan)
+    builder = (table._write.postpone_write_builder(table, plan) if plan is not None
+               else table.new_postpone_fixed_bucket_write_builder())
     writer, commit = builder.new_write(), builder.new_commit()
     assert isinstance(writer, NativePostponeFixedBucketTableWrite)
     expected = [dict(id=i, p=p, v=i * 10) for p in ['a/b', 'b'] for i in range(12)]
@@ -169,8 +167,8 @@ def test_default_bucket_validation_is_not_silently_ignored(tmp_path, count):
 
 def test_provided_plan_does_not_fill_missing_partitions_from_default(tmp_path):
     table = _table(tmp_path)
-    builder = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan(
-        PostponeBucketPlan({('a',): 2}))
+    builder = table._write.postpone_write_builder(
+        table, PostponeBucketPlan({('a',): 2}))
     writer = builder.new_write()
     assert isinstance(writer, NativePostponeFixedBucketTableWrite)
     try:
@@ -239,13 +237,13 @@ def test_fixed_writer_is_one_shot(tmp_path):
 
 @pytest.mark.python_only
 def test_explicit_python_retains_specialized_writer_and_plan(tmp_path):
-    from pypaimon.write.postpone_batch_table_write import PostponeFixedBucketBatchTableWrite
+    from pypaimon.execution.python.write.postpone_fixed_bucket_write import PythonPostponeFixedBucketWrite
 
     table = _table(tmp_path)
     plan = PostponeBucketPlan({('a',): 7})
     with patch('pypaimon.execution.native.write.native_write.create_native_write', return_value=None):
-        writer = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan(plan).new_write()
-    assert isinstance(writer, PostponeFixedBucketBatchTableWrite)
+        writer = table._write.postpone_write_builder(table, plan).new_write()
+    assert isinstance(writer, PythonPostponeFixedBucketWrite)
     try:
         writer.write_row(GenericRow([1, 'a', 10], table.fields))
         messages = writer.prepare_commit()
@@ -258,17 +256,17 @@ def test_explicit_python_retains_specialized_writer_and_plan(tmp_path):
 @pytest.mark.python_only
 def test_explicit_python_retains_uri_reader_factory_and_bucket_plan(tmp_path, clear_factory):
     from pypaimon.common.uri_reader import UriReaderFactory
-    from pypaimon.write.postpone_batch_table_write import PostponeFixedBucketBatchTableWrite
+    from pypaimon.execution.python.write.postpone_fixed_bucket_write import PythonPostponeFixedBucketWrite
 
     table = _table(tmp_path)
     factory = UriReaderFactory.from_file_io(table.file_io)
     plan = PostponeBucketPlan({('a',): 7})
-    builder = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan(plan)
+    builder = table._write.postpone_write_builder(table, plan)
     with patch('pypaimon.execution.native.write.native_write.create_native_write', return_value=None):
         writer = builder.new_write()
     commit = builder.new_commit()
     try:
-        assert isinstance(writer, PostponeFixedBucketBatchTableWrite)
+        assert isinstance(writer, PythonPostponeFixedBucketWrite)
         writer.with_blob_uri_reader_factory(factory)
         if clear_factory:
             writer.with_blob_uri_reader_factory(None)
@@ -303,7 +301,7 @@ def test_writer_does_not_expose_python_diagnostics(tmp_path, write_first):
 
 
 def test_distributed_worker_uses_pickled_plan_without_python_routing(tmp_path):
-    from pypaimon.write.ray_datasink import PaimonDatasink
+    from pypaimon.ray.datasink import PaimonDatasink
     from pypaimon.execution.python.write.row_key_extractor import PostponeFixedBucketRowKeyExtractor
 
     table = _table(tmp_path)
@@ -326,7 +324,7 @@ def test_plan_arrow_encoding_preserves_colliding_partition_name(tmp_path):
     encoded = plan.to_arrow(table)
     assert encoded.column(0).to_pylist() == ['a']
     assert encoded.column(1).to_pylist() == [3]
-    builder = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan(plan)
+    builder = table._write.postpone_write_builder(table, plan)
     writer, commit = builder.new_write(), builder.new_commit()
     try:
         assert isinstance(writer, NativePostponeFixedBucketTableWrite)
@@ -498,7 +496,7 @@ def test_fixed_overwrite_rejects_concurrent_pending_rows(tmp_path, rest_client):
 ])
 def test_ray_coordinator_uses_new_default_for_overwrite(
         tmp_path, overwrite, static_partition, expected):
-    from pypaimon.write.ray_datasink import write_paimon_dataset
+    from pypaimon.ray.write import write_paimon_dataset
 
     table = _table(tmp_path)
     _write(table, [(1, 'a', 10)])
@@ -512,7 +510,7 @@ def test_ray_coordinator_uses_new_default_for_overwrite(
 
 
 def test_fixed_writer_baseline_survives_message_serialization(tmp_path):
-    from pypaimon.write.commit_message_serializer import serialize_commit_message, deserialize_commit_message
+    from pypaimon.execution.python.write.commit_message_serializer import deserialize_commit_message
 
     table = _table(tmp_path, {})
     _write(table, [(1, 'a', 10)])
@@ -522,7 +520,7 @@ def test_fixed_writer_baseline_survives_message_serialization(tmp_path):
         messages = writer.prepare_commit()
         for message in messages:
             imported = deserialize_commit_message(
-                serialize_commit_message(message, table.partition_keys_fields),
+                message.serialize(),
                 table.partition_keys_fields, table.trimmed_primary_keys_fields)
             assert imported.check_from_snapshot == 1
             assert imported.total_buckets == 3
@@ -565,7 +563,7 @@ def test_shared_plan_partition_encoding_matches_python(tmp_path, kind):
     schema = pa.schema([('id', pa.int32()), ('p', type_), ('v', pa.int32())])
     table = _table(tmp_path, schema=schema)
     plan = PostponeBucketPlan({(value,): i + 2 for i, value in enumerate(values)})
-    builder = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan(plan)
+    builder = table._write.postpone_write_builder(table, plan)
     writer, commit = builder.new_write(), builder.new_commit()
     expected = [dict(id=i, p=value, v=i * 10) for i, value in enumerate(values)]
     try:

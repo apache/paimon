@@ -25,7 +25,8 @@ import pytest
 from pypaimon.execution.python.write.merge_transform import for_inserts
 from pypaimon.execution.python.write.merge_transform import build_delete_schema
 from pypaimon.execution.common.merge_arrow import build_update_schema
-from pypaimon.write.merge_types import LiteralValue, SourceColumnRef, _NormalizedClause
+from pypaimon.execution.common.merge_inputs import _NormalizedClause
+from pypaimon.write.merge_types import LiteralValue, SourceColumnRef
 
 pytestmark = pytest.mark.python_only
 

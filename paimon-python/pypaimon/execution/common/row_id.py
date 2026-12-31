@@ -28,12 +28,6 @@ def capture_row_id_plan(table, plan=None):
     return table._write.create_row_id_plan(table, plan)
 
 
-def compute_from_files(files):
-    """Merge overlapping ranges without joining adjacent file groups."""
-    from pypaimon.utils.range import Range
-    return Range.sort_and_merge_overlap([file.row_id_range() for file in files], merge=True, adjacent=False)
-
-
 def create_shard_update_execution(table, projection, columns, commit_user, shard, shard_count, *,
                                   stream=False, plan=None, owner=None):
     """Validate builder, direct and worker requests before capturing files."""
@@ -63,16 +57,6 @@ def conflict_message(file_name, first_row_id, row_count, bucket, current_first_r
             "reassigned by a concurrent commit.".format(
                 file_name, first_id_text, row_count, bucket,
                 'null' if current_first_row_id is None else current_first_row_id, current_row_count))
-
-
-def _restore_row_id_conflict(entry, file_name, first_row_id, row_count, bucket,
-                             current_first_row_id, current_row_count):
-    from pypaimon.write.row_id_conflict import RowIdExistenceConflict
-    error = RowIdExistenceConflict._from_fields(
-        file_name, first_row_id, row_count, bucket,
-        current_first_row_id, current_row_count)
-    error.entry = entry
-    return error
 
 
 def message_snapshot(message):

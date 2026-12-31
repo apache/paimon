@@ -32,7 +32,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 
 
 class OverwriteCommitConflictTest(unittest.TestCase):

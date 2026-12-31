@@ -29,8 +29,6 @@ from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowI
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.write.table_delete import TableDeleteByRowId
-from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 
 
 @pytest.fixture
@@ -128,46 +126,15 @@ def test_row_and_arrow_updates_share_one_file_group_index(tmp_path, stream, row_
     assert result.to_pydict() == {'id': [1, 2, 3], 'v': [1, 20, 3], 'label': ['both', None, 'both']}
 
 
-def test_direct_row_id_update_caches_executor_and_delegates_messages():
-    table, execution = Mock(), Mock()
-    data = pa.table({'_ROW_ID': [0], 'value': [10]})
-    messages = execution.update_columns.return_value
-    with patch.object(table._write, 'create_row_id_update', return_value=execution) as prepare, \
-            patch.object(PythonTableUpdateByRowId, '__init__', side_effect=AssertionError('Python initialized')):
-        update = TableUpdateByRowId(table, 'user', BATCH_COMMIT_IDENTIFIER)
-        assert update.update_columns(data, ['value']) is messages
-        assert update.commit_messages is execution.commit_messages
-        row = object()
-        assert update.update_row_columns(row, [2, 0], ['value']) is execution.update_rows_columns.return_value
-        prepare.assert_called_once_with(table, 'user', BATCH_COMMIT_IDENTIFIER, None)
-    execution.update_columns.assert_called_once_with(data, ['value'])
-    execution.update_rows_columns.assert_called_once_with([row], [[2, 0]], ['value'])
-    assert not hasattr(update, '_merge_update_with_original')
-    assert not hasattr(update, '_write_by_first_row_id')
-
-
-def test_direct_row_id_execution_error_never_initializes_python():
-    table, execution = Mock(), Mock()
-    execution.update_columns.side_effect = RuntimeError('already staged')
-    with patch.object(table._write, 'create_row_id_update', return_value=execution), \
-            patch.object(PythonTableUpdateByRowId, '__init__', side_effect=AssertionError('Python fallback')):
-        update = TableUpdateByRowId(table, 'user', BATCH_COMMIT_IDENTIFIER)
-        with pytest.raises(RuntimeError, match='already staged'):
-            update.update_columns(pa.table({'_ROW_ID': [0], 'value': [10]}), ['value'])
-
-
-def test_direct_delete_caches_executor_and_preserves_execution_error():
-    table, execution = Mock(), Mock()
-    with patch.object(table._write, 'create_row_id_delete', return_value=execution.delete) as prepare, \
-            patch.object(PythonTableDeleteByRowId, '__init__', side_effect=AssertionError('Python initialized')):
-        delete = TableDeleteByRowId(table)
-        assert delete.delete([1, 1]) is execution.delete.return_value
-        execution.delete.side_effect = RuntimeError('already staged')
-        with pytest.raises(RuntimeError, match='already staged'):
-            delete.delete([2])
-        prepare.assert_called_once_with(table, None)
-    assert not hasattr(delete, '_scan_anchor_ranges')
-    assert not hasattr(delete, '_write_deletion_vector_index')
+def test_builder_returns_backend_row_id_operation_without_wrapping():
+    from pypaimon.write.table_update import BatchTableUpdate
+    table = Mock()
+    update = BatchTableUpdate(table, 'user')
+    with patch.object(PythonTableUpdateByRowId, '__init__', side_effect=AssertionError('Python initialized')):
+        worker = update.new_update_by_row_id()
+        assert worker is table._write.create_row_id_update.return_value
+        table._write.create_row_id_update.assert_called_once_with(
+            table, 'user', BATCH_COMMIT_IDENTIFIER, owner=update)
 
 
 def test_selected_python_row_id_coordinator_reuses_captured_index():
@@ -224,8 +191,6 @@ sys.meta_path.insert(0, BlockPython())
 import pyarrow as pa
 from pypaimon.execution.native.write import native_update
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.write.table_delete import TableDeleteByRowId
-from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 
 class Execution:
     commit_messages = ['message']
@@ -247,10 +212,10 @@ from pypaimon.execution.native.write import builder
 table = SimpleNamespace(_write=builder, options={}, identifier=object(),
                         catalog_environment=SimpleNamespace(table_query_auth=lambda *args: None))
 if sys.argv[1] == 'update':
-    update = TableUpdateByRowId(table, 'user', BATCH_COMMIT_IDENTIFIER)
+    update = table._write.create_row_id_update(table, 'user', BATCH_COMMIT_IDENTIFIER, None)
     assert update.update_columns(pa.table({'_ROW_ID': [3], 'value': [10]}), ['value']) == ['message']
 else:
-    assert TableDeleteByRowId(table).delete([3]) == ['message']
+    assert builder.delete_planned_rows(table, object(), [3]) == ['message']
 assert not any(name.startswith('pypaimon.execution.python') for name in sys.modules)
 '''
     result = subprocess.run([sys.executable, '-c', source, operation],

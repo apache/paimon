@@ -89,8 +89,6 @@ def test_empty_upsert_projection_rejected_before_consuming_any_input(tmp_path, n
 
 @pytest.mark.parametrize('as_iterator', [True, False])
 def test_native_upsert_forwards_batches_without_copying_or_draining(tmp_path, as_iterator):
-    from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-    from pypaimon.write.table_upsert_by_key import TableUpsertByKey
 
     table = _table(tmp_path, {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}, native=True)
     batches = pa.table({'id': [1, 2], 'value': ['a', 'b']}).to_batches(max_chunksize=1)
@@ -111,8 +109,8 @@ def test_native_upsert_forwards_batches_without_copying_or_draining(tmp_path, as
 
     with patch('pypaimon.execution.native.write.native_update.create_native_update') as create:
         create.return_value.upsert_by_key.side_effect = receive
-        operation = TableUpsertByKey(table, 'user', BATCH_COMMIT_IDENTIFIER)
-        assert operation.upsert(source() if as_iterator else batches, ['id']) == []
+        operation = table.new_batch_write_builder().with_commit_user('user').new_update()
+        assert operation.upsert_by_key(source() if as_iterator else batches, ['id']) == []
         create.return_value.upsert_by_key.assert_called_once()
 
 

@@ -3311,7 +3311,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         context = plan.context
         batch_sizes = []
         transforms = context.table._write.merge_transforms()
-        real_build_transform = transforms.for_updates
+        real_build_transform = transforms.for_matched
 
         def tracked_build_transform(*args, **kwargs):
             real_transform = real_build_transform(*args, **kwargs)
@@ -3326,7 +3326,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         try:
             with patch.object(
                     transforms,
-                    'for_updates',
+                    'for_matched',
                     side_effect=tracked_build_transform,
             ):
                 messages, count, deletes = (
@@ -4556,7 +4556,7 @@ class TargetProjectionTest(unittest.TestCase):
         return pa.schema([(name, pa.int64()) for name in fields])
 
     def _clause(self, spec, condition=None):
-        from pypaimon.write.merge_types import _NormalizedClause
+        from pypaimon.execution.common.merge_inputs import _NormalizedClause
         return _NormalizedClause(spec=spec, condition=condition)
 
     def test_unconditional_set_excludes_target_update_col(self):

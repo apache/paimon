@@ -206,11 +206,9 @@ def test_ray_postpone_plans_use_effective_overwrite(tmp_path, mode, explicit_pla
     partition = {} if mode == 'builder-overwrite' else None
     with patch.object(planner, '_load_bucket_metadata', return_value={('a',): 4}), \
             patch('pypaimon.ray.write.write_paimon_dataset') as write_dataset:
-        builder = table.new_postpone_fixed_bucket_write_builder()
+        builder = table._write.postpone_write_builder(table, plan)
         if partition is not None:
             builder.overwrite(partition)
-        if plan is not None:
-            builder.with_bucket_plan(plan)
         writer = builder.new_write()
         try:
             writer.write_ray(object(), overwrite=mode == 'call-overwrite', static_partition=(

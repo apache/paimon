@@ -916,15 +916,9 @@ class TableWriteTest(unittest.TestCase):
 
         write_builder = table.new_postpone_fixed_bucket_write_builder()
         table_write = write_builder.new_write()
-        from pypaimon.write.postpone_batch_table_write import (
-            PostponeFixedBucketBatchTableWrite,
-            PostponeFixedBucketWriteBuilder,
-        )
-        from pypaimon.execution.native.write.native_write import NativePostponeFixedBucketTableWrite
-        self.assertIsInstance(
-            write_builder, PostponeFixedBucketWriteBuilder)
-        self.assertIsInstance(
-            table_write, (PostponeFixedBucketBatchTableWrite, NativePostponeFixedBucketTableWrite))
+        from pypaimon.table.sink import BatchTableWrite, BatchWriteBuilder
+        self.assertIsInstance(write_builder, BatchWriteBuilder)
+        self.assertIsInstance(table_write, BatchTableWrite)
         table_commit = write_builder.new_commit()
         table_write.write_arrow(expect)
         commit_messages = table_write.prepare_commit()
@@ -1518,8 +1512,7 @@ class TableWriteTest(unittest.TestCase):
             'id': [1], 'dt': ['p'], 'value': ['old'],
         }, schema=self.postpone_pa_schema), fixed_bucket=True)
 
-        builder = table.new_postpone_fixed_bucket_write_builder()
-        builder.with_bucket_plan(PostponeBucketPlan({('p',): 3}))
+        builder = table._write.postpone_write_builder(table, PostponeBucketPlan({('p',): 3}))
         builder.overwrite({'dt': 'p'})
         write = builder.new_write()
         commit = builder.new_commit()
@@ -1563,11 +1556,7 @@ class TableWriteTest(unittest.TestCase):
         })
         planner = copied_table._write.create_postpone_bucket_planner(copied_table)
         plan = planner.plan({('p2',): (1, 10)})
-        copied_write = (
-            copied_table.new_postpone_fixed_bucket_write_builder()
-            .with_bucket_plan(plan)
-            .new_write()
-        )
+        copied_write = copied_table._write.postpone_write_builder(copied_table, plan).new_write()
         self.assertEqual(2, copied_write.row_key_extractor.num_buckets(('p1',)))
         self.assertEqual(3, copied_write.row_key_extractor.num_buckets(('p2',)))
         copied_write.close()

@@ -29,7 +29,7 @@ from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.table.table import Table
 
 if TYPE_CHECKING:
-    from pypaimon.write.ray_datasink import PaimonWriteResult
+    from pypaimon.ray.datasink import PaimonWriteResult
 
 POSTPONE_BATCH_WRITE_FIXED_BUCKET: ConfigOption[bool] = ConfigOption(
     "postpone.batch-write-fixed-bucket", bool, default_value=True,
@@ -73,7 +73,7 @@ def write_paimon_dataset(
         maybe_apply_repartition,
     )
     from pypaimon.table.bucket_mode import BucketMode
-    from pypaimon.write.ray_datasink import PaimonDatasink
+    from pypaimon.ray.datasink import PaimonDatasink
 
     validate_precluster_mode(hash_fixed_precluster)
     mode = BucketMode.from_table(table)
@@ -197,7 +197,7 @@ def _write_primary_key_groups(
     import pickle
 
     from pypaimon.ray.shuffle import _group_by_partition_bucket
-    from pypaimon.write.ray_datasink import PaimonDatasink
+    from pypaimon.ray.datasink import PaimonDatasink
 
     grouped, bucket_col = _group_by_partition_bucket(
         dataset, table, router=bucket_router

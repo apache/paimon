@@ -18,7 +18,7 @@
 """Native updates share the Java Blob placeholder and row-id layout."""
 
 from pypaimon.tests.commit_utils import message_files
-from pypaimon.write.row_id_conflict import message_snapshot
+from pypaimon.execution.common.row_id import message_snapshot
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId

@@ -29,9 +29,8 @@ import pytest
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.tests.merge_sdk_test_support import MergeAssignment, WhenMatched, WhenNotMatched, merge_sdk_module
 from pypaimon.execution.native.write import merge_transform as transforms
-from pypaimon.write.merge_types import (
-    LiteralValue, SourceColumnRef, TargetColumnRef, _NormalizedClause,
-)
+from pypaimon.execution.common.merge_inputs import _NormalizedClause
+from pypaimon.write.merge_types import LiteralValue, SourceColumnRef, TargetColumnRef
 
 
 @pytest.fixture
@@ -529,7 +528,8 @@ if native:
     from pypaimon.execution.native.write.merge_transform import for_updates
 else:
     from pypaimon.execution.python.write.merge_transform import for_updates
-from pypaimon.write.merge_types import LiteralValue, _NormalizedClause
+from pypaimon.execution.common.merge_inputs import _NormalizedClause
+from pypaimon.write.merge_types import LiteralValue
 schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False), pa.field('value', pa.int32())])
 transform = for_updates([_NormalizedClause({'value': LiteralValue(5)})], [], schema)
 result = transform(pa.table({'t._ROW_ID': pa.array([7], pa.int64()), 't.value': pa.array([10], pa.int32())}))

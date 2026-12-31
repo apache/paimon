@@ -436,7 +436,7 @@ def test_row_kind_is_separate_from_projected_fields(tmp_path):
 def test_conflict_rewrite_keeps_staged_plan_captured(tmp_path):
     pytest.importorskip('ray')
     from pypaimon.ray.row_id_conflict_rewriter import _rewrite_group
-    from pypaimon.write.row_id_conflict import RowIdRewriteGroup
+    from pypaimon.execution.python.write.row_id_rewrite import RowIdRewriteGroup
 
     table = _table(tmp_path, native=True)
     plan = table.new_read_builder().new_scan().plan()

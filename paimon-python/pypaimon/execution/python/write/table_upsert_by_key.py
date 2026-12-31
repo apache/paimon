@@ -74,24 +74,22 @@ def _key_predicate(builder, field, values):
 class PythonTableUpsert:
     """Python partition matching, deduplication and file rewriting."""
 
-    def __init__(self, context, data=None, upsert_keys=None, update_cols=None, *, commit_identifier=None):
-        self.table = context.table
-        self._user = context.commit_user
-        self._identifier = context.commit_identifier if commit_identifier is None else commit_identifier
-        self._data = data
-        self._keys = upsert_keys
-        self._columns = self.table.field_names if update_cols is None else list(dict.fromkeys(update_cols))
+    def __init__(self, table, commit_user, commit_identifier):
+        self.table = table
+        self._user = commit_user
+        self._identifier = commit_identifier
 
-    def upsert(self):
+    def upsert(self, data, upsert_keys, update_cols):
         from pypaimon.execution.python.read.auth_support import _authorize_update
         from pypaimon.execution.python.write.update_validation import validate_upsert
 
+        self._keys = upsert_keys
+        self._columns = self.table.field_names if update_cols is None else list(dict.fromkeys(update_cols))
         validate_upsert(self.table, self._keys, self._columns)
         _authorize_update(self.table)
         # One view for all partitions, index freshness checks and row-ID writes.
         # Keep the caller's builder reusable for later operations.
         self.table = self.table._copy_with_snapshot(self.table.resolve_snapshot())
-        data = self._data
         if isinstance(data, (InternalRow, dict, pa.RecordBatch, pa.Table)):
             data = (data,)
         items = iter(data)

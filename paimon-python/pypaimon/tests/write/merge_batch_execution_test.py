@@ -24,7 +24,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon.execution.native.write import merge_transform as transforms
-from pypaimon.write.merge_types import LiteralValue, SourceColumnRef, _NormalizedClause
+from pypaimon.execution.common.merge_inputs import _NormalizedClause
+from pypaimon.write.merge_types import LiteralValue, SourceColumnRef
 
 pytestmark = pytest.mark.execution_defaults
 

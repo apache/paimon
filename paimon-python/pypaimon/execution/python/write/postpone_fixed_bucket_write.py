@@ -23,13 +23,26 @@ from pypaimon.execution.common.commit_message import CommitMessage
 from pypaimon.execution.python.write.file_store_write import PostponeFixedBucketFileStoreWrite
 from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner as PostponeBucketPlanner
 from pypaimon.execution.python.write.table_write import PythonBatchTableWrite
-from pypaimon.write.postpone_batch_table_write import PostponeFixedBucketBatchTableWrite
+from pypaimon.write.write_builder import BatchWriteBuilder
 from pypaimon.execution.python.write.row_key_extractor import PostponeFixedBucketRowKeyExtractor
 from pypaimon.execution.common.row_input import require_columns
 from pypaimon.execution.python.write.row_utils import normalize_inline_blob_row, row_values_to_arrow_table
 
 
-class PythonPostponeFixedBucketWrite(PythonBatchTableWrite, PostponeFixedBucketBatchTableWrite):
+class PythonPostponeFixedBucketWriteBuilder(BatchWriteBuilder):
+    def __init__(self, table, bucket_plan=None):
+        from pypaimon.table.bucket_mode import BucketMode
+        if BucketMode.from_table(table) != BucketMode.POSTPONE_MODE:
+            raise ValueError("Postpone fixed-bucket write requires a postpone-bucket table")
+        super().__init__(table)
+        self._bucket_plan = bucket_plan
+
+    def new_write(self):
+        return PythonPostponeFixedBucketWrite(
+            self.table, self.commit_user, self.static_partition, self._bucket_plan)
+
+
+class PythonPostponeFixedBucketWrite(PythonBatchTableWrite):
     """Batch writer which plans postpone rows before routing new partitions."""
 
     def __init__(

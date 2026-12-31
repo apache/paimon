@@ -26,7 +26,7 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.snapshot.snapshot import validate_commit_identifier
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 from pypaimon.write.table_commit import StreamTableCommit
 from pypaimon.write.table_write import StreamTableWrite
 from pypaimon.execution.native.write.native_write import NativeBatchTableWrite, NativeStreamTableWrite

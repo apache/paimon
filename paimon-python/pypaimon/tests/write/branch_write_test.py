@@ -202,12 +202,12 @@ def test_branch_stream_checkpoint_histories(tmp_path, rest_client, rest):
 
 
 def _update_value(table, value):
-    from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+    from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 
     builder = table.new_batch_write_builder()
     data = pa.table({'_ROW_ID': pa.array([0], type=pa.int64()),
                      'value': pa.array([value], type=pa.int32())})
-    with patch.object(TableUpdateByRowId, 'update_columns',
+    with patch.object(PythonTableUpdateByRowId, 'update_columns',
                       side_effect=AssertionError('Python update fallback')):
         messages = builder.new_update().with_update_type(['value']).update_by_arrow_with_row_id(data)
     assert messages
@@ -240,7 +240,7 @@ def test_branch_row_id_conflicts_are_scoped(tmp_path, rest_client, rest):
 @pytest.mark.parametrize('from_tag', [False, True], ids=['empty', 'tagged'])
 def test_branch_deletion_vectors_and_row_id_allocation(
         tmp_path, rest_client, rest, from_tag):
-    from pypaimon.write.table_delete import TableDeleteByRowId
+    from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 
     catalog, main = _table(tmp_path, rest_client, rest, {
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
@@ -251,7 +251,7 @@ def test_branch_deletion_vectors_and_row_id_allocation(
     if not from_tag:
         _write(branch, original)
     builder = branch.new_batch_write_builder()
-    with patch.object(TableDeleteByRowId, 'delete',
+    with patch.object(PythonTableDeleteByRowId, 'delete',
                       side_effect=AssertionError('Python delete fallback')):
         messages = builder.new_update().delete_by_row_id([0])
     _commit(builder, messages)
@@ -303,7 +303,7 @@ def test_branch_schema_evolution_is_independent(tmp_path, rest_client, rest):
 @pytest.mark.parametrize('rest', [False, True], ids=['filesystem', 'rest'])
 def test_branch_predicate_upsert_and_batch_updates(tmp_path, rest_client, rest):
     from pypaimon.read.table_read import TableRead
-    from pypaimon.write.table_delete import TableDeleteByRowId
+    from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 
     catalog, main = _table(tmp_path, rest_client, rest, {
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
@@ -337,7 +337,7 @@ def test_branch_predicate_upsert_and_batch_updates(tmp_path, rest_client, rest):
             pa.table({'_ROW_ID': [ids[2]], 'value': [21]})])
     _commit(builder, messages)
     builder = branch.new_batch_write_builder()
-    with patch.object(TableDeleteByRowId, 'delete', side_effect=AssertionError('Python delete fallback')):
+    with patch.object(PythonTableDeleteByRowId, 'delete', side_effect=AssertionError('Python delete fallback')):
         messages = builder.new_update().delete_by_predicate(
             branch.new_read_builder().new_predicate_builder().equal('id', 2))
     _commit(builder, messages)

@@ -454,11 +454,9 @@ class ConflictDetection:
             if stale is not None and (
                     current.file.first_row_id != stale.file.first_row_id
                     or current.file.row_count != stale.file.row_count):
-                error = RowIdExistenceConflict._from_fields(
+                return RowIdExistenceConflict(
                     stale.file.file_name, stale.file.first_row_id, stale.file.row_count, stale.bucket,
-                    current.file.first_row_id, current.file.row_count)
-                error.entry = stale
-                return error
+                    current.file.first_row_id, current.file.row_count, entry=stale)
 
         if next_row_id is None:
             return None
@@ -498,7 +496,8 @@ class ConflictDetection:
             key = (entry.partition, entry.bucket,
                    entry.file.first_row_id, entry.file.row_count)
             if key not in existing_index:
-                return RowIdExistenceConflict(entry)
+                return RowIdExistenceConflict(
+                    entry.file.file_name, entry.file.first_row_id, entry.file.row_count, entry.bucket, entry=entry)
 
         return None
 

@@ -65,7 +65,7 @@ pypaimon/
     scan_request.py             Batch scan request shared by both backends
   write/                        Public write, update and commit APIs
     merge_types.py              MERGE clauses and column references
-    ray_datasink.py             Public Ray sink, serialization and lifecycle hooks
+    row_id_conflict.py          Structured row-ID conflict exception
   globalindex/                  Public index contracts and backend coordination
     vindex_input.py             Python SDK/Native callback streams and ownership
   index/                        Shared index metadata
@@ -88,7 +88,7 @@ pypaimon/
     split_provider.py           Catalog and preplanned split providers
     write.py                    Write planning, group tasks and partition statistics
     write_schema.py             Conversion from Ray blocks to the target Arrow schema
-    write_task.py               Worker writes, coordinator commits and snapshot reporting
+    datasink.py                 Worker writes, coordinator commits and snapshot reporting
     vector_index_build.py       Ray index tasks, shard workers and failure draining
   execution/
     common/
@@ -193,11 +193,12 @@ a file scanner. Native planning sends the request to Rust. Writer metadata
 restoration uses the selected executor's private scanner and retains its
 write authorization boundary.
 
-Direct `TableUpdateByRowId`, `TableDeleteByRowId` and `ShardTableUpdator`
-construction also selects one execution backend before loading target files.
-Direct `TableWrite`, batch/stream writers and postpone fixed-bucket writers
-use the same selection boundary as builders while retaining their public class
-and subclass hooks. Native builders return a single adapter around the Rust writer.
+Batch and stream updates return the selected row-ID and shard updaters directly.
+Ray MERGE routes deletes using the captured plan on the selected backend.
+The postpone builder belongs to that backend. Ray supplies the worker plan
+when constructing it, and Rust applies the plan to one writer.
+Direct `TableWrite`, batch and stream construction retains subclass hooks.
+Native builders return a single adapter around the Rust writer.
 Python builders return concrete batch, stream or postpone writers directly.
 Python MERGE and keyed upserts construct their nested Python writers in the executor.
 An operation that selected Python keeps its nested update/delete writers and
@@ -517,8 +518,7 @@ Both shard updaters expose `arrow_reader()`, `update_by_arrow_batch(data)`,
 `prepare_commit()` and `close()`. They track actual visible row IDs, require a
 complete read/update cycle before preparation and preserve prepared files when
 closed. This matters when deletion vectors hide physical rows. The selected
-executor owns the reader, writer, pending batches and read/update cycle state;
-the public facade only delegates these operations. The Rust shard updater
+executor owns the reader, writer, pending batches and read/update cycle state. The Rust shard updater
 returns a PyArrow reader and applies the read builder's output mapping for
 nested paths, aliases and repeated fields.
 

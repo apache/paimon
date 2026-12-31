@@ -30,11 +30,12 @@ def new_commit_user(table):
     return user if prefix is None else f"{prefix}_{user}"
 
 
-def new_writer(table, commit_user, static_partition=None, stream=False,
-               restore_snapshot_id=None, fixed_bucket=False, bucket_plan=None):
-    if fixed_bucket:
-        from pypaimon.execution.python.write.postpone_fixed_bucket_write import PythonPostponeFixedBucketWrite
-        return PythonPostponeFixedBucketWrite(table, commit_user, static_partition, bucket_plan)
+def postpone_write_builder(table, bucket_plan=None):
+    from pypaimon.execution.python.write.postpone_fixed_bucket_write import PythonPostponeFixedBucketWriteBuilder
+    return PythonPostponeFixedBucketWriteBuilder(table, bucket_plan)
+
+
+def new_writer(table, commit_user, static_partition=None, stream=False, restore_snapshot_id=None):
     from pypaimon.execution.python.write.table_write import PythonBatchTableWrite, PythonStreamTableWrite
     writer = PythonStreamTableWrite if stream else PythonBatchTableWrite
     return writer(table, commit_user, static_partition, restore_snapshot_id=restore_snapshot_id)
@@ -117,13 +118,15 @@ def _check_row_id_plan(table, plan):
     plan.check_table(table)
 
 
-def create_row_id_update(table, commit_user, commit_identifier, precomputed, *, stream=None, owner=None):
+def create_row_id_update(table, commit_user, commit_identifier, precomputed=None, *, stream=None, owner=None):
     from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
     _authorize_update(table)
     from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
     if precomputed is not None and not isinstance(precomputed, RowIdFileIndex):
         _check_row_id_plan(table, precomputed)
         precomputed = RowIdFileIndex.from_captured_plan(precomputed)
+    if commit_user is None:
+        commit_user = new_commit_user(table)
     return PythonTableUpdateByRowId(table, commit_user, commit_identifier, precomputed)
 
 
@@ -131,17 +134,17 @@ def delete_by_row_id(owner, row_ids, commit_identifier=None):
     return row_update(owner).delete_by_row_id(row_ids)
 
 
-def create_row_id_delete(table, precomputed):
+def delete_planned_rows(table, plan, row_ids):
     from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
     _authorize_update(table)
-    if precomputed is not None:
-        _check_row_id_plan(table, precomputed)
-    return PythonTableDeleteByRowId(table, precomputed).delete
+    _check_row_id_plan(table, plan)
+    return PythonTableDeleteByRowId(table, plan).delete(row_ids)
 
 
 def upsert(request, data, upsert_keys, update_cols, *, commit_identifier):
     from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
-    return PythonTableUpsert(request, data, upsert_keys, update_cols, commit_identifier=commit_identifier).upsert()
+    return PythonTableUpsert(request.table, request.commit_user, commit_identifier).upsert(
+        data, upsert_keys, update_cols)
 
 
 def create_postpone_bucket_planner(table, known_num_buckets=None):

@@ -30,7 +30,7 @@ from pypaimon.common.options.options import Options
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.commit_utils import message_files, python_message, python_messages
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.native.write.native_commit import (
     create_native_commit,
@@ -206,7 +206,7 @@ def test_commit_passes_native_messages_through_pickle_and_publication(tmp_path):
     try:
         with patch('pypaimon.execution.common.commit_rows.serialize_commit_message',
                    side_effect=AssertionError('serialized')), \
-                patch('pypaimon.write.commit_message_serializer.deserialize_commit_message',
+                patch('pypaimon.execution.python.write.commit_message_serializer.deserialize_commit_message',
                       side_effect=AssertionError('decoded')):
             assert type(messages[0]) is NativeMessage
             assert messages[0].bucket() == 0
@@ -277,7 +277,8 @@ def test_commit_increment_metadata_matches_v14(tmp_path):
     from dataclasses import replace
     from pypaimon_rust import CommitMessage as NativeMessage
     from pypaimon.tests.commit_message_serializer_test import _JAVA_RICH_INDEXED
-    from pypaimon.write.commit_message_serializer import deserialize_commit_message, serialize_commit_message
+    from pypaimon.execution.common.commit_rows import serialize_commit_message
+    from pypaimon.execution.python.write.commit_message_serializer import deserialize_commit_message
 
     table = _table(tmp_path, 'unpartitioned')
     prepared, = _prepare(table.new_batch_write_builder(), [{'id': 1, 'pt': 'a'}])
@@ -298,14 +299,15 @@ def test_commit_increment_metadata_matches_v14(tmp_path):
     assert to_native_commit_messages(table, [native])[0] is native
     assert native.new_files_increment().new_index_files()[0].file_name() == entry.index_file.file_name
     assert native.compact_increment().deleted_index_files()[0].file_name() == 'compact_index_deletes'
-    assert serialize_commit_message(native, []) == body
+    assert native.serialize() == body
 
 
 @requires_native
 def test_native_commit_rebuilds_python_and_edited_messages_with_java_v14(tmp_path):
     from pypaimon.execution.native.write.native_commit import to_native_commit_messages
     from pypaimon.tests.commit_message_serializer_test import _JAVA_RICH_INDEXED
-    from pypaimon.write.commit_message_serializer import deserialize_commit_message, serialize_commit_message
+    from pypaimon.execution.common.commit_rows import serialize_commit_message
+    from pypaimon.execution.python.write.commit_message_serializer import deserialize_commit_message
 
     table = _table(tmp_path, 'unpartitioned')
     message, = _prepare(table.new_batch_write_builder(), [{'id': 1, 'pt': 'a'}])
@@ -585,7 +587,7 @@ def test_abort_removes_uncommitted_files(tmp_path, rest_client, overwrite):
 @pytest.mark.parametrize('serialized', [False, True])
 def test_python_written_escaped_partition_supports_native_abort(
         tmp_path, rest_client, serialized):
-    from pypaimon.write.commit_message_serializer import deserialize_commit_message, serialize_commit_message
+    from pypaimon.execution.python.write.commit_message_serializer import deserialize_commit_message
 
     table = _table(tmp_path, catalog=rest_client)
     builder = table.new_batch_write_builder()
@@ -594,8 +596,8 @@ def test_python_written_escaped_partition_supports_native_abort(
     assert table.file_io.exists(file.file_path)
     assert '/pt=a%2Fb/' in file.file_path
     if serialized:
-        messages = [deserialize_commit_message(serialize_commit_message(message, table.partition_keys_fields),
-                                               table.partition_keys_fields) for message in messages]
+        messages = [deserialize_commit_message(message.serialize(), table.partition_keys_fields)
+                    for message in messages]
         validate_file_store_messages(table, messages)
 
     commit = builder.new_commit()

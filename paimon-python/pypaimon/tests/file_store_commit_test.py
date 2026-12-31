@@ -37,7 +37,7 @@ from pypaimon.snapshot.snapshot_commit import PartitionStatistics
 from pypaimon.table.row.binary_row import BinaryRow
 from pypaimon.table.row.generic_row import GenericRow, GenericRowSerializer
 from pypaimon.execution.python.write.commit.row_id_conflict_rewriter import RowIdRewriteResult
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 from pypaimon.execution.python.write.file_store_commit import (
     CommitFailRetryResult,
     FileStoreCommit,

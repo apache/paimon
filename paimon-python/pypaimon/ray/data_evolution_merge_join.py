@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import pyarrow as pa
 
 from pypaimon.execution.common.row_id import capture_row_id_plan
+from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.ray.partitioning import (
     _default_hash_shuffle_parallelism,
     _resolve_num_partitions,
@@ -197,8 +198,8 @@ def _apply_self_merge_update_group(context, group_plan):
         if len(update_parts) == 1 else pa.concat_tables(update_parts)
     )
 
-    updater = context.table.new_batch_write_builder().new_update().new_update_by_row_id(
-        _precomputed_files_info=group_plan)
+    updater = context.table._write.create_row_id_update(
+        context.table, None, BATCH_COMMIT_IDENTIFIER, group_plan)
     messages = updater.update_columns(updates, update_columns)
     return messages, updates.num_rows, delete_ref
 
@@ -493,8 +494,8 @@ def distributed_update_apply(
         msgs = []
         if for_update.num_rows:
             info = get_plan().for_first_row_id(first_row_id)
-            update = scan_table.new_batch_write_builder().new_update()
-            worker = update.new_update_by_row_id(_precomputed_files_info=info)
+            worker = scan_table._write.create_row_id_update(
+                scan_table, None, BATCH_COMMIT_IDENTIFIER, info)
             msgs = worker.update_columns(for_update, list(captured_cols))
         return pa.Table.from_pydict({
             "msgs_blob": [pickle.dumps(msgs)],
@@ -625,7 +626,6 @@ def distributed_delete_apply(
 
     from pypaimon.common.options.core_options import CoreOptions
     from pypaimon.table.special_fields import SpecialFields
-    from pypaimon.write.table_delete import TableDeleteByRowId
 
     row_id_name = SpecialFields.ROW_ID.name
     scan_table = (
@@ -671,8 +671,7 @@ def distributed_delete_apply(
             )
 
         row_ids = group.column(row_id_name)
-        worker = TableDeleteByRowId(scan_table, _precomputed_anchor_ranges=get_plan())
-        msgs = worker.delete(row_ids)
+        msgs = scan_table._write.delete_planned_rows(scan_table, get_plan(), row_ids)
         return pa.Table.from_pydict({
             "msgs_blob": pa.array([pickle.dumps(msgs)], type=pa.binary()),
             "n_deleted": pa.array([len(row_ids)], type=pa.int64()),
@@ -750,7 +749,7 @@ def distributed_write_collect_msgs(
     ray_remote_args: Optional[Dict[str, Any]],
     concurrency: Optional[int],
 ) -> list:
-    from pypaimon.write.ray_datasink import PaimonDatasink
+    from pypaimon.ray.datasink import PaimonDatasink
 
     class _CollectingDatasink(PaimonDatasink):
         def __init__(self, t):

@@ -96,7 +96,7 @@ def native_commit_error(error):
 
     if not isinstance(error, pypaimon_rust.RowIdExistenceConflict):
         return error
-    return RowIdExistenceConflict._from_fields(
+    return RowIdExistenceConflict(
         file_name=error.file_name, first_row_id=error.first_row_id,
         row_count=error.row_count, bucket=error.bucket,
         current_first_row_id=error.current_first_row_id,

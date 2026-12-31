@@ -32,7 +32,7 @@ from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.offset_row import OffsetRow
 from pypaimon.execution.python.write.commit.commit_scanner import CommitScanner
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 from pypaimon.execution.python.write.file_store_commit import FileStoreCommit
 
 PARTITION_FIELDS = [

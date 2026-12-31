@@ -25,7 +25,7 @@ import pytest
 from pypaimon.execution.native.write.commit import NativeTableCommit
 from pypaimon.execution.python.write.table_commit import PythonTableCommit
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 from pypaimon.write.table_commit import BatchTableCommit
 
 

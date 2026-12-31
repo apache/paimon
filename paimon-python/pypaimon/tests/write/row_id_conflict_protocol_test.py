@@ -26,8 +26,9 @@ import pytest
 from pypaimon.tests.commit_utils import python_message
 from pypaimon.tests.write.conflict_detection_test import _make_entry
 from pypaimon.execution.python.write.commit.conflict_detection import ConflictDetection
-from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.row_id_conflict import RowIdExistenceConflict, check_row_id_conflicts
+from pypaimon.execution.common.commit_message import CommitMessage
+from pypaimon.write.row_id_conflict import RowIdExistenceConflict
+from pypaimon.execution.common.row_id import check_row_id_conflicts
 
 
 def _native_error_module():
@@ -54,9 +55,10 @@ def _native_conflict(module):
 @pytest.mark.parametrize('from_entry', [False, True])
 def test_structured_conflict_survives_worker_serialization(from_entry):
     if from_entry:
-        error = RowIdExistenceConflict(_make_entry('staged.parquet', first_row_id=7))
+        entry = _make_entry('staged.parquet', first_row_id=7)
+        error = RowIdExistenceConflict('staged.parquet', 7, 100, 0, entry=entry)
     else:
-        error = RowIdExistenceConflict._from_fields(
+        error = RowIdExistenceConflict(
             file_name='staged.parquet', first_row_id=7,
             row_count=100, bucket=0, current_row_count=101)
     restored = pickle.loads(pickle.dumps(error))
@@ -253,13 +255,10 @@ def test_delete_rejects_reassigned_current_file(first_row_id, row_count):
     assert conflict.current_row_count == row_count
 
 
-def test_conflict_type_remains_available_from_previous_module():
-    from pypaimon.write.row_id_conflict import RowIdExistenceConflict
-    from pypaimon.execution.python.write.commit.conflict_detection import RowIdExistenceConflict as Previous
-
-    assert Previous is RowIdExistenceConflict
+def test_missing_row_id_conflict_keeps_staged_file_details():
     entry = _make_entry('stale.parquet', first_row_id=7)
-    error = RowIdExistenceConflict(entry)
+    error = RowIdExistenceConflict(
+        entry.file.file_name, entry.file.first_row_id, entry.file.row_count, entry.bucket, entry=entry)
     assert error.entry is entry
     assert (error.file_name, error.first_row_id, error.row_count, error.bucket) == ('stale.parquet', 7, 100, 0)
     assert error.current_row_count is None
@@ -314,8 +313,8 @@ sys.meta_path.insert(0, Guard())
 import pyarrow as pa
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.write import native_commit
-from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.row_id_conflict import check_row_id_conflicts
+from pypaimon.execution.common.commit_message import CommitMessage
+from pypaimon.execution.common.row_id import check_row_id_conflicts
 class Core:
     checked = False
     closed = False

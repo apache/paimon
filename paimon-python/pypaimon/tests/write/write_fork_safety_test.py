@@ -24,7 +24,6 @@ import pyarrow as pa
 import pytest
 
 from pypaimon.tests.write.write_routing_test import SCHEMA, _writer_table
-from pypaimon.write.table_upsert_by_key import TableUpsertByKey
 
 
 _OPERATIONS = ['batch-write', 'stream-write', 'commit', 'upsert', 'row-id-updater', 'update', 'batch-update',
@@ -64,26 +63,23 @@ def _operation(tmp_path, operation):
         else:
             module = 'pypaimon.execution.native.write.native_update.'
             if operation == 'upsert':
-                upsert = TableUpsertByKey(table, 'test', 7)
                 context.enter_context(patch(
                     'pypaimon.execution.python.write.table_upsert_by_key.PythonTableUpsert', pure))
                 factory = 'upsert_by_key'
-                invoke = lambda: upsert.upsert(data, ['id'])
+                invoke = lambda: updater.upsert_by_key(data, ['id'])
             elif operation in ('row-id-updater', 'direct-row-id-updater'):
-                from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 
                 context.enter_context(patch(
                     'pypaimon.execution.python.write.table_update_by_row_id.PythonTableUpdateByRowId', pure))
                 factory = 'create_native_update_by_row_id'
                 invoke = (updater.new_update_by_row_id if operation == 'row-id-updater' else
-                          lambda: TableUpdateByRowId(table, 'test', 7))
+                          lambda: table._write.create_row_id_update(table, 'test', 7, None))
             elif operation == 'direct-row-id-delete':
-                from pypaimon.write.table_delete import TableDeleteByRowId
 
                 context.enter_context(patch(
                     'pypaimon.execution.python.write.table_delete.PythonTableDeleteByRowId', pure))
                 factory = 'create_native_update'
-                invoke = lambda: TableDeleteByRowId(table)
+                invoke = lambda: updater.delete_by_row_id([1])
             elif operation in ('update', 'batch-update'):
                 data = data.append_column('_ROW_ID', pa.array([0], pa.int64()))
                 context.enter_context(patch(

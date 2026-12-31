@@ -40,7 +40,6 @@ from pypaimon.tests.data_evolution_test_helpers import (
     StreamModeMixin,
 )
 from pypaimon.write.table_update import BatchTableUpdate
-from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 from pypaimon.write.write_builder import BatchWriteBuilder, StreamWriteBuilder
 
 
@@ -63,12 +62,8 @@ def test_write_builder_creates_row_id_updater_with_commit_identity(
 
     builder = StreamWriteBuilder(table) if stream else BatchWriteBuilder(table)
     update = builder.new_update()
-    if stream:
-        updater = update.new_update_by_row_id(
-            commit_identifier, _precomputed_files_info=files_info)
-    else:
-        updater = update.new_update_by_row_id(
-            _precomputed_files_info=files_info)
+    with mock.patch.object(PythonTableUpdateByRowId, '_load_existing_files_info', return_value=files_info):
+        updater = update.new_update_by_row_id(commit_identifier) if stream else update.new_update_by_row_id()
 
     assert updater.table is table
     assert updater.commit_user == update.commit_user == builder.commit_user
@@ -79,7 +74,6 @@ def test_write_builder_creates_row_id_updater_with_commit_identity(
 
 @pytest.mark.parametrize('option', ['data-evolution.enabled', 'row-tracking.enabled', 'deletion-vectors.enabled'])
 def test_python_row_id_delete_reports_unsupported_table_capabilities(option):
-    from pypaimon.write.table_delete import TableDeleteByRowId
 
     table = mock.Mock()
     table._write = python_write
@@ -88,12 +82,11 @@ def test_python_row_id_delete_reports_unsupported_table_capabilities(option):
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'deletion-vectors.enabled': 'true'})
     table.options.to_map()[option] = 'false'
     with pytest.raises(NotImplementedError, match=option):
-        TableDeleteByRowId(table).delete([])
+        BatchTableUpdate(table, 'user').delete_by_row_id([])
     table.snapshot_manager.assert_not_called()
 
 
 def test_python_row_id_delete_keeps_invalid_input_as_value_error():
-    from pypaimon.write.table_delete import TableDeleteByRowId
 
     table = mock.Mock()
     table._write = python_write
@@ -101,7 +94,7 @@ def test_python_row_id_delete_keeps_invalid_input_as_value_error():
     table.options = CoreOptions.from_dict({
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'deletion-vectors.enabled': 'true'})
     with pytest.raises(ValueError, match='_ROW_ID value must not be null'):
-        TableDeleteByRowId(table).delete([None])
+        BatchTableUpdate(table, 'user').delete_by_row_id([None])
     table.snapshot_manager.assert_not_called()
 
 
@@ -146,7 +139,7 @@ def test_batch_row_id_update_detects_overlap_before_write():
 
     def route(data):
         return data.append_column(
-            TableUpdateByRowId.FIRST_ROW_ID_COLUMN,
+            PythonTableUpdateByRowId.FIRST_ROW_ID_COLUMN,
             pa.array([0], type=pa.int64()),
         )
 
@@ -1853,7 +1846,7 @@ class TableUpdateBatchTest(_BatchModeMixin, _TableUpdateTestBase, unittest.TestC
         )
 
     def test_callable_output_preserves_large_offset_chunks(self):
-        from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+        from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 
         chunks = [
             pa.ListArray.from_arrays(
@@ -1881,7 +1874,7 @@ class TableUpdateBatchTest(_BatchModeMixin, _TableUpdateTestBase, unittest.TestC
         with mock.patch.object(
                 updater, '_calculate_first_row_id',
                 side_effect=lambda data: data.append_column(
-                    TableUpdateByRowId.FIRST_ROW_ID_COLUMN,
+                    PythonTableUpdateByRowId.FIRST_ROW_ID_COLUMN,
                     pa.array([0, 0], type=pa.int64()),
                 )) as calculate:
             with mock.patch.object(updater, '_write_by_first_row_id'):

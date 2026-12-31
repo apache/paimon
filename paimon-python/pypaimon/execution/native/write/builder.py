@@ -18,10 +18,9 @@
 """Construct writers and mutation operations for RustTable."""
 
 from copy import copy
-from functools import cached_property, partial
+from functools import cached_property
 
 from pypaimon.execution.native.runtime import propagate_fork_safety_error, unsupported_native
-from pypaimon.write.postpone_batch_table_write import PostponeFixedBucketWriteBuilder
 from pypaimon.write.write_builder import BatchWriteBuilder, StreamWriteBuilder
 
 
@@ -105,8 +104,7 @@ class _NativeWriteBuilder:
         from pypaimon.execution.native.write.native_write import create_native_write
         context = prepare_native(self._configured_builder)
         return prepare_native(create_native_write, self.table, context.user, context.overwrite,
-                              context.stream, context=context, fixed_bucket=self._fixed_bucket,
-                              bucket_plan=self._bucket_plan)
+                              context.stream, context=context, bucket_plan=self._bucket_plan)
 
     def new_update(self):
         from pypaimon.write.table_update import BatchTableUpdate, StreamTableUpdate
@@ -134,15 +132,18 @@ class NativeBatchWriteBuilder(_NativeWriteBuilder, BatchWriteBuilder):
     pass
 
 
-class NativePostponeFixedBucketWriteBuilder(_NativeWriteBuilder, PostponeFixedBucketWriteBuilder):
+class NativePostponeFixedBucketWriteBuilder(_NativeWriteBuilder, BatchWriteBuilder):
     _fixed_bucket = True
     # The specialized SDK builder only creates writers and committers.
     new_update = BatchWriteBuilder.new_update
 
-    def with_bucket_plan(self, bucket_plan):
-        if self._bucket_plan is not None:
-            self._context = None
-        return super().with_bucket_plan(bucket_plan)
+    def __init__(self, table, bucket_plan=None):
+        super().__init__(table)
+        self._bucket_plan = bucket_plan
+
+
+def postpone_write_builder(table, bucket_plan=None):
+    return NativePostponeFixedBucketWriteBuilder(table, bucket_plan)
 
 
 def prepare_native(factory, *args, **kwargs):
@@ -161,11 +162,10 @@ def new_commit_user(table):
     return table._native_table().new_batch_write_builder().commit_user()
 
 
-def new_writer(table, commit_user, static_partition=None, stream=False, *,
-               restore_snapshot_id=None, fixed_bucket=False, bucket_plan=None):
+def new_writer(table, commit_user, static_partition=None, stream=False, *, restore_snapshot_id=None):
     from pypaimon.execution.native.write.native_write import create_native_write
     return prepare_native(create_native_write, table, commit_user, static_partition, stream,
-                          restore_snapshot_id=restore_snapshot_id, fixed_bucket=fixed_bucket, bucket_plan=bucket_plan)
+                          restore_snapshot_id=restore_snapshot_id)
 
 
 def prepare_commit(owner, messages):
@@ -236,16 +236,16 @@ def update_columns_by_row_id(operation, table, source, columns):
         raise
 
 
-def create_row_id_update(table, commit_user, commit_identifier, precomputed, *, stream=None, owner=None):
+def create_row_id_update(table, commit_user, commit_identifier, precomputed=None, *, stream=None, owner=None):
     from pypaimon.execution.native.write.native_update import create_native_update_by_row_id
     return prepare_native(create_native_update_by_row_id, table, commit_user, commit_identifier, precomputed,
                           stream=stream, owner=owner)
 
 
-def create_row_id_delete(table, precomputed):
+def delete_planned_rows(table, plan, row_ids):
     from pypaimon.execution.native.write.native_update import create_native_update
-    update = prepare_native(create_native_update, table, None, plan=precomputed)
-    return partial(update.delete_by_row_id, coerce_sequence=True)
+    update = prepare_native(create_native_update, table, None, plan=plan)
+    return update.delete_by_row_id(row_ids, coerce_sequence=True)
 
 
 def delete_by_row_id(owner, row_ids, commit_identifier=None):
@@ -257,10 +257,9 @@ def delete_by_row_id(owner, row_ids, commit_identifier=None):
 
 def upsert(request, data, upsert_keys, update_cols, *, commit_identifier):
     from pypaimon.execution.native.write.native_update import upsert_by_key
-    from pypaimon.write.table_update import StreamTableUpdate
     return prepare_native(upsert_by_key, request.table, request.commit_user, data, upsert_keys,
                           update_cols, owner=request,
-                          stream=isinstance(request, StreamTableUpdate))
+                          stream=request._stream)
 
 
 def create_postpone_bucket_planner(table, known_num_buckets=None):

@@ -29,7 +29,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.write.ray_datasink import PaimonDatasink, PaimonWriteResult
+from pypaimon.ray.datasink import PaimonDatasink, PaimonWriteResult
 
 
 def test_ray_datasink_configuration_and_pickle_do_not_load_execution():
@@ -46,7 +46,7 @@ class BlockExecution(importlib.abc.MetaPathFinder):
             raise AssertionError('Ray configuration loaded execution: ' + fullname)
 
 sys.meta_path.insert(0, BlockExecution())
-from pypaimon.write.ray_datasink import PaimonDatasink, PaimonWriteResult
+from pypaimon.ray.datasink import PaimonDatasink, PaimonWriteResult
 
 class Identifier:
     def get_full_name(self):
@@ -57,12 +57,12 @@ sink = PaimonDatasink(table, static_partition={'p': 'value'})
 assert sink._is_overwrite()
 restored = pickle.loads(pickle.dumps(sink))
 assert type(restored) is PaimonDatasink
-assert PaimonDatasink.__module__ == 'pypaimon.write.ray_datasink'
+assert PaimonDatasink.__module__ == 'pypaimon.ray.datasink'
 assert restored.__getstate__().keys() == sink.__getstate__().keys()
 assert restored.static_partition == {'p': 'value'}
 result = PaimonWriteResult(7, 11)
 assert pickle.loads(pickle.dumps(result)) == result
-assert type(result).__module__ == 'pypaimon.write.ray_datasink'
+assert type(result).__module__ == 'pypaimon.ray.datasink'
 '''
     result = subprocess.run(
         [sys.executable, '-c', source],
@@ -76,7 +76,7 @@ def test_format_table_write_without_snapshot_callback(tmp_path):
     from pypaimon import CatalogFactory
     from pypaimon.table.format import Format
     from pypaimon.execution.python.table.format.format_table import FormatTable
-    from pypaimon.write.ray_datasink import write_paimon_dataset
+    from pypaimon.ray.write import write_paimon_dataset
 
     catalog = CatalogFactory.create({"warehouse": str(tmp_path / "warehouse")})
     catalog.create_database("db", False)
@@ -121,7 +121,7 @@ def test_format_ray_attempts_publish_only_selected_files(tmp_path):
 
 def test_file_store_ray_overwrite_does_not_request_schema_for_format_checks(tmp_path):
     from pypaimon import CatalogFactory
-    from pypaimon.write.ray_datasink import write_paimon_dataset
+    from pypaimon.ray.write import write_paimon_dataset
 
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
@@ -137,7 +137,7 @@ def test_file_store_ray_overwrite_does_not_request_schema_for_format_checks(tmp_
 @pytest.mark.parametrize("native", [False, True])
 def test_format_ray_empty_overwrite_validates_available_columns(tmp_path, native):
     from pypaimon.table.table_factory import is_rust_table
-    from pypaimon.write.ray_datasink import write_paimon_dataset
+    from pypaimon.ray.write import write_paimon_dataset
 
     schema = pa.schema([("id", pa.int32())])
     if native:
@@ -300,7 +300,7 @@ def test_ray_filters_each_file_store_message_once(tmp_path, monkeypatch):
 
 def test_ray_skips_empty_increments_even_when_table_allows_empty_snapshots(tmp_path):
     from pypaimon import CatalogFactory
-    from pypaimon.write.commit_message import CommitMessage
+    from pypaimon.execution.common.commit_message import CommitMessage
 
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
@@ -363,7 +363,7 @@ class BlockBackends(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, BlockBackends())
 import pyarrow as pa
 from pypaimon import Schema
-from pypaimon.write.ray_datasink import PaimonDatasink, PaimonWriteResult
+from pypaimon.ray.datasink import PaimonDatasink, PaimonWriteResult
 
 table = Mock()
 table.identifier.get_full_name.return_value = 'default.data'

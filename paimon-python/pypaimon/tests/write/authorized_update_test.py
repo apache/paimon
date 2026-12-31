@@ -28,7 +28,7 @@ import pyarrow.compute as pc
 import pytest
 
 from pypaimon import Schema
-from pypaimon.write.row_id_conflict import message_snapshot
+from pypaimon.execution.common.row_id import message_snapshot
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, ErrorResponse
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
@@ -89,7 +89,7 @@ def _native_only(stack, table):
                 'PythonTableUpdateByRowId._load_existing_files_info',
                 'pypaimon.execution.python.write.table_upsert_by_key.PythonTableUpsert._upsert_partition',
                 'pypaimon.execution.python.write.table_delete.PythonTableDeleteByRowId._scan_anchor_ranges',
-                'pypaimon.write.table_update.ShardTableUpdator',
+                'pypaimon.execution.python.write.table_update.ShardTableUpdator',
                 'pypaimon.execution.python.write.merge_into._build_tables',
                 'pypaimon.read.table_read.TableRead.to_arrow'):
             stack.enter_context(patch(method, side_effect=AssertionError('Python mutation fallback')))
@@ -253,17 +253,15 @@ def _restricted(server, table, policy):
 
 def _new_update_executor(table, entrypoint):
     from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-    from pypaimon.write.table_delete import TableDeleteByRowId
-    from pypaimon.write.table_update import ShardTableUpdator
-    from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+    from pypaimon.execution.common.row_id import create_shard_update_execution
 
     builder = table.new_stream_write_builder() if entrypoint == 'stream' else table.new_batch_write_builder()
     if entrypoint == 'direct-update':
-        return TableUpdateByRowId(table, builder.commit_user, BATCH_COMMIT_IDENTIFIER)
+        return table._write.create_row_id_update(table, builder.commit_user, BATCH_COMMIT_IDENTIFIER, None)
     if entrypoint == 'direct-delete':
-        return TableDeleteByRowId(table)
+        return builder.new_update().delete_by_row_id([0])
     if entrypoint == 'direct-shard':
-        return ShardTableUpdator(table, ['id'], ['value'], builder.commit_user, 0, 1)
+        return create_shard_update_execution(table, ['id'], ['value'], builder.commit_user, 0, 1)
     update = builder.new_update().with_update_type(['value'])
     update.with_read_projection(['id'])
     return update.new_shard_updator(0, 1)

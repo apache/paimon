@@ -24,7 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon.tests.commit_utils import message_files, python_message
-from pypaimon.write.row_id_conflict import message_snapshot
+from pypaimon.execution.common.row_id import message_snapshot
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.tests.table_utils import python_table
@@ -311,7 +311,7 @@ def test_blob_update_rejects_stale_range_before_publication(rest_client, rewrite
     from dataclasses import replace
 
     from pypaimon.schema.data_types import AtomicType, DataField
-    from pypaimon.write.commit_message import CommitMessage
+    from pypaimon.execution.common.commit_message import CommitMessage
 
     fields = [DataField(0, 'id', AtomicType('BIGINT')), DataField(1, 'payload', AtomicType('BLOB'))]
     options = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}

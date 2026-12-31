@@ -26,7 +26,7 @@ def python_commit(owner):
 
 def message_files(message):
     """Inspect file metadata without replacing the message sent to the committer."""
-    from pypaimon.write.commit_message import CommitMessage
+    from pypaimon.execution.common.commit_message import CommitMessage
     if isinstance(message, CommitMessage):
         return message.new_files
 
@@ -37,13 +37,13 @@ def message_files(message):
 
 def python_message(message):
     """Make an editable Python fixture from the Java body of a native message."""
-    from pypaimon.write.commit_message import CommitMessage
+    from pypaimon.execution.common.commit_message import CommitMessage
     if isinstance(message, CommitMessage):
         return message
 
     from pypaimon.schema.data_types import DataField
     from pypaimon.utils.path import to_file_io_path
-    from pypaimon.write.commit_message_serializer import deserialize_commit_message
+    from pypaimon.execution.python.write.commit_message_serializer import deserialize_commit_message
 
     increment = message.new_files_increment()
     files = increment.new_files() or increment.deleted_files() or increment.changelog_files()

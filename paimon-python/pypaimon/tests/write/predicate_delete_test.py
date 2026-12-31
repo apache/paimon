@@ -23,7 +23,7 @@ import pytest
 
 from pypaimon import Schema
 from pypaimon.tests.commit_utils import python_messages
-from pypaimon.write.row_id_conflict import message_snapshot
+from pypaimon.execution.common.row_id import message_snapshot
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile

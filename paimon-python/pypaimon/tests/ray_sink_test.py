@@ -31,10 +31,10 @@ from ray.data.extensions import ArrowTensorArray
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.tests.commit_utils import message_files, python_messages
-from pypaimon.write.ray_datasink import PaimonDatasink
+from pypaimon.ray.datasink import PaimonDatasink
 from pypaimon.ray.write import _consume_write_results
 from pypaimon.ray.write_schema import _cast_to_table_schema
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 from pypaimon.write.table_write import TableWrite
 
 
@@ -273,16 +273,9 @@ class RaySinkTest(unittest.TestCase):
         )
 
         # Test serialization
-        datasink._writer_builder = Mock()
-        state = datasink.__getstate__()
-        self.assertIn('table', state)
-        self.assertIn('overwrite', state)
-        self.assertIn('static_partition', state)
-        self.assertIn('_writer_builder', state)
-
-        new_datasink = PaimonDatasink.__new__(PaimonDatasink)
-        new_datasink.__setstate__(state)
-        self.assertEqual(new_datasink.table, self.table)
+        import pickle
+        new_datasink = pickle.loads(pickle.dumps(datasink))
+        self.assertEqual(new_datasink.table.identifier, self.table.identifier)
         self.assertFalse(new_datasink.overwrite)
         self.assertIsNone(new_datasink.static_partition)
 
@@ -652,7 +645,7 @@ class RaySinkTest(unittest.TestCase):
         table_write.static_partition = {'dt': '2024-01-01'}
 
         with patch('pypaimon.ray.shuffle.maybe_apply_repartition') as mock_repartition, \
-                patch('pypaimon.write.ray_datasink.PaimonDatasink') as mock_datasink_cls:
+                patch('pypaimon.ray.datasink.PaimonDatasink') as mock_datasink_cls:
             mock_repartition.return_value = dataset
             datasink = mock_datasink_cls.return_value
 
@@ -677,7 +670,7 @@ class RaySinkTest(unittest.TestCase):
         table_write.static_partition = {'dt': '2024-01-01'}
 
         with patch('pypaimon.ray.shuffle.maybe_apply_repartition') as mock_repartition, \
-                patch('pypaimon.write.ray_datasink.PaimonDatasink') as mock_datasink_cls:
+                patch('pypaimon.ray.datasink.PaimonDatasink') as mock_datasink_cls:
             mock_repartition.return_value = dataset
 
             table_write.write_ray(
