@@ -28,8 +28,7 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.table_commit import StreamTableCommit
-from pypaimon.write.table_write import StreamTableWrite
-from pypaimon.execution.native.write.native_write import NativeBatchTableWrite, NativeStreamTableWrite
+from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite
 
 pytestmark = pytest.mark.python_only
 
@@ -95,30 +94,31 @@ def test_stream_commit_rejects_invalid_identifiers_before_selecting_a_backend(va
 
 @pytest.mark.parametrize('value, error', _INVALID)
 def test_stream_prepare_validates_before_crossing_ffi(value, error):
-    writer = object.__new__(NativeStreamTableWrite)
-    writer._native_writer = Mock()
+    writer = object.__new__(StreamTableWrite)
+    writer._execution = Mock()
     with pytest.raises(error):
         writer.prepare_commit(value)
-    writer._native_writer.prepare_commit.assert_not_called()
+    writer._execution.prepare_commit.assert_not_called()
 
 
 def test_stream_prepare_transports_the_normalized_index_value():
-    writer = object.__new__(NativeStreamTableWrite)
-    writer._native_writer = Mock()
-    writer.table = object()
+    writer = object.__new__(StreamTableWrite)
+    writer._execution = Mock()
+    from pypaimon.execution.native.write import builder
+    writer.table = Mock(_write=builder)
     identifier = IndexIdentifier(42)
-    expected = writer._native_writer.prepare_commit.return_value
+    expected = writer._execution.prepare_commit.return_value
     assert writer.prepare_commit(identifier) is expected
-    writer._native_writer.prepare_commit.assert_called_once_with(True, 42)
+    writer._execution.prepare_commit.assert_called_once_with(42)
     assert identifier.calls == 1
 
 
 def test_batch_writer_keeps_its_signature():
-    writer = object.__new__(NativeBatchTableWrite)
-    writer._native_writer = Mock()
+    writer = object.__new__(BatchTableWrite)
+    writer._execution = Mock()
     with pytest.raises(TypeError):
         writer.prepare_commit(42)
-    writer._native_writer.prepare_commit.assert_not_called()
+    writer._execution.prepare_commit.assert_not_called()
 
 
 @pytest.mark.parametrize('identifier', [-(1 << 63), 42, (1 << 63) - 1])

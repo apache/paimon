@@ -17,7 +17,7 @@
 
 """Native preferences retain Java-compatible shredded VARIANT files."""
 
-from pypaimon.tests.commit_utils import message_files
+from pypaimon.tests.commit_utils import is_native_writer, message_files
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 import json
@@ -33,7 +33,6 @@ from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon_rust import TableUpdateByRowId as RustTableUpdateByRowId
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 
@@ -70,7 +69,7 @@ def _table(tmp_path, key, enabled):
                      'unchanged': _variants(unchanged), 'value': [10, 11, 12, 13]}, schema=schema)
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
+    assert is_native_writer(writer) == isinstance(table, RustTable)
     try:
         # Rolling occurs at batch boundaries. Keep the two incremental calls
         # in distinct file groups, as required by the public updater contract.

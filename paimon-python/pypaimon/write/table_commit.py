@@ -92,10 +92,10 @@ class BatchTableCommit(TableCommit, sink.BatchTableCommit):
         """Truncate the entire table, deleting all data."""
         from pypaimon.execution.common.commit import claim_batch
         claim_batch(self)
-        return self._prepare([])[0].truncate_table(BATCH_COMMIT_IDENTIFIER)
+        return self._prepare([])[0].truncate_table()
 
     def truncate_partitions(self, partitions: List[Dict[str, str]]) -> None:
-        return self._prepare([])[0].truncate_partitions(partitions, BATCH_COMMIT_IDENTIFIER)
+        return self._prepare([])[0].truncate_partitions(partitions)
 
 
 class StreamTableCommit(TableCommit):

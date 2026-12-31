@@ -17,7 +17,7 @@
 
 """Native updates share the Java Blob placeholder and row-id layout."""
 
-from pypaimon.tests.commit_utils import message_files
+from pypaimon.tests.commit_utils import is_native_writer, message_files
 from pypaimon.write.row_id_conflict import message_snapshot
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.native.rust_table import RustTable
@@ -38,7 +38,6 @@ from pypaimon.table.row.blob import Blob, BlobDescriptor, BlobViewStruct
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
 from pypaimon_rust import TableUpdateByRowId as RustTableUpdateByRowId
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 pytestmark = pytest.mark.execution_defaults
@@ -60,7 +59,7 @@ def _table(tmp_path, extra=None, catalog=None, payloads=None, payload_type=None)
     schema = PyarrowFieldParser.from_paimon_schema(table.fields)
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         writer.write_arrow(pa.table({'id': [0, 1, 2, 3], 'pt': ['a', 'a', 'b', 'b'],
                                      'value': [10, 11, 12, 13],
@@ -658,8 +657,7 @@ def test_blob_row_upsert_batches_raw_values(tmp_path):
     table, _ = _table(tmp_path)
     builder = table.new_batch_write_builder()
     rows = [GenericRow([i, 'a', i, b'bytes'], table.fields) for i in range(50)]
-    with patch('pypaimon.execution.native.write.native_blob_rows.NativeBlobRows.to_batch',
-               side_effect=AssertionError('per-cell conversion')):
+    with _native_only():
         messages = builder.new_update().with_update_type(['payload']).upsert_by_key(rows, ['id'])
     _commit(builder, messages, False)
     assert all(row['payload'] == b'bytes' for row in _read(table) if row['pt'] == 'a')

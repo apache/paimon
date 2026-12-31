@@ -42,3 +42,14 @@ def bucket_plan_batch(table, plan):
     schema = schema.append(pa.field('total_buckets', pa.int32(), nullable=False))
     columns.append(pa.array(list(plan.values()), type=pa.int32()))
     return pa.RecordBatch.from_arrays(columns, schema=schema)
+
+
+def statistics_schema(table):
+    schema = _partition_schema(table).append(pa.field('row_count', pa.int64(), nullable=False))
+    return schema.append(pa.field('data_size', pa.int64(), nullable=False))
+
+
+def statistics_batch(schema, stats):
+    columns = _partition_columns(stats, list(schema)[:-2], 'Input statistics')
+    columns.extend(pa.array([value[i] for value in stats.values()], type=pa.int64()) for i in range(2))
+    return pa.RecordBatch.from_arrays(columns, schema=schema)

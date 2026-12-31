@@ -79,7 +79,7 @@ def publish(table, catalog, callback=None):
         messages = writer.prepare_commit()
         snapshot = CatalogSnapshotCommit(catalog, Identifier('default', 't'), 'uuid')
         with patch.object(table, 'new_snapshot_commit', return_value=snapshot), patch(
-                'pypaimon.execution.native.write.commit.prepare_native_commit') as native:
+                'pypaimon.execution.native.write.native_commit.prepare_native_commit') as native:
             commit.commit(messages)
             native.assert_not_called()
     finally:
