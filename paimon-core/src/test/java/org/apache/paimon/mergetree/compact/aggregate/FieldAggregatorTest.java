@@ -2364,6 +2364,91 @@ public class FieldAggregatorTest {
     }
 
     @Test
+    public void testFieldCollectAggRetractWithCountLimit() {
+        DataType[] elementTypes = {DataTypes.INT(), RowType.of(DataTypes.INT())};
+        for (DataType elementType : elementTypes) {
+            ArrayType arrayType = DataTypes.ARRAY(elementType);
+            InternalArray.ElementGetter elementGetter =
+                    InternalArray.createElementGetter(elementType);
+
+            FieldCollectAgg positiveAgg =
+                    new FieldCollectAggFactory()
+                            .create(
+                                    arrayType,
+                                    CoreOptions.fromMap(
+                                            ImmutableMap.of("fields.fieldName.count-limit", "2")),
+                                    "fieldName");
+            Object acc = positiveAgg.agg(null, makeArray(elementType, 1, 2, 3));
+            assertThat(unnest((InternalArray) acc, elementGetter))
+                    .containsExactly(makeArray(elementType, 1, 2).toObjectArray());
+            acc = positiveAgg.retract(acc, makeArray(elementType, 1));
+            assertThat(unnest((InternalArray) acc, elementGetter))
+                    .containsExactly(makeArray(elementType, 2).toObjectArray());
+            acc = positiveAgg.agg(acc, makeArray(elementType, 4, 5));
+            assertThat(unnest((InternalArray) acc, elementGetter))
+                    .containsExactly(makeArray(elementType, 2, 4).toObjectArray());
+
+            FieldCollectAgg negativeAgg =
+                    new FieldCollectAggFactory()
+                            .create(
+                                    arrayType,
+                                    CoreOptions.fromMap(
+                                            ImmutableMap.of("fields.fieldName.count-limit", "-2")),
+                                    "fieldName");
+            Object negAcc = negativeAgg.agg(null, makeArray(elementType, 1, 2, 3));
+            assertThat(unnest((InternalArray) negAcc, elementGetter))
+                    .containsExactly(makeArray(elementType, 2, 3).toObjectArray());
+            negAcc = negativeAgg.retract(negAcc, makeArray(elementType, 2));
+            assertThat(unnest((InternalArray) negAcc, elementGetter))
+                    .containsExactly(makeArray(elementType, 3).toObjectArray());
+            negAcc = negativeAgg.agg(negAcc, makeArray(elementType, 4));
+            assertThat(unnest((InternalArray) negAcc, elementGetter))
+                    .containsExactly(makeArray(elementType, 3, 4).toObjectArray());
+            negAcc = negativeAgg.agg(negAcc, makeArray(elementType, 5));
+            assertThat(unnest((InternalArray) negAcc, elementGetter))
+                    .containsExactly(makeArray(elementType, 4, 5).toObjectArray());
+        }
+    }
+
+    @Test
+    public void testFieldCollectAggDistinctWithNullElementsAndCountLimit() {
+        DataType[] elementTypes = {DataTypes.INT(), RowType.of(DataTypes.INT())};
+        for (DataType elementType : elementTypes) {
+            ArrayType arrayType = DataTypes.ARRAY(elementType);
+            InternalArray.ElementGetter elementGetter =
+                    InternalArray.createElementGetter(elementType);
+            Object one = elementType instanceof RowType ? GenericRow.of(1) : 1;
+            Object two = elementType instanceof RowType ? GenericRow.of(2) : 2;
+
+            FieldCollectAgg positiveAgg =
+                    new FieldCollectAggFactory()
+                            .create(
+                                    arrayType,
+                                    CoreOptions.fromMap(
+                                            ImmutableMap.of(
+                                                    "fields.fieldName.distinct", "true",
+                                                    "fields.fieldName.count-limit", "2")),
+                                    "fieldName");
+            Object acc = positiveAgg.agg(null, new GenericArray(new Object[] {null, null, one}));
+            acc = positiveAgg.agg(acc, new GenericArray(new Object[] {null, two}));
+            assertThat(unnest((InternalArray) acc, elementGetter)).containsExactly(null, one);
+
+            FieldCollectAgg negativeAgg =
+                    new FieldCollectAggFactory()
+                            .create(
+                                    arrayType,
+                                    CoreOptions.fromMap(
+                                            ImmutableMap.of(
+                                                    "fields.fieldName.distinct", "true",
+                                                    "fields.fieldName.count-limit", "-2")),
+                                    "fieldName");
+            Object negAcc =
+                    negativeAgg.agg(null, new GenericArray(new Object[] {one, null, null, two}));
+            assertThat(unnest((InternalArray) negAcc, elementGetter)).containsExactly(null, two);
+        }
+    }
+
+    @Test
     public void testFieldCollectAggWithDistinct() {
         FieldCollectAgg agg =
                 new FieldCollectAggFactory()

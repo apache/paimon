@@ -20,6 +20,7 @@ package org.apache.paimon.mergetree.compact.aggregate;
 
 import org.apache.paimon.KeyValue;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.mergetree.compact.MergeFunction;
 import org.apache.paimon.options.Options;
@@ -34,6 +35,7 @@ import java.util.Collections;
 
 import static org.apache.paimon.CoreOptions.FIELDS_DEFAULT_AGG_FUNC;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for aggregate merge function. */
 class AggregateMergeFunctionTest {
@@ -234,6 +236,129 @@ class AggregateMergeFunctionTest {
         KeyValue result = aggregateFunction.getResult();
         assertThat(result.valueKind()).isEqualTo(RowKind.INSERT);
         assertThat(result.value()).isEqualTo(GenericRow.of(1, 7, 5, 7));
+    }
+
+    @Test
+    void testUpdateAfterRemovingDeleteStartsFresh() {
+        Options options = new Options();
+        options.set(FIELDS_DEFAULT_AGG_FUNC, "sum");
+        options.set("fields.c.aggregate-function", "first_value");
+        options.set("aggregation.remove-record-on-delete", "true");
+        MergeFunction<KeyValue> aggregateFunction =
+                AggregateMergeFunction.factory(
+                                options,
+                                RowType.builder()
+                                        .fields(
+                                                new DataType[] {
+                                                    DataTypes.INT().notNull(),
+                                                    DataTypes.INT(),
+                                                    DataTypes.INT(),
+                                                    DataTypes.INT()
+                                                },
+                                                new String[] {"k", "a", "b", "c"})
+                                        .build(),
+                                Collections.singletonList("k"))
+                        .create();
+        aggregateFunction.reset();
+
+        aggregateFunction.add(value(1, 10, 10, 1));
+        aggregateFunction.add(deleteValue(1, 10, 10, 1));
+        aggregateFunction.add(
+                new KeyValue()
+                        .replace(
+                                GenericRow.of(1),
+                                RowKind.UPDATE_AFTER,
+                                GenericRow.of(1, 3, null, 7)));
+        KeyValue result = aggregateFunction.getResult();
+        assertThat(result.valueKind()).isEqualTo(RowKind.INSERT);
+        assertThat(result.value()).isEqualTo(GenericRow.of(1, 3, null, 7));
+    }
+
+    @Test
+    void testStatefulAggregatorsResetAfterRemovingDelete() {
+        Options options = new Options();
+        options.set("fields.a.aggregate-function", "listagg");
+        options.set("fields.b.aggregate-function", "collect");
+        options.set("aggregation.remove-record-on-delete", "true");
+        MergeFunction<KeyValue> aggregateFunction =
+                AggregateMergeFunction.factory(
+                                options,
+                                RowType.builder()
+                                        .fields(
+                                                new DataType[] {
+                                                    DataTypes.INT().notNull(),
+                                                    DataTypes.STRING(),
+                                                    DataTypes.ARRAY(DataTypes.INT())
+                                                },
+                                                new String[] {"k", "a", "b"})
+                                        .build(),
+                                Collections.singletonList("k"))
+                        .create();
+        aggregateFunction.reset();
+
+        aggregateFunction.add(
+                new KeyValue()
+                        .replace(
+                                GenericRow.of(1),
+                                RowKind.INSERT,
+                                GenericRow.of(
+                                        1,
+                                        BinaryString.fromString("old"),
+                                        new GenericArray(new Object[] {1, 2}))));
+        aggregateFunction.add(
+                new KeyValue()
+                        .replace(
+                                GenericRow.of(1),
+                                RowKind.DELETE,
+                                GenericRow.of(
+                                        1,
+                                        BinaryString.fromString("old"),
+                                        new GenericArray(new Object[] {1, 2}))));
+        aggregateFunction.add(
+                new KeyValue()
+                        .replace(
+                                GenericRow.of(1),
+                                RowKind.INSERT,
+                                GenericRow.of(
+                                        1,
+                                        BinaryString.fromString("new"),
+                                        new GenericArray(new Object[] {3}))));
+
+        KeyValue result = aggregateFunction.getResult();
+        assertThat(result.valueKind()).isEqualTo(RowKind.INSERT);
+        assertThat(result.value())
+                .isEqualTo(
+                        GenericRow.of(
+                                1,
+                                BinaryString.fromString("new"),
+                                new GenericArray(new Object[] {3})));
+    }
+
+    @Test
+    void testInitRowThrowsOnNullForNonNullableFieldOnDelete() {
+        Options options = new Options();
+        options.set(FIELDS_DEFAULT_AGG_FUNC, "sum");
+        options.set("aggregation.remove-record-on-delete", "true");
+        MergeFunction<KeyValue> aggregateFunction =
+                AggregateMergeFunction.factory(
+                                options,
+                                RowType.builder()
+                                        .fields(
+                                                new DataType[] {
+                                                    DataTypes.INT().notNull(),
+                                                    DataTypes.INT().notNull(),
+                                                    DataTypes.INT()
+                                                },
+                                                new String[] {"k", "a", "b"})
+                                        .build(),
+                                Collections.singletonList("k"))
+                        .create();
+        aggregateFunction.reset();
+
+        aggregateFunction.add(value(1, 3, 5));
+        assertThatThrownBy(() -> aggregateFunction.add(deleteValue(1, null, 5)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Field 1 can not be null");
     }
 
     private KeyValue value(Integer... values) {
