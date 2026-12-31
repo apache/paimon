@@ -28,16 +28,12 @@ Build indexes and retrieve candidates using vector, full-text, or hybrid queries
 
 ## Prerequisites
 
-The index implementations used below require optional packages:
+Install [PyPaimon](./installation) on Python 3.10 or newer. The Rust backend
+includes vector and full-text search. Populate the target columns before
+building an index, using enough data to train the chosen index. Query vectors
+must match their column dimensions.
 
-```shell
-python -m pip install 'pypaimon[vindex,full-text]'
-```
-
-Use Python 3.9 or newer for this combination. Index creation requires data in the
-target columns; replace the small illustrative vectors with data appropriate for
-the chosen index's training requirements. In the examples, `docs` is the table,
-`pm` is `pypaimon.multimodal`, and query vectors must match their column dimensions.
+The examples use `docs` for the table and `pm` for `pypaimon.multimodal`.
 
 ## Create Index
 
@@ -131,10 +127,6 @@ All full-text search modes require a full-text index, including `full` and
 `detail`. Filtering on data columns can scan all candidate rows.
 See [full-text filtering and scoring](../multimodal-table/global-index/full-text#row-filters).
 
-For native vector search, `vindex.read.parallelism` limits concurrent reads
-per index reader. The default is 4 for remote files and 1 for local files.
-Set it to 1 to disable parallel range reads.
-
 For data-evolution vector search, a scalar index may return candidates rather than exact
 matches, for example for BTree string-prefix or substring predicates, or when
 part of a conjunction is unsupported. Such index candidates are excluded with
@@ -201,12 +193,6 @@ column and `order_by_score()` to sort by descending score, with ascending
 the existing result order, and `order_by_score()` does not require projecting
 scores. Without either method, result behavior is unchanged.
 
-For local single-vector searches on data-evolution tables with the Python read
-backend, NaN scores rank after all numeric scores. A NaN row can appear in the
-top K only when fewer than K candidates have numeric scores. Ties, including
-ties between NaNs, favor the smaller row ID. Returned NaN scores retain their
-original value.
-
 ```python
 neighbors = (
     docs.search([0.1, 0.2, 0.3], column="embedding")
@@ -247,21 +233,15 @@ Use `select([]).with_score()` to return scores alone.
 
 ## Distributed Vector Search
 
-Use `execution="ray"` to execute vector queries across Ray workers and return
-Arrow results to the driver. Single and batch vector queries are supported on
-data-evolution tables and, with the Python read backend, on primary-key tables.
-Batch queries return one Arrow table per input vector, in input order.
-Full-text and hybrid queries are described below.
+On Data Evolution tables, set `execution="ray"` to run single or batch vector
+queries on Ray workers and return Arrow results to the driver. To fetch the
+projected rows on workers, use [`to_ray()`](#return-search-rows-as-a-ray-dataset).
 
-For primary-key tables, open the catalog with `native.enabled=false`. Search
-parallelism is limited by the number of matching buckets. Refinement and Arrow
-result lookup run on the driver. To fetch projected rows on Ray workers, use
-[`to_ray()`](#return-search-rows-as-a-ray-dataset).
-
-Install the same PyPaimon and index dependencies on the driver and workers:
+Install the same versions of PyPaimon, `pypaimon-rust` and Ray on the driver
+and every worker. All workers need access to the table's storage.
 
 ```shell
-python -m pip install 'pypaimon[ray,vindex]'
+python -m pip install 'pypaimon[ray]'
 ```
 
 ```python
@@ -291,19 +271,11 @@ integer limiting the number of in-flight Ray tasks, with a default of 4.
 settings. PyPaimon manages `num_returns`. These two arguments require
 `execution="ray"`.
 
-Ray schedules tasks from the selected search backend. With Native reads enabled
-on a supported REST table, Rust performs the query, filtering and ranking on the
-driver and workers. Install the same Native SDK on every node. Selecting Ray
-does not force Python search execution. A failure after execution starts is
-propagated without rerunning the query through another backend.
-
 For single and batch vector queries, `to_pandas()` and `to_list()` accept the
 same `execution`, `concurrency`, and `ray_remote_args` arguments as `to_arrow()`.
 For example, use `query.to_pandas(execution="ray", concurrency=4)` to return a
 DataFrame, or one DataFrame per query for a batch. Result conversion runs on the
 driver after the search and lookup complete.
-Single-vector Ray queries require finite query values and fail if stored
-vectors produce NaN scores.
 
 Batch queries use the same execution options and return one Arrow table per
 input vector, in input order:
@@ -317,60 +289,13 @@ batch_neighbors = (
 )
 ```
 
-For data-evolution tables, each batch task handles all query vectors for one split:
-index workers reuse an open shard across bounded query blocks, and raw workers stream each data
-split once with a separate top-k for each query. For refinement, the driver
-selects each query's global candidates, then workers stream their union once per
-read split, scoring each row only for the queries that selected it. Shared final
-row lookup runs on the driver. The entire batch uses one read snapshot.
-Candidate traffic and result memory grow with the number of query vectors;
-split large query collections into smaller batches when necessary.
+Each query uses a single snapshot across all tasks and retries. Use
+`snapshot_id` or `tag_name` with `search()` to select a specific snapshot.
+Keep the snapshot's files available until the query finishes. If a task
+exhausts its retries, the query fails.
 
-For data-evolution tables, the driver fixes one read snapshot and plans the query.
-Workers search individual index shards and, when required by the table's search mode, scan unindexed data.
-They return candidate row IDs and scores. For vector queries with
-refinement enabled, the driver first selects the global candidate set, then
-workers read and score those candidate vectors using the index's persisted
-metric. The driver merges their results and retains the local rules for
-filtering and final row lookup.
-In particular, `pre_filter` filters candidates before ranking; `where()` filters
-the selected rows and can return fewer than the requested number of results.
-
-For indexed searches on data-evolution tables using the Python backend, workers
-evaluate scalar predicates and build live-row filters at the query snapshot.
-Tasks using the same scalar index files
-share one Ray scalar-index evaluation; its result is passed directly to dependent
-tasks without materializing the bitmap on the driver. Candidate verification
-reads only filter columns and row IDs in the task's shard range, without scanning
-the scalar indexes again. The final shard filter is reused across a batch's query
-vectors. This lets expensive verification scale with search concurrency; partially
-overlapping scalar index inputs can still cause repeated index reads.
-The Native backend resolves shared snapshot filters in Rust before distributing
-index and data-reading tasks. Query matrices and other shared task context are
-transported once per task group.
-
-Index search, raw scans, refinement, lookup, and task retries use the same read
-snapshot. The existing `snapshot_id` and `tag_name` arguments to `search()` also
-work with Ray execution. A failed task fails the query rather than returning
-partial results. Snapshot pinning does not prevent file expiration; the files
-needed by the query must remain available for its duration.
-
-All workers must be able to access the table's storage. Local filesystem paths
-are suitable for a local Ray cluster; multiple nodes require shared storage.
-Each index task searches one shard, while its native index I/O settings still
-apply. Raw-scan parallelism is limited by the number of planned read splits,
-controlled by the table's `source.split.target-size` option. For data-evolution
-tables, refinement also uses planned read splits; workers return scores for merging.
-For Arrow results, final row lookup runs on the driver. Candidate traffic grows
-with the number of index shards and the configured refinement budget, so Ray
-execution is most useful when shard search or raw scanning outweighs scheduling
-and transfer costs. Small queries can be faster locally.
-
-For data-evolution tables, local and Ray index searches merge shard results
-incrementally in plan order. The concurrency limit bounds running tasks plus completed results waiting for
-earlier shards, so a slow shard can delay further submissions. Global top-k
-selection still uses all merged candidate scores, whose storage grows with the
-number of unique candidate rows per query.
+Large batches require more memory for candidates and results. Split large
+collections of query vectors into smaller batches when necessary.
 
 ## Full-text and Hybrid queries on Ray
 
@@ -383,26 +308,14 @@ rows = (docs.search("robot grasp", column="content")
         .to_arrow(execution="ray", concurrency=4))
 ```
 
-This path supports data-evolution tables and requires `pypaimon[ray,full-text]`
-on every worker (plus `vindex` for native vector routes). Index shards run as
-bounded Ray tasks. Full-text raw fallback runs on one worker with the complete
-uncovered corpus, preserving existing BM25 statistics; that corpus must fit the
-worker's memory. Pre-filters and deletion vectors keep the local ranking semantics.
-
-Hybrid routes share one resolved snapshot, use Ray for their shard work, and
-reuse the existing RRF, MRR, or weighted-score fusion on the driver. Concurrent
-routes share the query's task budget, so `concurrency` bounds the whole query.
-Final Arrow/Pandas row lookup
-remains on the driver. Native resources close on workers; task errors propagate
-and pending read tasks are cancelled.
+Use the [same Ray setup](#distributed-vector-search) for full-text and hybrid
+queries on Data Evolution tables. Hybrid routes share one snapshot and a
+single `concurrency` limit.
 
 ### Scheduling a search plan
 
-Lower-level vector, batch-vector and full-text readers accept an optional
-`SearchTaskExecutor` in `read_plan()` or `read_batch_plan()`. The reader keeps
-ownership of the complete snapshot-scoped query, including global candidate
-selection and refinement. A scheduler only places the backend's serializable
-tasks and returns their results:
+To run a search plan with a custom scheduler, pass a `SearchTaskExecutor`
+to `read_plan()` or `read_batch_plan()`. This example uses Ray.
 
 ```python
 from pypaimon.ray.search_execution import RaySearchTaskExecutor
@@ -416,11 +329,8 @@ results = builder.new_batch_vector_search_read().read_batch_plan(
     plan, executor=RaySearchTaskExecutor(concurrency=4))
 ```
 
-Plans contain ordinary snapshot and typed split metadata. A copied, pickled,
-or Python-constructed plan can be passed to a Native reader without choosing
-the Python backend. The Native SDK also accepts snapshot and split objects
-through its plan constructors. For example, to execute an explicitly selected
-set of sources:
+To search only a subset of the planned sources, pass the selected splits
+and the original snapshot to `VectorSearchScanPlan`.
 
 ```python
 from pypaimon.table.source.search_types import VectorSearchScanPlan
@@ -429,12 +339,8 @@ selected = VectorSearchScanPlan(plan.splits()[:1], plan.snapshot())
 results = builder.new_batch_vector_search_read().read_batch_plan(selected)
 ```
 
-The supplied splits are authoritative: readers do not add uncovered raw ranges
-or rediscover other search indexes. A Native plan without a captured snapshot
-must have no sources and never selects the latest snapshot. Query vectors, limits and
-filters belong to the reader. Rust Core coordinates global candidate selection
-and refinement; its internal shard protocol is separate from the public source
-plan.
+The reader searches only the supplied splits. An empty selection returns
+no results.
 
 Hybrid builders expose `execute(executor=...)` for the same scheduler.
 PyPaimon's existing `execute_local()` methods retain their local defaults.
@@ -551,14 +457,9 @@ rows = read.new_read().to_arrow(plan.splits())
 
 ## Search Vectors
 
-Use `search_vectors` for multiple query vectors against one vector column. It
-returns one result set for each input vector, preserving input order.
-For Arrow results on data-evolution tables, batch queries can share a lookup
-of their combined row IDs. On primary-key tables using the Python read backend,
-eligible queries that hit the same data file can share reads of the selected
-physical row positions. When each file is selected by at most one query, each
-query uses its own lookup and can read its files in parallel. The limit and
-post-filter apply to each query's result set.
+Use `search_vectors` to query one vector column with multiple vectors on a
+Data Evolution table. The method returns one result set per input vector,
+in input order. The limit and post-filter apply separately to each result set.
 
 ```python
 batch_neighbors = (
@@ -577,9 +478,9 @@ batch_neighbors = (
 
 ## Return search rows as a Ray Dataset
 
-Vector queries on data-evolution tables and primary-key tables using the Python
-read backend can return a Ray Dataset with `to_ray()`. The `execution` option
-selects where candidate search runs. It defaults to `"ray"`. Use `"local"` to
+On Data Evolution tables, use `to_ray()` to return vector search results
+as a Ray Dataset. The `execution` option selects where candidate search runs.
+It defaults to `"ray"`. Use `"local"` to
 search for candidates on the driver. With either option, Ray workers fetch the
 projected rows when you consume the Dataset.
 

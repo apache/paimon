@@ -203,12 +203,6 @@ For an existing key, an omitted column keeps its stored value. For a new key,
 an omitted column receives its scalar default or NULL. A supplied NULL sets a
 nullable column to NULL, even when the column has a default.
 
-The Python backend supports sparse updates with the Java file format. Python
-writes produce level-0 files. On deletion-vector tables, set
-`deletion-vectors.merge-on-read=true` to include those files before Java
-compaction. Python can read changelogs produced by Java `lookup` or
-`full-compaction` writers.
-
 ### Manifest Column Statistics
 
 `metadata.stats-mode` defaults to `truncate(16)` for ordinary data files. It
@@ -224,24 +218,9 @@ of each file, with explicit column overrides taking priority.
 
 ### Parquet Page Indexes
 
-Python Parquet writers write page indexes by default on PyArrow >= 13; older
-versions omit them. Set `parquet.write-page-index.enabled=false` to disable them,
-or `true` to require them. Explicit `true` on PyArrow < 13 fails before creating files.
-
-This affects new files only, independently of
-[read-side filtering](./reading#parquet-page-index-reads). When enabled,
-page-level statistics move from page headers into the index. Check reader
-compatibility when upgrading. PyArrow reads do not currently use these indexes.
-
-### Manifest Merging
-
-Python commits retain existing manifest files without merging or rewriting them,
-including during commit retries. Run manifest compaction through a centralized
-maintenance service, for example using the Java engines' `compact_manifest` procedure.
-
-The table options `manifest.merge-min-count`, `manifest.merge.skip-on-write-only`,
-and `write-only` do not enable manifest merging in Python.
-`manifest.target-file-size` still controls the size of newly written manifest files.
+Parquet writers include page indexes by default. Set
+`parquet.write-page-index.enabled=false` to disable them for new files.
+This setting is independent of [read-side filtering](./reading#parquet-page-index-reads).
 
 ### Commit Callback
 

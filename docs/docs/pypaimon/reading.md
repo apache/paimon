@@ -64,20 +64,11 @@ read_builder = read_builder.with_projection([
 ])
 ```
 
-Nested `ROW` fields use dot notation, for example
-`with_projection(['profile.name'])`. MAP subkeys use bracket notation;
-`with_projection(["attributes['sub.key']"])` treats `sub.key` as one literal
-key. Shared-shredding MAP files prune unselected keys; other layouts read the
-full MAP and extract the key.
-
-Limitations:
-
-- Data-evolution tables support MAP keys, but not nested ROW fields.
-- Filtering a projected MAP key is not supported.
-- MAP-key projection with query authorization is not supported.
-- `ARRAY<ROW>` paths are not supported.
-- `variant_get` projections with `not_like()` or `is_nan()` are not supported.
-- `variant_get` and `try_variant_get` projections with constant predicates are not supported.
+Use dot notation for nested `ROW` fields and brackets for `MAP` keys.
+For example, `with_projection(['profile.name', "attributes['sub.key']"])`
+selects a nested field and a literal key containing a dot. Both work on
+Data Evolution tables. Filtering on a projected MAP key and projecting
+through `ARRAY<ROW>` are unsupported.
 
 ### Generate Splits
 

@@ -95,21 +95,11 @@ and BLOB APIs. See
 
 ### Batch reading (recommended)
 
-Use `to_arrow_batch_reader` to read blob data in batches. When
-`blob_parallelism` is omitted, Rust uses 8 concurrent BLOB range reads per active split group.
-Python reads default to 1. Set
-`blob_parallelism=1` explicitly to keep BLOB reads serial within each split.
-
-Native execution that materializes BLOB payloads caps the combined range-read
-concurrency at 64 per read and reduces per-group concurrency when needed. BLOB
-reads with a LIMIT retain a single split group and check the row quota before
-materializing output payloads. Python parallel reads reduce per-split BLOB concurrency toward a total budget of 64,
-but keep at least one read per split worker: 65 split workers can therefore
-issue 65 concurrent reads. This is not a hard Python request limit. These rules
-apply to both `to_arrow_batch_reader` and `to_arrow`; row-by-row reading is unchanged.
-
-Set a positive `blob_parallelism` to override the per-group default within the
-backend's concurrency budget:
+Use `to_arrow_batch_reader()` to read BLOB data in batches. Both
+`to_arrow_batch_reader()` and `to_arrow()` accept a positive `blob_parallelism`
+value. The default is 8 concurrent BLOB reads per active split group, with
+a maximum of 64 across the read. Set `blob_parallelism=1` to read BLOBs
+serially within each group.
 
 ```python
 read_builder = table.new_read_builder()
@@ -136,21 +126,6 @@ arrow_table = multimodal_table.scan().to_arrow(blob_parallelism=1)
 
 This limits reads within each split; multiple active splits or independent
 queries can still send requests concurrently.
-
-### Coalesced BLOB reads
-
-To reduce the number of requests, PyPaimon can read nearby BLOB ranges together.
-Use the catalog options `file-io.read-coalesce.max-gap` (default 1 MiB) and
-`file-io.read-coalesce.max-block` (default 8 MiB) to limit the gap between
-ranges and the size of a combined read. A single BLOB can exceed the block limit.
-For automatic OSS tuning in map-style datasets, see [PyTorch](./pytorch).
-
-For coalesced Python range reads, the catalog option
-`file-io.read-coalesce.max-lanes-per-path` limits concurrent streams per
-file in one batch. The default is 16. Raise this positive integer when most
-ranges target one file and the batch has spare workers. The total worker
-budget still applies. More streams can reduce queueing but also increase
-file opens and request costs.
 
 ### Row-by-row reading
 
@@ -216,16 +191,6 @@ data = blob.to_data()
 The factory auto-dispatches based on the bytes content (`BLOBDESC`,
 `VIDEOFRM`, or blob-view magic header). This mirrors Java's
 `Blob.fromBytes(...)`.
-
-## Python BLOB index cache
-
-Set `cache.blob-index.max-size` in catalog options to limit parsed indexes per
-Python catalog. The default is `64 mb`. Use `0 b` to disable caching.
-Tables and dependency reads in the same Python catalog share the cache within
-each process. Native execution ignores this option.
-With caching enabled, concurrent readers of the same file share one in-flight
-index load. Failed loads can be retried; indexes exceeding the budget are shared
-only with current waiters and are not retained.
 
 ## See Also
 

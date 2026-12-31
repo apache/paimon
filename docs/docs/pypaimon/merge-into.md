@@ -46,9 +46,7 @@ If you want to **upsert** (update-or-insert) rows by one or more business key co
 
 `upsert_by_key(rows, upsert_keys)` accepts a PyArrow table or row objects.
 PyPaimon still supports `upsert_by_arrow_with_key(table, upsert_keys)` for
-backward compatibility. Both methods use the same implementation and retain
-their original keyword arguments (`rows=` and `table=`, respectively).
-The lower-level `TableUpsertByKey.upsert_rows()` method also remains available.
+backward compatibility.
 
 **Requirements**
 
@@ -166,7 +164,6 @@ table_commit.close()
 
 **Notes**
 
-- Execution is driven **partition-by-partition**: only one partition's key set is loaded into memory at a time.
 - Duplicate keys in the input data are automatically deduplicated — the **last occurrence** is kept.
 - The upsert is atomic per commit — all matched updates and new appends are included in the same commit.
 
@@ -279,9 +276,7 @@ messages = table_update.merge_into(
 
 Conditions use SQL-style expressions with `s.` (source) and `t.` (target)
 column prefixes. `WhenNotMatched` conditions may only reference source columns
-(`s.*`). For the Python backend, install `pypaimon[datafusion]` on Python
-3.10 or newer. The `pypaimon[sql]` extra also includes this dependency.
-Native execution requires no additional package for conditions.
+(`s.*`). Conditional merges require no additional packages.
 
 ```python
 messages = table_update.merge_into(

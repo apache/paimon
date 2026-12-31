@@ -24,14 +24,12 @@ under the License.
 
 # Installation
 
-Install PyPaimon in the Python environment used by your application. The base
-package supports Python 3.6 and newer; optional integrations have higher minimum
-versions. For the examples in this guide, use Python 3.10 or newer, or Python 3.11
-or newer if you need Vortex.
+Use Python 3.10 or newer for the examples in these guides. On these versions,
+pip installs `pypaimon-rust` with PyPaimon and Rust is the default execution backend.
 
 ## Install the package
 
-Create and activate a virtual environment. On macOS or Linux:
+On macOS or Linux, create a virtual environment and install PyPaimon.
 
 ```shell
 python3 -m venv .venv
@@ -45,63 +43,35 @@ The package includes the core catalog, table, Arrow, and pandas APIs, as well as
 the `paimon` command. Core table reads and writes do not require a JVM or a
 running Flink or Spark cluster.
 
-On Python 3.10 and newer, pip installs `pypaimon-rust` and PyPaimon enables
-native execution by default. Python 3.6–3.9 use the Python backend.
-
-To select the Python backend, set `native.enabled=false` when opening the
-catalog or table.
-
-```python
-from pypaimon import CatalogFactory, Table
-
-catalog = CatalogFactory.create({"warehouse": "/tmp/warehouse", "native.enabled": False})
-table = catalog.get_table("default.orders")
-by_path = Table.from_path("/tmp/warehouse/default.db/orders", {"native.enabled": False})
-```
-
-Table copies and branch changes preserve the selected backend.
-If a native operation fails, PyPaimon reports the error without retrying
-the operation in Python.
-
 ## Optional dependencies
 
-Install only the extras needed by your workload. Quote package names containing
+Install the extras needed by your workload. Quote package names containing
 brackets so shells such as zsh do not interpret them as filename patterns.
-The minimum versions below reflect this checkout's package requirements;
-dependency availability can also depend on the operating system.
 
-| Workload | Install | Python requirement |
-| --- | --- | --- |
-| Distributed Ray processing | `python -m pip install 'pypaimon[ray]'` | 3.8+ |
-| Daft DataFrames | `python -m pip install 'pypaimon[daft]'` | 3.10+ |
-| PyTorch datasets | `python -m pip install 'pypaimon[torch]'` | Must also satisfy the selected PyTorch version |
-| SQL queries | `python -m pip install 'pypaimon[sql]'` | 3.10+ |
-| Conditional merge expressions on the Python backend | `python -m pip install 'pypaimon[datafusion]'` | 3.10+ |
-| HDF5 import | `python -m pip install 'pypaimon[hdf5]'` | 3.8+ |
-| ROSBag import | `python -m pip install 'pypaimon[rosbag]'` | 3.10+ |
-| LeRobot datasets | `python -m pip install 'pypaimon[lerobot]'` | 3.10+ |
-| Mosaic files | `python -m pip install 'pypaimon[mosaic]'` | 3.9+ |
-| Lance dataset export | `python -m pip install 'pypaimon[lance]'` | 3.10+ |
-| Vortex files | `python -m pip install 'pypaimon[vortex]'` | 3.11+ |
-| IVF-PQ vector indexes | `python -m pip install 'pypaimon[vindex]'` | 3.9+ |
-| Full-text indexes | `python -m pip install 'pypaimon[full-text]'` | 3.8+ |
-| HDFS client for the Python backend | `python -m pip install 'pypaimon[hdfs]'` | 3.10+, non-Windows |
+| Workload | Install |
+| --- | --- |
+| Distributed Ray processing | `python -m pip install 'pypaimon[ray]'` |
+| Daft DataFrames | `python -m pip install 'pypaimon[daft]'` |
+| PyTorch datasets | `python -m pip install 'pypaimon[torch]'` |
+| HDF5 import | `python -m pip install 'pypaimon[hdf5]'` |
+| ROSBag import | `python -m pip install 'pypaimon[rosbag]'` |
+| LeRobot datasets | `python -m pip install 'pypaimon[lerobot]'` |
+| Lance dataset export | `python -m pip install 'pypaimon[lance]'` |
 
-Extras can be combined, for example:
+You can install several extras together.
 
 ```shell
 python -m pip install 'pypaimon[daft,ray]'
 ```
 
-The Rust backend includes HDFS and ViewFS support. For OSS access options,
-see [Catalogs and Tables](./catalogs) and [PyJindoSDK](./pyjindosdk-support).
-Parquet and the multimodal API's default file formats do not require a file-format extra.
+The Rust backend includes HDFS and ViewFS support, vector and full-text indexes,
+and SQL queries. For OSS access options, see [Catalogs and Tables](./catalogs)
+and [PyJindoSDK](./pyjindosdk-support).
 
 ## Install from source
 
 These guides describe the current source tree. A published package may
-not yet include every feature. On Python 3.10+, development builds require
-the Rust bindings from the
+not yet include every feature. Development builds require the Rust bindings from the
 [revision pinned in CI](https://github.com/apache/paimon/blob/@@BRANCH@@/.github/workflows/ci-python.yml).
 Build and install that wheel before installing PyPaimon from this checkout.
 
@@ -140,13 +110,12 @@ The C++ backend requires a `pypaimon-rust` build with `storage-oss-cpp`
 and bridge discovery, plus `pypaimon_oss_cpp` on each worker. Writes need
 the ABI v3 bridge. ABI v2 supports reads only. Set
 `fs.oss.cpp.library.path` only for a manually installed bridge. Use `spawn`
-for workers. With `native.enabled=false` and `fs.oss.impl=cpp`, Python I/O
-uses Jindo by default. Set `fs.oss.python.impl=legacy` to use PyArrow instead.
+for workers.
 
 ## Verify the installation
 
 ```shell
-python -c "from pypaimon import CatalogFactory, Schema; print('PyPaimon is ready')"
+python -c "from pypaimon import CatalogFactory, Schema; from pypaimon.sql import SQLContext; print('PyPaimon is ready')"
 paimon --help
 ```
 

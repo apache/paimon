@@ -60,12 +60,8 @@ To use partial updates / data evolution, enable both options when creating the t
 
 You can use `update_by_arrow_with_row_id` to update columns in data evolution tables.
 
-The input data should include the `_ROW_ID` column. The update operation will automatically sort and match each `_ROW_ID`
-to its corresponding `first_row_id`, then group rows with the same `first_row_id` and write them to a separate file.
-
-**Requirements for `_ROW_ID` updates**
-
-- **Update columns only**: include `_ROW_ID` plus the columns you want to update (partial schema is OK).
+Include `_ROW_ID` and the columns you want to update. Other columns keep
+their existing values.
 
 ```python
 import pyarrow as pa
@@ -194,10 +190,8 @@ addition to the [Prerequisites](#prerequisites):
 
 - **`deletion-vectors.enabled`**: `true`
 
-Deletes are written as deletion-vector index updates. If the predicate only
-references partition columns, PyPaimon uses a partition overwrite/drop path
-instead of scanning `_ROW_ID` values; that partition-only fast path does not
-require deletion vectors.
+If the predicate references only partition columns, you can delete entire
+partitions without enabling deletion vectors.
 
 ```python
 import pyarrow as pa
@@ -253,8 +247,7 @@ above; use row IDs obtained from your target table in an existing dataset.
 The same method accepts an integer PyArrow `Array` or `ChunkedArray`, so a
 projected `_ROW_ID` column can be submitted without converting it to a Python
 list. NULL IDs and unsigned values outside the signed 64-bit range are rejected;
-duplicate IDs delete the row once. Native execution retains Arrow buffers and
-chunk boundaries through the Rust binding.
+duplicate IDs delete the row once.
 
 ```python
 write_builder = table.new_batch_write_builder()
