@@ -23,7 +23,7 @@ import pyarrow
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 
 
-_VARIANT_METADATA_PREFIX = '__VARIANT_METADATA'
+VARIANT_METADATA_PREFIX = '__VARIANT_METADATA'
 
 
 def with_variant_extractions(
@@ -67,7 +67,7 @@ def with_variant_extractions(
             children.append(DataField(
                 index, str(index), AtomicType('FLOAT'),
                 '%s%s;%s;UTC' % (
-                    _VARIANT_METADATA_PREFIX, path, str(fail_on_error).lower())))
+                    VARIANT_METADATA_PREFIX, path, str(fail_on_error).lower())))
         projected.add((field.name,))
         fields.append(DataField(
             field.id, field.name, RowType(field.type.nullable, children),
@@ -77,16 +77,3 @@ def with_variant_extractions(
         raise ValueError(
             "Variant extraction column %r is not in the read type" % (min(missing),))
     return fields
-
-
-def has_variant_extractions(read_type: List[DataField]) -> bool:
-    """Recognize typed Variant children from their read-type metadata."""
-    return any(
-        isinstance(field.type, RowType)
-        and bool(field.type.fields)
-        and all(child.description is not None
-                and child.description.startswith(_VARIANT_METADATA_PREFIX)
-                for child in field.type.fields)
-        for field in read_type) or any(
-            isinstance(field.type, RowType) and has_variant_extractions(field.type.fields)
-            for field in read_type)

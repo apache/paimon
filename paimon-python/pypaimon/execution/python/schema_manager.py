@@ -33,6 +33,7 @@ from pypaimon.execution.python.schema.column_directive_utils import (
     apply_add_column_directive, apply_directives,
     remove_dropped_directive_options)
 from pypaimon.execution.python.schema.data_type_casts import can_execute_cast, supports_cast
+from pypaimon.execution.python.schema.nested_types import contains_type
 from pypaimon.schema.data_types import (ArrayType, AtomicInteger, AtomicType, DataField,
                                         DataType, MapType, MultisetType, RowType,
                                         VectorType, is_decimal256,
@@ -460,7 +461,7 @@ def _validate_blob_fields(
     map_blob_field_names = {field.name for field in map_blob_fields}
 
     for field in fields:
-        if not is_blob_file_type(field.type) and _contains_type(field.type, is_blob_type):
+        if not is_blob_file_type(field.type) and contains_type(field.type, is_blob_type):
             raise ValueError(
                 f"Field '{field.name}' has unsupported nested BLOB type {field.type}. "
                 f"BLOB is only supported as a top-level BLOB, ARRAY<BLOB>, or "
@@ -601,7 +602,7 @@ def _validate_sequence_group_ordering_fields(
         for field_name in ordering_fields_str.split(","):
             field_name = field_name.strip()
             field = field_map.get(field_name)
-            if field is not None and _contains_type(field.type, is_blob_type):
+            if field is not None and contains_type(field.type, is_blob_type):
                 raise ValueError(
                     f"Field '{field_name}' with type {field.type} cannot be used as a "
                     f"sequence-group ordering field in option '{option_key}'."
@@ -780,7 +781,7 @@ def _duplicates(names: List[str]) -> List[str]:
 
 
 def validate_decimal_formats(schema: Union[Schema, TableSchema]):
-    wide_fields = [field for field in schema.fields if _contains_type(field.type, is_decimal256)]
+    wide_fields = [field for field in schema.fields if contains_type(field.type, is_decimal256)]
     if not wide_fields:
         return
     options = CoreOptions.from_dict(schema.options)
@@ -901,16 +902,6 @@ def _validate_row_tracking(options: dict, primary_keys: List[str]):
             f"Data evolution config must enabled with "
             f"{CoreOptions.ROW_TRACKING_ENABLED.key()}"
         )
-
-
-def _contains_type(data_type: DataType, matches) -> bool:
-    if isinstance(data_type, (ArrayType, MultisetType, VectorType)):
-        return _contains_type(data_type.element, matches)
-    if isinstance(data_type, MapType):
-        return _contains_type(data_type.key, matches) or _contains_type(data_type.value, matches)
-    if isinstance(data_type, RowType):
-        return any(_contains_type(field.type, matches) for field in data_type.fields)
-    return matches(data_type)
 
 
 def _handle_rename_column(change: RenameColumn, new_fields: List[DataField]):

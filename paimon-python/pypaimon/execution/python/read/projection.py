@@ -29,8 +29,21 @@ from pypaimon.data.map_shared_shredding import is_map_selected_keys_field
 from pypaimon.common.read_projection import OutputProjection, output_schema, table_read_fields
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.schema.data_types import DataField, MapType, RowType
+from pypaimon.schema.variant_read_type import VARIANT_METADATA_PREFIX
 from pypaimon.utils.projection import MapKey, Projection
 from pypaimon.execution.python.utils.arrow_utils import zero_column_batch
+
+
+def has_variant_extractions(fields):
+    """Python file readers cannot evaluate typed VARIANT paths in a projected ROW."""
+    for field in fields:
+        if isinstance(field.type, RowType):
+            children = field.type.fields
+            if children and all((child.description or '').startswith(VARIANT_METADATA_PREFIX) for child in children):
+                return True
+            if has_variant_extractions(children):
+                return True
+    return False
 
 
 def configure(read):

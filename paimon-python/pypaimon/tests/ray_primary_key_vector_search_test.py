@@ -799,7 +799,8 @@ def test_batch_refinement_reads_candidate_union_once(table):
 
 
 def test_batch_keeps_each_query_global_refinement_budget(table):
-    from pypaimon.table.source.primary_key_scored_result import PrimaryKeySearchPosition, _partition_bytes
+    from pypaimon.execution.python.read.search.primary_key_splits import _partition_bytes
+    from pypaimon.table.source.primary_key_scored_result import PrimaryKeySearchPosition
 
     plan = two_bucket_plan(table)
     reader = batch_builder(table, queries=QUERIES[:2], limit=1,

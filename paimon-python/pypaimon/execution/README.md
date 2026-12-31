@@ -114,6 +114,7 @@ pypaimon/
         table_options.py        Python scan, writer, cache and index settings
       schema/                   Type casts, field defaults, column directives and physical schemas
         avro.py                 Arrow schema conversion for fastavro
+        nested_types.py         Nested type checks for Python readers, writers and schema validation
       snapshot/                 Snapshot loaders, time travel and publication
       table/                    Format, Object and Iceberg tables and rollback
         simple_table.py         Fixed-schema base for Python file tables
@@ -131,6 +132,7 @@ pypaimon/
         auth_support.py         Resolve access rules and attach them to planned splits
         query_auth_rules.py     Validate schemas and resolve columns required by access rules
         search/                 Vector/text/hybrid search, hit selection and batch lookup
+          primary_key_splits.py File positions and ranges for Python primary-key search
         system/                 System table materialization, filtering and projection
         temporal.py             As-of, interpolation and window matching
         blob_view_lookup.py     Upstream Blob descriptor planning, loading and resolution
@@ -279,6 +281,7 @@ The public query types share one conversion from global to shard-local row IDs.
 
 Shared logical types and read nullability rules stay in `schema`. Native
 builders, readers and writers use Rust to map logical fields to Arrow.
+Ray and Daft use the table's backend when preparing Arrow schemas for workers.
 Declared schemas preserve column comments and write constraints. Read
 results allow nulls from missing columns and schema evolution casts.
 Python execution owns schema file I/O, Avro conversion and local type
