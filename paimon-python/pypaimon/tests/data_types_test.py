@@ -358,6 +358,21 @@ class DataTypesTest(unittest.TestCase):
         avro_type = PyarrowFieldParser.to_avro_type(pa_type, "embedding")
         self.assertEqual(avro_type, {"type": "array", "items": "float"})
 
+    @parameterized.expand([
+        (nullable, element_nullable)
+        for nullable in (True, False)
+        for element_nullable in (True, False)
+    ])
+    def test_vector_element_nullability_roundtrip(self, nullable, element_nullable):
+        vector = VectorType(nullable, AtomicType("FLOAT", nullable=element_nullable), 3)
+        field = DataField(0, "embedding", vector)
+
+        arrow_field = PyarrowFieldParser.from_paimon_field(field)
+
+        self.assertEqual(arrow_field.nullable, nullable)
+        self.assertEqual(arrow_field.type.value_field.nullable, element_nullable)
+        self.assertEqual(PyarrowFieldParser.to_paimon_field(0, arrow_field), field)
+
     def test_time_type(self):
         pa_type = PyarrowFieldParser.from_paimon_type(AtomicType("TIME"))
         self.assertEqual(pa_type, pa.time32('ms'))

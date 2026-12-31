@@ -738,17 +738,12 @@ class PyarrowFieldParser:
                 return pyarrow.date32()
             if type_name.startswith('TIME'):
                 return pyarrow.time32('ms')
-        elif isinstance(data_type, ArrayType):
+        elif isinstance(data_type, (ArrayType, VectorType)):
             element_type = PyarrowFieldParser.from_paimon_type(data_type.element, array_element_name)
-            return pyarrow.list_(
-                pyarrow.field(
-                    array_element_name,
-                    element_type,
-                    nullable=data_type.element.nullable,
-                )
-            )
-        elif isinstance(data_type, VectorType):
-            return pyarrow.list_(PyarrowFieldParser.from_paimon_type(data_type.element), data_type.length)
+            element = pyarrow.field(array_element_name, element_type, nullable=data_type.element.nullable)
+            if isinstance(data_type, VectorType):
+                return pyarrow.list_(element, data_type.length)
+            return pyarrow.list_(element)
         elif isinstance(data_type, MapType):
             key_type = PyarrowFieldParser.from_paimon_type(data_type.key, array_element_name)
             value_type = PyarrowFieldParser.from_paimon_type(data_type.value, array_element_name)
