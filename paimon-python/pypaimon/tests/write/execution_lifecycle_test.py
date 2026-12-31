@@ -33,7 +33,7 @@ from pypaimon.write.table_commit import BatchTableCommit, StreamTableCommit
 def _table():
     options = CoreOptions.from_dict({"snapshot.ignore-empty-commit": "false"})
     from pypaimon.execution.native.write import builder
-    return SimpleNamespace(options=options, identifier='test', partition_keys_fields=[], new_snapshot_commit=Mock(),
+    return SimpleNamespace(options=options, identifier='test', new_snapshot_commit=Mock(),
                            _table_type_name=Table._table_type_name, _write=builder, _native_table=Mock())
 
 
@@ -199,26 +199,28 @@ def _data_evolution_table(tmp_path, native=True):
 
 def test_native_coordinator_needs_only_the_exact_snapshot_id(tmp_path):
     import pyarrow as pa
-    from pypaimon.execution.common.commit import _SnapshotIdRecorder
+    from unittest.mock import PropertyMock
+    from pypaimon.execution.common.commit import SnapshotIdRecorder
+    from pypaimon_rust import CommitCallbackContext
 
     table = _data_evolution_table(tmp_path)
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    recorder = _SnapshotIdRecorder()
+    recorder = SnapshotIdRecorder()
     try:
         writer.write_arrow(pa.table({'id': [1], 'value': [10]}))
         commit.add_commit_callback(recorder)
         retained = Mock()
         commit.add_commit_callback(retained)
-        with patch('pypaimon_rust.CommitCallbackContext._commit_entries_with_paths',
-                   side_effect=AssertionError('converted unused manifest entries')), \
-                patch('pypaimon.execution.native.write.native_commit.JSON.from_json',
-                      side_effect=AssertionError('decoded unused snapshot')):
+        with patch.object(CommitCallbackContext, 'commit_entries', new_callable=PropertyMock,
+                          side_effect=AssertionError('materialized unused manifest entries')), \
+                patch.object(CommitCallbackContext, 'snapshot', new_callable=PropertyMock,
+                             side_effect=AssertionError('materialized unused snapshot')):
             commit.commit(writer.prepare_commit())
         assert recorder.snapshot_id == 1
         context = retained.call.call_args[0][0]
-        assert context.snapshot.id == context.snapshot_id == 1
-        assert context.commit_entries is context.commit_entries
+        assert isinstance(context, CommitCallbackContext)
+        assert context.snapshot.id() == context.snapshot_id == 1
         assert len(context.commit_entries) == 1
     finally:
         writer.close()
@@ -461,9 +463,6 @@ def test_abort_error_does_not_repeat_cleanup_through_python(native_bridge):
 
 
 def test_callback_error_keeps_publication_outside_fallback_and_closes_once(native_bridge):
-    from pypaimon.common.json_util import JSON
-    from pypaimon.snapshot.snapshot import Snapshot
-
     table = _table()
     table.new_snapshot_commit.side_effect = AssertionError('callback failure must not select Python')
     callback = Mock()
@@ -471,13 +470,7 @@ def test_callback_error_keeps_publication_outside_fallback_and_closes_once(nativ
     callback.call.side_effect = failure
     follower = Mock()
     follower.close.side_effect = RuntimeError('callback close failed')
-    snapshot = Snapshot(
-        version=3, id=7, schema_id=0, base_manifest_list='', delta_manifest_list='',
-        total_record_count=0, delta_record_count=0, commit_user='user',
-        commit_identifier=BATCH_COMMIT_IDENTIFIER, commit_kind='APPEND', time_millis=0)
-    context = SimpleNamespace(
-        _commit_entries_with_paths=lambda: [], identifier=BATCH_COMMIT_IDENTIFIER,
-        _snapshot_json=lambda: JSON.to_json(snapshot))
+    context = SimpleNamespace(snapshot_id=7, commit_entries=[], identifier=BATCH_COMMIT_IDENTIFIER)
 
     def publish(*args, **kwargs):
         native_bridge.add_commit_callback.call_args[0][0](context)
@@ -489,7 +482,7 @@ def test_callback_error_keeps_publication_outside_fallback_and_closes_once(nativ
     with pytest.raises(LookupError) as caught:
         commit.commit([_message()])
     assert caught.value is failure
-    assert callback.call.call_args[0][0].snapshot.id == 7
+    assert callback.call.call_args[0][0] is context
     callback.call.assert_called_once()
     follower.call.assert_not_called()
     native_bridge.abort.assert_not_called()

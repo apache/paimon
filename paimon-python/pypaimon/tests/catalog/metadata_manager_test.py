@@ -57,17 +57,16 @@ def table(tmp_path):
     return _write_table(tmp_path, pa.table({"id": [1]}))
 
 
-def test_callback_preserves_logical_uri_after_commit_close(tmp_path):
+def test_callback_preserves_escaped_file_path_after_commit_close(tmp_path):
     callback = Mock()
     table = _write_table(tmp_path.as_uri(), pa.table({"pt": ["a/b"], "id": [1]}),
                          callback=callback, partition_keys=["pt"])
     context, = callback.call.call_args.args
     with patch.object(table, "_native_table", side_effect=AssertionError("callback reopened the table")):
         entry, = context.commit_entries
-    logical = entry.file.logical_path
-    assert logical.startswith("file:")
-    assert "/pt=a%2Fb/bucket-0/" in logical
-    assert entry.file.physical_path().startswith(str(tmp_path))
+    assert entry.partition_spec == {"pt": "a/b"}
+    assert entry.file.file_path.startswith(str(tmp_path))
+    assert "/pt=a%2Fb/bucket-0/" in entry.file.file_path
     assert table.file_io.exists(entry.file.file_path)
     with table.file_io.new_input_stream(entry.file.file_path) as stream:
         assert stream.read(4) == b"PAR1"
@@ -84,10 +83,14 @@ def test_native_partition_spec_and_bucket_paths_use_the_captured_schema(tmp_path
                          options={'data-file.path-directory': 'data', 'partition.legacy-name': 'false'})
     entry, = callback.call.call_args.args[0].commit_entries
     metadata = table.metadata_reader()
-    assert list(metadata.partition_spec(entry.partition).items()) == [
+    split, = table.new_read_builder().new_scan().plan().splits()
+    row = split_partition(split)
+    assert split.partition_bytes() == entry.partition
+    assert metadata.partition_spec(row) == entry.partition_spec
+    assert list(metadata.partition_spec(row).items()) == [
         ('pt', 'a/b'), ('amount', '2.30'), ('created', '2024-01-02 03:04:05.123456')]
     paths = metadata.path_factory()
-    partition = tuple(entry.partition.values)
+    partition = tuple(row.values)
     assert paths.relative_bucket_path(partition, entry.bucket) == (
         'data/pt=a%2Fb/amount=2.30/created=2024-01-02 03%3A04%3A05.123456/bucket-0')
     assert paths.bucket_path(partition, entry.bucket) == entry.file.file_path.rsplit('/', 1)[0]
@@ -95,30 +98,18 @@ def test_native_partition_spec_and_bucket_paths_use_the_captured_schema(tmp_path
 
 def test_native_prefilters_follow_raw_splits_after_edits(table):
     from pypaimon_rust import RawVectorSearchSplit, VectorScanPlan
-    from pypaimon.execution.native.read.native_search_plan import _plan_from_native, _plan_to_native
-    from pypaimon.table.source.vector_search_split import RawVectorSearchSplit as RawSplit
-    from pypaimon.utils.range import Range
+    import pickle
 
     native = VectorScanPlan([RawVectorSearchSplit([(0, 9)])], table._native_table().latest_snapshot(),
                             scalar_prefilter_ranges=[(2, 7)])
-    plan = _plan_from_native(native, full_text=False, primary_key=False)
-    with patch.object(Range, 'and_', side_effect=AssertionError('Python range intersection')), \
-            patch.object(Range, 'exclude', side_effect=AssertionError('Python range subtraction')):
-        raw, = plan.splits()
-        assert 'row_ranges' not in vars(raw)
-        raw.row_ranges[:] = [Range(3, 9)]
-        plan.splits().insert(0, RawSplit([Range(5, 6)]))
-        rebuilt = _plan_to_native(plan, full_text=False)
+    raw, = native.splits()
+    selected = RawVectorSearchSplit([(3, 9)], scalar_only_ranges=raw.scalar_only_ranges())
+    rebuilt = VectorScanPlan([RawVectorSearchSplit([(5, 6)]), selected], native.snapshot())
     assert rebuilt.scalar_prefilter_ranges() == [(3, 4), (7, 7)]
     assert native.scalar_prefilter_ranges() == [(2, 7)]
-
-    # Removing the overlapping scoring split must restore the original filtering work.
-    import pickle
-    from dataclasses import replace
-    copied = _plan_from_native(pickle.loads(pickle.dumps(rebuilt)), full_text=False, primary_key=False)
-    edited = replace(copied.splits()[1], row_ranges=[Range(4, 9)])
-    copied.splits()[:] = [edited]
-    assert _plan_to_native(copied, full_text=False).scalar_prefilter_ranges() == [(4, 7)]
+    copied = pickle.loads(pickle.dumps(rebuilt))
+    edited = RawVectorSearchSplit([(4, 9)], scalar_only_ranges=copied.splits()[1].scalar_only_ranges())
+    assert VectorScanPlan([edited], copied.snapshot()).scalar_prefilter_ranges() == [(4, 7)]
 
 
 def test_default_reader_does_not_serialize_a_full_projection(table):
@@ -229,18 +220,15 @@ def test_native_sparse_metadata_is_not_a_logical_column(tmp_path):
     assert file.write_cols is None
 
 
-def test_callback_resolves_all_paths_in_one_batch(tmp_path):
+def test_callback_resolves_all_partition_paths(tmp_path):
     data = pa.table({"pt": ["a/b", "plain"], "id": [1, 2]})
     callback = Mock()
     _write_table(tmp_path, data, callback=callback, partition_keys=["pt"], options={"bucket": "-1"})
     context, = callback.call.call_args.args
-    with patch.object(context, "_context", wraps=context._context) as native:
-        entries = context.commit_entries
-        assert context.commit_entries is entries
-        native._commit_entries_with_paths.assert_called_once_with()
+    entries = context.commit_entries
     assert len(entries) == 2
     for entry in entries:
-        partition = entry.partition.values[0].replace("/", "%2F")
+        partition = entry.partition_spec["pt"].replace("/", "%2F")
         assert entry.file.file_path.endswith(f"/pt={partition}/bucket-0/{entry.file.file_name}")
 
 

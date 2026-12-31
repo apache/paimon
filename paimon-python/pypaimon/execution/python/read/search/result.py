@@ -91,6 +91,9 @@ def read_split_batch(query, results):
 
 
 def read_batch(query, results):
+    from pypaimon.table.source.global_index_split_result import GlobalIndexSplitResult
+    if any(isinstance(result, GlobalIndexSplitResult) for result in results):
+        return read_split_batch(query, results)
     table, ids, added = query._read_shared_rows(union_row_ids(results))
     return [query._finish_search_result(table.take(indices), result, added)
             for result, indices in select_rows(results, ids, query._limit)]

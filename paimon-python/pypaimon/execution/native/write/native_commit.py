@@ -18,11 +18,8 @@
 """Publish native messages and import explicitly constructed Python messages."""
 
 from contextlib import contextmanager
-from functools import cached_property
 
-from pypaimon.write.commit_callback import CommitCallbackContext
 from pypaimon.execution.common.commit import conflict_baseline
-from pypaimon.common.json_util import JSON
 from pypaimon.execution.native.runtime import unsupported_native
 from pypaimon.execution.native.table import _native_table
 from pypaimon.utils.path import to_file_io_path
@@ -79,8 +76,7 @@ def prepare_native_commit(owner, messages):
     # Callbacks may be registered after the native committer is created.
     # The public commit lifecycle owns callback closure in either execution path.
     if owner._commit_callbacks and not owner._callbacks_registered:
-        owner._execution.add_commit_callback(native_commit_callback(
-            owner.table.partition_keys_fields, owner._commit_callbacks))
+        owner._execution.add_commit_callback(native_commit_callback(owner._commit_callbacks))
         owner._callbacks_registered = True
     return owner._execution, native_messages
 
@@ -141,40 +137,8 @@ def prepare_native_row_id_conflict_check(table, messages):
     return native, converted
 
 
-class _NativeCommitContext(CommitCallbackContext):
-    """All listeners share the same lazily converted notification."""
-
-    def __init__(self, partition_fields, context):
-        self._partition_fields = partition_fields
-        self._context = context
-        self.identifier = context.identifier
-
-    @property
-    def snapshot_id(self):
-        return self._context.snapshot_id
-
-    @cached_property
-    def snapshot(self):
-        from pypaimon.snapshot.snapshot import Snapshot
-        return JSON.from_json(self._context._snapshot_json(), Snapshot)
-
-    @cached_property
-    def commit_entries(self):
-        from pypaimon.execution.native.file_metadata import data_file
-        from pypaimon.manifest.schema.manifest_entry import ManifestEntry
-        from pypaimon.table.row.generic_row import GenericRowDeserializer
-
-        entries = []
-        for entry, path in self._context._commit_entries_with_paths():
-            partition = GenericRowDeserializer.from_bytes(entry.partition, self._partition_fields)
-            file = data_file(entry.file, file_path=path)
-            entries.append(ManifestEntry(entry.kind, partition, entry.bucket, entry.total_buckets, file))
-        return entries
-
-
-def native_commit_callback(partition_fields, callbacks):
-    def notify(native_context):
-        context = _NativeCommitContext(partition_fields, native_context)
+def native_commit_callback(callbacks):
+    def notify(context):
         for callback in callbacks:
             callback.call(context)
 

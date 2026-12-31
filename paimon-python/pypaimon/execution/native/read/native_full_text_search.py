@@ -19,7 +19,6 @@
 
 from pypaimon.execution.native.table import _native_table
 from pypaimon.execution.native.read.builder import _with_snapshot, configure_search_filters
-from pypaimon.execution.native.read.native_search_plan import _result
 
 
 def _native_full_text_builder(builder):
@@ -32,10 +31,3 @@ def _native_full_text_builder(builder):
     if builder._limit is not None:
         native.with_limit(builder._limit)
     return configure_search_filters(native, builder)
-
-
-def native_full_text_search(builder):
-    native = _native_full_text_builder(builder)
-    primary_key = native.is_primary_key_search()
-    result = native.execute()
-    return _result(result, primary_key)

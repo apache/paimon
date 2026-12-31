@@ -35,7 +35,7 @@ from pypaimon.multimodal.query import ScanQuery
 from pypaimon.execution.python.read.search import distributed_vector_search as search_module
 from pypaimon.execution.python.read.search.vector_search_read import BatchVectorSearchReadImpl
 from pypaimon.execution.python.read.search.vector_search_scan import DataEvolutionVectorScan
-from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit
+from pypaimon.execution.python.read.search.vector_search_split import IndexVectorSearchSplit
 from pypaimon.tests import ray_vector_search_test as fixtures
 from pypaimon.tests.ray_vector_search_test import VECTORS, add_rows, build_index, ids
 

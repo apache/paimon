@@ -35,7 +35,7 @@ from pypaimon.execution.python.read.search.primary_key_vector_read import Primar
 from pypaimon.execution.python.read.search.vector_search_read import (
     BatchVectorSearchReadImpl, DataEvolutionVectorRead,
 )
-from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan, VectorSearchScanPlan
+from pypaimon.execution.python.read.search.search_types import PrimaryKeyVectorScanPlan, VectorSearchScanPlan
 
 
 VECTOR_READERS = [

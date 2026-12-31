@@ -23,7 +23,7 @@ from pypaimon.execution.python.manifest.index_manifest_file import IndexManifest
 from pypaimon.execution.python.globalindex.sorted_index_schema import compatible_index_files
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.read.predicate import evaluate
-from pypaimon.table.source.search_types import (VectorSearchScanPlan, VectorSearchScan)
+from pypaimon.execution.python.read.search.search_types import (VectorSearchScanPlan, VectorSearchScan)
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchMode
 from pypaimon.common.options.options import Options
 from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
@@ -31,11 +31,11 @@ from pypaimon.execution.python.globalindex.data_evolution_global_index_coverage 
 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
     is_supported_scalar_index,
 )
-from pypaimon.table.source.vector_search_split import (
+from pypaimon.execution.python.read.search.vector_search_split import (
     IndexVectorSearchSplit,
     RawVectorSearchSplit,
 )
-from pypaimon.table.source.vector_search_split import VectorSearchSplit  # noqa F401
+from pypaimon.execution.python.read.search.vector_search_split import VectorSearchSplit  # noqa F401
 from pypaimon.utils.range import Range
 
 

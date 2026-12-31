@@ -32,8 +32,8 @@ from pypaimon.execution.python.read.search.vector_search_read import (
 from pypaimon.table.source.split import DataSplit
 from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
-from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan, PrimaryKeyVectorSearchSplit
-from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit
+from pypaimon.execution.python.read.search.search_types import PrimaryKeyVectorScanPlan, PrimaryKeyVectorSearchSplit
+from pypaimon.execution.python.read.search.vector_search_split import IndexVectorSearchSplit
 
 
 class PrimaryKeyVectorRead(DataEvolutionVectorRead):

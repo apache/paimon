@@ -135,7 +135,6 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/python/write/format_file_writer.py",
             "pypaimon/table/source/search_execution.py",
             "pypaimon/ray/search_execution.py",
-            "pypaimon/execution/native/read/search_execution.py",
             "pypaimon/execution/python/read/search/distributed_search.py",
             "pypaimon/execution/python/read/search/batch_vector_search.py",
             "pypaimon/execution/python/read/search/distributed_vector_search.py",
@@ -314,7 +313,10 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/python/read/row_id_index.py",
             "pypaimon/execution/python/read/system/row_ranges.py",
             "pypaimon/read/scan_request.py",
-            "pypaimon/table/source/search_types.py",
+            "pypaimon/execution/python/read/search/search_types.py",
+            "pypaimon/execution/python/read/search/vector_search_split.py",
+            "pypaimon/execution/python/read/search/full_text_search_split.py",
+            "pypaimon/execution/native/read/search_result.py",
             "pypaimon/execution/python/write/postpone_bucket.py",
             "pypaimon/table/source/search_filters.py",
             "pypaimon/execution/python/write/input_routing.py",
@@ -325,6 +327,7 @@ class PackagingTest(unittest.TestCase):
             if name.startswith("pypaimon/execution/") and name.endswith(".py"):
                 self.assertIn(name.split("/")[2], ("common", "python", "native", "__init__.py"))
         internal_aliases = (
+            "pypaimon/execution/native/read/search_execution.py",
             "pypaimon/execution/common/row_input.py",
             "pypaimon/branch/catalog_branch_manager.py",
             "pypaimon/branch/filesystem_branch_manager.py",
@@ -404,6 +407,10 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/native/read/streaming_table_scan.py",
             "pypaimon/read/native_row_iterator.py",
             "pypaimon/table/source/full_text_read.py",
+            "pypaimon/table/source/search_types.py",
+            "pypaimon/table/source/search_split.py",
+            "pypaimon/table/source/vector_search_split.py",
+            "pypaimon/table/source/full_text_search_split.py",
             "pypaimon/table/source/vector_search_scan.py",
             "pypaimon/table/source/native_search_plan.py",
             "pypaimon/table/system/native_system_table.py",

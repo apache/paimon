@@ -19,7 +19,6 @@
 
 from pypaimon.execution.native.table import _native_table, _options_to_native
 from pypaimon.execution.native.read.builder import _with_snapshot, configure_search_filters
-from pypaimon.execution.native.read.native_search_plan import _result
 
 
 def _native_vector_builder(builder, batch=False):
@@ -34,20 +33,12 @@ def _native_vector_builder(builder, batch=False):
     return configure_search_filters(native, builder)
 
 
-def _set_native_query(native, builder, queries, batch):
-    if batch:
-        native.with_query_vectors(queries)
-    elif getattr(builder, '_multi_vector', None) is not None:
-        native.with_multi_vector(builder._multi_vector)
-    else:
-        native.with_query_vector(queries)
+def vector_query(builder):
+    native = _native_vector_builder(builder)
+    if getattr(builder, '_multi_vector', None) is not None:
+        return native.with_multi_vector(builder._multi_vector)
+    return native.with_query_vector(builder._query_vector)
 
 
-def native_vector_search(builder, queries, batch=False):
-    native = _native_vector_builder(builder, batch)
-    _set_native_query(native, builder, queries, batch)
-    result = native.execute()
-    primary_key = native.is_primary_key_search()
-    if batch:
-        return [_result(item, primary_key) for item in result]
-    return _result(result, primary_key)
+def batch_vector_query(builder):
+    return _native_vector_builder(builder, batch=True).with_query_vectors(builder._query_vectors)

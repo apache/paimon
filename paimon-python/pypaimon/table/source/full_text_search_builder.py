@@ -22,7 +22,6 @@ from typing import Optional
 
 from pypaimon.table.source.search_filters import SearchFilters
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
-from pypaimon.table.source.search_types import FullTextRead, FullTextScan
 from pypaimon.table.table import Table
 
 
@@ -50,12 +49,12 @@ class FullTextSearchBuilder(ABC):
         pass
 
     @abstractmethod
-    def new_full_text_scan(self) -> FullTextScan:
+    def new_full_text_scan(self):
         """Create full-text scan to scan index files."""
         pass
 
     @abstractmethod
-    def new_full_text_read(self) -> FullTextRead:
+    def new_full_text_read(self):
         """Create full-text read to read index files."""
         pass
 
@@ -93,10 +92,10 @@ class FullTextSearchBuilderImpl(SearchFilters, FullTextSearchBuilder):
         self._query = query
         return self
 
-    def new_full_text_scan(self) -> FullTextScan:
+    def new_full_text_scan(self):
         return self._table._search.new_full_text_scan(self)
 
-    def new_full_text_read(self) -> FullTextRead:
+    def new_full_text_read(self):
         search = self._table._search
         self._validate_limit()
         return search.new_full_text_read(self)

@@ -319,7 +319,7 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
 
     def test_deleted_source_preserves_later_payload_offsets(self):
         from pypaimon.table.source.deletion_file import DeletionFile
-        from pypaimon.table.source.search_types import PrimaryKeyVectorSearchSplit
+        from pypaimon.execution.python.read.search.search_types import PrimaryKeyVectorSearchSplit
 
         first = PrimaryKeyIndexSourceFile("first.parquet", 4)
         second = PrimaryKeyIndexSourceFile("second.parquet", 3)
@@ -341,7 +341,7 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
 
     def test_pk_search_consumes_each_payload_before_evaluating_the_next(self):
         from pypaimon.globalindex.global_index_reader import _completed_future
-        from pypaimon.table.source.search_types import PrimaryKeyVectorSearchSplit
+        from pypaimon.execution.python.read.search.search_types import PrimaryKeyVectorSearchSplit
 
         files = [PrimaryKeyIndexSourceFile(name, 1) for name in ("a", "b")]
         payloads = tuple(SimpleNamespace(global_index_meta=SimpleNamespace(
@@ -379,13 +379,14 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
             table, 2147483647, DataField(1, "embedding", AtomicType("VECTOR(1)")),
             [0.0], options={"ivf.refine_factor": "2"})
 
-        from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan
+        from pypaimon.execution.python.read.search.search_types import PrimaryKeyVectorScanPlan
         plan = PrimaryKeyVectorScanPlan(1, [])
         with self.assertRaisesRegex(ValueError, "limit overflow"):
             reader.read_plan(plan)
 
     def test_pk_vector_raw_fallback_uses_vector_search_mode(self):
-        from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan, PrimaryKeyVectorSearchSplit
+        from pypaimon.execution.python.read.search.search_types import (
+            PrimaryKeyVectorScanPlan, PrimaryKeyVectorSearchSplit)
 
         field = DataField(1, "embedding", AtomicType("VECTOR(1)"))
         data_file = SimpleNamespace(file_name="data.parquet", row_count=1)

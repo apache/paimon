@@ -32,8 +32,6 @@ from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.execution.python.snapshot_manager import SnapshotManager
-from pypaimon.table.source.search_types import VectorSearchScanPlan
-from pypaimon.table.source.vector_search_split import RawVectorSearchSplit
 from pypaimon.tests.index import sorted_index_build_test as indexes
 from pypaimon.tests.integrations.ray_index_build_test import _Ray
 from pypaimon.tests.index.vector_search_test import _rows, _scores, _single
@@ -198,11 +196,12 @@ def test_bitmap_plan_does_not_raw_score_rows_outside_probed_shards(filesystem_ca
     reader = pickle.loads(pickle.dumps(builder.new_vector_search_read()))
     assert reader.read_plan(plan).is_empty()
     assert reader.read(plan.splits()).is_empty()
-    assert reader.read_plan(VectorSearchScanPlan(plan.splits(), plan.snapshot())).is_empty()
+    assert reader.read_plan(type(plan)(plan.splits(), plan.snapshot())).is_empty()
     # A caller-created raw split explicitly requests scoring its ranges.
-    splits = [RawVectorSearchSplit(s.row_ranges, s.scalar_index_files, s.index_type)
+    from pypaimon_rust import RawVectorSearchSplit
+    splits = [RawVectorSearchSplit(s.row_ranges(), s.scalar_index_files(), s.index_type())
               if isinstance(s, RawVectorSearchSplit) else s for s in plan.splits()]
-    assert _ids(table, reader.read_plan(VectorSearchScanPlan(splits, plan.snapshot()))) == [2]
+    assert _ids(table, reader.read_plan(type(plan)(splits, plan.snapshot()))) == [2]
 
 
 def test_filesystem_range_search_keeps_scalar_filter_semantics(filesystem_catalog):
@@ -220,7 +219,7 @@ def test_filesystem_range_search_keeps_scalar_filter_semantics(filesystem_catalo
     plan = builder.new_vector_search_scan().scan()
     assert builder.execute_local().is_empty()
     assert reader.read(iter(plan.splits())).is_empty()
-    assert reader.read_plan(VectorSearchScanPlan(iter(plan.splits()), plan.snapshot())).is_empty()
+    assert reader.read_plan(type(plan)(iter(plan.splits()), plan.snapshot())).is_empty()
 
     # A centroid build in another partition cannot change the selected range's reader.
     table.create_global_index('embedding', 'ivf-flat', partitions={'pt': 1}, options=CENTROID)

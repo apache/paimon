@@ -23,10 +23,10 @@ from pypaimon.execution.python.manifest.index_manifest_file import IndexManifest
 from pypaimon.execution.python.globalindex.sorted_index_schema import compatible_index_files
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.read.predicate import evaluate
-from pypaimon.table.source.search_types import (FullTextScanPlan, FullTextScan)
+from pypaimon.execution.python.read.search.search_types import (FullTextScanPlan, FullTextScan)
 from pypaimon.execution.python.globalindex.data_evolution_global_index_coverage import DataEvolutionGlobalIndexCoverage
 from pypaimon.globalindex.index_types import FULL_TEXT_IDENTIFIER
-from pypaimon.table.source.full_text_search_split import (
+from pypaimon.execution.python.read.search.full_text_search_split import (
     IndexFullTextSearchSplit,
     RawFullTextSearchSplit,
 )

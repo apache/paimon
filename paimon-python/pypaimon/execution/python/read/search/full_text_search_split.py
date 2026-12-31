@@ -15,13 +15,32 @@
 # specific language governing permissions and limitations
 # under the License.
 
-class SearchSplit:
-    """Load optional transport fields on first access, preserving mutable dataclass values."""
+"""Splits of full-text search."""
 
-    def __getattr__(self, name):
-        source = vars(self).get('_fields')
-        if source is None or name not in self.__dataclass_fields__:
-            raise AttributeError(name)
-        value = source(name)
-        vars(self)[name] = value
-        return value
+from dataclasses import dataclass, field
+from typing import List
+
+from pypaimon.index.index_file_meta import IndexFileMeta
+from pypaimon.utils.range import Range
+
+
+class FullTextSearchSplit:
+    """Base split of full-text search."""
+
+
+@dataclass
+class IndexFullTextSearchSplit(FullTextSearchSplit):
+    """Split to read full-text index files."""
+
+    column_name: str
+    row_range_start: int
+    row_range_end: int
+    full_text_index_files: List[IndexFileMeta]
+    scalar_index_files: List[IndexFileMeta] = field(default_factory=list)
+
+
+@dataclass
+class RawFullTextSearchSplit(FullTextSearchSplit):
+    """Split to scan raw rows for full-text search."""
+
+    row_ranges: List[Range]

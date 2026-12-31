@@ -29,7 +29,6 @@ from pypaimon.execution.python.rest.api_response import ErrorResponse
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.tests.table_utils import python_table
 from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
-from pypaimon.table.source.primary_key_scored_result import PrimaryKeyScoredResult
 from pypaimon.tests.index import vector_search_test as vectors
 from pypaimon.tests.vector_search_filter_test import match_query
 
@@ -73,13 +72,14 @@ def _compare(table, text='Paimon', limit=10):
     with patch.object(FullTextSearchBuilderImpl, 'new_full_text_scan',
                       side_effect=AssertionError('Python full-text search ran')):
         actual = _builder(native, text, limit).execute_local()
-    assert isinstance(actual, PrimaryKeyScoredResult)
-    assert actual.snapshot_id == expected.snapshot_id
-    assert [(p.partition_bytes, p.bucket, p.data_file_name, p.row_position) for p in actual.positions] == [
+    from pypaimon_rust import GlobalIndexResult
+    assert type(actual) is GlobalIndexResult and actual.is_split_result()
+    assert actual.snapshot_id() == expected.snapshot_id
+    assert [p[:4] for p in actual.positions()] == [
         (p.partition_bytes, p.bucket, p.data_file_name, p.row_position) for p in expected.positions]
-    assert [p.score for p in actual.positions] == pytest.approx([p.score for p in expected.positions], abs=1e-6)
-    assert len(actual.splits) == len(expected.splits)
-    for actual_split, expected_split in zip(actual.splits, expected.splits):
+    assert [p[4] for p in actual.positions()] == pytest.approx([p.score for p in expected.positions], abs=1e-6)
+    assert len(actual.data_splits()) == len(expected.splits)
+    for actual_split, expected_split in zip(actual.data_splits(), expected.splits):
         assert len(actual_split.files()) == 1
         assert actual_split.row_ranges() == [(r.from_, r.to) for r in expected_split.row_ranges()]
         assert actual_split.scores() == pytest.approx(expected_split.scores(), abs=1e-6)

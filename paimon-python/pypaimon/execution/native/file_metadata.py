@@ -28,7 +28,7 @@ def partition_row(data, fields):
     return GenericRowDeserializer.from_bytes(data, [DataField.from_dict(field) for field in fields])
 
 
-def data_file(value, *, bucket_path=None, file_path=None):
+def data_file(value, *, bucket_path=None):
     from pypaimon.data.timestamp import Timestamp
     from pypaimon.manifest.schema.data_file_meta import DataFileMeta
     from pypaimon.manifest.schema.simple_stats import SimpleStats
@@ -57,10 +57,7 @@ def data_file(value, *, bucket_path=None, file_path=None):
         external_path=value.external_path, first_row_id=value.first_row_id,
         write_cols=value.write_cols, write_cols_sequences=value.column_max_sequence_numbers,
         physical_columns=value.physical_columns)
-    if file_path is not None:
-        file.logical_path = file_path
-        file.file_path = to_file_io_path(file_path)
-    elif file.external_path:
+    if file.external_path:
         file.file_path = file.physical_path()
     elif bucket_path is not None:
         file.file_path = to_file_io_path(bucket_path.rstrip('/') + '/' + file.file_name)
