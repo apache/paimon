@@ -362,10 +362,11 @@ results = builder.new_batch_vector_search_read().read_batch_plan(
 ```
 
 A custom scheduler implements `map(tasks, ordered=True)`. Native execution
-supplies pickleable `pypaimon_rust.SearchTask` objects. Run `task.execute()`
-on each worker and yield `(ordinal, result)` pairs in input order. The SDK
-closes the result iterator and signals cancellation across the query's
-routes on failure.
+supplies `pypaimon_rust.SearchTask` objects. Each worker calls `task.execute()`
+and returns a `pypaimon_rust.SearchTaskResult`. Yield `(ordinal, result)` pairs
+in input order. Both objects support pickle for remote execution. The SDK
+closes the result iterator and signals cancellation across the query's routes
+on failure.
 
 To search only a subset of the planned sources, pass the selected splits
 and the original snapshot to the plan constructor. Native execution returns

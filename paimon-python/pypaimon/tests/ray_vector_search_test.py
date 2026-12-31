@@ -86,7 +86,17 @@ def test_native_ray_workers_execute_sdk_search_tasks(tmp_path, ray_cluster):
     assert len(expected) == 3
 
     scheduler = RaySearchTaskExecutor(2)
-    assert reader.read_plan(plan, executor=scheduler).row_ids() == expected
+
+    class RecordingExecutor:
+        def map(self, tasks, *, ordered):
+            assert ordered and all(type(task) is sdk.SearchTask for task in tasks)
+            with patch.object(ray, "put", wraps=ray.put) as put:
+                for ordinal, result in scheduler.map(tasks, ordered=ordered):
+                    assert type(result) is sdk.SearchTaskResult
+                    yield ordinal, result
+                assert put.call_count == 1
+
+    assert reader.read_plan(plan, executor=RecordingExecutor()).row_ids() == expected
     cancelled = Event()
     with scheduler.cancellation_scope(cancelled):
         cancelled.set()

@@ -363,17 +363,18 @@ def test_ray_accepts_native_reader_and_transports_captured_sources(table, family
 
     class SerializedExecutor(SearchTaskExecutor):
         def map(self, tasks, ordered=False):
-            from pypaimon_rust import SearchTask
+            from pypaimon_rust import SearchTask, SearchTaskResult
             assert ordered
             assert all(type(task) is SearchTask for task in tasks)
-            assert all(task.context is tasks[0].context for task in tasks)
             if not appended:
                 indexes._append(table, hybrid._rows(12, 4), hybrid.SCHEMA)
                 appended.append(True)
             for ordinal, task in enumerate(tasks):
                 transported = pickle.loads(pickle.dumps(task))
                 assert not transported.dependencies
-                yield ordinal, transported.execute()
+                result = transported.execute()
+                assert type(result) is SearchTaskResult
+                yield ordinal, pickle.loads(pickle.dumps(result))
 
     with _native_only(), patch.object(module, 'RaySearchTaskExecutor', return_value=SerializedExecutor()):
         actual = execute(_builder(table, family, limit=20))
