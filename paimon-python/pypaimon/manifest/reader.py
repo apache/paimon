@@ -24,14 +24,7 @@ from typing import List, Optional, TYPE_CHECKING
 if TYPE_CHECKING:
     from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
     from pypaimon.manifest.schema.manifest_entry import ManifestEntry
-    from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
     from pypaimon.snapshot.snapshot import Snapshot
-
-
-class ManifestListReader(ABC):
-    @abstractmethod
-    def read(self, manifest_list_name: str, file_size: Optional[int] = None) -> List["ManifestFileMeta"]:
-        """Read a single manifest list."""
 
 
 class ManifestFileReader(ABC):

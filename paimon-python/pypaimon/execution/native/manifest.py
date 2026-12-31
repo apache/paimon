@@ -21,29 +21,9 @@
 from pypaimon.execution.native.metadata import _native_snapshot
 from pypaimon.execution.native.read.file_scan import manifest_entries
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
-from pypaimon.manifest.reader import IndexManifestFileReader, ManifestFileReader, ManifestListReader
-from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
-from pypaimon.manifest.schema.simple_stats import SimpleStats
-from pypaimon.table.row.binary_row import BinaryRow
+from pypaimon.manifest.reader import IndexManifestFileReader, ManifestFileReader
 from pypaimon.table.row.generic_row import GenericRowDeserializer
 from pypaimon.execution.native.file_metadata import index_file
-
-
-class ManifestLists(ManifestListReader):
-    def __init__(self, table):
-        self.table = table
-
-    def read(self, manifest_list_name, file_size=None):
-        fields = self.table.partition_keys_fields
-        metas = []
-        for meta in self.table._native_table().read_manifest_list(manifest_list_name, file_size):
-            low, high, nulls = meta.partition_stats
-            stats = SimpleStats(BinaryRow(low, fields), BinaryRow(high, fields), nulls)
-            metas.append(ManifestFileMeta(
-                meta.file_name, meta.file_size, meta.num_added_files, meta.num_deleted_files, stats,
-                meta.schema_id, meta.min_row_id, meta.max_row_id, meta.extra_files, meta.min_bucket,
-                meta.max_bucket, meta.min_level, meta.max_level, meta.total_buckets))
-        return metas
 
 
 class Manifests(ManifestFileReader):

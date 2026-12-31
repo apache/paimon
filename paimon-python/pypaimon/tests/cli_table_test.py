@@ -1063,6 +1063,22 @@ class CliTableTest(unittest.TestCase):
         self.assertEqual(['{}', '{}', '9007199254740993', '9007199254740994'], rows[0][-4:])
         self.assertEqual(['-', '-'], rows[1][-2:])
 
+    def test_cli_table_list_manifests_skips_unrequested_lists(self):
+        identifier, table, _ = self._create_manifest_table()
+        os.remove(os.path.join(table.table_path, 'manifest', 'delta-2'))
+        for args, expected in [(('--limit', '1'), 'base'), (('--type', 'changelog'), 'changelog')]:
+            result = json.loads(self._run_table_command_success('list-manifests', identifier, *args, '-f', 'json'))
+            self.assertEqual([expected], [row['type'] for row in result['manifests']])
+
+    def test_cli_table_list_manifests_partition_stats(self):
+        identifier = 'test_db.manifest_partitions'
+        schema = pa.schema([('id', pa.int64()), ('pt', pa.string())])
+        self.catalog.create_table(identifier, Schema.from_pyarrow_schema(schema, partition_keys=['pt']), False)
+        self._append_table_row(identifier, id=1, pt='west')
+        result = json.loads(self._run_table_command_success('list-manifests', identifier, '-f', 'json'))
+        row, = result['manifests']
+        self.assertEqual(('{west}', '{west}'), (row['min_partition_stats'], row['max_partition_stats']))
+
     def test_cli_table_list_manifests_empty_and_missing_snapshot(self):
         identifier, _ = self._create_snapshot_table(snapshots=[])
         result = json.loads(self._run_table_command_success('list-manifests', identifier, '-f', 'json'))

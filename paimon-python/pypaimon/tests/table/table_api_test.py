@@ -28,7 +28,7 @@ from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon import CatalogFactory, Schema, Table
 from pypaimon.table.table_factory import is_rust_table
-from pypaimon.manifest.reader import IndexManifestFileReader, ManifestFileReader, ManifestListReader
+from pypaimon.manifest.reader import IndexManifestFileReader, ManifestFileReader
 from pypaimon.ray.split_provider import CatalogSplitProvider
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.format import Format
@@ -313,13 +313,12 @@ def test_snapshot_and_version_operations(catalog):
     _write(table)
     snapshot = table.latest_snapshot()
     assert table.snapshot(snapshot.id).id == snapshot.id
-    assert isinstance(table.manifest_list_reader(), ManifestListReader)
     assert isinstance(table.manifest_file_reader(), ManifestFileReader)
     assert isinstance(table.index_manifest_file_reader(), IndexManifestFileReader)
     assert len(table.manifest_file_reader().read_snapshot(snapshot)) == 1
     assert table.index_manifest_file_reader().read_snapshot(snapshot) == []
-    manifests = table.manifest_list_reader().read(snapshot.delta_manifest_list)
-    assert len(table.manifest_file_reader().read(manifests[0].file_name)) == 1
+    name, = _read(catalog.get_table("db.events$manifests"), ["file_name"])["file_name"]
+    assert len(table.manifest_file_reader().read(name)) == 1
     assert table.index_manifest_file_reader().read("missing") == []
     assert _read(Table.from_path(table.location()), ["id"]) == {"id": [7]}
 

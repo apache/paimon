@@ -492,6 +492,53 @@ def cmd_table_list_snapshots(args):
         sys.exit(1)
 
 
+def _manifest_rows(table, snapshot, kinds, limit):
+    """Keep each physical list's kind and name, including changelog lists."""
+    from pypaimon.table.table_factory import is_rust_table
+    from pypaimon.utils.row_to_string import cast_row_to_string
+
+    if snapshot is None:
+        return []
+
+    native = is_rust_table(table)
+    if native:
+        from pypaimon.table.row.binary_row import BinaryRow
+        read_list = table._native_table().read_manifest_list
+        fields = table.partition_keys_fields
+    else:
+        from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
+        read_list = ManifestListManager(table).read
+
+    rows = []
+    for kind in kinds:
+        name = getattr(snapshot, kind + '_manifest_list')
+        if not name:
+            continue
+        size = getattr(snapshot, kind + '_manifest_list_size')
+        for meta in read_list(name, size):
+            if native:
+                low, high, _ = meta.partition_stats
+                low, high = BinaryRow(low, fields), BinaryRow(high, fields)
+            else:
+                low, high = meta.partition_stats.min_values, meta.partition_stats.max_values
+            rows.append({
+                'type': kind,
+                'manifest_list': name,
+                'file_name': meta.file_name,
+                'file_size': meta.file_size,
+                'num_added_files': meta.num_added_files,
+                'num_deleted_files': meta.num_deleted_files,
+                'schema_id': meta.schema_id,
+                'min_partition_stats': cast_row_to_string(low),
+                'max_partition_stats': cast_row_to_string(high),
+                'min_row_id': meta.min_row_id,
+                'max_row_id': meta.max_row_id,
+            })
+            if len(rows) == limit:
+                return rows
+    return rows
+
+
 def cmd_table_list_manifests(args):
     """
     Execute the 'table list-manifests' command.
@@ -501,39 +548,12 @@ def cmd_table_list_manifests(args):
     Args:
         args: Parsed command line arguments.
     """
-    from pypaimon.utils.row_to_string import cast_row_to_string
-
     table = _open_schema_table(args)
     try:
         snapshot = table.latest_snapshot() if args.snapshot_id is None else table.snapshot(args.snapshot_id)
 
-        manifests = []
         kinds = ('base', 'delta', 'changelog') if args.type == 'all' else (args.type,)
-        if snapshot is not None:
-            list_manager = table.manifest_list_reader()
-            for kind in kinds:
-                list_name = getattr(snapshot, kind + '_manifest_list')
-                if not list_name:
-                    continue
-                list_size = getattr(snapshot, kind + '_manifest_list_size')
-                for meta in list_manager.read(list_name, list_size):
-                    manifests.append({
-                        'type': kind,
-                        'manifest_list': list_name,
-                        'file_name': meta.file_name,
-                        'file_size': meta.file_size,
-                        'num_added_files': meta.num_added_files,
-                        'num_deleted_files': meta.num_deleted_files,
-                        'schema_id': meta.schema_id,
-                        'min_partition_stats': cast_row_to_string(meta.partition_stats.min_values),
-                        'max_partition_stats': cast_row_to_string(meta.partition_stats.max_values),
-                        'min_row_id': meta.min_row_id,
-                        'max_row_id': meta.max_row_id,
-                    })
-                    if args.limit is not None and len(manifests) >= args.limit:
-                        break
-                if args.limit is not None and len(manifests) >= args.limit:
-                    break
+        manifests = _manifest_rows(table, snapshot, kinds, args.limit)
 
         snapshot_id = snapshot.id if snapshot is not None else None
         if args.format == 'json':

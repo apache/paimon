@@ -177,10 +177,6 @@ class FileStoreTable(Table):
     def metadata_reader(self):
         return FileStoreTableMetadata(self)
 
-    def manifest_list_reader(self):
-        from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
-        return ManifestListManager(self)
-
     def manifest_file_reader(self):
         from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
         return ManifestFileManager(self)

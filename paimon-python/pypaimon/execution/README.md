@@ -148,7 +148,7 @@ pypaimon/
       catalog/                  Rust catalog handles, loaders and REST adapter
       runtime.py                Lazy SDK discovery and process safety
       table.py                  Rust table/configuration bridge
-      manifest.py               Adapt Rust manifest lists, live entries and index files
+      manifest.py               Adapt Rust manifest entries and index files
       read/                     Rust scan/read/search, temporal and system metadata adapters
       write/                    Rust write/commit/update/index adapters
 ```
@@ -221,9 +221,10 @@ reader uses native.enabled and requires the selected engine to be available.
 Batch and streaming builders share projection, filtering and reader creation.
 An explicit snapshot ID selects the historical fields using the snapshot already
 loaded by the metadata reader. Pinning the head preserves the current read schema.
-Native reads live file entries through Rust's snapshot reader. Physical manifest
-metadata uses the existing list reader, in base-then-delta order. Python owns
-its Avro codecs and commit conflict merging.
+Native reads live file entries through Rust's snapshot reader. Use the
+`$manifests` system table to list data manifests. The CLI's `table list-manifests`
+command reads named lists directly through Rust or Python execution to retain
+base, delta and changelog labels. Python owns its Avro codecs and commit conflict merging.
 Scans retain Arrow row-ID chunks until execution. Rust compacts the IDs in each
 chunk and merges the ranges during planning.
 

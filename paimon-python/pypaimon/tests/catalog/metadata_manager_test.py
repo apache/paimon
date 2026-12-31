@@ -131,7 +131,8 @@ def test_dropping_value_stats_preserves_readable_key_stats(tmp_path):
     data = pa.table({"pt": ["p", "p"], "id": [10, 20], "v": [1, 2]})
     table = _write_table(tmp_path, data, partition_keys=["pt"], primary_keys=["pt", "id"], options={"bucket": "1"})
     snapshot = table.latest_snapshot()
-    manifest, = table.manifest_list_reader().read(snapshot.delta_manifest_list, snapshot.delta_manifest_list_size)
+    manifest, = table._native_table().read_manifest_list(
+        snapshot.delta_manifest_list, snapshot.delta_manifest_list_size)
     reader = table.manifest_file_reader()
     for read, source in ((reader.read, manifest.file_name), (reader.read_snapshot, snapshot)):
         for drop_stats in (True, False):
@@ -248,7 +249,8 @@ def test_manifest_stats_are_optional_on_both_entry_paths(table):
     from pypaimon.manifest.schema.simple_stats import SimpleStats
 
     snapshot = table.snapshot_manager().get_latest_snapshot()
-    manifest, = table.manifest_list_reader().read(snapshot.delta_manifest_list, snapshot.delta_manifest_list_size)
+    manifest, = table._native_table().read_manifest_list(
+        snapshot.delta_manifest_list, snapshot.delta_manifest_list_size)
     reader = table.manifest_file_reader()
     for read, source in ((reader.read, manifest.file_name), (reader.read_snapshot, snapshot)):
         with patch.object(DataFileMeta, 'copy_without_stats', side_effect=AssertionError('extra metadata copy')):

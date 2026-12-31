@@ -21,7 +21,6 @@ from typing import List, Optional, TYPE_CHECKING
 import fastavro
 
 from pypaimon.execution.python.common import table_options as py_options
-from pypaimon.manifest.reader import ManifestListReader
 
 from pypaimon.execution.python.filesystem.caching_file_io import (
     CachingInputStream, _open_input_stream_with_known_size)
@@ -36,7 +35,7 @@ if TYPE_CHECKING:
     from pypaimon.table.table import Table
 
 
-class ManifestListManager(ManifestListReader):
+class ManifestListManager:
     """Manager for manifest list files in Avro format using unified FileIO."""
 
     def __init__(self, table: "Table"):
