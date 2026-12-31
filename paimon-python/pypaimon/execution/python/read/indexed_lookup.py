@@ -29,7 +29,7 @@ _MAX_OPEN_INDEX_FILES = 16
 _INDEX_CACHE_BYTES = 32 * 1024 * 1024
 
 
-def prepare_lookup(table, key):
+def new_indexed_lookup(table, key):
     from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
         DataEvolutionGlobalIndexScanner,
     )
@@ -50,7 +50,7 @@ def prepare_lookup(table, key):
     snapshot = table.resolve_snapshot()
     if snapshot is None:
         raise ValueError("A complete single-column BTree or Bitmap index is required; use an ordinary Ray join")
-    table = table.copy_with_snapshot(snapshot)
+    table = table._copy_with_snapshot(snapshot)
     # A past writer may have used IGNORE without persisting it in the table options.
     freshness_view = table.copy_without_time_travel({"global-index.column-update-action": "IGNORE"})
     if not key_indexes_are_fresh(freshness_view, snapshot, [key], None):
@@ -62,13 +62,13 @@ def prepare_lookup(table, key):
     with scanner:
         if scanner.unindexed_ranges(predicate, search_mode=GlobalIndexSearchMode.DETAIL):
             raise ValueError("Lookup index coverage is incomplete; rebuild it or use an ordinary Ray join")
-    return table
+    return LookupIndex(table, key, snapshot)
 
 
 class LookupIndex:
     """Cache shard metadata while bounding open readers independently of batch size."""
 
-    def __init__(self, table, key):
+    def __init__(self, table, key, snapshot):
         from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
             is_supported_scalar_index,
         )
@@ -78,14 +78,17 @@ class LookupIndex:
         # Cache only this scanner's reads, including externally named index files.
         # Scoped scanners still close remote streams after each bounded group.
         self.key = key
-        self.snapshot = table.resolve_snapshot()
-        self.table = table.copy_with_snapshot(self.snapshot)
+        self._snapshot = snapshot
+        self.table = table
         self.table.file_io = CachingFileIO(
             table.file_io, LocalMemoryCacheManager(_INDEX_CACHE_BYTES, 64 * 1024), set(FileType))
         field_id = table.field_dict[key].id
         self.files = [entry.index_file for entry in table.metadata_reader().index_entries(
-            self.snapshot, lambda entry: is_supported_scalar_index(entry.index_file)
+            self._snapshot, lambda entry: is_supported_scalar_index(entry.index_file)
             and entry.index_file.global_index_meta.index_field_id == field_id)]
+
+    def snapshot(self):
+        return self._snapshot
 
     def scan(self, predicate):
         from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
@@ -97,19 +100,14 @@ class LookupIndex:
         for start in range(0, len(self.files), _MAX_OPEN_INDEX_FILES):
             with DataEvolutionGlobalIndexScanner.create(
                     self.table, index_files=self.files[start:start + _MAX_OPEN_INDEX_FILES],
-                    snapshot=self.snapshot) as scanner:
+                    snapshot=self._snapshot) as scanner:
                 matches = scanner.scan(predicate)
                 if matches is None or not matches.is_exact():
                     raise ValueError("Lookup index cannot evaluate these keys exactly; use an ordinary Ray join")
                 result = result.or_(matches)
         return result
 
-    def plan(self, builder, keys):
+    def plan(self, keys):
+        builder = self.table.new_read_builder()
         predicate = builder.new_predicate_builder().is_in(self.key, keys.to_pylist())
-        result = self.scan(predicate)
-        if result is None or not result.is_exact():
-            raise ValueError("Lookup index cannot evaluate these keys exactly; use an ordinary Ray join")
-        return builder.new_scan().with_global_index_result(result).plan()
-
-    def close(self):
-        self.files.clear()
+        return builder.new_scan().with_global_index_result(self.scan(predicate)).plan()

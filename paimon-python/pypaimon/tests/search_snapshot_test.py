@@ -159,7 +159,7 @@ def test_time_travel_survives_concurrent_writes_and_retained_tag_snapshot(table,
     def update_before_lookup(execution, result):
         table.update("id = 1", {"category": "blocked"})
         if selector in ("tag", "version"):
-            assert execution._table._read_snapshot.id == source.id
+            assert execution._table.resolve_snapshot().id == source.id
         # Read-option copies must retain the captured snapshot too.
         execution._table = execution._table.copy({"read.batch-size": "2"})
         return lookup(execution, result)

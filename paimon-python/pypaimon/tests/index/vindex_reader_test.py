@@ -183,7 +183,7 @@ def test_python_reader_uses_core_without_third_party_search(index_bytes, batch):
                 assert isinstance(first, GlobalIndexResult)
                 assert sorted(first.row_ids()) == [1, 4]
                 best = result.top_k(1)
-                assert result._bitmap is best._bitmap is None
+                assert "_bitmap" not in vars(result) and "_bitmap" not in vars(best)
                 assert "_id_to_scores" not in vars(result)
                 assert len(best._native_result) == 1
             assert [sorted(result.results()) for result in results] == [[1, 4]] * len(results)
@@ -203,7 +203,7 @@ def test_python_reader_uses_core_without_third_party_search(index_bytes, batch):
             else:
                 matches = [shard.visit_vector_search(filtered).result()]
             for hit in matches:
-                assert hit._native_result is not None and hit._bitmap is None
+                assert hit._native_result is not None and "_bitmap" not in vars(hit)
                 assert '_id_to_scores' not in vars(hit)
             assert [list(result.results()) for result in matches] == [[103]] * len(results)
             assert matches[0].score_getter()(103) == pytest.approx(reference[3])

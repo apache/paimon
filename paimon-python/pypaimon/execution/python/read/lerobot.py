@@ -17,7 +17,18 @@
 
 import os
 
-from pypaimon.multimodal.lerobot.reader import _MISSING_FRAME_INDEX
+from pypaimon.multimodal.lerobot.reader import _FRAME_AUTH_ERROR, _MISSING_FRAME_INDEX
+
+
+def frame_reader(table, snapshot, columns):
+    from pypaimon.table.source.query_auth_split import split_auth
+    plan = table.new_read_builder().with_projection(columns).new_scan().plan()
+    splits = plan.splits()
+    if any(auth and (auth.filter or auth.column_masking) for auth in map(split_auth, splits)):
+        raise ValueError(_FRAME_AUTH_ERROR)
+    if plan.snapshot_id != snapshot.id:
+        raise ValueError("LeRobot frame snapshot changed after planning.")
+    return _FrameLocator(table, snapshot, splits)
 
 
 class _FrameLocator:

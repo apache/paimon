@@ -93,10 +93,11 @@ class NativeTableScan:
     def group_by_bucket(self):
         return self.plan().group_by_bucket()
 
-    def ranged_splits(self, column):
-        plan = self.plan()
-        min_max = plan.split_min_max(column)
-        return [(split, *(pair or (None, None))) for split, pair in zip(plan.splits(), min_max)]
+    def group_by_range(self, other, key, other_key, count, maximum):
+        left, right = self.plan(), other.plan()
+        if not left or not right:
+            return []
+        return left.group_by_range(right, key, other_key, min(maximum, count or max(len(left), len(right))))
 
     def file_group_ranges(self):
         from pypaimon.utils.range import Range
@@ -129,3 +130,32 @@ class NativeTableScan:
         except Exception as e:
             runtime.propagate_fork_safety_error(e)
             raise
+
+
+class FrameReader:
+    """Plan only the requested keys. Authorization can also restrict the initial projection."""
+
+    def __init__(self, table, snapshot, columns):
+        self.snapshot_id = snapshot.id
+        if table.options.query_auth_enabled:
+            self._plan(table.new_read_builder().with_projection(columns))
+
+    def _plan(self, builder):
+        from pypaimon.multimodal.lerobot.reader import _FRAME_AUTH_ERROR
+        plan = builder.new_scan().plan()
+        if plan.has_query_auth_rules():
+            raise ValueError(_FRAME_AUTH_ERROR)
+        if plan.snapshot_id() != self.snapshot_id:
+            raise ValueError("LeRobot frame snapshot changed after planning.")
+        return plan
+
+    def read(self, builder, predicate, require_index):
+        from pypaimon.multimodal.lerobot.reader import _MISSING_FRAME_INDEX
+        builder = builder.with_filter(predicate)
+        plan = self._plan(builder)
+        if require_index and not plan.used_global_index():
+            raise RuntimeError(_MISSING_FRAME_INDEX)
+        return builder.new_read().to_arrow(plan)
+
+    def close(self):
+        pass

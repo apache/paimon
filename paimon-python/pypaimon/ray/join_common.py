@@ -69,9 +69,3 @@ def read_splits(table_id, catalog_options, projection, splits, schema_id,
     if predicate is not None:
         rb = rb.with_filter(predicate)
     return rb.new_read().to_arrow(splits)
-
-
-def pin_latest_snapshot(table):
-    """Select a full read at the branch head without mutating the cached table."""
-    snapshot = table.latest_snapshot()
-    return None if snapshot is None else table._copy_with_snapshot(snapshot)

@@ -15,23 +15,13 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Pin and reuse the core lookup index for Ray workers."""
+class SearchSplit:
+    """Load optional transport fields on first access, preserving mutable dataclass values."""
 
-
-def prepare_lookup(table, key):
-    from pypaimon.execution.native.read.builder import _native_read_builder
-    from pypaimon.execution.native.metadata import _snapshot
-    lookup = _native_read_builder(table).new_indexed_lookup(key)
-    return table.copy_with_snapshot(_snapshot(lookup.snapshot()))
-
-
-class LookupIndex:
-    def __init__(self, table, key):
-        from pypaimon.execution.native.read.builder import _native_read_builder
-        self.lookup = _native_read_builder(table).new_indexed_lookup(key)
-
-    def plan(self, builder, keys):
-        return self.lookup.plan(keys)
-
-    def close(self):
-        self.lookup = None
+    def __getattr__(self, name):
+        source = vars(self).get('_fields')
+        if source is None or name not in self.__dataclass_fields__:
+            raise AttributeError(name)
+        value = source(name)
+        vars(self)[name] = value
+        return value

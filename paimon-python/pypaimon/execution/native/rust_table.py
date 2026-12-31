@@ -67,10 +67,9 @@ class NativeReadBuilder(ReadBuilder):
 
         return builder, materialize, parallelism
 
-    @staticmethod
-    def indexed_lookup():
-        from pypaimon.execution.native.read import indexed_lookup
-        return indexed_lookup
+    def new_indexed_lookup(self, key):
+        from pypaimon.execution.native.read.builder import _native_read_builder
+        return _native_read_builder(self.table).new_indexed_lookup(key)
 
     @staticmethod
     def system_table_type(table):
@@ -83,9 +82,15 @@ class NativeReadBuilder(ReadBuilder):
         return read_system_table(read, splits[0]) if splits else read._empty_table()
 
     @staticmethod
-    def frame_locator(table, snapshot, plan):
-        # Core applies frame predicates directly in the snapshot scan.
-        return None
+    def window_index(row_ids, group_starts):
+        import pyarrow as pa
+        from pypaimon_rust.data import WindowIndex
+        return WindowIndex(pa.array(row_ids, type=pa.int64()), pa.array(group_starts, type=pa.int64()))
+
+    @staticmethod
+    def frame_reader(table, snapshot, columns):
+        from pypaimon.execution.native.read.plan import FrameReader
+        return FrameReader(table, snapshot, columns)
 
     @staticmethod
     def episode_reader():
@@ -328,9 +333,22 @@ class RustTable(Table):
         self._require_file_store("snapshots")
         return _snapshot(self._native_table().latest_snapshot())
 
+    def pin_read_view(self):
+        if self.is_snapshot_pinned():
+            return self
+        self._require_file_store("snapshots")
+        return self.copy_with_snapshot(self._native_table().resolve_snapshot())
+
+    def _pin_latest_snapshot(self):
+        snapshot = self._native_table().latest_snapshot()
+        return None if snapshot is None else self._copy_with_snapshot(snapshot)
+
     def resolve_snapshot(self):
         self._require_file_store("snapshots")
         if self.is_snapshot_pinned():
+            from pypaimon_rust.datafusion import Snapshot
+            if isinstance(self._read_snapshot, Snapshot):
+                self._read_snapshot = _snapshot(self._read_snapshot)
             return self._read_snapshot
         return _snapshot(self._native_table().resolve_snapshot())
 

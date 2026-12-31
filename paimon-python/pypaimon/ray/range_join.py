@@ -23,31 +23,25 @@ bounds participate in every range and are filtered in memory.
 
 from typing import Any, Dict, List, Optional
 
-from pypaimon.table.source.split import is_native_split
+from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.ray.join_common import (
     OnSpec,
-    get_table,
     key_type,
     norm_on,
-    pin_latest_snapshot,
     read_splits,
 )
 
 __all__ = ["range_join"]
 
 _MAX_RANGES = 512
-# Cap total re-read to this many full scans of the read bytes (see _bounded_ranges).
-_REREAD_BUDGET = 2
 
 
-def _plan_ranged_splits(table_id, catalog_options, projection, range_col, partitions=None):
-    """Plan ``(split, min, max)`` entries on the driver."""
+def _range_scan(table, projection, partitions):
     from pypaimon.common.predicate_builder import PredicateBuilder
-    table = get_table(table_id, catalog_options, None, "range_join")
     schema_id = table.schema().id
-    table = pin_latest_snapshot(table)
+    table = table._pin_latest_snapshot()
     if table is None:
-        return [], schema_id
+        return None, schema_id
     rb = table.new_read_builder()
     if partitions:
         # Build the partition predicate before projection, so its field list still has
@@ -58,78 +52,7 @@ def _plan_ranged_splits(table_id, catalog_options, projection, range_col, partit
              for c, v in partitions.items()]))
     if projection is not None:
         rb = rb.with_projection(projection)
-    return rb.new_scan()._execution.ranged_splits(range_col), schema_id
-
-
-def _cut_points(ranged_sides, num_ranges):
-    """Pick ``num_ranges - 1`` cut values from row-count-weighted file boundaries."""
-    points = []
-    for ranged in ranged_sides:
-        for split, lo, hi in ranged:
-            if lo is None:
-                continue
-            rows = _split_rows(split)
-            points.append((lo, rows / 2.0))
-            points.append((hi, rows / 2.0))
-    if not points:
-        return []
-    points.sort(key=lambda p: p[0])
-    total = sum(w for _, w in points)
-    cuts, acc, k = [], 0.0, 1
-    for value, weight in points:
-        acc += weight
-        if k >= num_ranges:
-            break
-        if acc >= total * k / num_ranges:
-            if not cuts or value > cuts[-1]:  # strictly increasing
-                cuts.append(value)
-                k += 1
-    return cuts
-
-
-def _split_rows(split):
-    return split.row_count() if is_native_split(split) else split.row_count
-
-
-def _split_bytes(split):
-    # Re-read cost is bytes, not rows: a wide-row split is cheap by rows, costly by I/O.
-    return split.total_size() if is_native_split(split) else split.file_size
-
-
-def _total_reads(l_ranged, r_ranged, ranges):
-    """Bytes physically read = each split's bytes times the ranges it overlaps (each range
-    reads the whole split and clips). Counts unknown-stats and wide known splits alike."""
-    reads = 0
-    for ranged in (l_ranged, r_ranged):
-        for split, lo, hi in ranged:
-            spans = sum(1 for r_lo, r_hi in ranges if _overlaps(lo, hi, r_lo, r_hi))
-            reads += _split_bytes(split) * spans
-    return reads
-
-
-def _bounded_ranges(l_ranged, r_ranged, num_ranges):
-    """Cut into ``num_ranges`` ranges, halving until total re-read <= _REREAD_BUDGET full
-    scans of bytes, so poorly clustered input can't cost far more than one scan."""
-    total_bytes = sum(_split_bytes(s)
-                      for ranged in (l_ranged, r_ranged) for s, _, _ in ranged)
-    budget = _REREAD_BUDGET * max(1, total_bytes)
-    while True:
-        ranges = _ranges_from_cuts(_cut_points((l_ranged, r_ranged), num_ranges))
-        if num_ranges <= 1 or _total_reads(l_ranged, r_ranged, ranges) <= budget:
-            return ranges
-        num_ranges = max(1, num_ranges // 2)
-
-
-def _ranges_from_cuts(cuts):
-    # Half-open [lo, hi); None = unbounded end.
-    bounds = [None] + cuts + [None]
-    return [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
-
-
-def _overlaps(lo, hi, r_lo, r_hi):
-    if lo is None:  # unknown split range: belongs to every range
-        return True
-    return (r_lo is None or hi >= r_lo) and (r_hi is None or lo < r_hi)
+    return rb.new_scan()._execution, schema_id
 
 
 def _restrict_to_range(arrow_table, col, lo, hi):
@@ -191,8 +114,8 @@ def range_join(
         # ranges plus null-key handling; only inner is supported for now.
         raise ValueError(f"range_join currently supports only join_type='inner'; got {join_type!r}.")
 
-    ltable = get_table(left, catalog_options, None, "range_join")
-    rtable = get_table(right, catalog_options, None, "range_join")
+    catalog = CatalogFactory.create(catalog_options)
+    ltable, rtable = catalog.get_table(left), catalog.get_table(right)
 
     # Partition filters must name partition columns, else they'd be silently ignored.
     for name, tbl, parts in (("left_partitions", ltable, left_partitions),
@@ -255,10 +178,8 @@ def range_join(
             "key names and the right non-key columns; project or rename the overlap away.")
 
     l_range_col, r_range_col = lkeys[0], rkeys[0]
-    l_ranged, l_schema_id = _plan_ranged_splits(
-        left, catalog_options, left_projection, l_range_col, left_partitions)
-    r_ranged, r_schema_id = _plan_ranged_splits(
-        right, catalog_options, right_projection, r_range_col, right_partitions)
+    left_scan, l_schema_id = _range_scan(ltable, left_projection, left_partitions)
+    right_scan, r_schema_id = _range_scan(rtable, right_projection, right_partitions)
 
     def _empty():
         empty = read_splits(
@@ -267,16 +188,11 @@ def range_join(
             keys=lkeys, right_keys=rkeys, join_type=join_type)
         return ray.data.from_arrow(empty)
 
-    if not l_ranged or not r_ranged:  # inner join: one empty side, empty result
+    if left_scan is None or right_scan is None:
         return _empty()
-
-    if num_ranges is None:
-        num_ranges = max(len(l_ranged), len(r_ranged))
-    elif not isinstance(num_ranges, int) or num_ranges < 1:
+    if num_ranges is not None and (not isinstance(num_ranges, int) or num_ranges < 1):
         raise ValueError(f"num_ranges must be an int >= 1; got {num_ranges!r}.")
-    num_ranges = max(1, min(_MAX_RANGES, num_ranges))  # cap tasks even when explicit
-    # Reduce ranges until total re-read stays bounded -- see _bounded_ranges.
-    ranges = _bounded_ranges(l_ranged, r_ranged, num_ranges)
+    groups = left_scan.group_by_range(right_scan, l_range_col, r_range_col, num_ranges, _MAX_RANGES)
 
     def _join_range(left_splits, right_splits, lo, hi):
         # No predicate pushdown: the range key may be schema-evolved (e.g. a file stored
@@ -295,12 +211,10 @@ def range_join(
     # ``@ray.remote()`` (empty parens) is rejected by Ray, so wrap conditionally.
     remote_fn = ray.remote(**ray_remote_args)(_join_range) if ray_remote_args else ray.remote(_join_range)
     refs = []
-    for r_lo, r_hi in ranges:
-        ls = [s for s, lo, hi in l_ranged if _overlaps(lo, hi, r_lo, r_hi)]
-        rs = [s for s, lo, hi in r_ranged if _overlaps(lo, hi, r_lo, r_hi)]
-        if not ls or not rs:  # inner join: a one-sided range can't match
+    for group in groups:
+        if not group.left or not group.right:  # inner join: a one-sided range can't match
             continue
-        refs.append(remote_fn.remote(ls, rs, r_lo, r_hi))
+        refs.append(remote_fn.remote(group.left, group.right, group.lower, group.upper))
     if not refs:
         return _empty()
     # Keep each range's result as a distributed object ref -- never pulled into the driver.
