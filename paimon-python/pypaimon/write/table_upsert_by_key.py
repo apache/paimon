@@ -33,9 +33,11 @@ class TableUpsertByKey:
 
     def upsert(self, data, upsert_keys: List[str], update_cols: Optional[List[str]] = None) -> List[BatchCommitMessage]:
         """Update all matching rows and append unmatched keys."""
-        return self.table._write.upsert(self, data, upsert_keys, update_cols).upsert()
+        return self.table._write.upsert(
+            self, data, upsert_keys, update_cols, commit_identifier=self.commit_identifier)
 
     def upsert_rows(self, rows, upsert_keys: List[str],
                     update_cols: Optional[List[str]] = None) -> List[BatchCommitMessage]:
         """Backward-compatible row entry point for upsert."""
-        return self.table._write.upsert(self, rows, upsert_keys, update_cols).upsert()
+        return self.table._write.upsert(
+            self, rows, upsert_keys, update_cols, commit_identifier=self.commit_identifier)

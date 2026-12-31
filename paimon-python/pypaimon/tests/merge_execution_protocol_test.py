@@ -41,27 +41,29 @@ def native_protocol(monkeypatch, request):
 
     class MergeBatchExecution:
         @classmethod
-        def for_updates(cls, input_schema, output_schema, when_matched):
+        def for_updates(cls, input_schema, output_schema, when_matched, *, on_pairs):
             assert all(isinstance(clause, WhenMatched) for clause in when_matched)
-            return cls((input_schema, output_schema, when_matched, 'update'))
+            return cls((input_schema, output_schema, when_matched, 'update'), on_pairs)
 
         @classmethod
-        def for_deletes(cls, input_schema, when_matched):
+        def for_deletes(cls, input_schema, when_matched, *, on_pairs):
             assert all(isinstance(clause, WhenMatched) for clause in when_matched)
             schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False)])
-            return cls((input_schema, schema, when_matched, 'delete'))
+            return cls((input_schema, schema, when_matched, 'delete'), on_pairs)
 
         @classmethod
         def for_inserts(cls, input_schema, output_schema, when_not_matched):
             assert all(isinstance(clause, WhenNotMatched) for clause in when_not_matched)
             return cls((input_schema, output_schema, when_not_matched, 'insert'))
 
-        def __init__(self, compiled):
+        def __init__(self, compiled, on_pairs=()):
+            self.on_pairs = on_pairs
             self.compiled = compiled
             calls.append(compiled)
 
         def execute(self, batch):
-            return execute(batch, self.compiled)
+            from pypaimon.execution.common.merge_arrow import restore_join_keys
+            return execute(restore_join_keys(batch, self.on_pairs), self.compiled)
 
     datafusion = merge_sdk_module()
     if request.node.get_closest_marker('execution_defaults'):
@@ -119,7 +121,7 @@ def test_update_restores_callable_aliases_and_preserves_result_chunks(native_pro
 
     def execute(rows, compiled):
         input_schema, output_schema, clauses, mode = compiled
-        assert input_schema == batch.append_column('s.source_id', batch['t.id']).schema
+        assert input_schema == batch.schema
         assert output_schema == _update_schema()
         assert mode == 'update'
         assert clauses[0].condition == '"t.id" > 0'
@@ -242,7 +244,7 @@ def test_full_merge_uses_typed_branches_without_evaluating_callbacks(tmp_path, n
     callback = Mock(return_value=pa.array([11], pa.int32()))
     source = pa.table({'source_id': pa.array([1], pa.int32()), 'value': pa.array([11], pa.int32())})
     public_builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
-    with patch('pypaimon.execution.native.write.native_merge_into._native_table',
+    with patch('pypaimon.execution.native.write.native_update._native_table',
                return_value=native_table):
         assert public_builder.new_update().merge_into(
             source, on={'id': 'source_id'}, when_matched=[
@@ -454,12 +456,17 @@ def test_ray_preparation_does_not_require_python_datafusion(
     else:
         output_schema = ctx.plan.inserts.output_schema
         transform = transforms.for_inserts(not_matched, output_schema)
-    batch = (pa.table({'s.id': pa.array([1], pa.int32()), 's.value': pa.array([10], pa.int32())})
-             if operation == 'insert' else _joined_batch())
+    batch = (pa.table({'s.id': pa.array([1, 2], pa.int32())}) if operation == 'insert'
+             else _joined_batch().drop(['s.value']))
+    batch = batch.append_column('s.value', pa.array([10, -1], pa.int32()))
+    transform = pickle.loads(pickle.dumps(transform))
     result = transform(batch)
     assert result.schema == output_schema
-    assert result.num_rows == batch.num_rows
-    assert (matched or not_matched)[0].condition == 's.value > 0'
+    assert result.num_rows == 1
+    if operation != 'insert':
+        assert result['_ROW_ID'].to_pylist() == [7]
+    if operation != 'delete':
+        assert result['value'].to_pylist() == [5]
 
 
 @pytest.mark.parametrize('operation', ['update', 'delete', 'insert'])
@@ -508,7 +515,7 @@ sys.meta_path.insert(0, RejectOtherBackend())
 if native:
     class MergeBatchExecution:
         @classmethod
-        def for_updates(cls, input_schema, output_schema, when_matched):
+        def for_updates(cls, input_schema, output_schema, when_matched, *, on_pairs):
             return cls(output_schema)
         def __init__(self, output_schema):
             self.output_schema = output_schema

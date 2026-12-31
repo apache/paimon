@@ -109,7 +109,6 @@ def test_batch_prepare_rejects_every_argument_before_mutating_either_backend(
             writer.prepare_commit(*args, **kwargs)
         prepare.assert_not_called()
         assert not hasattr(writer, 'batch_committed')
-        assert writer._batch_committed is False
     finally:
         writer.close()
 

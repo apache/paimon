@@ -17,6 +17,7 @@
 
 from typing import List
 
+from pypaimon.execution.common.row_id import create_row_id_delete_execution
 from pypaimon.table.sink import BatchCommitMessage
 from pypaimon.write.row_input import RowIdInput
 
@@ -31,8 +32,3 @@ class TableDeleteByRowId:
     def delete(self, row_ids: RowIdInput) -> List[BatchCommitMessage]:
         """Delete sequence or integer Arrow IDs; duplicate IDs are idempotent."""
         return self._delete(row_ids)
-
-
-def create_row_id_delete_execution(table, precomputed=None):
-    """Select one deleter, reusing captured metadata when supplied."""
-    return table._write.create_row_id_delete(table, precomputed)

@@ -28,9 +28,8 @@ from pypaimon.write.table_write import StreamTableWrite, TableWrite
 
 class WriteBuilder(ABC):
     def __init__(self, table: Table):
-        from pypaimon.execution.common.commit import new_commit_user
         self.table = table
-        self.commit_user = new_commit_user(table)
+        self.commit_user = table._write.new_commit_user(table)
         self.restore_snapshot_id = None
 
     def new_write(self) -> TableWrite:
@@ -46,7 +45,7 @@ class WriteBuilder(ABC):
         """Restore dynamic-bucket data and HASH state from a snapshot; 0 is empty."""
         if isinstance(snapshot_id, bool) or not isinstance(snapshot_id, int) or snapshot_id < 0:
             raise ValueError('Restore snapshot id must be a nonnegative integer')
-        self.table._write.validate_restore_snapshot(self.table, snapshot_id)
+        self.table._write.validate_restore_snapshot(self, snapshot_id)
         self.restore_snapshot_id = snapshot_id
         return self
 
@@ -58,11 +57,10 @@ class WriteBuilder(ABC):
         applications. Configure it before creating operations; existing
         operations retain the identity they were created with.
         """
+        if not isinstance(commit_user, str):
+            raise TypeError('commit_user must be a string')
         self.commit_user = commit_user
         return self
-
-    def _new_writer(self, *args, **kwargs):
-        return self.table._write.new_writer(self.table, self.commit_user, *args, **kwargs)
 
 
 class BatchWriteBuilder(WriteBuilder, sink.BatchWriteBuilder):
@@ -79,9 +77,13 @@ class BatchWriteBuilder(WriteBuilder, sink.BatchWriteBuilder):
         return self
 
     def new_write(self) -> sink.BatchTableWrite:
-        return self._new_writer(self.static_partition, restore_snapshot_id=self.restore_snapshot_id)
+        return self.table._write.new_writer(
+            self.table, self.commit_user, self.static_partition, restore_snapshot_id=self.restore_snapshot_id)
 
     def new_update(self) -> BatchTableUpdate:
+        """Create a batch updater. Updates cannot use an overwrite builder."""
+        if self.static_partition is not None:
+            raise ValueError('BatchTableUpdate does not support overwrite')
         return BatchTableUpdate(self.table, self.commit_user)
 
     def new_commit(self) -> BatchTableCommit:
@@ -91,7 +93,8 @@ class BatchWriteBuilder(WriteBuilder, sink.BatchWriteBuilder):
 class StreamWriteBuilder(WriteBuilder):
 
     def new_write(self) -> StreamTableWrite:
-        return self._new_writer(stream=True, restore_snapshot_id=self.restore_snapshot_id)
+        return self.table._write.new_writer(
+            self.table, self.commit_user, stream=True, restore_snapshot_id=self.restore_snapshot_id)
 
     def new_update(self) -> StreamTableUpdate:
         return StreamTableUpdate(self.table, self.commit_user)

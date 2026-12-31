@@ -25,31 +25,24 @@ from pypaimon.table import sink
 from pypaimon.schema.data_types import PyarrowFieldParser, is_blob_file_field
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.execution.native.table import _native_table
-from pypaimon.execution.common.row_input import row_to_named_values, validate_write_columns
+from pypaimon.execution.common.row_input import batch_callback, row_to_named_values
 
 
 def create_native_write(table, commit_user, static_partition=None, stream=False,
-                        *, fixed_bucket=False, bucket_plan=None, restore_snapshot_id=None):
+                        *, fixed_bucket=False, bucket_plan=None, restore_snapshot_id=None, context=None):
     """Wrap the selected Rust writer once, keeping the public batch and stream signatures."""
-    native_table = _native_table(table)
+    if context is None:
+        from pypaimon.execution.native.write.builder import _WriteContext
+        context = _WriteContext(_native_table(table), stream, commit_user, static_partition, restore_snapshot_id,
+                                fixed_bucket=fixed_bucket)
     if fixed_bucket:
-        builder = native_table.new_postpone_fixed_bucket_write_builder().with_commit_user(commit_user)
+        builder = context.builder
         if bucket_plan is not None:
-            builder = builder.with_bucket_plan(bucket_plan.to_arrow(table))
-        if static_partition is not None:
-            builder = builder.with_overwrite(static_partition)
+            builder.with_bucket_plan(bucket_plan.to_arrow(table))
         return NativePostponeFixedBucketTableWrite(
             table, commit_user, static_partition, bucket_plan, builder.new_write())
-    if stream:
-        builder = native_table.new_stream_write_builder().with_commit_user(commit_user)
-    else:
-        builder = native_table.new_batch_write_builder().with_commit_user(commit_user)
-        if static_partition is not None:
-            builder = builder.with_overwrite(static_partition)
-    if restore_snapshot_id is not None:
-        builder.with_restore_snapshot(restore_snapshot_id)
     writer = NativeStreamTableWrite if stream else NativeBatchTableWrite
-    return writer(table, commit_user, static_partition, builder.new_write())
+    return writer(table, commit_user, static_partition, context.builder.new_write())
 
 
 class NativeTableWrite:
@@ -85,7 +78,7 @@ class NativeTableWrite:
         return pa.schema([self._table_schema.field(name) for name in self._write_cols])
 
     def with_write_type(self, write_cols):
-        names = validate_write_columns(write_cols)
+        names = list(write_cols)
         self._native_writer.with_write_type(names)
         self.__dict__.pop('_schema', None)
         self._write_cols = names
@@ -123,8 +116,7 @@ class NativeTableWrite:
 
     def write_arrow(self, data, bucket=None, *, write_batch=None):
         if write_batch is None:
-            from pypaimon.write.table_write import _batch_callback
-            write_batch = _batch_callback(self, NativeTableWrite.write_arrow_batch)
+            write_batch = batch_callback(self, NativeTableWrite.write_arrow_batch)
         if write_batch is None:
             return self._native_writer.write_arrow(data, bucket)
         if isinstance(data, pa.RecordBatch):
@@ -198,15 +190,10 @@ class NativeTableWrite:
 
 
 class NativeBatchTableWrite(NativeTableWrite, sink.BatchTableWrite):
-    _batch_committed = False
-
     def _prepare_commit(self, commit_identifier):
         return self.prepare_commit()
 
     def prepare_commit(self) -> List[sink.BatchCommitMessage]:
-        if self._batch_committed:
-            raise RuntimeError('BatchTableWrite only supports one-time committing.')
-        self._batch_committed = True
         try:
             messages = self._native_writer.prepare_commit()
         finally:

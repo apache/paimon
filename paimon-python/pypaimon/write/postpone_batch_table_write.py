@@ -17,8 +17,6 @@
 
 from typing import Optional
 
-import pyarrow as pa
-
 from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.write.table_write import BatchTableWrite
 from pypaimon.write.write_builder import BatchWriteBuilder
@@ -41,8 +39,8 @@ class PostponeFixedBucketWriteBuilder(BatchWriteBuilder):
         return self
 
     def new_write(self):
-        return self._new_writer(
-            self.static_partition,
+        return self.table._write.new_writer(
+            self.table, self.commit_user, self.static_partition,
             fixed_bucket=True, bucket_plan=self._bucket_plan,
             restore_snapshot_id=self.restore_snapshot_id)
 
@@ -52,9 +50,6 @@ class PostponeFixedBucketBatchTableWrite(BatchTableWrite):
 
     def __init__(self, table, commit_user, static_partition: Optional[dict] = None, bucket_plan=None):
         self._initialize(table, commit_user, static_partition, fixed_bucket=True, bucket_plan=bucket_plan)
-
-    def write_arrow(self, table: pa.Table, bucket=None):
-        return super().write_arrow(table, bucket)
 
     def _distributed_write_options(self, *, overwrite=False):
         return self._execution._distributed_write_options(overwrite=overwrite)
