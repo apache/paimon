@@ -33,9 +33,8 @@ from pypaimon.execution.python.read.search.primary_key_full_text_scan import (
     _current_payloads,
     _should_read_source as _full_text_should_read_source,
 )
-from pypaimon.execution.python.read.search.primary_key_vector_read import (
-    PrimaryKeyVectorRead,
-    _allowed,
+from pypaimon.execution.python.read.search.primary_key_vector_read import PrimaryKeyVectorRead
+from pypaimon.execution.python.read.search.primary_key_index_read import (
     _include_row_ids,
     _indexed_payloads,
     _localized_candidates,
@@ -346,7 +345,6 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
         include = _include_row_ids(split, [source], {})
 
         self.assertEqual([], list(include))
-        self.assertFalse(_allowed(split, "data.parquet", 0))
 
     def test_pk_vector_refine_factor_overflow_is_rejected_before_search(self):
         table = SimpleNamespace(options=CoreOptions.from_dict({
@@ -636,8 +634,6 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
         include = _include_row_ids(split, sources, deleted)
         # first.parquet (local rows 0..3) is pruned; second.parquet[0, 2] map to local rows 4 and 6.
         self.assertEqual([4, 6], list(include))
-        self.assertFalse(_allowed(split, "first.parquet", 0))
-        self.assertTrue(_allowed(split, "second.parquet", 0))
 
         raw_result = SimpleNamespace(
             results=lambda: [1, 4, 5, 6],

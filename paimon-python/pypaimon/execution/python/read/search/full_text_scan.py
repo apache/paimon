@@ -19,11 +19,12 @@
 
 from collections import defaultdict
 
+from pypaimon.execution.python.globalindex.sorted_index_schema import compatible_index_files
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.table.source.search_types import (FullTextScanPlan, FullTextScan)
 from pypaimon.execution.python.globalindex.data_evolution_global_index_coverage import DataEvolutionGlobalIndexCoverage
-from pypaimon.globalindex.full_text_options import FULL_TEXT_IDENTIFIER
+from pypaimon.globalindex.index_types import FULL_TEXT_IDENTIFIER
 from pypaimon.table.source.full_text_search_split import (
     IndexFullTextSearchSplit,
     RawFullTextSearchSplit,
@@ -89,6 +90,7 @@ class DataEvolutionFullTextScan(FullTextScan):
         entries = self._table.metadata_reader().index_entries(snapshot, selected)
         all_index_files = [entry.index_file for entry in entries if index_file_filter(entry)]
         scalar_files = [entry.index_file for entry in entries if entry.index_file.index_type in ('btree', 'bitmap')]
+        scalar_files = compatible_index_files(self._table, scalar_files)
         # Java requires an existing full-text definition before admitting raw ranges.
         if not all_index_files:
             return FullTextScanPlan([], snapshot)

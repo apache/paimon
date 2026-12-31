@@ -75,6 +75,18 @@ class IndexManifestWriteTest(unittest.TestCase):
         )
         return IndexManifestEntry(kind=0, partition=partition, bucket=0, index_file=index_file)
 
+    def test_varint_lengths_cover_offsets_and_row_ids(self):
+        from pypaimon.execution.python.globalindex.index_file_utils import var_len_int_size, write_var_len_int
+        from pypaimon.execution.python.globalindex.key_serializer import _read_var_len_int
+
+        for value in (0, 1, 127, 128, 16383, 16384, 2 ** 31, 2 ** 63 - 1):
+            encoded = write_var_len_int(value)
+            self.assertEqual(len(encoded), var_len_int_size(value))
+            self.assertEqual((value, len(encoded)), _read_var_len_int(encoded))
+        for operation in (write_var_len_int, var_len_int_size):
+            with self.assertRaises(ValueError):
+                operation(-1)
+
     def test_index_keys_keep_order_but_exclude_centroid_filters(self):
         from pypaimon.execution.python.globalindex.index_file_utils import index_field_ids
 
@@ -169,6 +181,18 @@ class IndexManifestWriteTest(unittest.TestCase):
         files = {replace(index, dv_ranges=ranges)}
         self.assertIn(replace(index, dv_ranges=dict(ranges)), files)
         self.assertNotIn(replace(index, dv_ranges={'data': replace(ranges['data'], cardinality=2)}), files)
+
+    def test_duplicate_global_add_is_idempotent_but_reassignment_is_rejected(self):
+        manifest = IndexManifestFile(self._table())
+        first = self._entry("part-1", 1)
+        second = self._entry("part-2", 1)
+        name = manifest.combine_changes(None, [first, first, second], [])
+        self.assertEqual([first, second], manifest.read(name))
+        with self.assertRaisesRegex(RuntimeError, "metadata does not match"):
+            manifest.combine_changes(None, [first, replace(first, bucket=1)], [])
+        with self.assertRaisesRegex(RuntimeError, "metadata does not match"):
+            manifest.combine_changes(name, [self._entry("part-1", 2)], [])
+        self.assertIsNone(manifest.combine_deletes(name, [replace(e, kind=1) for e in (first, second)]))
 
     def test_write_read_roundtrip(self):
         imf = IndexManifestFile(self._table())

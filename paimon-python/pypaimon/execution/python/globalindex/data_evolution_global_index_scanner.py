@@ -27,8 +27,7 @@ from pypaimon.execution.python.globalindex.global_index_evaluator import (
     GlobalIndexEvaluation,
     GlobalIndexEvaluator,
 )
-from pypaimon.execution.python.globalindex.key_serializer import _parse_precision
-from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
+from pypaimon.execution.python.globalindex.sorted_index_schema import incompatible_sorted_runs, sorted_run
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
 from pypaimon.globalindex.global_index_reader import GlobalIndexReader
@@ -64,7 +63,12 @@ class DataEvolutionGlobalIndexScanner:
         partition_filter=None,
         composite_files=None,
     ):
-        index_files = _supported_scalar_index_files(index_files, fields)
+        index_files = [file for file in index_files if is_supported_scalar_index(file)]
+        composite_files = list(composite_files or [])
+        excluded = incompatible_sorted_runs(table, index_files + composite_files, fields)
+        if excluded:
+            index_files = [file for file in index_files if sorted_run(file) not in excluded]
+            composite_files = [file for file in composite_files if sorted_run(file) not in excluded]
         self._options = options or CoreOptions.from_none()
         self._executor = ThreadPoolExecutor(
             max_workers=thread_num or 32
@@ -72,7 +76,7 @@ class DataEvolutionGlobalIndexScanner:
         self._fields = fields
         self._file_io = file_io
         self._index_path = index_path
-        self._composite_groups = _group_composite_files(composite_files or [])
+        self._composite_groups = _group_composite_files(composite_files)
         self._composite_readers = {}
         self._composite_reader_lock = threading.Lock()
         self._composite_reader_locks = {}
@@ -149,7 +153,7 @@ class DataEvolutionGlobalIndexScanner:
 
         if index_files is not None:
             index_files = list(index_files)
-            scalar_files = _supported_scalar_index_files(index_files)
+            scalar_files = [file for file in index_files if is_supported_scalar_index(file)]
             composite_files = [file for file in index_files
                                if allow_composite and _is_composite_btree(file)]
             if not scalar_files and not composite_files:
@@ -521,24 +525,6 @@ def is_supported_scalar_index(index_file):
         # Composite BTree keys cannot use scalar readers or their coverage.
         and not (index_file.index_type == 'btree' and meta.extra_field_ids)
     )
-
-
-def _supported_scalar_index_files(index_files, fields=()):
-    files = [file for file in index_files if is_supported_scalar_index(file)]
-    # Snapshot-only Python writers truncated timestamps to microseconds.
-    # Exclude the whole affected field from both lookup and coverage, since
-    # several files can cover the same row range.
-    nanos = {f.id for f in fields if isinstance(f.type, AtomicType)
-             and f.type.type.startswith('TIMESTAMP') and _parse_precision(f.type.type, 6) > 6}
-    if not nanos:
-        return files
-    legacy = set()
-    for file in files:
-        meta = file.global_index_meta
-        if (meta.index_field_id in nanos and DataEvolutionIndexSourceMeta.is_data_evolution_meta(meta.source_meta)
-                and DataEvolutionIndexSourceMeta.deserialize(meta.source_meta).source_schema_id is None):
-            legacy.add(meta.index_field_id)
-    return [file for file in files if file.global_index_meta.index_field_id not in legacy]
 
 
 def _is_composite_btree(index_file):

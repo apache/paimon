@@ -112,7 +112,7 @@ class GlobalIndexUpdateActionTest(unittest.TestCase):
                 "scan_global_index_entries",
                 return_value=entries):
             with self.assertRaisesRegex(RuntimeError, "Conflicted columns"):
-                apply_global_index_update_action(table, object(), ["name"], {()})
+                apply_global_index_update_action(table, object(), {(): {"name"}})
 
     def test_default_action_rejects_extra_global_index_columns(self):
         table = _Table(CoreOptions.from_dict({}))
@@ -123,7 +123,7 @@ class GlobalIndexUpdateActionTest(unittest.TestCase):
                 "scan_global_index_entries",
                 return_value=entries):
             with self.assertRaises(RuntimeError) as ctx:
-                apply_global_index_update_action(table, object(), ["age"], {()})
+                apply_global_index_update_action(table, object(), {(): {"age"}})
 
         self.assertIn("'age'", str(ctx.exception))
         self.assertIn("Conflicted columns: ['age']", str(ctx.exception))
@@ -143,11 +143,11 @@ class GlobalIndexUpdateActionTest(unittest.TestCase):
                 "pypaimon.execution.python.write.global_index_update_checker.scan_global_index_entries",
                 return_value=[entry]):
             self.assertEqual([], apply_global_index_update_action(
-                table, object(), ["name"], {("p0",)}, [deleted]))
+                table, object(), {("p0",): {"name"}}, [deleted]))
             for name, other in variants.items():
                 with self.subTest(identity=name):
                     with self.assertRaisesRegex(RuntimeError, "Conflicted columns"):
-                        apply_global_index_update_action(table, object(), ["name"], {("p0",)}, [other])
+                        apply_global_index_update_action(table, object(), {("p0",): {"name"}}, [other])
 
     def test_ignore_action_skips_global_index_handling(self):
         options = CoreOptions.from_dict({
@@ -161,8 +161,7 @@ class GlobalIndexUpdateActionTest(unittest.TestCase):
             messages = apply_global_index_update_action(
                 table,
                 object(),
-                ["name"],
-                {()},
+                {(): {"name"}},
             )
 
         self.assertEqual([], messages)
@@ -186,8 +185,7 @@ class GlobalIndexUpdateActionTest(unittest.TestCase):
             messages = apply_global_index_update_action(
                 table,
                 object(),
-                ["name"],
-                {("2026-06-17",)},
+                {("2026-06-17",): {"name"}},
             )
 
         self.assertEqual(1, len(messages))
@@ -219,8 +217,7 @@ class GlobalIndexUpdateActionTest(unittest.TestCase):
             messages = apply_global_index_update_action(
                 table,
                 object(),
-                ["age"],
-                {("2026-06-17",)},
+                {("2026-06-17",): {"age"}},
             )
 
         self.assertEqual(

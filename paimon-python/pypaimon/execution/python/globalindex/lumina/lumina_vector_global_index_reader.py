@@ -26,7 +26,7 @@ import threading
 
 import numpy as np
 
-from pypaimon.globalindex.global_index_reader import _BatchVectorReader
+from pypaimon.execution.python.globalindex.batch_vector_reader import _BatchVectorReader
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.globalindex.index_types import (
     LUMINA_IDENTIFIER, LUMINA_VECTOR_ANN_IDENTIFIER, LUMINA_IDENTIFIERS,
@@ -84,6 +84,15 @@ class LuminaVectorGlobalIndexReader(_BatchVectorReader):
         self._stream = None
         self._load_lock = threading.Lock()
 
+    def _metadata(self):
+        if self._index_meta is None:
+            from pypaimon.execution.python.globalindex.lumina.lumina_index_meta import LuminaIndexMeta
+            self._index_meta = LuminaIndexMeta.deserialize(self._io_meta.metadata)
+        return self._index_meta
+
+    def vector_metric(self):
+        return self._metadata().distance_metric
+
     def _run_search(self, vectors, limit, include_row_ids, query_options):
         """Run one native batch search; result ``i`` maps to ``vectors[i]`` (``None`` if
         no hits). Single search is the n == 1 case, shared by both visit paths.
@@ -135,15 +144,13 @@ class LuminaVectorGlobalIndexReader(_BatchVectorReader):
                 return
 
             from lumina_data import LuminaSearcher
-            from pypaimon.execution.python.globalindex.lumina.lumina_index_meta import LuminaIndexMeta
             from pypaimon.execution.python.globalindex.lumina.lumina_vector_index_options import (
                 strip_lumina_options,
             )
 
-            self._index_meta = LuminaIndexMeta.deserialize(self._io_meta.metadata)
             self._options = _merge_options(
                 strip_lumina_options(self._table_options),
-                self._index_meta.options,
+                self._metadata().options,
                 {},
             )
 

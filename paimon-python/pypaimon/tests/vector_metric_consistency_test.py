@@ -389,6 +389,22 @@ class VectorMetricResolutionTest(unittest.TestCase):
         native.close.assert_called_once_with()
         self.table.file_io.new_input_stream.return_value.close.assert_called_once_with()
 
+    def test_filtered_lumina_search_uses_persisted_l2_without_opening_the_index(self):
+        _install_raw_vector_read_builder(self.table, 'embedding', {0: [1.0], 1: [3.0]})
+        self.table.file_io = Mock()
+        for kind in ('lumina', 'lumina-vector-ann'):
+            entry = _entry(None, 1, kind, 'vectors.index', 0, 1)
+            entry.index_file.global_index_meta.index_meta = b'{"index.dimension":"1","distance.metric":"l2"}'
+            split = IndexVectorSearchSplit(0, 1, [entry.index_file])
+            for batch in (False, True):
+                with self.subTest(kind=kind, batch=batch):
+                    reader = self._reader(batch=batch)
+                    reader._filter = Mock()
+                    with patch.object(reader, '_scalar_index_result', return_value=None):
+                        results = reader.read_batch([split]) if batch else [reader.read([split])]
+                    self.assertEqual([[0]], [list(result.results()) for result in results])
+        self.table.file_io.new_input_stream.assert_not_called()
+
     def test_lumina_open_closes_stream_on_interrupt(self):
         from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
         from pypaimon.execution.python.globalindex.lumina.lumina_vector_global_index_reader import (

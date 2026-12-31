@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import Sequence, Set, Tuple
+from typing import Dict, Set, Tuple
 
 from pypaimon.execution.python.schema.data_file import data_file_fields
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexColumnUpdateAction
@@ -60,11 +60,11 @@ def indexed_field_names(global_index_meta, field_by_id) -> set:
 def _updated_columns_for_commit(table, messages):
     """Resolve physical update columns by field identity across schema changes."""
     if table.options.get(CoreOptions.GLOBAL_INDEX_COLUMN_UPDATE_ACTION) == GlobalIndexColumnUpdateAction.IGNORE:
-        return set(), set()
+        return {}
     current = table.table_schema
     schemas = {current.id: current}
     names_by_id = {field.id: field.name for field in current.fields}
-    columns, partitions = set(), set()
+    columns = {}
     for message in messages:
         if message.check_from_snapshot is None:
             continue
@@ -82,19 +82,17 @@ def _updated_columns_for_commit(table, messages):
             written = {names_by_id[field.id] for field in data_file_fields(schema, file.write_cols)
                        if field.id in names_by_id}
             if written:
-                columns.update(written)
-                partitions.add(message.partition)
-    return columns, partitions
+                columns.setdefault(message.partition, set()).update(written)
+    return columns
 
 
 def apply_global_index_update_action(
     table,
     snapshot,
-    updated_cols: Sequence[str],
-    written_partitions: Set[Tuple],
+    updated_columns: Dict[Tuple, Set[str]],
     index_deletes=(),
 ) -> list:
-    if snapshot is None or not updated_cols or not written_partitions:
+    if snapshot is None or not updated_columns:
         return []
     action = table.options.get(CoreOptions.GLOBAL_INDEX_COLUMN_UPDATE_ACTION)
     if action == GlobalIndexColumnUpdateAction.IGNORE:
@@ -103,18 +101,18 @@ def apply_global_index_update_action(
     if not entries:
         return []
     field_by_id = {f.id: f.name for f in table.fields}
-    update_set = set(updated_cols)
     deleted = {_index_identity(e) for e in index_deletes if e.kind == 1}
     affected = []
     conflicted = set()
     for e in entries:
         if _index_identity(e) in deleted:
             continue
-        if tuple(e.partition.values) not in written_partitions:
+        written = updated_columns.get(tuple(e.partition.values))
+        if not written:
             continue
         matched = indexed_field_names(
             e.index_file.global_index_meta, field_by_id
-        ).intersection(update_set)
+        ).intersection(written)
         if matched:
             affected.append(e)
             conflicted.update(matched)
@@ -126,7 +124,7 @@ def apply_global_index_update_action(
         return build_index_delete_msgs(affected)
     raise RuntimeError(
         f"Update columns contain globally indexed columns, not supported now.\n"
-        f"Updated columns: {sorted(update_set)}\n"
+        f"Updated columns: {sorted(set().union(*updated_columns.values()))}\n"
         f"Conflicted columns: {sorted(conflicted)}"
     )
 

@@ -78,6 +78,20 @@ On a Data Evolution table, an update to an indexed column in the rows being
 indexed can cause a source conflict at commit. Rebuild the index from the
 latest snapshot. An unrelated append can still commit alongside the build.
 
+Python checks each updated partition against the indexes in the snapshot
+used for each commit attempt. If a concurrent build indexes an updated
+column, the default `THROW_ERROR` action rejects the update.
+`DROP_PARTITION_INDEX` removes the affected indexes in the same commit as
+the update. Other partitions keep their indexes.
+
+After changing the type of an indexed column, load the updated table and
+repeat `table.create_global_index(column, index_type)`. For example, changing
+a decimal scale changes the stored key bytes. Python skips Bitmap and BTree
+ranges built with an incompatible schema and replaces them when you rebuild.
+Use full search mode for complete results until the rebuild finishes.
+For legacy files without build schema information, drop and recreate the
+affected indexes after a key type change.
+
 When upgrading a deployment that shares Bitmap indexes between Python and
 Native, upgrade Python readers before Python writers. New Python writers
 order dictionary keys by column type, as Native does. Updated Python readers

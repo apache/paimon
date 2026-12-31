@@ -437,6 +437,31 @@ to it through the Native adapters.
 
 ## Migrating index implementations
 
+* Import shared identifiers such as `VINDEX_IDENTIFIERS` and
+  `FULL_TEXT_IDENTIFIER` from `pypaimon.globalindex.index_types`. The
+  `pypaimon.globalindex.vindex_options` and `pypaimon.globalindex.full_text_options`
+  modules have been removed. The option keys passed to builders are unchanged.
+  Python reader implementations use `NPROBE_PARAMETER`, `L_SEARCH_PARAMETER`
+  and `READ_PARALLELISM_PARAMETER` in `execution/python/globalindex/vindex_options.py`.
+  The full-text prefix belongs to the Python codec in the same directory.
+* The private batch reader and range-file selection helper now live in
+  `execution/python/globalindex/batch_vector_reader.py` and
+  `execution/python/globalindex/vindex/vindex_input.py`. Use the public
+  `GlobalIndexReader` contract for custom readers.
+* Use `table.metadata_reader().index_entries(snapshot)` instead of the unused
+  `INDEX_MANIFEST_ENTRY` schema constant. A snapshot with no index manifest
+  has no index entries. A referenced manifest must be readable because it
+  can contain deletion vectors. Restore a missing file before retrying.
+* For Python primary-key vector search, capture the plan with
+  `plan = builder.new_vector_search_scan().scan()` and pass it to
+  `builder.new_vector_search_read().read_plan(plan)`. Calling `read(plan.splits())`
+  with nonempty splits now raises `ValueError` because it loses the snapshot.
+  Full-text and vector readers apply the same file selections, row ranges
+  and deletion vectors before choosing the top hits.
+* After a key type change, Python excludes sorted runs with incompatible
+  build schemas from lookup and coverage. Repeat `create_global_index` on
+  the current table to replace them. Commit all messages returned by a
+  staged build together, including deletions for the old files.
 * Use the table search builder for vector queries. The standalone
   `pypaimon.globalindex.vindex_reader` facade has been removed. Python
   callback streams live in `pypaimon.execution.python.globalindex.vindex.vindex_input`
@@ -459,9 +484,9 @@ to it through the Native adapters.
   rebuild that index before using it with Native.
 * Rebuild Python Bitmap and BTree indexes on timestamps with precision
   greater than six. Old Python builds lost sub-microsecond digits. Python
-  skips scalar indexes for the affected field if any shard has snapshot-only
-  source metadata. Native can still use an old BTree, so disable global
-  indexes for affected reads until the rebuild completes.
+  skips a sorted run if any shard has snapshot-only source metadata.
+  Native can still use an old BTree, so disable global indexes for
+  affected reads until the rebuild completes.
 * `IndexFileMeta` equality includes deletion vector ranges, the external
   path and global index metadata. To group files by type and name alone,
   use `(file.index_type, file.file_name)`.

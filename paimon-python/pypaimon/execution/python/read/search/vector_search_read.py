@@ -932,7 +932,7 @@ def _create_vector_reader(index_type, file_io, index_path, index_io_meta_list, o
         LUMINA_IDENTIFIERS,
         LuminaVectorGlobalIndexReader,
     )
-    from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS
+    from pypaimon.globalindex.index_types import VINDEX_IDENTIFIERS
     from pypaimon.execution.python.globalindex.vindex.vindex_vector_global_index_reader import (
         PythonVindexVectorGlobalIndexReader)
     if index_type in LUMINA_IDENTIFIERS:
@@ -1094,7 +1094,7 @@ def _configured_vector_metric(options, vector_column, index_type=None):
 
 def _raw_search_metric(table, vector_column, options, index_type=None):
     from pypaimon.execution.python.globalindex.lumina.lumina_vector_global_index_reader import LUMINA_IDENTIFIERS
-    from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS
+    from pypaimon.globalindex.index_types import VINDEX_IDENTIFIERS
 
     table_map = _table_options_map(table)
     for source in (options, table_map):

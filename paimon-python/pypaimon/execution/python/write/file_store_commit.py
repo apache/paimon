@@ -219,17 +219,8 @@ class FileStoreCommit:
         for msg in commit_messages:
             index_deletes.extend(msg.index_deletes)
             index_adds.extend(msg.index_adds)
-        from pypaimon.execution.python.write.global_index_update_checker import (
-            _updated_columns_for_commit, apply_global_index_update_action,
-        )
-        updated_cols, written_partitions = _updated_columns_for_commit(self.table, commit_messages)
-        if updated_cols:
-            snapshot = self.snapshot_manager.get_latest_snapshot()
-            index_msgs = apply_global_index_update_action(
-                self.table, snapshot, list(updated_cols), written_partitions, index_deletes,
-            )
-            for m in index_msgs:
-                index_deletes.extend(m.index_deletes)
+        from pypaimon.execution.python.write.global_index_update_checker import _updated_columns_for_commit
+        updated_columns = _updated_columns_for_commit(self.table, commit_messages)
 
         commit_kind = "APPEND"
         detect_conflicts = False
@@ -252,6 +243,7 @@ class FileStoreCommit:
         self._try_commit(commit_kind=commit_kind,
                          commit_identifier=commit_identifier,
                          commit_entries_plan=lambda snapshot: commit_entries,
+                         updated_columns=updated_columns,
                          changelog_entries=changelog_entries,
                          detect_conflicts=detect_conflicts,
                          index_deletes=index_deletes,
@@ -350,7 +342,7 @@ class FileStoreCommit:
                     detect_conflicts=False, index_deletes=None,
                     index_adds=None, changelog_entries=None,
                     snapshot_properties: Optional[Dict[str, str]] = None,
-                    allow_empty_commit=False):
+                    allow_empty_commit=False, updated_columns=None):
 
         retry_count = 0
         retry_result = None
@@ -420,6 +412,17 @@ class FileStoreCommit:
                     commit_entries = changes
                     attempt_index_adds = index_adds
                     attempt_index_deletes = index_deletes
+
+                # A concurrent builder may publish an index between attempts. Always
+                # start from the explicit deletes and the snapshot we will commit on.
+                if updated_columns:
+                    from pypaimon.execution.python.write.global_index_update_checker import (
+                        apply_global_index_update_action,
+                    )
+                    deletes = apply_global_index_update_action(
+                        self.table, latest_snapshot, updated_columns, attempt_index_deletes)
+                    attempt_index_deletes = attempt_index_deletes + [
+                        entry for message in deletes for entry in message.index_deletes]
 
                 # Callers opt in when the operation records an empty snapshot.
                 if (not allow_empty_commit and not commit_entries and not changelog_entries

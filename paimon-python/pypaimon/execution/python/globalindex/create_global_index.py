@@ -19,6 +19,7 @@
 
 import threading
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from functools import cmp_to_key
 from typing import TYPE_CHECKING, List, Optional, Union
@@ -41,16 +42,15 @@ from pypaimon.execution.python.globalindex.build_plan import (
     filter_non_indexable_splits as _filter_non_indexable_splits,
     split_by_contiguous_unindexed_row_range as _split_by_contiguous_unindexed_row_range,
     split_by_global_index_shard as _split_by_global_index_shard,
-    unindexed_row_ranges as _unindexed_row_ranges,
+    plan_index_ranges,
 )
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.execution.python.globalindex.key_serializer import create_serializer
-from pypaimon.globalindex.full_text_options import FULL_TEXT_IDENTIFIER
+from pypaimon.globalindex.index_types import FULL_TEXT_IDENTIFIER, VINDEX_IDENTIFIERS
 from pypaimon.execution.python.write.native_full_text_index_writer import NativeFullTextIndexWriter
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
-from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS
 from pypaimon.execution.python.globalindex.vindex_options import is_multi_vector_type
 from pypaimon.execution.python.globalindex.vindex.vindex_vector_index_writer import (
     ADD_BATCH_SIZE,
@@ -205,7 +205,7 @@ class PythonGlobalIndexBuilder:
         if snapshot is None:
             raise RuntimeError("Global index scan snapshot %s is unavailable." % snapshot_id)
         index_field = self._table.field_dict[self._index_columns[0]]
-        unindexed_ranges = _unindexed_row_ranges(
+        unindexed_ranges, replacements = plan_index_ranges(
             self._table,
             snapshot,
             partition_filter,
@@ -231,7 +231,13 @@ class PythonGlobalIndexBuilder:
         )
         index_paths = IndexPathProvider(self._table)
         if self._index_type in _SORTED_INDEX_IDENTIFIERS:
-            return self._build_sorted_index(splits, unindexed_ranges, context, index_paths)
+            from pypaimon.execution.python.write.global_index_update_checker import build_index_delete_msgs
+            with ExitStack() as cleanup:
+                messages = self._build_sorted_index(splits, unindexed_ranges, context, index_paths, cleanup)
+                if messages and replacements:
+                    messages.extend(build_index_delete_msgs(replacements))
+                cleanup.pop_all()
+                return messages
 
         shards = _split_by_global_index_shard(
             splits, self._core_options.get(py_options.GLOBAL_INDEX_ROW_COUNT_PER_SHARD), unindexed_ranges)
@@ -242,7 +248,7 @@ class PythonGlobalIndexBuilder:
             return build_vector_index(shards, context, index_paths, concurrency, ray_remote_args)
         return self._build_generic_index(shards, context, index_paths)
 
-    def _build_sorted_index(self, splits, unindexed_ranges, context, index_paths) -> List[CommitMessage]:
+    def _build_sorted_index(self, splits, unindexed_ranges, context, index_paths, cleanup) -> List[CommitMessage]:
         key_serializer = create_serializer(context.index_field.type)
         configured_records_per_range = (
             py_options.sorted_index_records_per_range(self._core_options))
@@ -272,11 +278,12 @@ class PythonGlobalIndexBuilder:
             index_adds = []
             for chunk in _chunks(rows, records_per_range):
                 index_path = index_paths.new_root_path()
-                writer = self._create_sorted_index_writer(
-                    index_path, key_serializer)
-                for key, row_id in chunk:
-                    writer.write(key, row_id - row_range.from_)
-                result_entries = writer.finish()
+                with closing(self._create_sorted_index_writer(index_path, key_serializer)) as writer:
+                    path = "%s/%s" % (index_path.rstrip("/"), writer.file_name)
+                    cleanup.callback(self._table.file_io.delete_quietly, path)
+                    for key, row_id in chunk:
+                        writer.write(key, row_id - row_range.from_)
+                    result_entries = writer.finish()
                 index_adds.extend(
                     _to_index_manifest_entries(
                         self._table,

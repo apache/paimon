@@ -19,6 +19,7 @@
 
 from collections import defaultdict
 
+from pypaimon.execution.python.globalindex.sorted_index_schema import compatible_index_files
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.table.source.search_types import (VectorSearchScanPlan, VectorSearchScan)
@@ -106,6 +107,7 @@ class DataEvolutionVectorScan(VectorSearchScan):
         else:
             entries = [entry for entry in partition_entries if index_file_filter(entry)]
         all_index_files = [entry.index_file for entry in entries]
+        all_index_files = compatible_index_files(self._table, all_index_files)
 
         # Group vector index files by (rowRangeStart, rowRangeEnd).
         vector_by_range = defaultdict(list)
