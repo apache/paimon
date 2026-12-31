@@ -23,7 +23,7 @@ import pickle
 import subprocess
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pyarrow as pa
 import pytest
@@ -266,10 +266,9 @@ def test_ray_filters_each_file_store_message_once(tmp_path, monkeypatch):
         sink.on_write_complete([messages])
         bulk.assert_called_once_with([message])
     else:
-        is_empty = Mock(wraps=type(message).is_empty)
-        monkeypatch.setattr(type(message), 'is_empty', lambda item: is_empty(item))
-        sink.on_write_complete([messages])
-        is_empty.assert_called_once_with(message)
+        with patch.object(type(message), 'is_empty', wraps=message.is_empty) as is_empty:
+            sink.on_write_complete([messages])
+        is_empty.assert_called_once_with()
     assert sink.commit_result.row_count == 1
 
 

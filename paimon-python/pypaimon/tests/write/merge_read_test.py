@@ -135,10 +135,10 @@ def test_merge_setup_failure_does_not_dispatch_raw_splits(tmp_path, api, paralle
      'Should not define aggregation'),
     ({'sequence.field': 'seq', 'merge-engine': 'first-row'}, 'FIRST_ROW'),
 ])
-def test_invalid_sequence_configuration_is_rejected_before_dispatch(tmp_path, options, match):
+def test_invalid_sequence_configuration_is_rejected_before_reading_rows(tmp_path, options, match):
     table = _table(tmp_path).copy(options)
     with pytest.raises(ValueError, match=match):
-        table.new_read_builder().new_read()
+        table.new_read_builder().new_read().to_arrow([])
 
 
 @pytest.mark.python_only

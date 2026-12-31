@@ -23,6 +23,7 @@ import pytest
 
 import pypaimon.multimodal as pm
 from pypaimon.multimodal.query import ScanQuery
+from pypaimon.read.plan import plan_snapshot_id
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.table.source.search_types import FullTextScanPlan
 from pypaimon.table.source.full_text_search_split import RawFullTextSearchSplit
@@ -231,7 +232,7 @@ def test_indexed_search_lookup_uses_planned_snapshot(tmp_path):
 
     def record_plan(scan):
         result = plan(scan)
-        lookup_snapshots.append(result.snapshot_id)
+        lookup_snapshots.append(plan_snapshot_id(result))
         return result
 
     def append_before_lookup(execution, result):

@@ -681,7 +681,8 @@ class PaimonDataSource(DataSource):
             native_files = None
             native = is_native_split(split)
             physical = isinstance(split, DataSplit) or (
-                native and split.row_ranges() is None and split.auth_result() is None)
+                native and read_table._table_type_name not in (read_table.FORMAT_TABLE, read_table.OBJECT_TABLE)
+                and split.row_ranges() is None and split.auth_result() is None)
             if physical:
                 deletions = split.deletion_files() if native else split.data_deletion_files
                 has_deletion_vectors = any(d is not None for d in deletions or ())

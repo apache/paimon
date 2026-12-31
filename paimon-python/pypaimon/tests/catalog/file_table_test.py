@@ -167,7 +167,7 @@ def test_filesystem_format_table_uses_native_splits(tmp_path):
     batch.new_commit().commit(_prepare(batch, pa.table({'id': [4]}, schema=schema)))
     builder = table.new_read_builder()
     plan = builder.new_scan().plan()
-    with patch.object(RustTable, '__getstate__', side_effect=AssertionError('plan retained its table')):
+    with patch.object(RustTable, '__reduce_ex__', side_effect=AssertionError('plan retained its table')):
         plan = pickle.loads(pickle.dumps(plan))
     assert isinstance(plan, Plan)
     assert builder.new_read().to_arrow(plan).to_pydict() == {'id': [4]}
@@ -233,7 +233,7 @@ def test_filesystem_object_workers_use_the_planned_directory(tmp_path):
     assert _native_table(table) is native
     builder = table.new_read_builder().with_filter('length = 3').with_projection(['name']).with_limit(1)
     plan = builder.new_scan().plan()
-    with patch.object(type(table.file_io), '__getstate__', side_effect=AssertionError('plan retained FileIO')):
+    with patch.object(type(table.file_io), '__reduce_ex__', side_effect=AssertionError('plan retained FileIO')):
         plan = pickle.loads(pickle.dumps(plan))
     assert isinstance(plan, Plan)
     worker, splits = pickle.loads(pickle.dumps((builder, plan.splits())))

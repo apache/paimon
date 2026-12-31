@@ -39,6 +39,7 @@ from pypaimon.catalog.catalog_exception import (BranchAlreadyExistException,
                                                 TableNotExistException,
                                                 TagNotExistException)
 from pypaimon.common.identifier import Identifier
+from pypaimon.consumer import Consumer
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
 
@@ -187,6 +188,26 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
             table.table_path.rstrip('/'))
         self.assertTrue(os.path.isdir(branch_root))
         self.assertTrue(os.path.isfile("{}/tag/tag-t1".format(branch_root)))
+
+    def test_metadata_managers_follow_the_table_branch(self):
+        table = self.catalog.get_table(self.identifier)
+        table.create_tag("saved")
+        self.catalog.create_branch(self.identifier, "dev", tag_name="saved")
+        branch = self.catalog.get_table(Identifier(
+            self.identifier.get_database_name(), self.identifier.get_table_name(), branch="dev"))
+
+        tags = branch.tag_manager()
+        self.assertEqual(tags.tag_path("saved"), table.table_path.rstrip('/') + "/branch/branch-dev/tag/tag-saved")
+        self.assertEqual(tags.get_or_throw("saved").id, table.tag_manager().get_or_throw("saved").id)
+        with self.assertRaisesRegex(ValueError, "missing"):
+            tags.get_or_throw("missing")
+
+        table.consumer_manager().reset_consumer("job", Consumer(1))
+        consumers = branch.consumer_manager()
+        self.assertIsNone(consumers.consumer("job"))
+        consumers.reset_consumer("job", Consumer(2))
+        self.assertEqual(table.consumer_manager().with_branch("dev").consumer("job"), Consumer(2))
+        self.assertEqual(consumers.with_branch(None).consumer("job"), Consumer(1))
 
     def test_create_branch_from_tag_after_snapshot_expired(self):
         table = self.catalog.get_table(self.identifier)
