@@ -492,6 +492,75 @@ class WriteMergeBufferTest(unittest.TestCase):
             ],
         )
 
+    def test_aggregation_sequence_field_preserves_positions_and_retries(self):
+        schema = pa.schema([
+            pa.field('_KEY_id', pa.int64(), nullable=False),
+            pa.field('_SEQUENCE_NUMBER', pa.int64(), nullable=False),
+            pa.field('_VALUE_KIND', pa.int8(), nullable=False),
+            pa.field('id', pa.int64(), nullable=False),
+            pa.field('seq', pa.int64()),
+            pa.field('total', pa.int64()),
+        ])
+        options = CoreOptions(Options({
+            'aggregation.remove-record-on-delete': 'true',
+            'sequence.field': 'seq',
+        }))
+        mf = ReducerMergeFunctionWrapper(AggregateMergeFunction(
+            key_arity=1,
+            value_arity=3,
+            field_aggregators=[
+                create_field_aggregator(AtomicType('BIGINT'), 'id', 'primary_key', options=options),
+                create_field_aggregator(AtomicType('BIGINT'), 'seq', 'last_value', options=options),
+                create_field_aggregator(AtomicType('BIGINT'), 'total', 'sum', options=options),
+            ],
+            remove_record_on_delete=True,
+        ))
+
+        class _FailOnSecondStage(_Harness):
+            failed = False
+
+            def _write_data_to_file(self, chunk):
+                if not self.failed and len(self.written_chunks) == 1:
+                    self.failed = True
+                    raise IOError('transient storage failure')
+                super()._write_data_to_file(chunk)
+
+        writer = _FailOnSecondStage(mf)
+        writer.options = options
+        data = pa.Table.from_pylist([
+            {'_KEY_id': 1, '_SEQUENCE_NUMBER': 1, '_VALUE_KIND': RowKind.INSERT.value,
+             'id': 1, 'seq': 30, 'total': 7},
+            {'_KEY_id': 1, '_SEQUENCE_NUMBER': 2, '_VALUE_KIND': RowKind.INSERT.value,
+             'id': 1, 'seq': 15, 'total': 5},
+            {'_KEY_id': 2, '_SEQUENCE_NUMBER': 3, '_VALUE_KIND': RowKind.INSERT.value,
+             'id': 2, 'seq': 10, 'total': 20},
+        ], schema=schema)
+        writer._buffer.append(data)
+
+        with self.assertRaises(IOError):
+            writer._flush_all()
+
+        self.assertEqual(len(writer.written_chunks), 1)
+        self.assertEqual(
+            writer.written_chunks[0].to_pylist(),
+            [{'_KEY_id': 1, '_SEQUENCE_NUMBER': 2, '_VALUE_KIND': RowKind.INSERT.value,
+              'id': 1, 'seq': 15, 'total': 5}],
+        )
+        self.assertEqual(writer._buffer.num_rows, 2)
+
+        writer._flush_all()
+        self.assertTrue(writer._buffer.is_empty)
+        self.assertEqual(len(writer.written_chunks), 2)
+        self.assertEqual(
+            writer.written_chunks[1].to_pylist(),
+            [
+                {'_KEY_id': 1, '_SEQUENCE_NUMBER': 1, '_VALUE_KIND': RowKind.INSERT.value,
+                 'id': 1, 'seq': 30, 'total': 7},
+                {'_KEY_id': 2, '_SEQUENCE_NUMBER': 3, '_VALUE_KIND': RowKind.INSERT.value,
+                 'id': 2, 'seq': 10, 'total': 20},
+            ],
+        )
+
 
 class KeyValueWriteBufferTest(unittest.TestCase):
     """The write path must not fold the buffer on every write.

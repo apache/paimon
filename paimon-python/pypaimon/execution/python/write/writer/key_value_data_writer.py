@@ -252,6 +252,46 @@ class KeyValueDataWriter(DataWriter):
             self._merge_function.add(pooled_kv)
         return self._merge_function.get_result()
 
+    @staticmethod
+    def _split_run_for_delete_reset(
+        run: List[dict],
+        kind_col: str,
+        sequence_fields: List[str],
+    ) -> List[List[dict]]:
+        # Without a user sequence field, _SEQUENCE_NUMBER increases across commits so no
+        # committed file can hold a DELETE between rows of this batch. With sequence.field,
+        # distinct sequence values can straddle a DELETE in another file and must stay separate.
+        if sequence_fields:
+            seq_groups: List[List[dict]] = []
+            cur_group: List[dict] = []
+            cur_seq = None
+            for row in run:
+                row_seq = tuple(row[f] for f in sequence_fields)
+                if cur_group and row_seq != cur_seq:
+                    seq_groups.append(cur_group)
+                    cur_group = []
+                cur_group.append(row)
+                cur_seq = row_seq
+            if cur_group:
+                seq_groups.append(cur_group)
+        else:
+            seq_groups = [run]
+
+        segments: List[List[dict]] = []
+        for group in seq_groups:
+            split_idx = None
+            if len(group) > 1:
+                for k in range(len(group) - 2, -1, -1):
+                    if group[k][kind_col] == RowKind.DELETE.value:
+                        split_idx = k
+                        break
+            if split_idx is not None:
+                segments.append(group[:split_idx + 1])
+                segments.append(group[split_idx + 1:])
+            else:
+                segments.append(group)
+        return segments
+
     def _fold_pending_by_pk(self, data: pa.Table) -> List[pa.Table]:
         n = data.num_rows
         if n < 2 and self._sparse_value_schema is None:
@@ -275,9 +315,11 @@ class KeyValueDataWriter(DataWriter):
         # Pool one ``KeyValue`` for the whole fold.
         pooled_kv = KeyValue(key_arity, value_arity)
         preserve_reset = self._preserves_delete_reset()
+        sequence_fields = (
+            py_options.sequence_field(self.options) if preserve_reset else []
+        )
 
-        reset_rows: List[dict] = []
-        merged_rows: List[dict] = []
+        per_key_folded: List[List[dict]] = []
         i = 0
         while i < n:
             j = i
@@ -286,37 +328,33 @@ class KeyValueDataWriter(DataWriter):
                     self._key_tuple(rows[j], col_names, key_arity) == first_key:
                 j += 1
             run = rows[i:j]
-            split_idx = None
-            if preserve_reset and len(run) > 1:
-                for k in range(len(run) - 2, -1, -1):
-                    if run[k][kind_col] == RowKind.DELETE.value:
-                        split_idx = k
-                        break
-            if split_idx is not None:
-                # Preserve the latest DELETE before subsequent writes in an
-                # earlier L0 stage so older files still see the delete reset.
-                delete_kv = self._fold_run(
-                    run[:split_idx + 1], pooled_kv, col_names)
-                if delete_kv is not None:
-                    reset_rows.append(
-                        self._kv_to_row(delete_kv, col_names,
-                                        key_arity, value_arity))
-                tail_kv = self._fold_run(
-                    run[split_idx + 1:], pooled_kv, col_names)
-                if tail_kv is not None:
-                    merged_rows.append(
-                        self._kv_to_row(tail_kv, col_names,
-                                        key_arity, value_arity))
-            else:
-                result_kv = self._fold_run(run, pooled_kv, col_names)
+            segments = (
+                self._split_run_for_delete_reset(run, kind_col, sequence_fields)
+                if preserve_reset and len(run) > 1
+                else [run]
+            )
+            folded: List[dict] = []
+            for seg in segments:
+                result_kv = self._fold_run(seg, pooled_kv, col_names)
                 if result_kv is not None:
-                    merged_rows.append(
+                    folded.append(
                         self._kv_to_row(result_kv, col_names,
                                         key_arity, value_arity))
+            if folded:
+                per_key_folded.append(folded)
             i = j
 
+        max_stages = max((len(segs) for segs in per_key_folded), default=0)
+        if max_stages == 0:
+            return []
+        stage_buckets: List[List[dict]] = [[] for _ in range(max_stages)]
+        for segs in per_key_folded:
+            for idx, row in enumerate(segs[:-1]):
+                stage_buckets[idx].append(row)
+            stage_buckets[max_stages - 1].append(segs[-1])
+
         stages: List[pa.Table] = []
-        for stage_rows in (reset_rows, merged_rows):
+        for stage_rows in stage_buckets:
             if stage_rows:
                 result_dict = {name: [r[name] for r in stage_rows]
                                for name in data.schema.names}

@@ -401,6 +401,48 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
         )
 
     @pytest.mark.usefixtures("python_catalog")
+    def test_remove_record_on_delete_preserves_sequence_positions_across_commits(self):
+        pa_schema = pa.schema([
+            pa.field('id', pa.int64(), nullable=False),
+            ('seq', pa.int64()),
+            ('total', pa.int64()),
+            ('op', pa.string()),
+        ])
+        for mode in ('single_batch', 'separate_commits'):
+            with self.subTest(mode=mode):
+                table = self._create_rowkind_table(f'agg_rrod_seq_pos_{mode}', pa_schema, {
+                    'sequence.field': 'seq',
+                    'fields.total.aggregate-function': 'sum',
+                    'aggregation.remove-record-on-delete': 'true',
+                })
+                self._write_rows(table, pa_schema, [
+                    {'id': 1, 'seq': 20, 'total': 0, 'op': '-D'},
+                    {'id': 2, 'seq': 10, 'total': 100, 'op': '+I'},
+                ])
+                if mode == 'single_batch':
+                    # Out-of-order arrival and straddling seq=20 must still match separate commits.
+                    self._write_rows(table, pa_schema, [
+                        {'id': 1, 'seq': 30, 'total': 7, 'op': '+I'},
+                        {'id': 1, 'seq': 15, 'total': 5, 'op': '+I'},
+                        {'id': 2, 'seq': 20, 'total': 25, 'op': '+I'},
+                    ])
+                else:
+                    self._write_rows(table, pa_schema, [
+                        {'id': 1, 'seq': 15, 'total': 5, 'op': '+I'},
+                    ])
+                    self._write_rows(table, pa_schema, [
+                        {'id': 1, 'seq': 30, 'total': 7, 'op': '+I'},
+                        {'id': 2, 'seq': 20, 'total': 25, 'op': '+I'},
+                    ])
+                self.assertEqual(
+                    self._read_without_op(table, ['id', 'seq', 'total']),
+                    [
+                        {'id': 1, 'seq': 30, 'total': 7},
+                        {'id': 2, 'seq': 20, 'total': 125},
+                    ],
+                )
+
+    @pytest.mark.usefixtures("python_catalog")
     def test_remove_record_on_delete_rejects_ignore_retract(self):
         pa_schema = pa.schema([
             pa.field('id', pa.int64(), nullable=False),
