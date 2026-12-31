@@ -120,6 +120,12 @@ public class KeyValueFileStore extends AbstractFileStore<KeyValue> {
                 schemaManager,
                 schema,
                 valueType,
+                // A raw split skips merging, but positional formats still store the key,
+                // sequence and row kind before the values. Use the schema of each file.
+                dataSchema ->
+                        KeyValue.createKeyValueFields(
+                                keyValueFieldsExtractor.keyFields(dataSchema),
+                                keyValueFieldsExtractor.valueFields(dataSchema)),
                 FileFormatDiscover.of(options),
                 pathFactory(),
                 options);

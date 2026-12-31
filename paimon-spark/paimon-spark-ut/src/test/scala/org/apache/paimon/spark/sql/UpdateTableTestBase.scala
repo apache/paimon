@@ -34,6 +34,20 @@ abstract class UpdateTableTestBase extends PaimonSparkTestBase {
 
   import testImplicits._
 
+  test("Paimon Update: preserve untouched fields in a primary-key ROW file") {
+    spark.sql("""
+                |CREATE TABLE T (id INT, v INT, n INT, pt INT)
+                |PARTITIONED BY (pt)
+                |TBLPROPERTIES ('primary-key'='pt,id', 'bucket'='1',
+                |  'file.format'='row', 'write-only'='true', 'data-file.thin-mode'='false')
+                |""".stripMargin)
+    spark.sql("INSERT INTO T VALUES (1, 10, 42, 0)")
+    checkAnswer(spark.sql("SELECT id, v, n, pt FROM T"), Seq(Row(1, 10, 42, 0)))
+
+    spark.sql("UPDATE T SET v = 17 WHERE id = 1 AND pt = 0")
+    checkAnswer(spark.sql("SELECT id, v, n, pt FROM T"), Seq(Row(1, 17, 42, 0)))
+  }
+
   test(s"Paimon Update: append-only table") {
     spark.sql(s"""
                  |CREATE TABLE T (id INT, name STRING, dt STRING)
