@@ -292,7 +292,6 @@ public interface InternalRow extends DataGetters {
                 if (fieldType.isNullable() && !Decimal.isCompact(decimalPrecision)) {
                     return (from, to) -> {
                         if (from.isNullAt(fieldPos)) {
-                            to.setNullAt(fieldPos);
                             to.setDecimal(fieldPos, null, decimalPrecision);
                         } else {
                             fieldSetter.setFieldFrom(from, to);
@@ -332,7 +331,6 @@ public interface InternalRow extends DataGetters {
                 if (fieldType.isNullable() && !Timestamp.isCompact(timestampPrecision)) {
                     return (from, to) -> {
                         if (from.isNullAt(fieldPos)) {
-                            to.setNullAt(fieldPos);
                             to.setTimestamp(fieldPos, null, timestampPrecision);
                         } else {
                             fieldSetter.setFieldFrom(from, to);
