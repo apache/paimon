@@ -47,7 +47,7 @@ from pypaimon.multimodal import video_options
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.multimodal._video_decoder import iter_indexed_frames
 from pypaimon.multimodal.lerobot.aggregate import (
-    _CONTROLS,
+    _CONTROLS, _STATS,
     _append_stats_arrays, _batch_stats, _merge_stats, _merge_stats_arrays,
 )
 from pypaimon.common.options.core_options import CoreOptions
@@ -824,6 +824,45 @@ class _SourceFrameReader:
             self._reader.close()
 
 
+def _vocabulary_lookup(sources):
+    if any(isinstance(source, dict) for source in sources):
+        return [
+            source if isinstance(source, dict) else dict(enumerate(source))
+            for source in sources]
+    offsets, counts, values = [], [], []
+    for source in sources:
+        offsets.append(len(values))
+        counts.append(len(source))
+        values.extend(source)
+    return (
+        pa.array(offsets, type=pa.int64()),
+        pa.array(counts, type=pa.int64()),
+        pa.array(values, type=pa.int64()))
+
+
+def _translate_ids(name, local_ids, source_ids, vocabulary):
+    try:
+        if isinstance(vocabulary, list):
+            translated = pa.array([vocabulary[source_id][task_id]
+                                   for source_id, task_id in zip(
+                                       source_ids.to_pylist(), local_ids.to_pylist())],
+                                  type=pa.int64())
+        else:
+            offsets, counts, values = vocabulary
+            if name != "subtask_index" and local_ids.null_count:
+                raise ValueError("LeRobot frame has an invalid source %s." % name)
+            valid = pc.and_(pc.greater_equal(local_ids, 0),
+                            pc.less(local_ids, pc.take(counts, source_ids)))
+            if not pc.all(pc.fill_null(valid, True)).as_py():
+                raise ValueError("LeRobot frame has an invalid source %s." % name)
+            translated = pc.add_checked(pc.take(offsets, source_ids), local_ids)
+            if values is not None:
+                translated = pc.take(values, translated)
+    except (KeyError, pa.ArrowInvalid, pa.ArrowIndexError, TypeError) as error:
+        raise ValueError("LeRobot frame has an invalid source %s." % name) from error
+    return translated
+
+
 class _SourceEpisodeFrameReader:
     """Present source-local Episode IDs as ordinals to the training reader."""
 
@@ -840,22 +879,8 @@ class _SourceEpisodeFrameReader:
             type=pa.int64())
         self._episode_counts = pa.array(
             [source[2] - source[1] for source in ranges], type=pa.int64())
-        self._vocabulary = {}
-        for name, sources in (vocabulary_maps or {}).items():
-            if any(isinstance(source, dict) for source in sources):
-                self._vocabulary[name] = [
-                    source if isinstance(source, dict) else dict(enumerate(source))
-                    for source in sources]
-                continue
-            offsets, counts, values = [], [], []
-            for source in sources:
-                offsets.append(len(values))
-                counts.append(len(source))
-                values.extend(source)
-            self._vocabulary[name] = (
-                pa.array(offsets, type=pa.int64()),
-                pa.array(counts, type=pa.int64()),
-                pa.array(values, type=pa.int64()))
+        self._vocabulary = {name: _vocabulary_lookup(maps)
+                            for name, maps in (vocabulary_maps or {}).items()}
         self.num_rows = reader.num_rows
         self.file_io = reader.file_io
         self.snapshot_id = reader.snapshot_id
@@ -907,26 +932,7 @@ class _SourceEpisodeFrameReader:
                 data.schema.get_field_index("episode_index"),
                 data.schema.field("episode_index"), ordinals)
         for name in mapped:
-            vocabulary = self._vocabulary[name]
-            try:
-                if isinstance(vocabulary, list):
-                    translated = pa.array([vocabulary[source_id][task_id]
-                                           for source_id, task_id in zip(
-                                               source_ids.to_pylist(), data[name].to_pylist())],
-                                          type=pa.int64())
-                else:
-                    offsets, counts, values = vocabulary
-                    local_ids = data[name]
-                    if name == "task_index" and local_ids.null_count:
-                        raise ValueError("LeRobot frame has an invalid source task_index.")
-                    valid = pc.and_(pc.greater_equal(local_ids, 0),
-                                    pc.less(local_ids, pc.take(counts, source_ids)))
-                    if not pc.all(pc.fill_null(valid, True)).as_py():
-                        raise ValueError("LeRobot frame has an invalid source %s." % name)
-                    translated = pc.take(
-                        values, pc.add_checked(pc.take(offsets, source_ids), local_ids))
-            except (KeyError, pa.ArrowInvalid, pa.ArrowIndexError, TypeError) as error:
-                raise ValueError("LeRobot frame has an invalid source %s." % name) from error
+            translated = _translate_ids(name, data[name], source_ids, self._vocabulary[name])
             data = data.set_column(data.schema.get_field_index(name),
                                    data.schema.field(name), translated)
         return data.select(columns)
@@ -1332,7 +1338,7 @@ def _load_dataset(table, tag_name):
         subtasks, datasets)
     metadata._source_vocabulary_maps = source_vocabulary_maps
     if multiple_sources:
-        metadata._stats_loader = partial(_merged_source_stats, source_rows, frames)
+        metadata._stats_loader = partial(_merged_source_stats, source_rows, frames, source_vocabulary_maps)
     metadata._compress_episodes = True
     return frames, metadata
 
@@ -1641,7 +1647,7 @@ def _merge_dataset_feature_stats(sources, summaries):
     return merged
 
 
-def _merged_source_stats(sources, frames_table):
+def _merged_source_stats(sources, frames_table, vocabulary_maps):
     values = [source.get("stats") for source in sources]
     if all(value is None for value in values):
         return None
@@ -1654,38 +1660,48 @@ def _merged_source_stats(sources, frames_table):
     decoded = [json.loads(value) for value in values]
     merged = ({name: summary for name, summary in decoded[0].items() if name not in _CONTROLS}
               if len(decoded) == 1 else _merge_dataset_feature_stats(sources, decoded))
-    merged.update(_frame_control_stats(sources, frames_table))
+    ranges = _source_dataset_ranges(sources)
+    offsets = {"index": [r[3] for r in ranges], "episode_index": [r[1] for r in ranges]}
+    for name, maps in vocabulary_maps.items():
+        offsets[name] = [_vocabulary_offset(mapping) for mapping in maps]
+
+    scan = {}
+    for name, shifts in offsets.items():
+        parts = []
+        for stats, shift, (info, *_) in zip(decoded, shifts, ranges):
+            if name not in info["features"]:
+                continue
+            summary = stats.get(name)
+            if (shift is None or not isinstance(summary, dict) or not all(k in summary for k in _STATS)
+                    or summary["count"] != [info["total_frames"]]):
+                if name in vocabulary_maps:
+                    scan[name] = _vocabulary_lookup(vocabulary_maps[name])
+                else:
+                    key = "total_frames" if name == "index" else "total_episodes"
+                    scan[name] = (pa.array(shifts), pa.array([r[0][key] for r in ranges]), None)
+                break
+            part = dict(summary)
+            for key in ("min", "max", "mean"):
+                part[key] = [value + shift for value in summary[key]]
+            parts.append(part)
+        else:
+            if parts:
+                merged[name] = _merge_stats(parts)
+    if scan:
+        merged.update(_frame_control_stats(sources, frames_table, scan, [r[0]["total_frames"] for r in ranges]))
     return _numpy_stats(merged)
 
 
-def _frame_control_stats(sources, frames_table):
-    """Stream the logical control values without reading media or Episode stats."""
-    ranges = _source_dataset_ranges(sources)
+def _vocabulary_offset(mapping):
+    pairs = mapping.items() if isinstance(mapping, dict) else enumerate(mapping)
+    shifts = {target - local for local, target in pairs}
+    return shifts.pop() if len(shifts) == 1 else None
+
+
+def _frame_control_stats(sources, frames_table, mappings, expected_counts):
+    """Scan only controls whose statistics cannot be translated by a constant offset."""
     source_keys = pa.array([source["id"] for source in sources])
-    frame_offsets = pa.array([item[3] for item in ranges], type=pa.int64())
-    frame_counts = pa.array([item[4] - item[3] for item in ranges], type=pa.int64())
-    episode_offsets = pa.array([item[1] for item in ranges], type=pa.int64())
-    episode_counts = pa.array([item[2] - item[1] for item in ranges], type=pa.int64())
-    vocabularies = {}
-    for singular in ("task", "subtask"):
-        _, maps = _source_vocabulary(sources, singular)
-        if maps is not None:
-            if any(isinstance(mapping, dict) for mapping in maps):
-                vocabularies[singular + "_index"] = [
-                    mapping if isinstance(mapping, dict) else dict(enumerate(mapping))
-                    for mapping in maps]
-                continue
-            offsets, counts, values = [], [], []
-            for mapping in maps:
-                offsets.append(len(values))
-                counts.append(len(mapping))
-                values.extend(mapping)
-            vocabularies[singular + "_index"] = (
-                pa.array(offsets, type=pa.int64()),
-                pa.array(counts, type=pa.int64()),
-                pa.array(values, type=pa.int64()))
-    columns = [name for name in _CONTROLS if name in _target_schema(frames_table).names]
-    builder = frames_table.new_read_builder().with_projection(["dataset_id"] + columns)
+    builder = frames_table.new_read_builder().with_projection(["dataset_id"] + list(mappings))
     plan = builder.new_scan().plan()
     merged = {}
     counts = [0] * len(sources)
@@ -1698,41 +1714,14 @@ def _frame_control_stats(sources, frames_table):
                 continue
             for item in pc.value_counts(ordinals).to_pylist():
                 counts[item["values"]] += item["counts"]
-            for name in columns:
-                values = batch.column(name)
-                if name == "index":
-                    offsets, limits = frame_offsets, frame_counts
-                elif name == "episode_index":
-                    offsets, limits = episode_offsets, episode_counts
-                elif name in vocabularies:
-                    if isinstance(vocabularies[name], list):
-                        maps = vocabularies[name]
-                        try:
-                            values = pa.array([maps[i][key] for i, key in zip(
-                                ordinals.to_pylist(), values.to_pylist())], type=pa.int64())
-                        except KeyError as error:
-                            raise ValueError("LeRobot frame has an invalid source %s." % name) from error
-                        stats = _batch_stats(values.to_numpy())
-                        merged[name] = (_merge_stats([merged[name], stats])
-                                        if name in merged else stats)
-                        continue
-                    offsets, limits, mapping = vocabularies[name]
-                else:
-                    continue
-                valid = pc.and_(pc.greater_equal(values, 0),
-                                pc.less(values, pc.take(limits, ordinals)))
-                if (name != "subtask_index" and values.null_count) \
-                        or not pc.all(pc.fill_null(valid, True)).as_py():
-                    raise ValueError("LeRobot frame has an invalid source %s." % name)
-                logical = pc.add_checked(values, pc.take(offsets, ordinals))
-                if name in vocabularies:
-                    logical = pc.take(mapping, logical)
+            for name, mapping in mappings.items():
+                logical = _translate_ids(name, batch.column(name), ordinals, mapping)
                 logical = pc.drop_null(logical)
                 if len(logical):
                     stats = _batch_stats(logical.to_numpy(zero_copy_only=False))
                     merged[name] = (_merge_stats([merged[name], stats])
                                     if name in merged else stats)
-    if counts != [item[4] - item[3] for item in ranges]:
+    if counts != expected_counts:
         raise ValueError("LeRobot frame counts disagree with Dataset metadata.")
     return merged
 
