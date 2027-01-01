@@ -113,7 +113,9 @@ def test_reads_use_the_owned_table_and_keep_split_files_lazy(source):
     loader = source.catalog_loader
     with patch.object(loader, 'native_catalog', side_effect=AssertionError('Rebound the Rust table')):
         assert source._native_table() is source._native
-        assert source.copy({})._native_table() is source._native
+        copied = source.copy({})
+        assert copied.file_io is source.file_io
+        assert copied._native_table() is copied._native
         snapshot = source.resolve_snapshot()
         split = source.new_read_builder().new_scan().plan().splits()[0]
     assert isinstance(snapshot, Snapshot)
@@ -146,6 +148,21 @@ def test_ordinary_read_copies_reuse_one_resolved_native_table(source, predicate)
                 assert builder.new_read().to_arrow(plan.splits()).to_pylist() == [
                     {'id': 1, 'payload': b'image-1'}]
     create.assert_not_called()
+
+
+@native_required
+def test_manual_table_binds_once_for_chained_copies(source):
+    from pypaimon_rust.datafusion import Table
+    from pypaimon.tests.table_utils import python_schema
+
+    table = RustTable(source.file_io, source.identifier, source.location(), python_schema(source))
+    create = Mock(wraps=Table.from_resolved_schema)
+    with patch('pypaimon_rust.datafusion.Table', SimpleNamespace(from_resolved_schema=create)):
+        view = table.copy({'read.batch-size': 7}).copy({'scan.snapshot-id': '1'})
+        assert view.options()['read.batch-size'] == '7'
+        assert view.resolve_snapshot().id == 1
+        assert view._native_table() is view._native
+    create.assert_called_once()
 
 
 @pytest.mark.parametrize('path', ['file:///tmp/native-cache-table', 'oss://bucket/native-cache-table'])

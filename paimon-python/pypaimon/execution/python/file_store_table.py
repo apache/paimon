@@ -602,7 +602,15 @@ class FileStoreTable(SchemaTable):
             self._set_schema(self._snapshot_schema(snapshot))
             self._travel_snapshot = snapshot
 
-    def copy_with_latest_schema(self) -> Table:
+    def copy_with_latest_schema(self, latest=None) -> Table:
+        if latest is not None:
+            for table in (self, latest):
+                if table.is_snapshot_pinned() or any(key in table.table_schema.options
+                                                     for key in time_travel_util.TIME_TRAVEL_KEYS):
+                    raise ValueError("Cannot reload a pinned or historical read view from the catalog")
+            if self.current_branch() != latest.current_branch() or self.location() != latest.location():
+                raise ValueError("Expected the same table and branch")
+            return latest.copy_without_time_travel(self._applied_dynamic_options)
         latest = self.schema_manager.latest()
         if latest is None:
             return self

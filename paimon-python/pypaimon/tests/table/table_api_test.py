@@ -262,6 +262,19 @@ def test_schema_refresh_preserves_empty_and_incremental_views(catalog):
         assert _read(view, ["id"]) == {"id": [] if pinned is empty else [7]}
 
 
+def test_catalog_refresh_requires_current_views_of_the_same_table(catalog):
+    table = catalog.get_table("db.events")
+    _write(table)
+    for view in (table.pin_read_view(), table.copy({"scan.snapshot-id": "1"})):
+        with pytest.raises(ValueError, match="pinned|historical"):
+            view.copy_with_latest_schema(table)
+        with pytest.raises(ValueError, match="pinned|historical"):
+            table.copy_with_latest_schema(view)
+    catalog.create_table("db.other", Schema.from_pyarrow_schema(pa.schema([("id", pa.int32())])), False)
+    with pytest.raises(ValueError, match="same table and branch"):
+        table.copy_with_latest_schema(catalog.get_table("db.other"))
+
+
 def test_format_table_as_merge_source(catalog, tmp_path):
     from pypaimon.table.data_evolution_merge_into import WhenNotMatched
 

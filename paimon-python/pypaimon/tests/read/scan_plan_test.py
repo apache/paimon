@@ -84,7 +84,6 @@ def _scan(planner=None, predicate=None, limit=None, **kwargs):
     scan.table.is_primary_key_table = False        # not a pk table
     scan.table.trimmed_primary_keys = ['k']        # non-empty trimmed pk
     scan.table.bucket_mode.return_value = BucketMode.HASH_FIXED
-    scan.table._applied_dynamic_options = {}       # no copy() overrides
     scan.table.partition_keys = []                 # not partitioned
     scan.table.table_schema.id = 1
     scan.table.schema_manager.latest.return_value.id = 1   # loaded schema is latest
@@ -296,9 +295,7 @@ class PlanTest(unittest.TestCase):
         fields = [DataField(0, 'k', AtomicType('INT')), DataField(1, 'dt', AtomicType('STRING'))]
         scan = _scan(limit=5, read_type=fields, predicate=predicate)
         scan.table.partition_keys = ['dt']
-        scan.table._applied_dynamic_options = {'scan.snapshot-id': '3'}
-        scan.table.options.contains_key.side_effect = (
-            lambda key: key == 'scan.snapshot-id')
+        scan.table.options = Options({'scan.snapshot-id': '3'})
         scan.table.table_schema.id = 2
         scan.table.schema_manager.latest.return_value.id = 3
         split = Mock(partition=Mock(values=['2026-08-02']), snapshot_id=3)
@@ -388,11 +385,7 @@ class PlanTest(unittest.TestCase):
 
     def test_family_search_modes_use_native_plan(self):
         scan = _scan()
-        scan.table.options.contains_key.side_effect = (
-            lambda key: key == 'scalar-index.search-mode')
-        scan.table._applied_dynamic_options = {
-            'scalar-index.search-mode': 'full',
-        }
+        scan.table.options = Options({'scalar-index.search-mode': 'full'})
         split = Mock(partition=Mock(values=[]), snapshot_id=1)
 
         with patch('pypaimon.execution.native.read.create_scan',
@@ -403,9 +396,7 @@ class PlanTest(unittest.TestCase):
 
     def test_removing_search_mode_uses_native_plan(self):
         scan = _scan()
-        scan.table._applied_dynamic_options = {
-            'scalar-index.search-mode': None,
-        }
+        scan.table.options = Options({})
 
         with patch('pypaimon.execution.native.read.create_scan',
                    return_value=_mock_scan([], 1)) as native:
@@ -415,11 +406,11 @@ class PlanTest(unittest.TestCase):
 
     def test_dynamic_read_option_uses_native_plan(self):
         scan = _scan()
-        scan.table._applied_dynamic_options = {
+        scan.table.options = Options({
             'blob-as-descriptor': 'true',
             'read.batch-size': '2048',
             'read.parallelism': '2',
-        }
+        })
         split = Mock(partition=Mock(values=[]), snapshot_id=1)
 
         with patch(
@@ -431,9 +422,7 @@ class PlanTest(unittest.TestCase):
 
     def test_unknown_dynamic_option_uses_native_plan(self):
         scan = _scan()
-        scan.table._applied_dynamic_options = {
-            'future.scan-option': 'value',
-        }
+        scan.table.options = Options({'future.scan-option': 'value'})
 
         with patch('pypaimon.execution.native.read.create_scan',
                    return_value=_mock_scan([], 1)) as native:
@@ -755,7 +744,6 @@ class PlanTest(unittest.TestCase):
     def test_watermark_forwarding_uses_native_plan(self):
         scan = _scan()
         scan.table.options = Options({'scan.watermark': '200'})
-        scan.table._applied_dynamic_options = {'scan.watermark': '200'}
         scan.table.schema_manager.latest.return_value.id = 2
         with patch('pypaimon.execution.native.read.create_scan',
                    return_value=_mock_scan([], 1)) as native:
@@ -780,7 +768,6 @@ class PlanTest(unittest.TestCase):
     def test_incremental_timestamp_options_are_resolved_in_core(self):
         scan = _scan()
         scan.table.options = Options({'incremental-between-timestamp': '100,200'})
-        scan.table._applied_dynamic_options = {'incremental-between-timestamp': '100,200'}
         with patch('pypaimon.execution.native.read.create_scan',
                    return_value=_mock_scan([], 4)) as native:
             self.assertEqual(scan.plan().snapshot_id(), 4)

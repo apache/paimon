@@ -302,12 +302,26 @@ def test_copy_keeps_resolved_table_across_serialization(catalog):
     with patch.object(native, '_resolved_schema_json', side_effect=AssertionError('rebuilt schema')):
         assert view._native is _native_table(view)
         assert _read(view) == [1]
-        assert _native_table(view.copy({})) is _native_table(view)
+        assert _read(view.copy({})) == [1]
         with patch.object(RustCatalogLoader, 'native_catalog', side_effect=AssertionError('rebound catalog')):
             worker = pickle.loads(pickle.dumps(view))
             assert _native_table(worker) is worker._native
-            assert _native_table(worker.copy({})) is worker._native
+            assert _read(worker.copy({})) == [1]
         assert _read(worker) == [1]
+    assert _read(table) == [1, 2]
+
+
+def test_empty_copy_resolves_snapshot_even_when_schema_is_unchanged(catalog):
+    _create(catalog)
+    table = catalog.get_table('default.t')
+    _write(table, [{'id': 1}])
+    _write(table, [{'id': 2}])
+    deferred = table.copy_without_time_travel({'scan.snapshot-id': '1'})
+    selected = deferred.copy({})
+    assert selected.schema() == deferred.schema()
+    table.file_io.delete(table.snapshot_manager().get_snapshot_path(1))
+    assert _read(selected) == [1]
+    assert _read(pickle.loads(pickle.dumps(selected))) == [1]
     assert _read(table) == [1, 2]
 
 
@@ -390,7 +404,7 @@ def test_writer_and_reader_share_filesystem_table(tmp_path):
         copied.table_schema.options.update(reversed(list(table.table_schema.options.items())))
         with patch('pypaimon.execution.native.table._resolved_schema_json',
                    side_effect=AssertionError('re-encoded schema')):
-            assert _native_table(copied) is handle
+            assert _native_table(copied) is copied._native
         copied.table_schema.options['read.batch-size'] = '23'
         assert _native_table(copied).schema().options['read.batch-size'] == '23'
         assert handle.schema().options == table.table_schema.options

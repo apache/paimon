@@ -240,7 +240,7 @@ def test_filesystem_object_workers_use_the_planned_directory(tmp_path):
     assert type(table) is RustTable
     assert table.location() == str(root)
     native = _native_table(table)
-    assert _native_table(table.copy({})) is native
+    assert _native_table(table.copy({})).location() == native.location()
     view = table.copy({'test.option': 'value'}).copy({'test.option': None})
     assert 'test.option' not in view.options()
     assert _native_table(table) is native

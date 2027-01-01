@@ -112,8 +112,7 @@ def test_defers_field_option_parsing_to_rust(tmp_path, field_options):
 @pytest.mark.execution_defaults
 @pytest.mark.parametrize('streaming', [False, True])
 def test_distinct_scalar_field_options_reach_native_scan(tmp_path, streaming):
-    table = _table(tmp_path, False, {
-        'global-index.btree.index-columns': 'amount,other',
+    table = _table(tmp_path, False, {'global-index.btree.index-columns': 'amount,other'}).copy({
         'fields.amount.index-options': '{"fallback-scan-max-size":"1 kb"}',
         'fields.other.index-options': '{"fallback-scan-max-size":"2 kb"}',
     })
@@ -129,7 +128,7 @@ def test_distinct_scalar_field_options_reach_native_scan(tmp_path, streaming):
             assert scan.plan() is sdk.new_scan.return_value.plan.return_value
         sdk.with_filter.assert_called_once_with(predicate)
         bridge.return_value.new_read_builder.assert_called_once_with()
-    options = json.loads(_resolved_schema_json(table))['options']
+    options = table._native_table().schema().options
     assert 'scalar-index.search-mode' not in table.table_schema.options
     assert options['fields.amount.index-options'] != options['fields.other.index-options']
 
@@ -138,7 +137,7 @@ def test_distinct_scalar_field_options_reach_native_scan(tmp_path, streaming):
 @pytest.mark.execution_defaults
 @pytest.mark.parametrize('global_index', [True, False])
 def test_index_field_options_do_not_disable_native_physical_reads(tmp_path, global_index):
-    table = _table(tmp_path, False, {
+    table = _table(tmp_path, False).copy({
         'global-index.enabled': str(global_index).lower(),
         'fields.embedding.index-options': '{"nlist":64}',
     })

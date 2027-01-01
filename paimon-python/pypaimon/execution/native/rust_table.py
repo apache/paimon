@@ -41,7 +41,6 @@ class RustTable(SchemaTable):
             native = native._with_catalog(None)
         self._native = native
         self._native_schema = (table_schema, table_schema.options.copy()) if native is not None else None
-        self._applied_dynamic_options = {}
         self._init_from_schema(file_io, identifier, table_path, table_schema)
         if self.table_type is TableType.OBJECT_TABLE and not self.field_names:
             # REST can omit the object columns. Rust supplies the fixed metadata schema.
@@ -97,53 +96,23 @@ class RustTable(SchemaTable):
         return self._copy(options, resolve_time_travel=False)
 
     def _copy(self, options, *, resolve_time_travel):
-        from pypaimon_rust import TableType
-        from pypaimon.execution.native.catalog.rust_catalog import _options_to_native, schema_json
-        from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH, Identifier
-        from pypaimon.snapshot.time_travel_util import SCAN_KEYS, SNAPSHOT_SELECTION_KEYS
-        from pypaimon.table.simple_table import validate_simple_table_read
+        from pypaimon.execution.native.catalog.rust_catalog import _options_to_native
+        from pypaimon.snapshot.time_travel_util import SNAPSHOT_SELECTION_KEYS
 
-        if options.get('branch') is not None:
-            self._require_file_store("branches")
-        applied = {**self._applied_dynamic_options, **options}
         pinned = self.is_snapshot_pinned() and SNAPSHOT_SELECTION_KEYS.isdisjoint(options)
-        resolve_time_travel = resolve_time_travel and not pinned
-        # Keep manually supplied schemas lazy until a branch or snapshot needs storage.
-        schema_only = self._native is None and self.table_type in (TableType.TABLE, TableType.MATERIALIZED_TABLE)
-        if schema_only and resolve_time_travel:
-            selectors = self._schema.options.keys() | options.keys()
-            schema_only = 'branch' not in options and selectors.isdisjoint(SCAN_KEYS)
-
-        native = None
-        if self.table_type is TableType.ICEBERG_TABLE or (
-                not options and (not resolve_time_travel or self._schema.options.keys().isdisjoint(SCAN_KEYS))):
-            schema = self._schema.copy(new_options=self.options.with_overrides(options))
-        elif schema_only:
-            from pypaimon_rust import TableSchema as NativeSchema
-            changes = _options_to_native(options, overrides=True)
-            schema = NativeSchema.copy_with_options(schema_json(self._schema), changes)
-        else:
-            changes = _options_to_native(applied if self._native is None else options, overrides=True)
-            base = self._native_table()
-            native = base.copy(changes) if resolve_time_travel else base.copy_without_time_travel(changes)
-            schema = native.schema()
-            if not options and schema == self._schema:
-                native = base
+        changes = _options_to_native(options, overrides=True)
+        table = self._native_table()
+        native = table.copy(changes) if resolve_time_travel and not pinned else table.copy_without_time_travel(changes)
         identifier = self.identifier
-        if 'branch' in options:
-            identifier = Identifier.create(identifier.get_database_name(), identifier.get_table_name(),
-                                           branch=options['branch'] or DEFAULT_MAIN_BRANCH)
-        view = RustTable(self.file_io, identifier, self.table_path, schema,
+        branch = native.branch()
+        if branch != self.current_branch():
+            identifier = copy(identifier)
+            identifier.branch = branch
+        view = RustTable(self.file_io, identifier, self.table_path, native.schema(),
                          catalog_loader=self.catalog_loader, table_type=self.table_type, native=native)
-        if native is None:
-            view._native = self._native
-            view._native_schema = self._native_schema
         if pinned:
             view._read_snapshot = self._read_snapshot
             view._read_full_scan = self._read_full_scan
-        view._applied_dynamic_options = applied
-        if self.table_type not in (TableType.TABLE, TableType.MATERIALIZED_TABLE):
-            validate_simple_table_read(view)
         return view
 
     def bucket_mode(self):
@@ -281,18 +250,19 @@ class RustTable(SchemaTable):
             return self._read_snapshot
         return self._native_table().resolve_snapshot()
 
-    def copy_with_latest_schema(self):
+    def copy_with_latest_schema(self, latest=None):
         self._require_file_store("schema refresh")
-        native = self._native_table().copy_with_latest_schema()
+        if latest is not None and (self.is_snapshot_pinned() or latest.is_snapshot_pinned()):
+            raise ValueError("Cannot reload a pinned read view from the catalog")
+        target = latest._native_table() if latest is not None else None
+        native = self._native_table().copy_with_latest_schema(target)
         schema = native.schema()
         # REST clients can independently assign a creation time to the same schema.
-        if schema.id == self._schema.id and schema.options == self._schema.options:
+        if latest is None and schema.id == self._schema.id and schema.options == self._schema.options:
             return self
-        view = copy(self)
+        view = copy(self if latest is None else latest)
         view._native = native
         view._set_schema(schema)
-        # A refresh can supply a new default for a previously removed option.
-        view._applied_dynamic_options = {key: schema.options.get(key) for key in self._applied_dynamic_options}
         view._native_schema = (schema, schema.options.copy())
         return view
 

@@ -625,11 +625,10 @@ class TestTimeTravelSchemaEvolution:
             historical = configured.copy({'scan.snapshot-id': '1'})
             repeated = historical.copy({'read.batch-size': '7'})
             assert repeated.table_schema.options.get('vector-field') == value
-            assert repeated._applied_dynamic_options == {
-                'vector-field': value, 'scan.snapshot-id': '1', 'read.batch-size': '7'}
-
-        historical = current.copy({'scan.snapshot-id': '1'})
-        assert historical._applied_dynamic_options == {'scan.snapshot-id': '1'}
+            assert repeated.options()['read.batch-size'] == '7'
+            assert repeated.resolve_snapshot().id == 1
+            assert 'read.batch-size' not in historical.options()
+            assert 'scan.snapshot-id' not in configured.options()
 
     def test_descriptor_fallback_override_keeps_canonical_group(self):
         original = self._create([
