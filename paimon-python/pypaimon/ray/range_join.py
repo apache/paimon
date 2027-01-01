@@ -39,8 +39,8 @@ _MAX_RANGES = 512
 def _range_scan(table, projection, partitions):
     from pypaimon.common.predicate_builder import PredicateBuilder
     schema_id = table.schema().id
-    table = table._pin_latest_snapshot()
-    if table is None:
+    snapshot, table = table.snapshot_view(None)
+    if snapshot is None:
         return None, schema_id
     rb = table.new_read_builder()
     if partitions:

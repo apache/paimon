@@ -248,9 +248,7 @@ class RayBucketJoinTest(unittest.TestCase):
         self._bucketed_table(
             "default.loc_empty", loc_schema, "url",
             pa.Table.from_pydict({"url": ["u0", "u1"], "row_id": [0, 1]}, schema=loc_schema))
-        self._bucketed_table(
-            "default.in_empty", in_schema, "url",
-            pa.Table.from_pydict({"url": []}, schema=in_schema))  # no rows -> no buckets
+        self._create_bucketed("default.in_empty", in_schema, "url", self.NUM_BUCKETS)
         ds = bucket_join(
             "default.in_empty", "default.loc_empty", self.catalog_options,
             on="url", left_projection=["url"], right_projection=["url", "row_id"])

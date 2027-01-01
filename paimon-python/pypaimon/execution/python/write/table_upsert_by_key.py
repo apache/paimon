@@ -103,7 +103,7 @@ class PythonTableUpsert:
         _authorize_update(self.table)
         # One view for all partitions, index freshness checks and row-ID writes.
         # Keep the caller's builder reusable for later operations.
-        self.table = self.table._copy_with_snapshot(self.table.resolve_snapshot())
+        self.table = self.table.copy_with_snapshot(self.table.resolve_snapshot(), full_scan=True)
         if isinstance(data, (InternalRow, dict, pa.RecordBatch, pa.Table)):
             data = (data,)
         items = iter(data)

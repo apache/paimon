@@ -164,8 +164,12 @@ class Table(ABC):
         """Capture the selected files while retaining this table's read schema."""
         return self if self.is_snapshot_pinned() else self.copy_with_snapshot(self.resolve_snapshot())
 
-    def copy_with_snapshot(self, snapshot: Optional["Snapshot"]) -> "Table":
-        """Pin the resolved snapshot while retaining the current read schema."""
+    def copy_with_snapshot(self, snapshot: Optional["Snapshot"], *, full_scan: bool = False) -> "Table":
+        """Keep the current schema and pin reads to a snapshot, or to an empty view for None.
+
+        By default the scan keeps its startup window. Set full_scan=True to read
+        all live rows at the selected snapshot.
+        """
         raise self._unsupported("snapshot pinning")
 
     def snapshot_view(self, snapshot_id: Optional[int]):
@@ -176,7 +180,7 @@ class Table(ABC):
             if snapshot.schema_id is None:
                 raise ValueError(f"Snapshot {snapshot.id} does not contain a schema ID.")
             table = table._with_snapshot_schema(snapshot)
-        return snapshot, table._copy_with_snapshot(snapshot)
+        return snapshot, table.copy_with_snapshot(snapshot, full_scan=True)
 
     def rollback_to(self, target: Union[int, str]) -> None:
         """Roll back to a snapshot ID or tag name."""

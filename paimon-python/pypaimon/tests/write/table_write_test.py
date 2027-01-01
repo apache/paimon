@@ -996,7 +996,9 @@ class TableWriteTest(unittest.TestCase):
             'id': list(range(8)), 'dt': ['p'] * 8, 'value': ['old'] * 8,
         }, schema=self.postpone_pa_schema)
         self._commit_arrow(table, data, fixed_bucket=True)
-        writer = PostponeFixedBucketFileStoreWrite(table, 'test-user')
+        # Writer restore must see the complete layout regardless of the read window.
+        selected = table.copy({'scan.file-creation-time-millis': '4102444800000'})
+        writer = PostponeFixedBucketFileStoreWrite(selected, 'test-user')
         try:
             with patch.object(writer, '_load_seq_number_stats', wraps=writer._load_seq_number_stats) as restore:
                 for bucket in (3, 0):
@@ -1173,10 +1175,6 @@ class TableWriteTest(unittest.TestCase):
         self.assertEqual((1, 80), planner.input_partition_stats(data)[()])
 
     def test_postpone_default_bucket_function_matches_java(self):
-        from pypaimon.execution.python.write.row_key_extractor import (
-            PostponeFixedBucketRowKeyExtractor,
-        )
-
         pa_schema = pa.schema([
             pa.field('key', pa.string(), nullable=False),
             pa.field('value', pa.string(), nullable=False),
@@ -1186,15 +1184,14 @@ class TableWriteTest(unittest.TestCase):
             pa_schema,
             primary_keys=['key'],
         )
-        extractor = PostponeFixedBucketRowKeyExtractor(
-            table, {(): 4})
+        router = table._write.create_input_router(table, bucket_plan(table, {(): 4}))
         data = pa.RecordBatch.from_pydict({
             'key': ['hello-java'],
             'value': ['v'],
         }, schema=pa_schema)
 
         # Java BinaryRow hash -201703277 maps to bucket 1 of 4.
-        self.assertEqual([1], extractor.extract_partition_bucket_batch(data)[1])
+        self.assertEqual([1], router.route(data).to_pylist())
 
     def test_postpone_bucket_key_hashes_match_java(self):
         from pypaimon.schema.data_types import (

@@ -63,7 +63,7 @@ def test_rest_snapshot_is_shared_by_reads_and_recreated_on_workers(guarded_table
     restored = pickle.loads(pickle.dumps(fixed))
     assert restored.is_snapshot_pinned()
     assert restored.resolve_snapshot().id == snapshot.id
-    assert fixed._copy_with_snapshot(None).resolve_snapshot() is None
+    assert fixed.copy_with_snapshot(None, full_scan=True).resolve_snapshot() is None
 
 
 @pytest.mark.parametrize('enabled,expected', [

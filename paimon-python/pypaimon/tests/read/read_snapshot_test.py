@@ -68,7 +68,7 @@ def _search(table, family):
 def test_fixed_empty_view_does_not_follow_latest(rest_catalog, family):
     catalog, _ = rest_catalog
     table = hybrid._table(catalog)
-    fixed = table._copy_with_snapshot(None)
+    fixed = table.copy_with_snapshot(None, full_scan=True)
     with _native_only():
         result = _search(fixed, family)
     assert result == ([{}, {}, {}] if family == 'batch' else [] if family == 'scan' else {})
@@ -81,7 +81,7 @@ def test_retained_tag_metadata_is_used_without_original_snapshot_file(rest_catal
     table = hybrid._table(catalog)
     snapshot = table.snapshot_manager().get_latest_snapshot()
     table.tag_manager().create_tag(snapshot, 'before')
-    fixed = table.copy({'scan.tag-name': 'before'})._copy_with_snapshot(snapshot)
+    fixed = table.copy({'scan.tag-name': 'before'}).copy_with_snapshot(snapshot, full_scan=True)
     hybrid.indexes._append(table, hybrid._rows(8, 4), schema=hybrid.SCHEMA)
     table.file_io.delete(table.snapshot_manager().get_snapshot_path(snapshot.id))
     classic = fixed
@@ -167,14 +167,14 @@ def test_captured_view_skips_rest_snapshot_lookup_and_keeps_cache_isolated(rest_
     catalog, server = rest_catalog
     table = hybrid._table(catalog)
     first = table.snapshot_manager().get_latest_snapshot()
-    fixed = table._copy_with_snapshot(first).copy({'read.batch-size': '1'})
+    fixed = table.copy_with_snapshot(first, full_scan=True).copy({'read.batch-size': '1'})
     expected = _search(fixed, family)
     hybrid.indexes._append(table, hybrid._rows(8, 4), schema=hybrid.SCHEMA)
     reply = ErrorResponse('TABLE', 'indexes', 'latest must not be loaded', 503)
     with patch.object(server, '_table_snapshot_handle', return_value=server._mock_response(reply, 503)) as latest:
         with _native_only():
             actual = _search(fixed, family)
-            empty = _search(table._copy_with_snapshot(None), family)
+            empty = _search(table.copy_with_snapshot(None, full_scan=True), family)
         assert latest.call_count == 0
     if family == 'batch':
         for scores, reference in zip(actual, expected):
@@ -279,13 +279,13 @@ def test_primary_key_vector_search_uses_captured_metadata(pk_vector_table, view)
         table.tag_manager().create_tag(snapshot, 'before')
     selected = snapshot if view == 'tag' else None
     snapshot_id = selected.id if selected is not None else None
-    fixed = table._copy_with_snapshot(selected)
+    fixed = table.copy_with_snapshot(selected, full_scan=True)
 
     def search(read_table):
         return (read_table.new_vector_search_builder().with_vector_column('embedding')
                 .with_query_vector([1., 0., 0., 0.]).with_limit(2).execute_local())
 
-    expected = search(python_table(table)._copy_with_snapshot(selected))
+    expected = search(python_table(table).copy_with_snapshot(selected, full_scan=True))
     if view == 'tag':
         table.file_io.delete(table.snapshot_manager().get_snapshot_path(snapshot.id))
     with _native_only(), patch.object(PrimaryKeyVectorRead, 'read_plan',

@@ -340,7 +340,7 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
         baseline = table.snapshot_manager().get_latest_snapshot().id
         table.create_global_index('id', index_type='btree')
         snapshot = table.snapshot_manager().get_latest_snapshot()
-        table = table._copy_with_snapshot(snapshot)
+        table = table.copy_with_snapshot(snapshot, full_scan=True)
         split = table.new_read_builder().new_scan().plan(all_files=True).splits()[0]
         original_file = split.files[0]
         # Model a compaction which rewrote the full schema after a payload
@@ -372,7 +372,7 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
         }, schema=self.pa_schema))
         table.create_global_index('id', index_type='btree')
         snapshot = table.snapshot_manager().get_latest_snapshot()
-        table = table._copy_with_snapshot(snapshot)
+        table = table.copy_with_snapshot(snapshot, full_scan=True)
         split = table.new_read_builder().new_scan().plan(all_files=True).splits()[0]
         index = IndexManifestFile(table).read_snapshot(snapshot)[0]
         return table, snapshot, split, index

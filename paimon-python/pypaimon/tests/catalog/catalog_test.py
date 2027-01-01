@@ -364,7 +364,7 @@ def test_captured_schema_keeps_scan_options_after_snapshot_expiration(catalog, o
 
     # A reader already has this snapshot when the numbered file expires.
     source.file_io.delete(source.snapshot_manager().get_snapshot_path(captured.id))
-    view = source._copy_with_snapshot(captured)
+    view = source.copy_with_snapshot(captured, full_scan=True)
     assert view.table_schema.id == current.table_schema.id
     assert view.fields[0].description == 'new'
     assert view.table_schema.options == source.table_schema.options

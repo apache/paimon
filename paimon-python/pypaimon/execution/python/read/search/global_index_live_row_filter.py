@@ -70,7 +70,7 @@ def table_at_snapshot(table, snapshot):
     if snapshot is None:
         return table
 
-    return table._copy_with_snapshot(snapshot)
+    return table.copy_with_snapshot(snapshot, full_scan=True)
 
 
 def for_range(live_row_ids: Optional[RoaringBitmap64],

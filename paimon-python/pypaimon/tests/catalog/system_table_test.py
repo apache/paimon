@@ -69,7 +69,7 @@ def _system(table, name, native):
         original = table
         table = python_table(original)
         if original.is_snapshot_pinned():
-            table = table._copy_with_snapshot(original.resolve_snapshot())
+            table = table.copy_with_snapshot(original.resolve_snapshot(), full_scan=True)
     return load(name, table)
 
 
@@ -164,7 +164,7 @@ def test_captured_metadata_view(source, name, view):
     if view == 'tag':
         table = table.copy({'scan.tag-name': 'first'})
     else:
-        table = table._copy_with_snapshot(first if view == 'first' else None)
+        table = table.copy_with_snapshot(first if view == 'first' else None, full_scan=True)
     expected = _read(_system(table, name, False))
     actual = _read(_system(table, name, True))
     assert _canonical(actual, name) == _canonical(expected, name)
@@ -313,7 +313,7 @@ def test_nonempty_table_indexes(rest_catalog):
     assert rows[0]['scan_snapshot_id'] == 1
     # Populate an index before fixing the view to empty: otherwise both paths
     # return no indexes even if the Python reader incorrectly reloads latest.
-    empty = table._copy_with_snapshot(None)
+    empty = table.copy_with_snapshot(None, full_scan=True)
     for native in (False, True):
         result = _read(_system(empty, 'table_indexes', native))
         assert result.num_rows == 0

@@ -275,10 +275,6 @@ class RustTable(SchemaTable):
         self._require_file_store("snapshots")
         return self._native_table().latest_snapshot()
 
-    def _pin_latest_snapshot(self):
-        snapshot = self._native_table().latest_snapshot()
-        return None if snapshot is None else self._copy_with_snapshot(snapshot)
-
     def resolve_snapshot(self):
         self._require_file_store("snapshots")
         if self.is_snapshot_pinned():
@@ -307,18 +303,13 @@ class RustTable(SchemaTable):
         view._native_schema = (schema, schema.options.copy())
         return view
 
-    def copy_with_snapshot(self, snapshot):
+    def copy_with_snapshot(self, snapshot, *, full_scan=False):
         self._require_file_store("snapshot pinning")
         view = copy(self)
         view._read_snapshot = snapshot
-        view._read_full_scan = False
+        view._read_full_scan = full_scan
         # Validate scan options before distributing the captured view to workers.
         new_read_builder(view)
-        return view
-
-    def _copy_with_snapshot(self, snapshot):
-        view = self.copy_with_snapshot(snapshot)
-        view._read_full_scan = True
         return view
 
     def create_tag(self, tag_name, snapshot_id=None, ignore_if_exists=False, time_retained=None):

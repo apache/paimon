@@ -35,7 +35,7 @@ from pypaimon.tests.write.authorized_update_test import (
 
 def _evolved(catalog):
     loaded = _table(catalog)
-    empty = loaded._copy_with_snapshot(None)
+    empty = loaded.copy_with_snapshot(None, full_scan=True)
     catalog.alter_table('default.t', [SchemaChange.add_column('extra', AtomicType('INT'))])
     latest = catalog.get_table('default.t')
     assert loaded.table_schema.id != latest.table_schema.id

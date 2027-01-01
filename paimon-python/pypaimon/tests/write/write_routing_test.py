@@ -124,7 +124,7 @@ def test_oss_write_and_commit_reuse_the_read_table(rest_catalog, guarded, impl, 
         }, int(time.time() * 1000) + 7_200_000))
         table = CatalogFactory.create(options).get_table(original.identifier).copy({'write-only': 'true'})
         if guarded:
-            table = table._copy_with_snapshot(None)
+            table = table.copy_with_snapshot(None, full_scan=True)
         handle = _native_table(table)
         assert handle is table._native
         thread = Thread(target=store.serve_forever, args=(0.01,), daemon=True)

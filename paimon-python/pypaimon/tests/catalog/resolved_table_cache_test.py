@@ -170,8 +170,8 @@ def test_manual_schema_uses_current_file_io_credentials(path, impl):
 
 @native_required
 def test_filtered_scan_preserves_captured_views(source):
-    fixed = source._copy_with_snapshot(source.snapshot_manager().get_latest_snapshot())
-    empty = source._copy_with_snapshot(None)
+    _, fixed = source.snapshot_view(None)
+    empty = source.copy_with_snapshot(None, full_scan=True)
     _append(source, 2)
     assert _read(source, predicate='id = 2') == (2, [{'id': 2, 'payload': b'image-2'}])
     assert _read(fixed, predicate='id = 1') == (1, [{'id': 1, 'payload': b'image-1'}])
@@ -181,8 +181,8 @@ def test_filtered_scan_preserves_captured_views(source):
 @native_required
 def test_reused_table_discovers_commits_without_contaminating_fixed_views(source):
     assert _read(source)[0] == 1
-    fixed = source._copy_with_snapshot(source.snapshot_manager().get_latest_snapshot())
-    empty = source._copy_with_snapshot(None)
+    _, fixed = source.snapshot_view(None)
+    empty = source.copy_with_snapshot(None, full_scan=True)
     _append(source, 2)
     expected = [{'id': 1, 'payload': b'image-1'}, {'id': 2, 'payload': b'image-2'}]
     assert _read(source) == (2, expected)

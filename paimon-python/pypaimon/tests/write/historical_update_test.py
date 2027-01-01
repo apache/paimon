@@ -227,7 +227,7 @@ def test_historical_append_mutations_preserve_schema_and_conflict_baseline(
 @pytest.mark.parametrize('operation', ['upsert', 'merge'])
 def test_captured_empty_append_mutations_use_new_row_ids(rest_client, operation):
     latest, historical, _ = _tables(rest_client, 'scan.snapshot-id')
-    empty = historical._copy_with_snapshot(None)
+    empty = historical.copy_with_snapshot(None, full_scan=True)
     messages = _append_mutation(empty, operation)
     assert messages
     assert all(message_snapshot(message) is None for message in messages)
@@ -313,7 +313,7 @@ def test_historical_deletion_vector_does_not_restore_concurrent_deletion(rest_cl
 @pytest.mark.parametrize('operation', ['predicate', 'delete', 'shard', 'merge'])
 def test_captured_empty_update_view_stays_empty(rest_client, operation):
     latest, _, _ = _tables(rest_client, 'scan.snapshot-id')
-    captured = latest._copy_with_snapshot(None)
+    captured = latest.copy_with_snapshot(None, full_scan=True)
     update = captured.new_batch_write_builder().new_update().with_update_type(['value'])
     assignment = Mock(side_effect=AssertionError('An empty view must not evaluate assignments'))
     if operation == 'predicate':
@@ -352,14 +352,14 @@ def test_row_id_merge_respects_independent_source_read_view(rest_client, source_
     if source_view == 'snapshot':
         source = latest.copy({'scan.snapshot-id': str(current_snapshot.id)})
     elif source_view == 'captured':
-        source = latest._copy_with_snapshot(current_snapshot)
+        source = latest.copy_with_snapshot(current_snapshot, full_scan=True)
     elif source_view == 'empty':
-        source = latest._copy_with_snapshot(None)
+        source = latest.copy_with_snapshot(None, full_scan=True)
     elif source_view == 'same-current':
         target = source = latest
     elif source_view == 'same-captured':
-        target = source = historical._copy_with_snapshot(
-            historical.snapshot_manager().get_snapshot_by_id(snapshot_id))
+        target = source = historical.copy_with_snapshot(
+            historical.snapshot_manager().get_snapshot_by_id(snapshot_id), full_scan=True)
     else:
         source = latest
     assignment = Mock(side_effect=lambda batch: batch['s.value'])

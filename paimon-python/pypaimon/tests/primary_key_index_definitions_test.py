@@ -492,7 +492,7 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
             table_schema = schema
             fields = schema.fields
             options = CoreOptions(Options(schema.options))
-            _copy_with_snapshot = FileStoreTable._copy_with_snapshot
+            copy_with_snapshot = FileStoreTable.copy_with_snapshot
 
             def tag_manager(self):
                 return None

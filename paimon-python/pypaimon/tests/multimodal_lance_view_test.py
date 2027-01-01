@@ -42,7 +42,7 @@ def test_export_lance_preserves_pinned_logical_schema(tmp_path):
             "note", AtomicType("STRING"), move=Move.first("note")),
     ])
     current = conn.get_table("pinned")
-    query = ScanQuery(current.raw_table._copy_with_snapshot(snapshot))
+    query = ScanQuery(current.raw_table.copy_with_snapshot(snapshot, full_scan=True))
     query.where("id = 1")
     expected = query.to_arrow()
     path = tmp_path / "pinned.lance"

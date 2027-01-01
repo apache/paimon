@@ -147,10 +147,13 @@ def test_pin_preserves_scan_boundaries_after_new_commit(catalog, staged):
         return builder.new_read().to_arrow(builder.new_scan().plan().splits())['id'].to_pylist()
 
     pinned = []
+    full_views = []
+    snapshot = table.latest_snapshot()
     for options in windows:
         view = table.copy(options)
         assert read_ids(view) == [2]
         pinned.extend([view.pin_read_view(), view.copy_with_snapshot(view.resolve_snapshot())])
+        full_views.append(view.copy_with_snapshot(snapshot, full_scan=True))
     future = table.copy({'scan.creation-time-millis': str(second + 100)})
     before_append = future.resolve_snapshot()
     assert read_ids(future) == []
@@ -162,6 +165,10 @@ def test_pin_preserves_scan_boundaries_after_new_commit(catalog, staged):
         assert read_ids(view) == [2]
         assert read_ids(view.copy({'read.parallelism': '1'}).pin_read_view()) == [2]
         assert read_ids(pickle.loads(pickle.dumps(view))) == [2]
+    for view in full_views:
+        assert sorted(read_ids(view)) == [1, 2]
+        restored = pickle.loads(pickle.dumps(view.copy({'read.parallelism': '1'})))
+        assert sorted(read_ids(restored)) == [1, 2]
 
 
 def test_from_file_creation_time_reads_only_new_files(catalog, staged):

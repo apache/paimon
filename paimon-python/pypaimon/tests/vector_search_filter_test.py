@@ -133,7 +133,7 @@ class _StubTable:
         from copy import copy
         return copy(self)
 
-    _copy_with_snapshot = FileStoreTable._copy_with_snapshot
+    copy_with_snapshot = FileStoreTable.copy_with_snapshot
 
     def new_vector_search_builder(self):
         from pypaimon.execution.common.search_builders import VectorSearchBuilderImpl
@@ -363,7 +363,7 @@ class GlobalIndexLiveRowFilterTest(unittest.TestCase):
         from pypaimon.execution.python.read.search import global_index_live_row_filter
 
         class _Table:
-            _copy_with_snapshot = FileStoreTable._copy_with_snapshot
+            copy_with_snapshot = FileStoreTable.copy_with_snapshot
             options = CoreOptions.from_dict({'deletion-vectors.enabled': 'false'})
 
             def new_read_builder(self_inner):
@@ -411,7 +411,7 @@ class GlobalIndexLiveRowFilterTest(unittest.TestCase):
                 return _Scan()
 
         class _Table:
-            _copy_with_snapshot = FileStoreTable._copy_with_snapshot
+            copy_with_snapshot = FileStoreTable.copy_with_snapshot
             options = CoreOptions.from_dict({'deletion-vectors.enabled': 'true'})
             table_schema = _StubSchema()
             file_io = object()
@@ -487,7 +487,7 @@ class GlobalIndexLiveRowFilterTest(unittest.TestCase):
                 return _Scan()
 
         class _Table:
-            _copy_with_snapshot = FileStoreTable._copy_with_snapshot
+            copy_with_snapshot = FileStoreTable.copy_with_snapshot
             options = CoreOptions.from_dict({'deletion-vectors.enabled': 'true'})
             file_io = object()
 

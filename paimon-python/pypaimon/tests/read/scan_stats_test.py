@@ -196,7 +196,7 @@ def test_empty_incremental_window_has_zero_statistics(rest_catalog, window, limi
     assert plan.snapshot_id() is None
     assert stats.native_planned
     expected = plan.stats().to_dict()
-    reference = table._copy_with_snapshot(None).new_read_builder()
+    reference = table.copy_with_snapshot(None, full_scan=True).new_read_builder()
     if limit is not None:
         reference.with_limit(limit)
     assert expected == reference.new_scan().plan().stats().to_dict()
@@ -238,13 +238,13 @@ def test_explain_records_cross_schema_overwrite_netting(rest_catalog):
 def test_explain_keeps_empty_and_historical_snapshot_metadata(rest_catalog):
     catalog, _ = rest_catalog
     table, schema = _create(catalog)
-    empty = table._copy_with_snapshot(None)
+    empty = table.copy_with_snapshot(None, full_scan=True)
     result = _native_explain(empty.new_read_builder())
     assert result.snapshot_id is None
     assert result.file_count == 0
     _append(table, [{'id': 1, 'value': 10}], schema)
     first = table.snapshot_manager().get_latest_snapshot()
-    historical = table._copy_with_snapshot(first)
+    historical = table.copy_with_snapshot(first, full_scan=True)
     _append(table, [{'id': 2, 'value': 20}], schema)
     result = _native_explain(historical.new_read_builder())
     assert result.snapshot_id == 1

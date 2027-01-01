@@ -171,7 +171,7 @@ def test_full_startup_empty_table(rest_catalog, mode):
 def test_merge_keeps_captured_source_view(source, view):
     catalog, original, first = source
     snapshot = original.snapshot_manager().get_snapshot_by_id(first)
-    selected = (original._copy_with_snapshot(None if view == 'empty' else snapshot)
+    selected = (original.copy_with_snapshot(None if view == 'empty' else snapshot, full_scan=True)
                 if view != 'latest' else original)
     if view == 'retained-snapshot':
         original.file_io.delete(original.snapshot_manager().get_snapshot_path(first))

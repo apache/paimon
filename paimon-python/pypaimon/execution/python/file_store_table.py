@@ -498,43 +498,30 @@ class FileStoreTable(SchemaTable):
         """Copy this table while preserving its already resolved schema."""
         return self._copy(options, resolve_time_travel=False)
 
-    def _copy_read_state(self, view):
-        view._read_snapshot = self._read_snapshot
+    def copy_with_snapshot(self, snapshot, *, full_scan=False) -> 'FileStoreTable':
+        mode = None
+        if not full_scan:
+            from pypaimon.execution.python.read.scan_config import validate_scan_options
+            validate_scan_options(self)
+            if snapshot is not None:
+                mode = py_options.startup_mode(self.options)
 
-    def copy_with_snapshot(self, snapshot) -> 'FileStoreTable':
-        """Pin the snapshot without widening delta or file-filtered scans to full reads."""
-        from pypaimon.execution.python.read.scan_config import validate_scan_options
-        # Validate the user's selectors before a snapshot id replaces them.
-        validate_scan_options(self)
-        if snapshot is None:
-            return self._copy_with_snapshot(None)
-        mode = py_options.startup_mode(self.options)
+        if mode in (StartupMode.FROM_FILE_CREATION_TIME, StartupMode.LATEST_DELTA, StartupMode.INCREMENTAL):
+            options = {}
+        else:
+            options = time_travel_util.full_snapshot_options(
+                self.table_schema.options, snapshot.id if snapshot is not None else None)
         if mode == StartupMode.FROM_CREATION_TIMESTAMP:
             from pypaimon.execution.python.snapshot.time_travel_util import resolve_creation_timestamp_snapshot
             cutoff = self.options.get(py_options.SCAN_CREATION_TIME_MILLIS)
             start = resolve_creation_timestamp_snapshot(self.snapshot_manager(), cutoff)
             if start is None or start.id > snapshot.id:
-                # The timestamp fell outside the retained snapshots. Freeze the
-                # fallback file filter even if a later commit changes that range.
-                return self.copy_without_time_travel({
+                # Keep the original file filter even if a later commit changes the retained range.
+                options = {
                     CoreOptions.SCAN_MODE.key(): StartupMode.FROM_FILE_CREATION_TIME.value,
                     py_options.SCAN_CREATION_TIME_MILLIS.key(): None,
                     py_options.SCAN_FILE_CREATION_TIME_MILLIS.key(): str(cutoff),
-                }).copy_with_snapshot(snapshot)
-        if mode in (StartupMode.FROM_FILE_CREATION_TIME, StartupMode.LATEST_DELTA, StartupMode.INCREMENTAL):
-            table = self.copy_without_time_travel({})
-            table._read_snapshot = snapshot
-            return table
-        return self._copy_with_snapshot(snapshot)
-
-    def _pin_latest_snapshot(self):
-        snapshot = self.latest_snapshot()
-        return None if snapshot is None else self._copy_with_snapshot(snapshot)
-
-    def _copy_with_snapshot(self, snapshot):
-        """Keep one resolved read view, including tag metadata and empty tables."""
-        options = time_travel_util.full_snapshot_options(
-            self.table_schema.options, snapshot.id if snapshot is not None else None)
+                }
         table = self.copy_without_time_travel(options)
         table._read_snapshot = snapshot
         return table
@@ -594,7 +581,7 @@ class FileStoreTable(SchemaTable):
         # Cumulative copy() overrides include explicit removals.
         new_table._applied_dynamic_options = {**self._applied_dynamic_options, **options}
         if self.is_snapshot_pinned() and time_travel_util.SNAPSHOT_SELECTION_KEYS.isdisjoint(options):
-            self._copy_read_state(new_table)
+            new_table._read_snapshot = self._read_snapshot
         elif resolve_time_travel and any(key in new_options for key in time_travel_util.SCAN_KEYS):
             schema = new_table._try_time_travel()
             if schema is not None:
@@ -630,7 +617,7 @@ class FileStoreTable(SchemaTable):
             return self
         view = self._with_schema(latest.copy(new_options=options))
         if self.is_snapshot_pinned():
-            self._copy_read_state(view)
+            view._read_snapshot = self._read_snapshot
         return view
 
     def _snapshot_schema(self, snapshot) -> TableSchema:

@@ -89,7 +89,7 @@ class PythonTableMergeInto:
         actions = resolve_merge(target_table, on, when_matched, when_not_matched,
                                 source_table=source if _is_table_like(source) else None)
         base_snapshot = target_table.resolve_snapshot()
-        target_table = target_table._copy_with_snapshot(base_snapshot)
+        target_table = target_table.copy_with_snapshot(base_snapshot, full_scan=True)
         source_table = None if actions.self_merge else _normalize_source(source, actions.source_keys)
         source_names = None if actions.self_merge else source_table.schema.names
         plan = actions.plan(source_names)

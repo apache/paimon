@@ -551,20 +551,10 @@ class FileStoreWrite:
         return buckets
 
     def _sequence_read_table(self):
-        if self.restore_snapshot_id is not None:
-            snapshot = None
-            if self.restore_snapshot_id != 0:
-                snapshot = self.table.snapshot_manager().get_snapshot_by_id(self.restore_snapshot_id)
-                if snapshot is None:
-                    raise ValueError("Snapshot id '{}' doesn't exist".format(self.restore_snapshot_id))
-            # Replace inherited selectors and mode, including an explicit empty
-            # view for the writer's internal manifest lookup.
-            return self.table._copy_with_snapshot(snapshot)
-        # Read selectors select a caller's read view, not writer restore state.
-        # Java FileSystemWriteRestore scans the latest committed snapshot unless
-        # the writer explicitly requested a restore snapshot. Retain this
-        # handle's schema and branch while replacing only the internal view.
-        return self.table._copy_with_snapshot(self.table.snapshot_manager().get_latest_snapshot())
+        # Restore from the branch head unless the writer selected a snapshot.
+        snapshot = (self.table.latest_snapshot() if self.restore_snapshot_id is None
+                    else self.table.snapshot(self.restore_snapshot_id))
+        return self.table.copy_with_snapshot(snapshot, full_scan=True)
 
     def _load_seq_number_stats(self, partition: Tuple) -> dict:
         # Overwrite ignores previous files, like Java's ignorePreviousFiles.
@@ -606,21 +596,21 @@ class PostponeFixedBucketFileStoreWrite(FileStoreWrite):
 
     def __init__(self, table, commit_user):
         super().__init__(table, commit_user)
-        snapshot = table.snapshot_manager().get_latest_snapshot()
-        self._check_from_snapshot = snapshot.id if snapshot is not None else 0
+        self._check_from_snapshot = table.latest_snapshot()
 
     def _sequence_read_table(self):
-        return self.table.copy({'scan.snapshot-id': str(self._check_from_snapshot)})
+        return self.table.copy_with_snapshot(self._check_from_snapshot, full_scan=True)
 
     def _load_seq_number_stats(self, partition):
-        if self._check_from_snapshot == 0:
+        if self._check_from_snapshot is None:
             return {}
         return super()._load_seq_number_stats(partition)
 
     def _prepare_commit_messages(self, commit_identifier):
         messages = super()._prepare_commit_messages(commit_identifier)
+        snapshot_id = self._check_from_snapshot.id if self._check_from_snapshot is not None else 0
         for message in messages:
-            message.check_from_snapshot = self._check_from_snapshot
+            message.check_from_snapshot = snapshot_id
         return messages
 
     def _configure_data_file_prefix(self, commit_user):
