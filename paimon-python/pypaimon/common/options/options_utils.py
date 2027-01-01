@@ -28,46 +28,14 @@ class OptionsUtils:
 
     @staticmethod
     def convert_value(value: Any, target_type: Type) -> Any:
-        """
-        Convert a value to the target type.
-
-        Args:
-            value: The value to convert
-            target_type: The target type to convert to
-
-        Returns:
-            The converted value
-
-        Raises:
-            ValueError: If the conversion is not possible
-        """
-        if value is None:
-            return None
-
-        if isinstance(value, target_type):
+        if value is None or isinstance(value, target_type):
             return value
-
-        try:
-            if issubclass(target_type, Enum):
-                return OptionsUtils.convert_to_enum(value, target_type)
-        except TypeError:
-            pass
-
-        # Handle string conversions
-        if target_type == str:
-            return OptionsUtils.convert_to_string(value)
-        elif target_type == bool:
-            return OptionsUtils.convert_to_boolean(value)
-        elif target_type == int:
-            return OptionsUtils.convert_to_int(value)
-        elif target_type == float:
-            return OptionsUtils.convert_to_double(value)
-        elif target_type == MemorySize:
-            return OptionsUtils.convert_to_memory_size(value)
-        elif target_type == timedelta:
-            return OptionsUtils.convert_to_duration(value)
-        else:
+        if isinstance(target_type, type) and issubclass(target_type, Enum):
+            return OptionsUtils.convert_to_enum(value, target_type)
+        converter = _CONVERTERS.get(target_type)
+        if converter is None:
             raise ValueError(f"Unsupported type: {target_type}")
+        return converter(value)
 
     @staticmethod
     def convert_to_string(value: Any) -> str:
@@ -95,6 +63,14 @@ class OptionsUtils:
             raise ValueError(f"Cannot convert {type(value)} to boolean")
 
     @staticmethod
+    def is_enabled(value: Any) -> bool:
+        """Treat missing or unrecognized option values as disabled."""
+        try:
+            return value is not None and OptionsUtils.convert_to_boolean(value)
+        except ValueError:
+            return False
+
+    @staticmethod
     def convert_to_int(value: Any) -> int:
         """Convert value to integer."""
         if isinstance(value, int):
@@ -104,11 +80,6 @@ class OptionsUtils:
         if isinstance(value, float):
             return int(value)
         raise ValueError(f"Cannot convert {type(value)} to int")
-
-    @staticmethod
-    def convert_to_long(value: Any) -> int:
-        """Convert value to long (same as int in Python)."""
-        return OptionsUtils.convert_to_int(value)
 
     @staticmethod
     def convert_to_double(value: Any) -> float:
@@ -166,3 +137,13 @@ class OptionsUtils:
             )
         else:
             raise ValueError(f"Cannot convert {type(value)} to {enum_class.__name__}")
+
+
+_CONVERTERS = {
+    str: OptionsUtils.convert_to_string,
+    bool: OptionsUtils.convert_to_boolean,
+    int: OptionsUtils.convert_to_int,
+    float: OptionsUtils.convert_to_double,
+    MemorySize: OptionsUtils.convert_to_memory_size,
+    timedelta: OptionsUtils.convert_to_duration,
+}

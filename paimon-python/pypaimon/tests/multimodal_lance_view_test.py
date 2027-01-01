@@ -54,24 +54,21 @@ def test_export_lance_preserves_pinned_logical_schema(tmp_path):
     assert result.to_pylist() == [{"note": None, "id": 1, "text": "before"}]
 
 
-def test_export_lance_reloads_schema_when_tag_moves_backwards(tmp_path):
+def test_export_lance_uses_tag_schema_after_column_reordering(tmp_path):
     conn = pmm.connect(options={"warehouse": str(tmp_path / "warehouse")})
     table = conn.create_table(
-        "backwards", schema=pa.schema([
+        "tagged", schema=pa.schema([
             ("id", pa.int32()), ("text", pa.string())]),
         data=[{"id": 1, "text": "before"}], options={"file.format": "parquet"})
-    snapshot = table.raw_table.snapshot_manager().get_latest_snapshot()
     table.raw_table.create_tag("training")
-    conn.catalog.alter_table("default.backwards", [
+    conn.catalog.alter_table("default.tagged", [
         SchemaChange.add_column(
             "note", AtomicType("STRING"), move=Move.first("note")),
     ])
-    current = conn.get_table("backwards")
+    current = conn.get_table("tagged")
     current.add([{"note": "new-schema", "id": 2, "text": "after"}])
-    current.raw_table.replace_tag("training")
     query = current.scan(tag_name="training").where("id = 1")
-    current.raw_table.replace_tag("training", snapshot.id)
-    path = tmp_path / "backwards.lance"
+    path = tmp_path / "tagged.lance"
 
     query.export_lance(str(path))
 

@@ -33,6 +33,7 @@ import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.TableTestBase;
+import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
@@ -44,6 +45,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
 
@@ -187,6 +189,19 @@ public class FileIndexesTableTest extends TableTestBase {
         List<InternalRow> mixedOrRows = readWithFilter(fileIndexesTable, mixedOr);
         assertThat(mixedOrRows).hasSize(1);
         assertThat(mixedOrRows.get(0).getString(7).toString()).isEqualTo("bitmap");
+    }
+
+    @Test
+    public void testIndexesBeforeTruncate() throws Exception {
+        FileIndexesTable indexes = createTable("BeforeTruncate", "1 MB");
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier("BeforeTruncate"));
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.truncateTable();
+        }
+
+        assertThat(read(indexes)).isEmpty();
+        assertIndexRows(
+                read(indexes.copy(Collections.singletonMap("scan.snapshot-id", "1"))), "EMBEDDED");
     }
 
     @Test

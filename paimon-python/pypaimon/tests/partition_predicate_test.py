@@ -18,19 +18,21 @@
 import unittest
 from unittest.mock import Mock, patch
 
+from pypaimon.common.options import CoreOptions
 from pypaimon.common.predicate_builder import PredicateBuilder
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.index.index_file_meta import IndexFileMeta
-from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
-from pypaimon.manifest.index_manifest_file import IndexManifestFile
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
-from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
+from pypaimon.execution.python.manifest.index_manifest_entry import IndexManifestEntry
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
+from pypaimon.execution.python.manifest.manifest_file_meta import ManifestFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.offset_row import OffsetRow
 from pypaimon.execution.python.write.commit.commit_scanner import CommitScanner
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 from pypaimon.execution.python.write.file_store_commit import FileStoreCommit
 
 PARTITION_FIELDS = [
@@ -54,7 +56,7 @@ def _mock_table():
     table.fields = TABLE_FIELDS
     table.partition_keys = ['dt', 'region']
     table.partition_keys_fields = PARTITION_FIELDS
-    table.options.options.get = Mock(return_value="__DEFAULT_PARTITION__")
+    table.options = CoreOptions.from_dict({})
     return table
 
 
@@ -62,12 +64,7 @@ def _mock_scanner_table():
     table = _mock_table()
     table.trimmed_primary_keys = []
     table.is_primary_key_table = False
-    table.options.source_split_target_size.return_value = 128 * 1024 * 1024
-    table.options.source_split_open_file_cost.return_value = 4 * 1024 * 1024
-    table.options.bucket.return_value = -1
-    table.options.data_evolution_enabled.return_value = False
-    table.options.deletion_vectors_enabled.return_value = False
-    table.options.scan_manifest_parallelism.return_value = 1
+    table.options = CoreOptions.from_dict({'bucket': '-1', 'scan.manifest.parallelism': '1'})
     table.table_schema = Mock(id=0, fields=TABLE_FIELDS)
     table.schema_manager = Mock()
     table.schema_manager.get_schema.return_value = Mock(fields=TABLE_FIELDS)
@@ -272,8 +269,8 @@ class TestOverwritePartitionPredicate(unittest.TestCase):
         commit.overwrite(self._TARGET, [self._msg(('2024-01-15', 'us-east-1'))], 1)
 
         pred = self._extract_partition_predicate(commit)
-        self.assertTrue(pred.test(OffsetRow(('2024-01-15', 'us-east-1'), 0, 2)))
-        self.assertFalse(pred.test(OffsetRow(('2024-01-15', 'us-west-2'), 0, 2)))
+        self.assertTrue(evaluate(pred, OffsetRow(('2024-01-15', 'us-east-1'), 0, 2)))
+        self.assertFalse(evaluate(pred, OffsetRow(('2024-01-15', 'us-west-2'), 0, 2)))
 
     def test_drop_partitions_passes_or_predicate(self, *_):
         commit = self._create_commit()
@@ -283,9 +280,9 @@ class TestOverwritePartitionPredicate(unittest.TestCase):
         ], 1)
 
         pred = self._extract_partition_predicate(commit)
-        self.assertTrue(pred.test(OffsetRow(('2024-01-15', 'us-east-1'), 0, 2)))
-        self.assertTrue(pred.test(OffsetRow(('2024-01-16', 'us-west-2'), 0, 2)))
-        self.assertFalse(pred.test(OffsetRow(('2024-01-17', 'eu-west-1'), 0, 2)))
+        self.assertTrue(evaluate(pred, OffsetRow(('2024-01-15', 'us-east-1'), 0, 2)))
+        self.assertTrue(evaluate(pred, OffsetRow(('2024-01-16', 'us-west-2'), 0, 2)))
+        self.assertFalse(evaluate(pred, OffsetRow(('2024-01-17', 'eu-west-1'), 0, 2)))
 
     def test_overwrite_null_partition_value(self, *_):
         """Test that overwrite with None partition value uses isNull predicate."""
@@ -295,11 +292,11 @@ class TestOverwritePartitionPredicate(unittest.TestCase):
 
         pred = self._extract_partition_predicate(commit)
         # Should match rows where dt is None and region is 'us-east-1'
-        self.assertTrue(pred.test(OffsetRow((None, 'us-east-1'), 0, 2)))
+        self.assertTrue(evaluate(pred, OffsetRow((None, 'us-east-1'), 0, 2)))
         # Should not match rows where dt has a value
-        self.assertFalse(pred.test(OffsetRow(('2024-01-15', 'us-east-1'), 0, 2)))
+        self.assertFalse(evaluate(pred, OffsetRow(('2024-01-15', 'us-east-1'), 0, 2)))
         # Should not match rows where region differs
-        self.assertFalse(pred.test(OffsetRow((None, 'us-west-2'), 0, 2)))
+        self.assertFalse(evaluate(pred, OffsetRow((None, 'us-west-2'), 0, 2)))
 
     def test_overwrite_default_partition_name_treated_as_null(self, *_):
         """Test that overwrite with default partition name string is treated as null."""
@@ -309,8 +306,8 @@ class TestOverwritePartitionPredicate(unittest.TestCase):
 
         pred = self._extract_partition_predicate(commit)
         # __DEFAULT_PARTITION__ should be treated like None (isNull)
-        self.assertTrue(pred.test(OffsetRow((None, 'us-east-1'), 0, 2)))
-        self.assertFalse(pred.test(OffsetRow(('2024-01-15', 'us-east-1'), 0, 2)))
+        self.assertTrue(evaluate(pred, OffsetRow((None, 'us-east-1'), 0, 2)))
+        self.assertFalse(evaluate(pred, OffsetRow(('2024-01-15', 'us-east-1'), 0, 2)))
 
     def test_overwrite_all_null_partition_values(self, *_):
         """Test overwrite where all partition values are None."""
@@ -319,9 +316,9 @@ class TestOverwritePartitionPredicate(unittest.TestCase):
         commit.overwrite(target, [self._msg((None, None))], 1)
 
         pred = self._extract_partition_predicate(commit)
-        self.assertTrue(pred.test(OffsetRow((None, None), 0, 2)))
-        self.assertFalse(pred.test(OffsetRow((None, 'us-east-1'), 0, 2)))
-        self.assertFalse(pred.test(OffsetRow(('2024-01-15', None), 0, 2)))
+        self.assertTrue(evaluate(pred, OffsetRow((None, None), 0, 2)))
+        self.assertFalse(evaluate(pred, OffsetRow((None, 'us-east-1'), 0, 2)))
+        self.assertFalse(evaluate(pred, OffsetRow(('2024-01-15', None), 0, 2)))
 
     def test_overwrite_null_partition_rejects_mismatched(self, *_):
         """Test that overwrite with null partition rejects rows that don't match."""
@@ -335,26 +332,24 @@ class TestOverwritePartitionPredicate(unittest.TestCase):
     def test_dynamic_overwrite_null_partition_value(self, *_):
         """Test dynamic partition overwrite with None partition values."""
         commit = self._create_commit()
-        self.table.options.dynamic_partition_overwrite.return_value = True
         commit.overwrite({}, [self._msg((None, 'us-east-1'))], 1)
 
         pred = self._extract_partition_predicate(commit)
-        self.assertTrue(pred.test(OffsetRow((None, 'us-east-1'), 0, 2)))
-        self.assertFalse(pred.test(OffsetRow(('2024-01-15', 'us-east-1'), 0, 2)))
+        self.assertTrue(evaluate(pred, OffsetRow((None, 'us-east-1'), 0, 2)))
+        self.assertFalse(evaluate(pred, OffsetRow(('2024-01-15', 'us-east-1'), 0, 2)))
 
     def test_dynamic_overwrite_mixed_null_and_nonnull(self, *_):
         """Test dynamic partition overwrite with both null and non-null partitions."""
         commit = self._create_commit()
-        self.table.options.dynamic_partition_overwrite.return_value = True
         commit.overwrite({}, [
             self._msg(('2024-01-15', 'us-east-1')),
             self._msg((None, 'us-west-2')),
         ], 1)
 
         pred = self._extract_partition_predicate(commit)
-        self.assertTrue(pred.test(OffsetRow(('2024-01-15', 'us-east-1'), 0, 2)))
-        self.assertTrue(pred.test(OffsetRow((None, 'us-west-2'), 0, 2)))
-        self.assertFalse(pred.test(OffsetRow(('2024-01-16', 'eu-west-1'), 0, 2)))
+        self.assertTrue(evaluate(pred, OffsetRow(('2024-01-15', 'us-east-1'), 0, 2)))
+        self.assertTrue(evaluate(pred, OffsetRow((None, 'us-west-2'), 0, 2)))
+        self.assertFalse(evaluate(pred, OffsetRow(('2024-01-16', 'eu-west-1'), 0, 2)))
 
     def test_drop_partitions_null_partition_value(self, *_):
         """Test drop_partitions with default partition name string representing null."""
@@ -365,10 +360,10 @@ class TestOverwritePartitionPredicate(unittest.TestCase):
         ], 1)
 
         pred = self._extract_partition_predicate(commit)
-        self.assertTrue(pred.test(OffsetRow((None, 'us-east-1'), 0, 2)))
-        self.assertTrue(pred.test(OffsetRow(('2024-01-16', 'us-west-2'), 0, 2)))
-        self.assertFalse(pred.test(OffsetRow(('2024-01-15', 'us-east-1'), 0, 2)))
-        self.assertFalse(pred.test(OffsetRow((None, 'us-west-2'), 0, 2)))
+        self.assertTrue(evaluate(pred, OffsetRow((None, 'us-east-1'), 0, 2)))
+        self.assertTrue(evaluate(pred, OffsetRow(('2024-01-16', 'us-west-2'), 0, 2)))
+        self.assertFalse(evaluate(pred, OffsetRow(('2024-01-15', 'us-east-1'), 0, 2)))
+        self.assertFalse(evaluate(pred, OffsetRow((None, 'us-west-2'), 0, 2)))
 
 
 class TestCommitScannerPartitionPredicate(unittest.TestCase):
@@ -383,9 +378,9 @@ class TestCommitScannerPartitionPredicate(unittest.TestCase):
             _manifest_entry(['2024-01-16', 'us-west-2']),
         ])
 
-        self.assertTrue(pred.test(GenericRow(['2024-01-15', 'us-east-1'], PARTITION_FIELDS)))
-        self.assertTrue(pred.test(GenericRow(['2024-01-16', 'us-west-2'], PARTITION_FIELDS)))
-        self.assertFalse(pred.test(GenericRow(['2024-01-17', 'eu-west-1'], PARTITION_FIELDS)))
+        self.assertTrue(evaluate(pred, GenericRow(['2024-01-15', 'us-east-1'], PARTITION_FIELDS)))
+        self.assertTrue(evaluate(pred, GenericRow(['2024-01-16', 'us-west-2'], PARTITION_FIELDS)))
+        self.assertFalse(evaluate(pred, GenericRow(['2024-01-17', 'eu-west-1'], PARTITION_FIELDS)))
 
     def test_filter_includes_deletion_vector_index_partitions(self):
         scanner = self._scanner()
@@ -397,8 +392,8 @@ class TestCommitScannerPartitionPredicate(unittest.TestCase):
             )],
         )
 
-        self.assertTrue(pred.test(GenericRow(['2024-01-15', 'us-east-1'], PARTITION_FIELDS)))
-        self.assertFalse(pred.test(GenericRow(['2024-01-16', 'us-west-2'], PARTITION_FIELDS)))
+        self.assertTrue(evaluate(pred, GenericRow(['2024-01-15', 'us-east-1'], PARTITION_FIELDS)))
+        self.assertFalse(evaluate(pred, GenericRow(['2024-01-16', 'us-west-2'], PARTITION_FIELDS)))
 
     def test_filter_handles_null_partition_values(self):
         scanner = self._scanner()
@@ -407,10 +402,10 @@ class TestCommitScannerPartitionPredicate(unittest.TestCase):
             _manifest_entry(['2024-01-16', 'us-west-2']),
         ])
 
-        self.assertTrue(pred.test(GenericRow([None, 'us-east-1'], PARTITION_FIELDS)))
-        self.assertTrue(pred.test(GenericRow(['2024-01-16', 'us-west-2'], PARTITION_FIELDS)))
-        self.assertFalse(pred.test(GenericRow(['2024-01-15', 'us-east-1'], PARTITION_FIELDS)))
-        self.assertFalse(pred.test(GenericRow([None, 'us-west-2'], PARTITION_FIELDS)))
+        self.assertTrue(evaluate(pred, GenericRow([None, 'us-east-1'], PARTITION_FIELDS)))
+        self.assertTrue(evaluate(pred, GenericRow(['2024-01-16', 'us-west-2'], PARTITION_FIELDS)))
+        self.assertFalse(evaluate(pred, GenericRow(['2024-01-15', 'us-east-1'], PARTITION_FIELDS)))
+        self.assertFalse(evaluate(pred, GenericRow([None, 'us-west-2'], PARTITION_FIELDS)))
 
     def test_filter_none_without_partition_keys(self):
         scanner = CommitScanner(Mock(partition_keys=[]), Mock())

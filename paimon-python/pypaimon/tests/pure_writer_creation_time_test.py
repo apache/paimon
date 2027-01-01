@@ -25,13 +25,13 @@ import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import is_native_writer
 from pypaimon.data.timestamp import Timestamp
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
-from pypaimon.write.write_dispatch import NativeTableWrite
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
@@ -41,9 +41,7 @@ def test_prepared_file_creation_times_have_millisecond_precision(tmp_path, strea
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
     rows = [dict(id=1, value=10), dict(id=2, value=20)]
-    options = {'file.format': 'parquet', 'write.native.enabled': 'false',
-               'commit.native.enabled': 'false', 'read.native.enabled': 'false',
-               'scan.native-plan.enabled': 'false'}
+    options = {'file.format': 'parquet'}
     if mode in ('pk-input', 'postpone'):
         options.update({'bucket': '-2' if mode == 'postpone' else '1',
                         'changelog-producer': 'input'})
@@ -63,7 +61,7 @@ def test_prepared_file_creation_times_have_millisecond_precision(tmp_path, strea
     table = catalog.get_table('default.t')
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert not isinstance(writer, NativeTableWrite)
+    assert not is_native_writer(writer)
     now = Timestamp.from_local_date_time(datetime(2024, 6, 1, 12, 30, 40, 123456))
     expected = now.to_millis_timestamp()
     try:
@@ -109,9 +107,7 @@ def test_input_changelog_creation_time_is_taken_after_its_write(tmp_path, stream
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         schema, primary_keys=['id'], options={
-            'bucket': '1', 'changelog-producer': 'input',
-            'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'}), False)
+            'bucket': '1', 'changelog-producer': 'input'}), False)
     table = catalog.get_table('default.t')
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()

@@ -75,14 +75,14 @@ class Projection(ABC):
         (e.g. PyArrow's ``ds.field(*name_path)``).
         """
 
-    # ------------------------------------------------------------------
-    # Factories
-    # ------------------------------------------------------------------
+    def columns(self, row_type):
+        """Resolve output names and the literal source paths used by the reader."""
+        return [(path[0], path) for path in self.to_name_paths(row_type)]
 
     @staticmethod
     def empty() -> "Projection":
         """The empty projection: no columns selected."""
-        return _EmptyProjection()
+        return TopLevelProjection(())
 
     @staticmethod
     def of(indexes_or_paths) -> "Projection":
@@ -95,7 +95,7 @@ class Projection(ABC):
         ``project``.
         """
         if not indexes_or_paths:
-            return _EmptyProjection()
+            return Projection.empty()
         first_is_path = isinstance(indexes_or_paths[0], (list, tuple))
         for entry in indexes_or_paths[1:]:
             entry_is_path = isinstance(entry, (list, tuple))
@@ -104,33 +104,13 @@ class Projection(ABC):
                     "Projection.of expects either all top-level indexes "
                     "or all nested paths; got a mix")
         if first_is_path:
-            return NestedProjection([list(p) for p in indexes_or_paths])
-        return TopLevelProjection(list(indexes_or_paths))
+            return NestedProjection(indexes_or_paths)
+        return TopLevelProjection(indexes_or_paths)
 
     @staticmethod
     def range(start_inclusive: int, end_exclusive: int) -> "Projection":
         """Top-level projection over a contiguous index range."""
-        if end_exclusive <= start_inclusive:
-            return _EmptyProjection()
-        return TopLevelProjection(list(range(start_inclusive, end_exclusive)))
-
-
-class _EmptyProjection(Projection):
-
-    def project(self, row_type) -> List[DataField]:
-        return []
-
-    def is_nested(self) -> bool:
-        return False
-
-    def to_top_level_indexes(self) -> List[int]:
-        return []
-
-    def to_nested_indexes(self) -> List[List[int]]:
-        return []
-
-    def to_name_paths(self, row_type) -> List[List[str]]:
-        return []
+        return TopLevelProjection(range(start_inclusive, end_exclusive))
 
 
 class TopLevelProjection(Projection):
@@ -140,6 +120,8 @@ class TopLevelProjection(Projection):
         self.indexes = list(indexes)
 
     def project(self, row_type) -> List[DataField]:
+        if not self.indexes:
+            return []
         fields = _row_fields(row_type)
         return [fields[i] for i in self.indexes]
 
@@ -153,8 +135,14 @@ class TopLevelProjection(Projection):
         return [[i] for i in self.indexes]
 
     def to_name_paths(self, row_type) -> List[List[str]]:
-        fields = _row_fields(row_type)
-        return [[fields[i].name] for i in self.indexes]
+        return [[field.name] for field in self.project(row_type)]
+
+
+class _ResolvedPath(NamedTuple):
+    field: DataField
+    names: List[str]
+    nullable: bool
+    is_map_key: bool = False
 
 
 class NestedProjection(Projection):
@@ -179,102 +167,74 @@ class NestedProjection(Projection):
         return self._has_nested
 
     def to_top_level_indexes(self) -> List[int]:
-        # Preserve order, deduplicate.
-        seen = set()
-        out: List[int] = []
-        for p in self.paths:
-            top = p[0]
-            if top not in seen:
-                seen.add(top)
-                out.append(top)
-        return out
+        return list(dict.fromkeys(path[0] for path in self.paths))
 
     def to_nested_indexes(self) -> List[List[int]]:
         return [list(p) for p in self.paths]
 
-    def to_name_paths(self, row_type) -> List[List[str]]:
-        fields = _row_fields(row_type)
-        result: List[List[str]] = []
+    def _resolve(self, fields):
         for path in self.paths:
             field = fields[path[0]]
             names = [field.name]
-            for idx in path[1:]:
-                child_type = field.type
-                if isinstance(idx, MapKey):
-                    if not isinstance(child_type, MapType):
+            nullable = field.type.nullable
+            for index in path[1:]:
+                if isinstance(index, MapKey):
+                    if not isinstance(field.type, MapType):
                         raise ValueError(
                             "Map-key projection expected a MAP type but got %s "
-                            "for field '%s'" % (child_type, field.name))
-                    names.append(idx.value)
+                            "for field '%s'" % (field.type, field.name))
+                    names.append(index.value)
+                    # A missing key yields NULL even for a required value type.
+                    yield _ResolvedPath(field, names, nullable=True, is_map_key=True)
                     break
-                if not is_row_type(child_type):
+                if not is_row_type(field.type):
                     raise ValueError(
                         "Nested projection step expected a ROW type but got %s "
-                        "for field '%s'" % (child_type, field.name))
-                child_fields = _row_fields(child_type)
-                field = child_fields[idx]
+                        "for field '%s'" % (field.type, field.name))
+                field = _row_fields(field.type)[index]
                 names.append(field.name)
-            result.append(names)
-        return result
+                nullable = nullable or field.type.nullable
+            else:
+                yield _ResolvedPath(field, names, nullable)
 
-    def project(self, row_type) -> List[DataField]:
+    def to_name_paths(self, row_type) -> List[List[str]]:
+        return [path.names for path in self._resolve(_row_fields(row_type))]
+
+    def _outputs(self, row_type):
         fields = _row_fields(row_type)
         top_level_names = {field.name for field in fields}
-        out: List[DataField] = []
         seen_names = set()
         dup_count = 0
-        for path in self.paths:
-            field = fields[path[0]]
-            name_parts = [field.name]
-            nullable = field.type.nullable
-            is_map_key = False
-            for idx in path[1:]:
-                child_type = field.type
-                if isinstance(idx, MapKey):
-                    if not isinstance(child_type, MapType):
-                        raise ValueError(
-                            "Map-key projection expected a MAP type but got %s "
-                            "for field '%s'" % (child_type, field.name))
-                    value_type = copy(child_type.value)
-                    value_type.nullable = True
-                    field = DataField(
-                        id=field.id,
-                        name=idx.value,
-                        type=value_type,
-                    )
-                    name_parts.extend(idx.value.split('.'))
-                    is_map_key = True
-                    break
-                if not is_row_type(child_type):
-                    raise ValueError(
-                        "Nested projection step expected a ROW type but got %s "
-                        "for field '%s'" % (child_type, field.name))
-                child_fields = _row_fields(child_type)
-                field = child_fields[idx]
-                nullable = nullable or field.type.nullable
-                name_parts.append(field.name)
-            base_name = "_".join(name_parts)
-            final_name = base_name
-            while (final_name in seen_names
-                   or (is_map_key and final_name in top_level_names)):
-                final_name = "%s__%d" % (base_name, dup_count)
+        for path in self._resolve(fields):
+            # Dots in a MAP key only affect the output alias, never the lookup.
+            names = path.names
+            if path.is_map_key:
+                names = names[:-1] + [names[-1].replace('.', '_')]
+            base_name = "_".join(names)
+            name = base_name
+            while name in seen_names or (path.is_map_key and name in top_level_names):
+                name = "%s__%d" % (base_name, dup_count)
                 dup_count += 1
-            seen_names.add(final_name)
-            field_type = field.type
-            if nullable and not field_type.nullable:
+            seen_names.add(name)
+            yield name, path
+
+    def columns(self, row_type):
+        return [(name, path.names) for name, path in self._outputs(row_type)]
+
+    def project(self, row_type) -> List[DataField]:
+        out = []
+        for name, path in self._outputs(row_type):
+            field, is_map_key = path.field, path.is_map_key
+            field_type = field.type.value if is_map_key else field.type
+            if is_map_key or (path.nullable and not field_type.nullable):
                 field_type = copy(field_type)
                 field_type.nullable = True
-            # Keep the leaf field's ID so downstream schema-evolution
-            # remapping by field ID still works after rename.
-            out.append(
-                DataField(
-                    id=field.id,
-                    name=final_name,
-                    type=field_type,
-                    description=getattr(field, "description", None),
-                    default_value=getattr(field, "default_value", None),
-                )
-            )
+            # Preserve the leaf ID across schema evolution. A selected MAP key
+            # inherits the ID but has no description or default of its own.
+            out.append(DataField(
+                id=field.id, name=name, type=field_type,
+                description=None if is_map_key else getattr(field, "description", None),
+                default_value=None if is_map_key else getattr(field, "default_value", None)))
         return out
 
 

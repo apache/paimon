@@ -70,6 +70,7 @@ public class LanceFileFormatReadWriteTest extends FormatReadWriteTest {
                         .field("decimal", DataTypes.DECIMAL(2, 2))
                         .field("decimal2", DataTypes.DECIMAL(38, 2))
                         .field("decimal3", DataTypes.DECIMAL(10, 1))
+                        .field("decimal4", DataTypes.DECIMAL(76, 38))
                         .field(
                                 "rowArray",
                                 DataTypes.ARRAY(
@@ -114,6 +115,7 @@ public class LanceFileFormatReadWriteTest extends FormatReadWriteTest {
                         Decimal.fromBigDecimal(new BigDecimal("0.22"), 2, 2),
                         Decimal.fromBigDecimal(new BigDecimal("12312455.22"), 38, 2),
                         Decimal.fromBigDecimal(new BigDecimal("12455.1"), 10, 1),
+                        Decimal.fromBigDecimal(BigDecimal.TEN.pow(37), 76, 38),
                         new GenericArray(
                                 new Object[] {GenericRow.of(1, 0.1D), GenericRow.of(2, 0.2D)}));
         return GenericRow.of(values.toArray());

@@ -33,6 +33,16 @@ import org.apache.paimon.utils.ExceptionUtils;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.core.JsonProcessingException;
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.core.json.JsonWriteFeature;
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.DeserializationFeature;
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.JsonNode;
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.ObjectReader;
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.ObjectWriter;
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.node.ArrayNode;
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.node.ObjectNode;
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.node.TextNode;
+
 import java.io.IOException;
 import java.util.Collections;
 import java.util.HashMap;
@@ -50,6 +60,16 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
  * SeekableInputStream}. No temp files are created.
  */
 public class NativeFullTextGlobalIndexReader implements GlobalIndexReader {
+
+    private static final ObjectReader QUERY_READER =
+            JsonSerdeUtil.OBJECT_MAPPER_INSTANCE
+                    .reader()
+                    .with(
+                            DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY,
+                            DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+    // Keep unpaired surrogates escaped so native JSON validation can reject them.
+    private static final ObjectWriter QUERY_WRITER =
+            JsonSerdeUtil.OBJECT_MAPPER_INSTANCE.writer().with(JsonWriteFeature.ESCAPE_NON_ASCII);
 
     private final GlobalIndexIOMeta ioMeta;
     private final GlobalIndexFileReader fileReader;
@@ -105,20 +125,58 @@ public class NativeFullTextGlobalIndexReader implements GlobalIndexReader {
                             return Optional.of(ScoredGlobalIndexResult.createEmpty());
                         }
                         byte[] filter = includeRowIds == null ? null : includeRowIds.serialize();
+                        String query = nativeQuery(fullTextSearch);
                         FullTextSearchResult result =
                                 filter == null
-                                        ? reader.search(
-                                                fullTextSearch.query(), fullTextSearch.limit())
-                                        : reader.search(
-                                                fullTextSearch.query(),
-                                                fullTextSearch.limit(),
-                                                filter);
+                                        ? reader.search(query, fullTextSearch.limit())
+                                        : reader.search(query, fullTextSearch.limit(), filter);
                         return Optional.of(toScoredResult(result));
                     } catch (IOException e) {
                         throw new RuntimeException("Failed to search native full-text index", e);
                     }
                 },
                 executor);
+    }
+
+    private String nativeQuery(FullTextSearch search) throws IOException {
+        String nativeField = reader.defaultTextField();
+        if (nativeField.equals(search.column())) {
+            return search.query();
+        }
+        // Archives use native field names, independently of the table column name.
+        JsonNode query;
+        try {
+            query = QUERY_READER.readTree(search.query());
+        } catch (JsonProcessingException e) {
+            // Preserve duplicate keys and trailing tokens for native query validation.
+            return search.query();
+        }
+        rewriteColumn(query, search.column(), nativeField);
+        return QUERY_WRITER.writeValueAsString(query);
+    }
+
+    private static void rewriteColumn(JsonNode node, String column, String nativeField) {
+        if (node == null) {
+            return;
+        }
+        if (node.isObject()) {
+            JsonNode name = node.get("column");
+            if (name != null && name.isTextual() && column.equals(name.asText())) {
+                ((ObjectNode) node).put("column", nativeField);
+            }
+            JsonNode columns = node.get("columns");
+            if (columns != null && columns.isArray()) {
+                ArrayNode names = (ArrayNode) columns;
+                for (int i = 0; i < names.size(); i++) {
+                    if (names.get(i).isTextual() && column.equals(names.get(i).asText())) {
+                        names.set(i, TextNode.valueOf(nativeField));
+                    }
+                }
+            }
+        }
+        for (JsonNode child : node) {
+            rewriteColumn(child, column, nativeField);
+        }
     }
 
     private ScoredGlobalIndexResult toScoredResult(FullTextSearchResult result) {

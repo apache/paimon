@@ -15,62 +15,17 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Branch commands for the Paimon CLI.
-
-Adds the top-level ``branch {create,list,delete,rename,fast-forward}``
-command. All operations go through the Catalog layer so they get typed
-exceptions and work for both filesystem and REST catalogs. Command and
-argument names mirror the Java branch procedures (``create_branch`` /
-``delete_branch`` / ``rename_branch`` / ``fast_forward``).
-"""
+"""Branch commands for the Paimon CLI."""
 
 import json
-import sys
 
-from pypaimon.catalog.catalog_exception import (BranchAlreadyExistException,
-                                                BranchNotExistException,
-                                                TableNotExistException,
-                                                TagNotExistException)
-
-
-def _open_catalog(args):
-    """Load config, build the catalog and validate the ``database.table`` id.
-
-    Returns ``(catalog, identifier)``. On any failure, prints to stderr and
-    exits with a non-zero status (matching the other CLI commands).
-    """
-    from pypaimon.cli.cli import create_catalog, load_catalog_config
-    from pypaimon.cli.cli_table import _parse_table_identifier
-
-    identifier = _parse_table_identifier(args.table)
-    try:
-        catalog = create_catalog(load_catalog_config(args.config))
-    except Exception as e:
-        print("Error: {}".format(e), file=sys.stderr)
-        sys.exit(1)
-    return catalog, identifier
+from pypaimon.cli.cli_table import _open_table_catalog
 
 
 def cmd_branch_create(args):
     """Execute ``branch create``."""
-    catalog, identifier = _open_catalog(args)
-    try:
-        catalog.create_branch(identifier, args.branch_name, tag_name=args.tag)
-    except TableNotExistException:
-        print("Error: Table '{}' does not exist.".format(identifier),
-              file=sys.stderr)
-        sys.exit(1)
-    except BranchAlreadyExistException:
-        print("Error: Branch '{}' already exists.".format(args.branch_name),
-              file=sys.stderr)
-        sys.exit(1)
-    except TagNotExistException:
-        print("Error: Tag '{}' does not exist.".format(args.tag),
-              file=sys.stderr)
-        sys.exit(1)
-    except Exception as e:
-        print("Error: Failed to create branch: {}".format(e), file=sys.stderr)
-        sys.exit(1)
+    catalog, identifier = _open_table_catalog(args)
+    catalog.create_branch(identifier, args.branch_name, tag_name=args.tag)
     if args.tag is not None:
         print("Branch '{}' created from tag '{}' on table '{}'.".format(
             args.branch_name, args.tag, identifier))
@@ -81,36 +36,16 @@ def cmd_branch_create(args):
 
 def cmd_branch_delete(args):
     """Execute ``branch delete``."""
-    catalog, identifier = _open_catalog(args)
-    try:
-        catalog.drop_branch(identifier, args.branch_name)
-    except TableNotExistException:
-        print("Error: Table '{}' does not exist.".format(identifier),
-              file=sys.stderr)
-        sys.exit(1)
-    except BranchNotExistException:
-        print("Error: Branch '{}' does not exist.".format(args.branch_name),
-              file=sys.stderr)
-        sys.exit(1)
-    except Exception as e:
-        print("Error: Failed to delete branch: {}".format(e), file=sys.stderr)
-        sys.exit(1)
+    catalog, identifier = _open_table_catalog(args)
+    catalog.drop_branch(identifier, args.branch_name)
     print("Branch '{}' deleted from table '{}'.".format(
         args.branch_name, identifier))
 
 
 def cmd_branch_list(args):
     """Execute ``branch list``."""
-    catalog, identifier = _open_catalog(args)
-    try:
-        branches = catalog.list_branches(identifier)
-    except TableNotExistException:
-        print("Error: Table '{}' does not exist.".format(identifier),
-              file=sys.stderr)
-        sys.exit(1)
-    except Exception as e:
-        print("Error: Failed to list branches: {}".format(e), file=sys.stderr)
-        sys.exit(1)
+    catalog, identifier = _open_table_catalog(args)
+    branches = catalog.list_branches(identifier)
 
     if args.format == 'json':
         print(json.dumps(branches, ensure_ascii=False))
@@ -123,44 +58,16 @@ def cmd_branch_list(args):
 
 def cmd_branch_rename(args):
     """Execute ``branch rename``."""
-    catalog, identifier = _open_catalog(args)
-    try:
-        catalog.rename_branch(identifier, args.from_branch, args.to_branch)
-    except TableNotExistException:
-        print("Error: Table '{}' does not exist.".format(identifier),
-              file=sys.stderr)
-        sys.exit(1)
-    except BranchNotExistException:
-        print("Error: Branch '{}' does not exist.".format(args.from_branch),
-              file=sys.stderr)
-        sys.exit(1)
-    except BranchAlreadyExistException:
-        print("Error: Branch '{}' already exists.".format(args.to_branch),
-              file=sys.stderr)
-        sys.exit(1)
-    except Exception as e:
-        print("Error: Failed to rename branch: {}".format(e), file=sys.stderr)
-        sys.exit(1)
+    catalog, identifier = _open_table_catalog(args)
+    catalog.rename_branch(identifier, args.from_branch, args.to_branch)
     print("Branch '{}' renamed to '{}' on table '{}'.".format(
         args.from_branch, args.to_branch, identifier))
 
 
 def cmd_branch_fast_forward(args):
     """Execute ``branch fast-forward``."""
-    catalog, identifier = _open_catalog(args)
-    try:
-        catalog.fast_forward(identifier, args.branch_name)
-    except TableNotExistException:
-        print("Error: Table '{}' does not exist.".format(identifier),
-              file=sys.stderr)
-        sys.exit(1)
-    except BranchNotExistException:
-        print("Error: Branch '{}' does not exist.".format(args.branch_name),
-              file=sys.stderr)
-        sys.exit(1)
-    except Exception as e:
-        print("Error: Failed to fast-forward: {}".format(e), file=sys.stderr)
-        sys.exit(1)
+    catalog, identifier = _open_table_catalog(args)
+    catalog.fast_forward(identifier, args.branch_name)
     print("Fast-forwarded table '{}' to branch '{}'.".format(
         identifier, args.branch_name))
 

@@ -24,14 +24,14 @@ from unittest.mock import Mock
 from parameterized import parameterized
 
 from pypaimon.index.index_file_meta import IndexFileMeta
-from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
-from pypaimon.manifest.index_manifest_file import IndexManifestFile
+from pypaimon.execution.python.manifest.index_manifest_entry import IndexManifestEntry
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.utils.file_store_path_factory import FileStorePathFactory
+from pypaimon.execution.python.table_paths import PythonTablePaths
 from pypaimon.execution.python.write.commit.conflict_detection import (
     ConflictDetection,
     RowIdColumnConflictChecker,
@@ -353,13 +353,13 @@ class TestFileDeletionConflictDiagnostics(unittest.TestCase):
         fields = [DataField(i, name, AtomicType(type_name))
                   for i, (name, type_name) in enumerate(field_types)]
         table = Mock()
-        table.path_factory.return_value = FileStorePathFactory(
-            root="/table", partition_keys=[f.name for f in fields],
-            partition_types=[f.type for f in fields], default_part_value="MISSING",
-            format_identifier="parquet", data_file_prefix="data-",
-            changelog_file_prefix="changelog-", legacy_partition_name=legacy,
-            file_suffix_include_compression=False, file_compression="zstd",
-            data_file_path_directory="data")
+        from pypaimon.common.options import CoreOptions
+        table.table_path = "/table"
+        table.partition_keys_fields = fields
+        table.options = CoreOptions.from_dict({
+            "partition.default-name": "MISSING", "partition.legacy-name": str(legacy).lower(),
+            "data-file.path-directory": "data"})
+        table.path_factory.return_value = PythonTablePaths(table)
 
         result = self._missing_file_conflict(table, fields, values)
 
@@ -371,7 +371,7 @@ class TestFileDeletionConflictDiagnostics(unittest.TestCase):
 
     def test_partition_formatting_failure_preserves_conflict(self):
         table = Mock()
-        table.path_factory.return_value._canonical_partition.side_effect = ValueError("invalid partition")
+        table.path_factory.return_value.partition_path_components.side_effect = ValueError("invalid partition")
 
         result = self._missing_file_conflict(
             table, [DataField(0, "dt", AtomicType("STRING"))], ["2026-10-26"])
@@ -408,15 +408,11 @@ class _FakeSnapshotManager:
 
 class _FakeCommitScanner:
 
-    def __init__(self, entries_by_snapshot_id, raw_entries_by_snapshot_id=None):
+    def __init__(self, entries_by_snapshot_id):
         self._by_id = entries_by_snapshot_id
-        self._raw_by_id = raw_entries_by_snapshot_id or {}
 
     def read_incremental_entries_from_changed_partitions(self, snapshot, _):
         return self._by_id.get(snapshot.id, [])
-
-    def read_incremental_raw_entries_from_changed_partitions(self, snapshot, _):
-        return self._raw_by_id.get(snapshot.id, self._by_id.get(snapshot.id, []))
 
 
 class _FakeTable:
@@ -427,13 +423,13 @@ class _FakeTable:
 
 class TestCheckRowIdFromSnapshot(unittest.TestCase):
 
-    def _make_detection(self, snapshots, raw_entries_by_snapshot_id):
+    def _make_detection(self, snapshots, entries_by_snapshot_id):
         detection = ConflictDetection(
             data_evolution_enabled=True,
             snapshot_manager=_FakeSnapshotManager(snapshots),
             manifest_list_manager=None,
             table=_FakeTable(_FakeSchemaManager([_DEFAULT_SCHEMA])),
-            commit_scanner=_FakeCommitScanner({}, raw_entries_by_snapshot_id),
+            commit_scanner=_FakeCommitScanner(entries_by_snapshot_id),
         )
         detection._row_id_check_from_snapshot = 1
         return detection
@@ -442,7 +438,7 @@ class TestCheckRowIdFromSnapshot(unittest.TestCase):
         return [_make_entry("d.blob", first_row_id=0, row_count=51,
                             write_cols=["col_a"])]
 
-    def test_compact_blob_delete_raises_at_first_match(self):
+    def test_compact_blob_replacement_is_not_a_logical_update(self):
         check_snap = _FakeSnapshot(1, "APPEND", next_row_id=200)
         compact1 = _FakeSnapshot(2, "COMPACT", next_row_id=200)
         compact2 = _FakeSnapshot(3, "COMPACT", next_row_id=200)
@@ -453,9 +449,15 @@ class TestCheckRowIdFromSnapshot(unittest.TestCase):
         detection = self._make_detection(
             [check_snap, compact1, compact2], entries)
         result = detection.check_row_id_from_snapshot(compact2, self._blob_delta())
-        self.assertIsNotNone(result)
-        self.assertIn("snapshot 2", str(result))
-        self.assertIn("COMPACT", str(result))
+        self.assertIsNone(result)
+
+    def test_logical_update_after_compaction_still_conflicts(self):
+        snapshots = [_FakeSnapshot(1, "APPEND", next_row_id=200),
+                     _FakeSnapshot(2, "COMPACT", next_row_id=200),
+                     _FakeSnapshot(3, "APPEND", next_row_id=200)]
+        detection = self._make_detection(snapshots, {3: self._blob_delta()})
+        result = detection.check_row_id_from_snapshot(snapshots[-1], self._blob_delta())
+        self.assertIn("multiple 'MERGE INTO'", str(result))
 
     def test_compact_other_file_type_does_not_raise(self):
         check_snap = _FakeSnapshot(1, "APPEND", next_row_id=200)
@@ -480,7 +482,6 @@ class TestCheckRowIdFromSnapshot(unittest.TestCase):
             detection.check_row_id_from_snapshot(
                 latest_snap,
                 self._blob_delta(),
-                check_compaction=False,
             )
 
     def test_compact_no_conflict_when_no_matching_delete(self):

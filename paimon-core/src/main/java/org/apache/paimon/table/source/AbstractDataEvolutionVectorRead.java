@@ -56,6 +56,7 @@ import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
+import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypeRoot;
@@ -205,8 +206,9 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
         IndexFileMeta firstFile = firstVectorIndexFile(splits);
         GlobalIndexMeta firstMeta = checkNotNull(firstFile.globalIndexMeta());
         GlobalIndexer indexer = createGlobalIndexer(firstFile.indexType(), firstMeta);
-        if (CentroidIndexMeta.isWrapped(firstMeta.indexMeta())
-                && indexer instanceof VectorGlobalIndexer) {
+        // The coordinator may score raw rows or refine candidates without opening an index
+        // reader. Bind the group's metric from a representative split before dispatching tasks.
+        if (indexer instanceof VectorGlobalIndexer) {
             return ((VectorGlobalIndexer) indexer)
                     .forRead(
                             file -> table.fileIO().newInputStream(file.filePath()),
@@ -401,12 +403,13 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
                 return matched;
             }
             if (!FilteredRowIdReader.shouldRefine(table, filter)) {
-                // Exclude unverified candidates, but keep independently proven OR matches.
+                // Keep proven matches while excluding unverified candidates.
                 RoaringNavigableMap64 exactMatches =
-                        FilteredRowIdReader.exactOrMatches(
+                        FilteredRowIdReader.exactMatches(
                                 scanner,
                                 table.rowType(),
                                 filter,
+                                evaluation.get(),
                                 scalarIndexFiles,
                                 splitRows,
                                 schema);
@@ -457,9 +460,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
                 return null;
             }
             include.or(result.get().result().results());
-            include.or(
-                    scanner.unindexedRowsForContributingFields(result.get().contributingFieldIds())
-                            .results());
+            include.or(scanner.unindexedRowsForEvaluation(result.get()).results());
         } catch (IOException e) {
             throw new RuntimeException(e);
         }
@@ -1034,16 +1035,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
             return table;
         }
 
-        Map<String, String> pinOptions = new HashMap<>();
-        pinOptions.put(
-                CoreOptions.SCAN_MODE.key(), CoreOptions.StartupMode.FROM_SNAPSHOT.toString());
-        pinOptions.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), String.valueOf(planSnapshot.id()));
-        pinOptions.put(CoreOptions.SCAN_VERSION.key(), null);
-        pinOptions.put(CoreOptions.SCAN_TAG_NAME.key(), null);
-        pinOptions.put(CoreOptions.SCAN_WATERMARK.key(), null);
-        pinOptions.put(CoreOptions.SCAN_TIMESTAMP.key(), null);
-        pinOptions.put(CoreOptions.SCAN_TIMESTAMP_MILLIS.key(), null);
-        return table.copyWithoutTimeTravel(pinOptions);
+        return table.copyWithoutTimeTravel(TimeTravelUtil.snapshotOptions(planSnapshot.id()));
     }
 
     private static void splitSearchSplits(

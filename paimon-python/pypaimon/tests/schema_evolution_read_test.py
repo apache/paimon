@@ -25,11 +25,12 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.source.split import split_files
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import Move, SchemaChange
-from pypaimon.schema.schema_manager import SchemaManager
+from pypaimon.execution.python.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
 
 
@@ -61,8 +62,7 @@ class SchemaEvolutionReadTest(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tempdir, ignore_errors=True)
 
-    @pytest.mark.python_plan
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_schema_evolution(self):
         # schema 0
         pa_schema = pa.schema([
@@ -133,8 +133,7 @@ class SchemaEvolutionReadTest(unittest.TestCase):
         }, schema=pa_schema)
         self.assertEqual(expected, actual)
 
-    @pytest.mark.python_plan
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_schema_evolution_type(self):
         # schema 0
         pa_schema = pa.schema([
@@ -443,8 +442,7 @@ class SchemaEvolutionReadTest(unittest.TestCase):
         entries = PythonTableScan(new_scan)._file_scanner().read_manifest_entries(manifest_files)
         self.assertEqual(1, len(entries))  # verify scan filter success for schema evolution
 
-    @pytest.mark.python_plan
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_schema_evolution_with_read_filter(self):
         # schema 0
         pa_schema = pa.schema([
@@ -511,7 +509,7 @@ class SchemaEvolutionReadTest(unittest.TestCase):
         and_predicate = predicate_builder.or_predicates([ne_predicate, lt_predicate])
         splits2 = self._scan_table(read_builder.with_filter(and_predicate))
         for split in splits2:
-            for file in split.files:
+            for file in split_files(split):
                 file.schema_id = 1
         splits.extend(splits2)
 
@@ -535,7 +533,7 @@ class SchemaEvolutionReadTest(unittest.TestCase):
         and_predicate = predicate_builder.and_predicates([ne_predicate, lt_predicate])
         splits2 = self._scan_table(read_builder.with_filter(and_predicate))
         for split in splits2:
-            for file in split.files:
+            for file in split_files(split):
                 file.schema_id = 1
         splits.extend(splits2)
 
@@ -556,7 +554,7 @@ class SchemaEvolutionReadTest(unittest.TestCase):
         splits2 = self._scan_table(read_builder.with_filter(predicate))
         self.assertEqual(1, len(splits2))
         for split in splits2:
-            for file in split.files:
+            for file in split_files(split):
                 file.schema_id = 1
         splits.extend(splits2)
 
@@ -822,14 +820,11 @@ class SchemaEvolutionReadTest(unittest.TestCase):
         name = 'default.evo_swap_direct'
         s0 = pa.schema([('k', pa.int64()), ('a', pa.string()), ('b', pa.string())])
         self.catalog.create_table(name, Schema.from_pyarrow_schema(s0), False)
-        # alter_table wraps the underlying ColumnAlreadyExistException in a
-        # RuntimeError (filesystem_catalog catch-all), so match on that.
-        with self.assertRaises(RuntimeError) as cm:
+        with self.assertRaisesRegex((RuntimeError, ValueError), 'already exists'):
             self.catalog.alter_table(name, [
                 SchemaChange.rename_column('a', 'b'),
                 SchemaChange.rename_column('b', 'a'),
             ], False)
-        self.assertIn('already exists', str(cm.exception))
 
     def test_evolution_column_swap_via_temp_name(self):
         # A15b (name-vs-field-id isolation): a 3-step swap via a temp name
@@ -922,7 +917,7 @@ def test_cross_schema_filter_runs_after_field_id_mapping(tmp_path, file_format, 
         catalog.alter_table('default.t', [SchemaChange.drop_column('v')], False)
         catalog.alter_table('default.t', [SchemaChange.add_column('v', AtomicType('STRING'))], False)
         latest_rows = [{'k': 3, 'v': 'b'}, {'k': 4, 'v': None}]
-    table = catalog.get_table('default.t').copy({'scan.native-plan.enabled': 'false'})
+    table = catalog.get_table('default.t')
     write(table, latest_rows)
     # Read an unfiltered plan so manifest statistics cannot hide a reader bug.
     splits = table.new_read_builder().new_scan().plan().splits()

@@ -16,7 +16,10 @@
 # under the License.
 
 from collections import Counter
+from contextlib import closing
+from importlib import import_module
 import json
+import pickle
 import subprocess
 import sys
 import textwrap
@@ -27,6 +30,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.ray.indexed_lookup_join import (
     _LookupBatch, _output_schema, _prepare_lookup, indexed_lookup_join,
 )
@@ -55,20 +59,16 @@ def write_rows(table, rows):
 
 @pytest.fixture
 def lookup(tmp_path, request):
-    options = {"warehouse": str(tmp_path / "warehouse")}
+    native = getattr(request, "param", False)
+    if native:
+        pytest.importorskip("pypaimon_rust")
+    options = {"warehouse": str(tmp_path / "warehouse"), "native.enabled": native}
     catalog = CatalogFactory.create(options)
     catalog.create_database("default", True)
     table_options = {
         "data-evolution.enabled": "true", "row-tracking.enabled": "true",
         "file.format": "parquet", "read.batch-size": "2",
     }
-    if getattr(request, "param", False):
-        pytest.importorskip("pypaimon_rust")
-    else:
-        table_options.update({
-            "read.native.enabled": "false", "scan.native-plan.enabled": "false",
-            "write.native.enabled": "false", "commit.native.enabled": "false",
-        })
     catalog.create_table("default.A", Schema.from_pyarrow_schema(SCHEMA, options=table_options), False)
     table = catalog.get_table("default.A")
     write_rows(table, ROWS)
@@ -85,9 +85,9 @@ def records(batches):
 
 
 @pytest.mark.parametrize("kind", ["btree", "bitmap"])
-@pytest.mark.parametrize("lookup", [False, True], indirect=True, ids=["python", "native"])
 def test_index_lookup_preserves_duplicates_and_nulls(lookup, kind):
     table, _ = lookup
+    assert not hasattr(table.new_read_builder(), "new_indexed_lookup")
     table.create_global_index("col0", kind)
     lookup_batch = worker(table)
     try:
@@ -112,6 +112,8 @@ def test_index_lookup_preserves_duplicates_and_nulls(lookup, kind):
         lookup_batch.close()
 
 
+@pytest.mark.parametrize("lookup", [False, True], indirect=True, ids=["python", "native"])
+@pytest.mark.execution_defaults
 def test_rejects_missing_partial_and_disabled_index(lookup):
     table, _ = lookup
     with pytest.raises(ValueError, match="ordinary.*join"):
@@ -124,6 +126,8 @@ def test_rejects_missing_partial_and_disabled_index(lookup):
         _prepare_lookup(table, "col0")
 
 
+@pytest.mark.parametrize("lookup", [False, True], indirect=True, ids=["python", "native"])
+@pytest.mark.execution_defaults
 def test_rejects_stale_index_after_ignore_update(lookup):
     from pypaimon.multimodal.table import MultimodalTable
     table, options = lookup
@@ -137,6 +141,8 @@ def test_rejects_stale_index_after_ignore_update(lookup):
         _prepare_lookup(CatalogFactory.create(options).get_table("default.A"), "col0")
 
 
+@pytest.mark.parametrize("lookup", [False, True], indirect=True, ids=["python", "native"])
+@pytest.mark.execution_defaults
 def test_deletions_and_unprojected_filter_column(lookup):
     from pypaimon.multimodal.table import MultimodalTable
     table, options = lookup
@@ -169,7 +175,7 @@ def test_projection_type_and_auth_validation(lookup):
 
 
 def test_unsupported_indexes_do_not_satisfy_preflight(lookup):
-    from pypaimon.index.index_file_handler import IndexFileHandler
+    from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
     table, _ = lookup
     entries = [SimpleNamespace(index_file=SimpleNamespace(index_type="fm", global_index_meta=object()),
                                partition=None)]
@@ -177,7 +183,7 @@ def test_unsupported_indexes_do_not_satisfy_preflight(lookup):
     def scan(handler, snapshot, entry_filter=None):
         return [entry for entry in entries if entry_filter is None or entry_filter(entry)]
 
-    with patch.object(IndexFileHandler, "scan", scan):
+    with patch.object(IndexManifestFile, "read_snapshot", scan):
         with pytest.raises(ValueError, match="BTree or Bitmap"):
             _prepare_lookup(table, "col0")
 
@@ -194,6 +200,8 @@ def test_unsupported_lookup_key_types_rejected(lookup, dtype):
 
 
 @pytest.mark.parametrize("kind", ["btree", "bitmap"])
+@pytest.mark.parametrize("lookup", [False, True], indirect=True, ids=["python", "native"])
+@pytest.mark.execution_defaults
 def test_string_key_and_nested_payload(lookup, kind):
     table, _ = lookup
     table.create_global_index("value", kind)
@@ -211,30 +219,52 @@ def test_string_key_and_nested_payload(lookup, kind):
 
 @pytest.mark.parametrize("lookup", [True], indirect=True, ids=["native"])
 @pytest.mark.execution_defaults
-def test_default_backend_reaches_native_reader(lookup):
-    from pypaimon.execution.native.read.table_read import NativeTableRead
+@pytest.mark.parametrize("kind", ["btree", "bitmap"])
+def test_lookup_uses_only_rust_index_execution(lookup, kind):
+    # pypaimon.ray also exports a function named indexed_lookup_join.
+    lookup_module = import_module("pypaimon.execution.python.read.indexed_lookup")
     table, _ = lookup
-    assert table.options.native_read_enabled()
-    assert table.options.native_plan_enabled()
+    table.create_global_index("col0", kind)
+    with patch("pypaimon.execution.python.globalindex.index_freshness.key_indexes_are_fresh",
+               side_effect=AssertionError("Python index validation ran")), \
+            patch.object(lookup_module, "LookupIndex", side_effect=AssertionError("Python index scan")):
+        with patch("pypaimon_rust.Plan.splits",
+                   side_effect=AssertionError("Expanded the lookup plan")), closing(worker(table)) as actor:
+            assert records(actor(SOURCE)) == Counter({
+                (1, "x", "a"): 1, (1, "y", "a"): 1, (1, "x", "b"): 1, (1, "y", "b"): 1, (2, "z", "c"): 1})
+            assert records(actor(SOURCE.slice(3))) == Counter()
+
+
+@pytest.mark.parametrize("lookup", [False, True], indirect=True, ids=["python", "native"])
+@pytest.mark.execution_defaults
+def test_lookup_uses_full_snapshot_for_windowed_table(lookup):
+    table, _ = lookup
     table.create_global_index("col0", "btree")
-    native_reads = []
-    original = NativeTableRead.read_batches
-
-    def record(reader, *args, **kwargs):
-        result = original(reader, *args, **kwargs)
-        assert result is not None
-        native_reads.append(True)
-        return result
-
-    lookup_batch = worker(table)
-    try:
-        with patch.object(NativeTableRead, "read_batches", record):
-            assert sum(records(lookup_batch(SOURCE)).values()) == 5
-        assert native_reads
-    finally:
-        lookup_batch.close()
+    table = table.copy({"scan.file-creation-time-millis": "4102444800000"})
+    prepared = pickle.loads(pickle.dumps(_prepare_lookup(table, "col0")))
+    with closing(_LookupBatch(prepared, SOURCE_SCHEMA, "col00", "col0", SCHEMA.names, None, 2)) as actor:
+        assert sum(records(actor(SOURCE)).values()) == 5
 
 
+@pytest.mark.parametrize("lookup", [True], indirect=True)
+@pytest.mark.execution_defaults
+def test_worker_reuses_captured_index_after_pickle(lookup):
+    table, _ = lookup
+    table.create_global_index("col0", "btree")
+    import pypaimon_rust
+    prepared = _prepare_lookup(table, "col0")
+    assert isinstance(prepared[1], pypaimon_rust.IndexedLookup)
+    captured = pickle.dumps(prepared)
+    write_rows(table, [{"col0": 1, "value": "later"}])
+    with patch("pypaimon_rust.ReadBuilder.new_indexed_lookup", side_effect=AssertionError("Worker replanned")):
+        with closing(_LookupBatch(pickle.loads(captured), SOURCE_SCHEMA, "col00", "col0",
+                                  SCHEMA.names, None, 2)) as actor:
+            assert records(actor(SOURCE)) == Counter({
+                (1, "x", "a"): 1, (1, "y", "a"): 1, (1, "x", "b"): 1, (1, "y", "b"): 1, (2, "z", "c"): 1})
+
+
+@pytest.mark.parametrize("lookup", [False, True], indirect=True, ids=["python", "native"])
+@pytest.mark.execution_defaults
 def test_snapshot_and_original_filter(lookup):
     table, _ = lookup
     table.create_global_index("col0", "btree")
@@ -248,6 +278,8 @@ def test_snapshot_and_original_filter(lookup):
         lookup_batch.close()
 
 
+@pytest.mark.parametrize("lookup", [False, True], indirect=True, ids=["python", "native"])
+@pytest.mark.execution_defaults
 def test_existing_time_travel_view_is_preserved(lookup):
     table, _ = lookup
     table.create_global_index("col0", "btree")
@@ -255,7 +287,7 @@ def test_existing_time_travel_view_is_preserved(lookup):
     historical = table.copy({"scan.snapshot-id": str(snapshot.id)})
     write_rows(table, [{"col0": 1, "value": "later"}])
     pinned = _prepare_lookup(historical, "col0")
-    assert pinned._read_snapshot.id == snapshot.id
+    assert pinned[0].resolve_snapshot().id == snapshot.id
     lookup_batch = _LookupBatch(pinned, SOURCE_SCHEMA, "col00", "col0", SCHEMA.names, None, 2)
     try:
         assert sum(records(lookup_batch(SOURCE)).values()) == 5
@@ -264,6 +296,8 @@ def test_existing_time_travel_view_is_preserved(lookup):
 
 
 @pytest.mark.parametrize("kind", ["btree", "bitmap"])
+@pytest.mark.parametrize("lookup", [False, True], indirect=True, ids=["python", "native"])
+@pytest.mark.execution_defaults
 def test_lookup_accepts_historical_data_schema(lookup, kind):
     from pypaimon.schema.schema_change import SchemaChange
     table, options = lookup
@@ -285,7 +319,7 @@ def test_lookup_bounds_index_file_descriptors(lookup, kind):
     catalog = CatalogFactory.create(options)
     catalog.create_table("default.partitioned", Schema.from_pyarrow_schema(
         SCHEMA, partition_keys=["value"], options={
-            **table.options.options.to_map(), "global-index.thread-num": "1", "read.parallelism": "1"}), False)
+            **table.options.to_map(), "global-index.thread-num": "1", "read.parallelism": "1"}), False)
     table = catalog.get_table("default.partitioned")
     write_rows(table, [{"col0": key, "value": str(key)} for key in range(80)])
     table.create_global_index("col0", kind)
@@ -295,7 +329,8 @@ def test_lookup_bounds_index_file_descriptors(lookup, kind):
         import pyarrow as pa
         from pypaimon import CatalogFactory
         from pypaimon.ray.indexed_lookup_join import _LookupBatch, _prepare_lookup
-        table = CatalogFactory.create({"warehouse": sys.argv[1]}).get_table("default.partitioned")
+        catalog = CatalogFactory.create({"warehouse": sys.argv[1], "native.enabled": False})
+        table = catalog.get_table("default.partitioned")
         source = pa.table({"col00": range(80)})
         actor = _LookupBatch(_prepare_lookup(table, "col0"), source.schema,
                              "col00", "col0", ["col0", "value"], None, 100)
@@ -339,6 +374,7 @@ def ray_cluster():
 
 
 @pytest.mark.parametrize("lookup", [False, True], indirect=True, ids=["python", "native"])
+@pytest.mark.execution_defaults
 def test_ray_join_uses_index_and_pins_snapshot(lookup, ray_cluster, tmp_path, monkeypatch):
     import importlib
     module = importlib.import_module("pypaimon.ray.indexed_lookup_join")
@@ -360,7 +396,8 @@ def test_ray_join_uses_index_and_pins_snapshot(lookup, ray_cluster, tmp_path, mo
             with patch.object(self.scanner, "scan", record):
                 yield from super().__call__(batch)
 
-    monkeypatch.setattr(module, "_LookupBatch", ObservedLookup)
+    if not is_rust_table(table):
+        monkeypatch.setattr(module, "_LookupBatch", ObservedLookup)
     source = ray_cluster.data.from_arrow(SOURCE)
     result = indexed_lookup_join(source, "default.A", options,
                                  source_on="col00", lookup_on="col0", batch_size=2,
@@ -370,6 +407,8 @@ def test_ray_join_uses_index_and_pins_snapshot(lookup, ray_cluster, tmp_path, mo
     expected = SOURCE.join(pa.Table.from_pylist(ROWS, schema=SCHEMA),
                            keys="col00", right_keys="col0", join_type="inner")
     assert Counter(tuple(row.values()) for row in result.take_all()) == records([expected])
+    if is_rust_table(table):
+        return
     calls = [json.loads(line) for line in (tmp_path / "index-calls").read_text().splitlines()]
     assert calls
     expected_rows = {1: [0, 1], 2: [2], 99: []}
@@ -377,6 +416,8 @@ def test_ray_join_uses_index_and_pins_snapshot(lookup, ray_cluster, tmp_path, mo
         assert call["rows"] == sorted({row for key in call["keys"] for row in expected_rows[key]})
 
 
+@pytest.mark.parametrize("lookup", [False, True], indirect=True, ids=["python", "native"])
+@pytest.mark.execution_defaults
 def test_ray_empty_source_has_schema(lookup, ray_cluster):
     table, options = lookup
     table.create_global_index("col0", "bitmap")
@@ -499,13 +540,13 @@ def test_actor_keeps_nested_payload_schema_fixed(lookup):
 def test_repeated_lookup_reuses_index_blocks(lookup, kind, shards, key, expected, cache_bytes, monkeypatch):
     import importlib
     from pypaimon.common.file_io import pread
-    from pypaimon.utils.file_type import FileType
-    module = importlib.import_module("pypaimon.ray.indexed_lookup_join")
+    from pypaimon.execution.python.utils.file_type import FileType
+    module = importlib.import_module("pypaimon.execution.python.read.indexed_lookup")
     monkeypatch.setattr(module, "_INDEX_CACHE_BYTES", cache_bytes)
     table, options = lookup
     catalog = CatalogFactory.create(options)
     catalog.create_table("default.cached", Schema.from_pyarrow_schema(
-        SCHEMA, partition_keys=["value"], options=table.options.options.to_map()), False)
+        SCHEMA, partition_keys=["value"], options=table.options.to_map()), False)
     table = catalog.get_table("default.cached")
     write_rows(table, [{"col0": value, "value": str(partition)}
                        for partition in range(shards) for value in [1, 3]])

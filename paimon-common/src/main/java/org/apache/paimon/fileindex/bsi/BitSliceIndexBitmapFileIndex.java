@@ -144,11 +144,15 @@ public class BitSliceIndexBitmapFileIndex implements FileIndexer {
                 DataOutput out = new DataOutputStream(bos);
 
                 BitSliceIndexRoaringBitmap.Appender positive =
-                        new BitSliceIndexRoaringBitmap.Appender(
-                                collector.positiveMin, collector.positiveMax);
+                        collector.hasPositive
+                                ? new BitSliceIndexRoaringBitmap.Appender(
+                                        collector.positiveMin, collector.positiveMax)
+                                : null;
                 BitSliceIndexRoaringBitmap.Appender negative =
-                        new BitSliceIndexRoaringBitmap.Appender(
-                                collector.negativeMin, collector.negativeMax);
+                        collector.hasNegative
+                                ? new BitSliceIndexRoaringBitmap.Appender(
+                                        collector.negativeMin, collector.negativeMax)
+                                : null;
 
                 for (int i = 0; i < collector.values.size(); i++) {
                     Long value = collector.values.get(i);
@@ -164,13 +168,13 @@ public class BitSliceIndexBitmapFileIndex implements FileIndexer {
                 out.writeByte(VERSION_1);
                 out.writeInt(collector.values.size());
 
-                boolean hasPositive = positive.isNotEmpty();
+                boolean hasPositive = positive != null && positive.isNotEmpty();
                 out.writeBoolean(hasPositive);
                 if (hasPositive) {
                     positive.serialize(out);
                 }
 
-                boolean hasNegative = negative.isNotEmpty();
+                boolean hasNegative = negative != null && negative.isNotEmpty();
                 out.writeBoolean(hasNegative);
                 if (hasNegative) {
                     negative.serialize(out);
@@ -182,9 +186,11 @@ public class BitSliceIndexBitmapFileIndex implements FileIndexer {
         }
 
         private static class StatsCollectList {
-            private long positiveMin;
+            private boolean hasPositive;
+            private long positiveMin = Long.MAX_VALUE;
             private long positiveMax;
-            private long negativeMin;
+            private boolean hasNegative;
+            private long negativeMin = Long.MAX_VALUE;
             private long negativeMax;
             // todo: Find a way to reduce the risk of out-of-memory.
             private final List<Long> values = new ArrayList<>();
@@ -198,9 +204,12 @@ public class BitSliceIndexBitmapFileIndex implements FileIndexer {
 
             private void collect(long value) {
                 if (value < 0) {
-                    negativeMin = Math.min(negativeMin, Math.abs(value));
-                    negativeMax = Math.max(negativeMax, Math.abs(value));
+                    long abs = Math.abs(value);
+                    hasNegative = true;
+                    negativeMin = Math.min(negativeMin, abs);
+                    negativeMax = Math.max(negativeMax, abs);
                 } else {
+                    hasPositive = true;
                     positiveMin = Math.min(positiveMin, value);
                     positiveMax = Math.max(positiveMax, value);
                 }
@@ -256,48 +265,43 @@ public class BitSliceIndexBitmapFileIndex implements FileIndexer {
         @Override
         public FileIndexResult visitIn(FieldRef fieldRef, List<Object> literals) {
             return new BitmapIndexResult(
-                    () ->
-                            literals.stream()
-                                    .map(valueMapper)
-                                    .map(
-                                            value -> {
-                                                if (value == Long.MIN_VALUE) {
-                                                    // Writer cannot store Long.MIN_VALUE, so no
-                                                    // row can match it
-                                                    return new RoaringBitmap32();
-                                                } else if (value < 0) {
-                                                    return negative.eq(Math.abs(value));
-                                                } else {
-                                                    return positive.eq(value);
-                                                }
-                                            })
-                                    .reduce(
-                                            new RoaringBitmap32(),
-                                            (x1, x2) -> RoaringBitmap32.or(x1, x2)));
+                    () -> {
+                        RoaringBitmap32 result = new RoaringBitmap32();
+                        for (Object literal : literals) {
+                            Long value = valueMapper.apply(literal);
+                            if (value == null || value == Long.MIN_VALUE) {
+                                // NULL never matches; writer cannot store Long.MIN_VALUE.
+                                continue;
+                            } else if (value < 0) {
+                                result.or(negative.eq(Math.abs(value)));
+                            } else {
+                                result.or(positive.eq(value));
+                            }
+                        }
+                        return result;
+                    });
         }
 
         @Override
         public FileIndexResult visitNotIn(FieldRef fieldRef, List<Object> literals) {
             return new BitmapIndexResult(
                     () -> {
+                        RoaringBitmap32 eq = new RoaringBitmap32();
+                        for (Object literal : literals) {
+                            Long value = valueMapper.apply(literal);
+                            if (value == null) {
+                                // SQL NOT IN (..., NULL) is UNKNOWN for all rows.
+                                return new RoaringBitmap32();
+                            } else if (value == Long.MIN_VALUE) {
+                                continue;
+                            } else if (value < 0) {
+                                eq.or(negative.eq(Math.abs(value)));
+                            } else {
+                                eq.or(positive.eq(value));
+                            }
+                        }
                         RoaringBitmap32 ebm =
                                 RoaringBitmap32.or(positive.isNotNull(), negative.isNotNull());
-                        RoaringBitmap32 eq =
-                                literals.stream()
-                                        .map(valueMapper)
-                                        .map(
-                                                value -> {
-                                                    if (value == Long.MIN_VALUE) {
-                                                        return new RoaringBitmap32();
-                                                    } else if (value < 0) {
-                                                        return negative.eq(Math.abs(value));
-                                                    } else {
-                                                        return positive.eq(value);
-                                                    }
-                                                })
-                                        .reduce(
-                                                new RoaringBitmap32(),
-                                                (x1, x2) -> RoaringBitmap32.or(x1, x2));
                         return RoaringBitmap32.andNot(ebm, eq);
                     });
         }
@@ -307,8 +311,8 @@ public class BitSliceIndexBitmapFileIndex implements FileIndexer {
             return new BitmapIndexResult(
                     () -> {
                         Long value = valueMapper.apply(literal);
-                        if (value == Long.MIN_VALUE) {
-                            // Nothing is less than Long.MIN_VALUE
+                        if (value == null || value == Long.MIN_VALUE) {
+                            // NULL never matches, and nothing is less than Long.MIN_VALUE.
                             return new RoaringBitmap32();
                         } else if (value < 0) {
                             return negative.gt(Math.abs(value));
@@ -323,8 +327,8 @@ public class BitSliceIndexBitmapFileIndex implements FileIndexer {
             return new BitmapIndexResult(
                     () -> {
                         Long value = valueMapper.apply(literal);
-                        if (value == Long.MIN_VALUE) {
-                            // Writer cannot store Long.MIN_VALUE, so no row can match
+                        if (value == null || value == Long.MIN_VALUE) {
+                            // NULL never matches, and writer cannot store Long.MIN_VALUE.
                             return new RoaringBitmap32();
                         } else if (value < 0) {
                             return negative.gte(Math.abs(value));
@@ -339,7 +343,9 @@ public class BitSliceIndexBitmapFileIndex implements FileIndexer {
             return new BitmapIndexResult(
                     () -> {
                         Long value = valueMapper.apply(literal);
-                        if (value == Long.MIN_VALUE) {
+                        if (value == null) {
+                            return new RoaringBitmap32();
+                        } else if (value == Long.MIN_VALUE) {
                             // Everything is greater than Long.MIN_VALUE (writer cannot store it)
                             return RoaringBitmap32.or(positive.isNotNull(), negative.isNotNull());
                         } else if (value < 0) {
@@ -356,7 +362,9 @@ public class BitSliceIndexBitmapFileIndex implements FileIndexer {
             return new BitmapIndexResult(
                     () -> {
                         Long value = valueMapper.apply(literal);
-                        if (value == Long.MIN_VALUE) {
+                        if (value == null) {
+                            return new RoaringBitmap32();
+                        } else if (value == Long.MIN_VALUE) {
                             // All non-null rows satisfy x >= Long.MIN_VALUE
                             return RoaringBitmap32.or(positive.isNotNull(), negative.isNotNull());
                         } else if (value < 0) {
@@ -372,6 +380,9 @@ public class BitSliceIndexBitmapFileIndex implements FileIndexer {
         public FileIndexResult visitBetween(FieldRef fieldRef, Object from, Object to) {
             return new BitmapIndexResult(
                     () -> {
+                        if (from == null || to == null) {
+                            return new RoaringBitmap32();
+                        }
                         RoaringBitmap32 gte = visitGreaterOrEqual(fieldRef, from).get();
                         RoaringBitmap32 lte = visitLessOrEqual(fieldRef, to).get();
                         return RoaringBitmap32.and(gte, lte);

@@ -514,6 +514,53 @@ public class BinaryRowTest {
     }
 
     @Test
+    public void testDecimal256() {
+        BigDecimal max = BigDecimal.TEN.pow(38).subtract(BigDecimal.ONE.scaleByPowerOfTen(-38));
+        Decimal positive = Decimal.fromBigDecimal(max, 76, 38);
+        Decimal negative = Decimal.fromBigDecimal(max.negate(), 76, 38);
+        Decimal small = Decimal.zero(76, 38);
+
+        BinaryRow row = new BinaryRow(3);
+        BinaryRowWriter writer = new BinaryRowWriter(row);
+        writer.writeDecimal(0, null, 76);
+        writer.writeDecimal(1, positive, 76);
+        writer.writeDecimal(2, Decimal.zero(38, 0), 38);
+        writer.complete();
+        assertThat(row.getSizeInBytes()).isEqualTo(row.getFixedLengthPartSize() + 32 + 32 + 16);
+        BinaryRow original = row.copy();
+        row.setDecimal(0, negative, 76);
+        assertThat(row.isNullAt(0)).isFalse();
+        assertThat(row.getDecimal(0, 76, 38).toBigDecimal()).isEqualTo(max.negate());
+        assertThat(row.getDecimal(1, 76, 38).toBigDecimal()).isEqualTo(max);
+        row.setDecimal(0, null, 76);
+        assertThat(row).isEqualTo(original);
+
+        InternalArraySerializer serializer = new InternalArraySerializer(DataTypes.DECIMAL(76, 38));
+        BinaryArray array =
+                serializer.toBinaryArray(new GenericArray(new Decimal[] {null, negative}));
+        byte[] before = array.toBytes().clone();
+        array.setDecimal(0, positive, 76);
+        assertThat(array.isNullAt(0)).isFalse();
+        assertThat(array.getDecimal(0, 76, 38)).isEqualTo(positive);
+        assertThat(array.getDecimal(1, 76, 38)).isEqualTo(negative);
+        array.setDecimal(0, small, 76);
+        assertThat(array.getDecimal(0, 76, 38)).isEqualTo(small);
+        array.setDecimal(0, null, 76);
+        assertThat(array.toBytes()).isEqualTo(before);
+
+        BinaryRow parent = new BinaryRow(1);
+        BinaryRowWriter parentWriter = new BinaryRowWriter(parent);
+        parentWriter.writeRow(0, row, null);
+        parentWriter.complete();
+        NestedRow nested = (NestedRow) parent.getRow(0, 3);
+        nested.setDecimal(0, positive, 76);
+        nested.setDecimal(1, negative, 76);
+        assertThat(nested.getDecimal(0, 76, 38)).isEqualTo(positive);
+        assertThat(nested.getDecimal(1, 76, 38)).isEqualTo(negative);
+        assertThat(nested.getDecimal(2, 38, 0)).isEqualTo(Decimal.zero(38, 0));
+    }
+
+    @Test
     public void testNested() {
         BinaryRow row = new BinaryRow(2);
         BinaryRowWriter writer = new BinaryRowWriter(row);

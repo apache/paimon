@@ -22,9 +22,10 @@ FileIO supplies streams and locations; it does not construct table codecs.
 
 import pyarrow as pa
 
+from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.execution.python.write.blob_format_writer import BlobFormatWriter
 from pypaimon.execution.python.write.writer.format_row_writer import FormatRowWriter
-from pypaimon.schema.arrow_schema import parquet_storage_schema
+from pypaimon.execution.python.schema.arrow_schema import parquet_storage_schema
 from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
 
 
@@ -41,7 +42,7 @@ def parquet_write_schema(schema):
 def parquet_write_data(data, schema=None):
     """Convert vectors to their Parquet representation without dropping metadata."""
     schema = parquet_write_schema(data.schema) if schema is None else schema
-    return data if data.schema.equals(schema, check_metadata=True) else data.cast(schema)
+    return data if data.schema.equals(schema, check_metadata=True) else cast_arrow(data, schema)
 
 
 def write_row_file(file_io, path, data, fields=None, zstd_level=1):
@@ -82,7 +83,7 @@ def write_blob_file(file_io, path, data):
 
 def write_vortex_file(file_io, path, data, compact=False, edition=None, *, cleanup_on_failure=True):
     try:
-        from pypaimon.filesystem import vortex_utils
+        from pypaimon.execution.python.filesystem import vortex_utils
         vortex_utils.write_vortex_file(file_io, path, data, compact=compact, edition=edition)
     except Exception as error:
         if cleanup_on_failure:

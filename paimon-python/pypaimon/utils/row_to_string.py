@@ -85,7 +85,7 @@ def cast_value_to_string(value: Any, data_type) -> str:
     # TIMESTAMP has to be tested before TIME, it starts with it
     if type_name.startswith("TIMESTAMP"):
         precision, _ = _parse_type_precision_scale(data_type)
-        return _format_timestamp(value, precision)
+        return format_timestamp(value, precision)
     if type_name.startswith("TIME"):
         precision, _ = _parse_type_precision_scale(data_type)
         return _format_time(value, precision)
@@ -105,10 +105,6 @@ def _is_unsupported(data_type) -> bool:
     # first token only, so "FLOAT NOT NULL" is caught as well
     head = type_name.split("(", 1)[0].split()
     return bool(head) and head[0] in _UNSUPPORTED_TYPES
-
-
-def _format_timestamp(value, precision: int) -> str:
-    return format_timestamp(value, precision)
 
 
 def _format_time(value, precision: int) -> str:

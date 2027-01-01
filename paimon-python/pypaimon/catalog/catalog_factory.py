@@ -17,47 +17,30 @@
 
 from typing import Dict
 
-from pypaimon.common.options import Options
 from pypaimon.catalog.catalog import Catalog
 from pypaimon.catalog.catalog_context import CatalogContext
-from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
-from pypaimon.catalog.jdbc_catalog import JdbcCatalog
-from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions
 
 
 class CatalogFactory:
-
-    CATALOG_REGISTRY = {
-        "filesystem": FileSystemCatalog,
-        "jdbc": JdbcCatalog,
-        "rest": RESTCatalog,
-    }
+    # Custom registrations take precedence over either built-in backend.
+    CATALOG_REGISTRY = {}
 
     @staticmethod
     def create(catalog_options: Dict) -> Catalog:
-        identifier = catalog_options.get(CatalogOptions.METASTORE.key(), "filesystem")
-        catalog_class = CatalogFactory.CATALOG_REGISTRY.get(identifier)
-        if catalog_class is None:
-            raise ValueError("Unknown catalog identifier: {}. "
-                             "Available types: {}".format(identifier, list(CatalogFactory.CATALOG_REGISTRY.keys())))
-        if identifier in ("jdbc", "rest"):
-            return catalog_class(CatalogContext.create_from_options(Options(catalog_options)))
-        return catalog_class(Options(catalog_options))
+        return CatalogFactory._create(Options(catalog_options))
 
     @staticmethod
-    def create_from_context(
-            context: CatalogContext,
-            config_required: bool = True
-    ) -> Catalog:
-        identifier = context.options.get(CatalogOptions.METASTORE)
-        catalog_class = CatalogFactory.CATALOG_REGISTRY.get(identifier)
-        if catalog_class is None:
-            raise ValueError(
-                "Unknown catalog identifier: {}. Available types: {}".format(
-                    identifier, list(CatalogFactory.CATALOG_REGISTRY.keys())))
-        if identifier == "filesystem":
-            return catalog_class(context.options, context)
-        if identifier == "rest":
-            return catalog_class(context, config_required=config_required)
-        return catalog_class(context)
+    def create_from_context(context: CatalogContext) -> Catalog:
+        return CatalogFactory._create(context.options, context)
+
+    @staticmethod
+    def _create(options, context=None):
+        metastore = options.get(CatalogOptions.METASTORE)
+        if metastore not in CatalogFactory.CATALOG_REGISTRY and options.get(CatalogOptions.NATIVE_ENABLED):
+            from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
+            return RustCatalog.create(options)
+
+        from pypaimon.execution.python.catalog.catalog_factory import create_catalog
+        return create_catalog(options, context)

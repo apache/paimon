@@ -21,8 +21,8 @@ import asyncio
 import unittest
 from unittest.mock import Mock, patch
 
-from pypaimon.common.options.core_options import ChangelogProducer
-from pypaimon.read.plan import Plan
+from pypaimon.common.options import CoreOptions
+from pypaimon.execution.python.read.plan import Plan
 from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
 from pypaimon.snapshot.snapshot import Snapshot
 
@@ -44,15 +44,7 @@ def _create_mock_table(latest_snapshot_id: int = 5):
     table = Mock()
     table.table_path = "/tmp/test_table"
     table.is_primary_key_table = False
-    table.options = Mock()
-    table.options.source_split_target_size.return_value = 128 * 1024 * 1024
-    table.options.source_split_open_file_cost.return_value = 4 * 1024 * 1024
-    table.options.scan_manifest_parallelism.return_value = 8
-    table.options.bucket.return_value = 1
-    table.options.data_evolution_enabled.return_value = False
-    table.options.deletion_vectors_enabled.return_value = False
-    table.options.changelog_producer.return_value = ChangelogProducer.NONE
-    table.options.native_plan_enabled.return_value = False
+    table.options = CoreOptions.from_dict({'bucket': '1', 'scan.manifest.parallelism': '8'})
     table.field_names = ['col1', 'col2']
     table.trimmed_primary_keys = []
     table.partition_keys = []
@@ -450,7 +442,7 @@ class StreamingCatchUpTest(unittest.TestCase):
         manager.get_latest_snapshot.return_value = _create_mock_snapshot(100)
         manager.find_next_scannable.side_effect = lambda start_id, *args, **kwargs: (
             _create_mock_snapshot(start_id), start_id + 1, 0)
-        scan = AsyncStreamingTableScan(table, prefetch_enabled=False, diff_threshold=1)
+        scan = AsyncStreamingTableScan(table, prefetch_enabled=False)
         scan.restore(5)
         scan._create_follow_up_plan = lambda snapshot: Plan([Mock()], snapshot_id=snapshot.id)
         try:

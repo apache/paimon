@@ -54,6 +54,18 @@ class PushDownAggregatesTest extends PaimonSparkTestBase with AdaptiveSparkPlanH
     }
   }
 
+  /**
+   * Checks COUNT(column) of table T against the rows a scan of the column returns, and whether it
+   * was answered from the null counts of the data files.
+   */
+  private def checkCountColumn(column: String, pushedDown: Boolean): Unit = {
+    val expected = spark.sql(s"SELECT $column FROM T").collect().count(!_.isNullAt(0)).toLong
+    runAndCheckAggregate(
+      s"SELECT COUNT($column) FROM T",
+      Row(expected) :: Nil,
+      if (pushedDown) 0 else 2)
+  }
+
   test("Push down aggregate - metadata column") {
     withTable("T") {
       spark.sql(
@@ -83,14 +95,14 @@ class PushDownAggregatesTest extends PaimonSparkTestBase with AdaptiveSparkPlanH
         "SELECT COUNT(*), MAX(c1), MAX(c3), MAX(c4) FROM T",
         Row(0, null, null, null) :: Nil,
         0)
-      // count(c1) and min/max for string are not supported.
-      runAndCheckAggregate("SELECT COUNT(c1) FROM T", Row(0) :: Nil, 2)
+      runAndCheckAggregate("SELECT COUNT(c1) FROM T", Row(0) :: Nil, 0)
+      // min/max for string are not supported.
       runAndCheckAggregate("SELECT MIN(c2) FROM T", Row(null) :: Nil, 2)
       runAndCheckAggregate("SELECT MAX(c2) FROM T", Row(null) :: Nil, 2)
 
       // This query does not contain aggregate due to AQE optimize it to empty relation.
       runAndCheckAggregate("SELECT COUNT(*) FROM T GROUP BY c1", Nil, 0)
-      runAndCheckAggregate("SELECT COUNT(*), COUNT(c1) FROM T", Row(0, 0) :: Nil, 2)
+      runAndCheckAggregate("SELECT COUNT(*), COUNT(c1) FROM T", Row(0, 0) :: Nil, 0)
       runAndCheckAggregate(
         "SELECT COUNT(*) + 1, MIN(c1) * 10, MAX(c3) + 1.0 FROM T",
         Row(1, null, null) :: Nil,
@@ -116,7 +128,7 @@ class PushDownAggregatesTest extends PaimonSparkTestBase with AdaptiveSparkPlanH
         "SELECT COUNT(*) FROM T GROUP BY c1",
         Row(1) :: Row(1) :: Row(1) :: Row(2) :: Nil,
         2)
-      runAndCheckAggregate("SELECT COUNT(c1) FROM T", Row(4) :: Nil, 2)
+      runAndCheckAggregate("SELECT COUNT(c1) FROM T", Row(4) :: Nil, 0)
 
       runAndCheckAggregate("SELECT COUNT(*), MIN(c1), MAX(c1) FROM T", Row(5, 1, 3) :: Nil, 0)
       runAndCheckAggregate(
@@ -128,7 +140,7 @@ class PushDownAggregatesTest extends PaimonSparkTestBase with AdaptiveSparkPlanH
         "SELECT COUNT(*), MIN(c4), MAX(c4) FROM T",
         Row(5, date1, date2) :: Nil,
         0)
-      runAndCheckAggregate("SELECT COUNT(*), COUNT(c1) FROM T", Row(5, 4) :: Nil, 2)
+      runAndCheckAggregate("SELECT COUNT(*), COUNT(c1) FROM T", Row(5, 4) :: Nil, 0)
       runAndCheckAggregate("SELECT COUNT(*), COUNT(*) + 1 FROM T", Row(5, 6) :: Nil, 0)
       runAndCheckAggregate(
         "SELECT COUNT(*) + 1, MIN(c1) * 10, MAX(c3) + 1.0 FROM T",
@@ -381,6 +393,201 @@ class PushDownAggregatesTest extends PaimonSparkTestBase with AdaptiveSparkPlanH
       sql("DELETE FROM T WHERE id > 100 AND id <= 400")
       // Deleted rows make file stats wide, so Spark keeps MIN/MAX aggregation.
       runAndCheckAggregate("SELECT MIN(id), MAX(id) FROM T", Row(0, 4999) :: Nil, 2)
+    }
+  }
+
+  test("Push down aggregate - count column") {
+    withTable("T") {
+      spark.sql("CREATE TABLE T (c1 INT, c2 STRING, c3 ARRAY<INT>, c4 INT NOT NULL)")
+      runAndCheckAggregate("SELECT COUNT(c1), COUNT(c2) FROM T", Row(0, 0) :: Nil, 0)
+
+      spark.sql(
+        "INSERT INTO T VALUES (1, 'a', ARRAY(1), 1), (null, 'b', null, 2), (3, null, ARRAY(), 3)")
+      // a file whose c1 is null in every row
+      spark.sql(
+        "INSERT INTO T VALUES (null, 'c', ARRAY(CAST(NULL AS INT)), 4), (null, '', null, 5)")
+      spark.sql("INSERT INTO T VALUES (6, null, ARRAY(1, 2), 6)")
+
+      checkCountColumn("c1", pushedDown = true)
+      checkCountColumn("c2", pushedDown = true)
+      checkCountColumn("c4", pushedDown = true)
+      // the files keep no null count for a nested column
+      checkCountColumn("c3", pushedDown = false)
+      runAndCheckAggregate(
+        "SELECT COUNT(*), COUNT(c1), MIN(c1), MAX(c1), COUNT(c2) FROM T",
+        Row(6, 3, 1, 6, 4) :: Nil,
+        0)
+      runAndCheckAggregate("SELECT COUNT(c1), COUNT(c3) FROM T", Row(3, 4) :: Nil, 2)
+      // only the plain count of a column is answered from null counts
+      checkAnswer(spark.sql("SELECT COUNT(DISTINCT c4 % 2), COUNT(c1 + c4) FROM T"), Row(2, 3))
+      spark.sql("INSERT INTO T VALUES (6, 'd', null, 7)")
+      checkAnswer(spark.sql("SELECT COUNT(DISTINCT c1), COUNT(c1) FROM T"), Row(3, 4))
+    }
+  }
+
+  test("Push down aggregate - count column of each file format and of sparse statistics") {
+    Seq(
+      "'file.format' = 'parquet'",
+      "'file.format' = 'orc'",
+      "'file.format' = 'avro'",
+      "'metadata.stats-dense-store' = 'false'").foreach {
+      property =>
+        withTable("T") {
+          spark.sql(s"CREATE TABLE T (c1 INT, c2 STRING) TBLPROPERTIES ($property)")
+          spark.sql("INSERT INTO T VALUES (1, 'a'), (null, 'b'), (3, null)")
+          spark.sql("INSERT INTO T VALUES (null, null)")
+          checkCountColumn("c1", pushedDown = true)
+          checkCountColumn("c2", pushedDown = true)
+        }
+    }
+  }
+
+  test("Push down aggregate - count column of a table with fallback branch") {
+    withTable("T") {
+      sql("CREATE TABLE T (id INT, dt STRING) PARTITIONED BY (dt)")
+      sql("CALL sys.create_branch('test.T', 'b')")
+      sql("ALTER TABLE T SET TBLPROPERTIES ('scan.fallback-branch' = 'b')")
+      // from here the schema ids of the two branches name different schemas
+      sql("ALTER TABLE T ADD COLUMN v INT")
+      sql("ALTER TABLE `T$branch_b` ADD COLUMN v INT")
+      sql("INSERT INTO `T$branch_b` (id, dt, v) VALUES (1, 'p', 10), (2, 'p', 20)")
+      checkCountColumn("v", pushedDown = false)
+      runAndCheckAggregate("SELECT COUNT(v), MIN(v), MAX(v) FROM T", Row(2, 10, 20) :: Nil, 2)
+    }
+  }
+
+  test("Push down aggregate - count column grouped by partition") {
+    withTable("T") {
+      spark.sql("CREATE TABLE T (c1 INT, c2 STRING) PARTITIONED BY(day STRING)")
+      spark.sql("INSERT INTO T VALUES (1, 'a', '2025-11-10'), (null, 'b', '2025-11-10')")
+      spark.sql("INSERT INTO T VALUES (null, null, '2025-11-11')")
+      spark.sql("INSERT INTO T VALUES (2, null, '2025-11-10'), (3, 'c', '2025-11-12')")
+
+      runAndCheckAggregate(
+        "SELECT day, COUNT(c1), COUNT(c2), COUNT(*) FROM T GROUP BY day",
+        Row("2025-11-10", 2, 2, 3) :: Row("2025-11-11", 0, 0, 1) :: Row(
+          "2025-11-12",
+          1,
+          1,
+          1) :: Nil,
+        0)
+      runAndCheckAggregate("SELECT COUNT(c1) FROM T WHERE day = '2025-11-11'", Row(0) :: Nil, 0)
+      // c2 is not a partition column, so the rows have to be read
+      runAndCheckAggregate("SELECT COUNT(c1) FROM T WHERE c2 = 'a'", Row(1) :: Nil, 2)
+    }
+  }
+
+  test("Push down aggregate - count column without null count statistics") {
+    withTable("T") {
+      spark.sql("CREATE TABLE T (c1 INT, c2 INT) TBLPROPERTIES('metadata.stats-mode' = 'none')")
+      spark.sql("INSERT INTO T VALUES (1, 10), (null, 20), (3, null)")
+      checkCountColumn("c1", pushedDown = false)
+      checkCountColumn("c2", pushedDown = false)
+    }
+
+    withTable("T") {
+      spark.sql("CREATE TABLE T (c1 INT, c2 INT) TBLPROPERTIES('fields.c1.stats-mode' = 'none')")
+      spark.sql("INSERT INTO T VALUES (1, 10), (null, 20), (3, null)")
+      checkCountColumn("c1", pushedDown = false)
+      checkCountColumn("c2", pushedDown = true)
+      // files written since have the null count, files written before still do not
+      spark.sql("ALTER TABLE T SET TBLPROPERTIES('fields.c1.stats-mode' = 'counts')")
+      spark.sql("INSERT INTO T VALUES (null, 40), (5, 50)")
+      checkCountColumn("c1", pushedDown = false)
+    }
+
+    withTable("T") {
+      spark.sql("CREATE TABLE T (c1 INT, c2 INT) TBLPROPERTIES('metadata.stats-mode' = 'counts')")
+      spark.sql("INSERT INTO T VALUES (1, 10), (null, 20), (3, null)")
+      checkCountColumn("c1", pushedDown = true)
+      checkCountColumn("c2", pushedDown = true)
+    }
+  }
+
+  test("Push down aggregate - count column with schema evolution") {
+    withTable("T") {
+      spark.sql("CREATE TABLE T (c1 INT, c2 INT, c3 INT)")
+      spark.sql("INSERT INTO T VALUES (1, 10, 100), (2, null, 200), (3, 30, null)")
+
+      // a column added after the data was written is null in every existing file
+      spark.sql("ALTER TABLE T ADD COLUMN c4 INT")
+      checkCountColumn("c4", pushedDown = true)
+      spark.sql("INSERT INTO T VALUES (4, 40, 400, 4000), (5, 50, 500, null)")
+      checkCountColumn("c4", pushedDown = true)
+
+      // the files written before know the column by its old name
+      spark.sql("ALTER TABLE T RENAME COLUMN c2 TO c2_renamed")
+      checkCountColumn("c2_renamed", pushedDown = true)
+
+      // a new column that takes the name of a dropped one has none of its values
+      spark.sql("ALTER TABLE T DROP COLUMN c3")
+      spark.sql("ALTER TABLE T ADD COLUMN c3 INT")
+      checkCountColumn("c3", pushedDown = true)
+      spark.sql("INSERT INTO T VALUES (6, 60, 6000, 600)")
+      checkCountColumn("c3", pushedDown = true)
+
+      // files written with another type of the column are read instead
+      spark.sql("ALTER TABLE T ALTER COLUMN c1 TYPE BIGINT")
+      checkCountColumn("c1", pushedDown = false)
+      checkCountColumn("c4", pushedDown = true)
+    }
+  }
+
+  test("Push down aggregate - count column with deleted rows") {
+    withTable("T") {
+      sql("""
+            |CREATE TABLE T (id INT, c1 INT)
+            |TBLPROPERTIES (
+            | 'deletion-vectors.enabled' = 'true',
+            | 'bucket-key' = 'id',
+            | 'bucket' = '1'
+            |)
+            |""".stripMargin)
+      sql("INSERT INTO T SELECT id, IF(id % 3 = 0, NULL, id) FROM range (0, 5000)")
+      checkCountColumn("c1", pushedDown = true)
+      // whether a deleted row held a null is not recorded
+      sql("DELETE FROM T WHERE id > 100 AND id <= 400")
+      checkCountColumn("c1", pushedDown = false)
+      runAndCheckAggregate("SELECT COUNT(*), COUNT(c1) FROM T", Row(4700, 3133) :: Nil, 2)
+    }
+  }
+
+  test("Push down aggregate - count column of primary key table") {
+    Seq(true, false).foreach {
+      deletionVectorsEnabled =>
+        withTable("T") {
+          sql(s"""
+                 |CREATE TABLE T (id INT, c1 INT)
+                 |TBLPROPERTIES (
+                 | 'deletion-vectors.enabled' = '$deletionVectorsEnabled',
+                 | 'primary-key' = 'id',
+                 | 'bucket' = '1'
+                 |)
+                 |""".stripMargin)
+          sql("INSERT INTO T VALUES (1, 1), (2, null), (3, 3)")
+          // the same keys again: a file of each write holds a version of them
+          sql("INSERT INTO T VALUES (1, null), (2, 2), (4, 4)")
+          checkCountColumn("c1", pushedDown = false)
+          runAndCheckAggregate("SELECT COUNT(c1) FROM T", Row(3) :: Nil, 2)
+        }
+    }
+  }
+
+  test("Push down aggregate - count column of data evolution table") {
+    withTable("T", "S") {
+      sql("""
+            |CREATE TABLE T (id INT, c1 INT, c2 INT)
+            |TBLPROPERTIES ('row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')
+            |""".stripMargin)
+      sql("INSERT INTO T VALUES (1, 1, 1), (2, null, 2), (3, 3, null)")
+      checkCountColumn("c1", pushedDown = true)
+
+      // the rows get a second file that holds c1 only, their first file still counts its old nulls
+      sql("CREATE TABLE S (id INT, c1 INT)")
+      sql("INSERT INTO S VALUES (1, null), (2, 2), (3, null)")
+      sql("MERGE INTO T USING S ON T.id = S.id WHEN MATCHED THEN UPDATE SET T.c1 = S.c1")
+      checkCountColumn("c1", pushedDown = false)
+      runAndCheckAggregate("SELECT COUNT(c1) FROM T", Row(1) :: Nil, 2)
     }
   }
 

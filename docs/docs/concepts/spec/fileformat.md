@@ -123,7 +123,7 @@ The following table lists the type mapping from Paimon type to Orc type.
 | STRING | bytes | STRING |
 | BOOLEAN | long | BOOLEAN |
 | BYTES | bytes | BINARY |
-| DECIMAL | decimal | DECIMAL |
+| DECIMAL(P, S), P <= 38 | decimal | DECIMAL |
 | TINYINT | long | BYTE |
 | SMALLINT | long | SHORT |
 | INT | long | INT |
@@ -239,7 +239,8 @@ The following table lists the type mapping from Paimon type to Lance (Arrow) typ
 | CHAR / VARCHAR / STRING | UTF8 |
 | BOOLEAN | BOOL |
 | BINARY / VARBINARY | BINARY |
-| DECIMAL(P, S) | DECIMAL128(P, S) |
+| DECIMAL(P, S), P <= 38 | DECIMAL128(P, S) |
+| DECIMAL(P, S), 39 <= P <= 76 | DECIMAL256(P, S) |
 | TINYINT | INT8 |
 | SMALLINT | INT16 |
 | INT | INT32 |
@@ -280,7 +281,7 @@ Format Options:
 | `vortex.write.edition` | core2025.10.0 | String | The Vortex edition that writers use. An edition sets the encodings and layouts that a file can contain. The default is readable by Paimon 2.0 and 2.1 in Java and in PyPaimon. See the upgrade order below before you set a newer edition. |
 
 Java writers hand at least 8192 rows to Vortex in each batch, because every batch costs a native
-call and becomes a separate chunk. `write-batch-memory` still limits the memory of each batch.
+call and becomes a separate chunk. `write.batch-memory` still limits the memory of each batch.
 
 Upgrade and rollback:
 
@@ -328,7 +329,9 @@ Format Options:
 | `mosaic.read.prefetch-max-bytes` | 64 mb | MemorySize | Upper bound on the estimated decoded size of the row groups a reader keeps ahead, from their row counts and the projected column types. Wide projections or large row groups therefore lower the effective `mosaic.read.prefetch-row-groups`. |
 
 Limitations:
-1. Mosaic does not support complex types: ARRAY, MAP, MULTISET, ROW, VARIANT, BLOB, VECTOR.
+1. Mosaic does not support `MULTISET`, `ROW` or `VARIANT` types, including when nested inside `ARRAY` or `MAP`.
+2. Mosaic does not support `BLOB`, `ARRAY<BLOB>` or `MAP<K, BLOB>` fields in primary-key tables, or `BLOB` fields stored inline in data files (`blob-descriptor-field` or `blob-view-field`). In append tables with Data Evolution enabled (`data-evolution.enabled=true`, `row-tracking.enabled=true` and `bucket=-1`), other `BLOB`, `ARRAY<BLOB>` and `MAP<K, BLOB>` fields are written to dedicated blob files and are not affected.
+3. Mosaic does not support `VECTOR` in its data files, so primary-key tables using Mosaic cannot have `VECTOR` columns. In append tables, a `VECTOR` column requires `vector.file.format` and Data Evolution (`data-evolution.enabled=true`, `row-tracking.enabled=true` and `bucket=-1`), which store it in dedicated vector files. See [Vector Storage](../../multimodal-table/vector.mdx).
 
 For more details, see the [Mosaic documentation](https://paimon.apache.org/docs/mosaic/).
 

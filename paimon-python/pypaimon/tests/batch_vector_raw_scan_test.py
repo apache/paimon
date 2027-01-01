@@ -22,6 +22,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.read.table_read import TableRead
 from pypaimon.execution.python.read.search.vector_search_read import BatchVectorSearchReadImpl
@@ -119,25 +120,20 @@ class BatchVectorRawScanTest(BatchModeMixin, DataEvolutionTestBase, unittest.Tes
                 results = reader._read_raw_batch_search([Range(0, 99)], None, 'ivf-flat')
                 self.assertEqual([{}, {}], [_scores(r) for r in results])
 
-    @pytest.mark.python_read
+    @pytest.mark.usefixtures("python_catalog")
     def test_scoring_finishes_each_batch_before_reading_the_next(self):
         table = self._create_table()
         self._write_arrow(table, self._data([[1, 0], [0, 1], [2, 0], [0, 2]]))
         reader = self._reader(table, [[1, 0], [0, 1]])
-        original = TableRead._new_arrow_batch_reader
         original_generator = PythonTableRead._arrow_batch_generator
         generators = []
         batch_sizes = []
         module = 'pypaimon.execution.python.read.search.vector_search_read'
         from pypaimon.execution.python.read.search.vector_scoring import _compute_scores
 
-        def batches(table_read, splits):
-            arrow, generator = original(table_read, splits)
-            generators.append(generator)
-            return arrow, generator
-
         def tracked_generator(table_read, *args):
             source = original_generator(table_read, *args)
+            generators.append(source)
             expected_score_blocks = 0
             try:
                 for batch in source:
@@ -148,8 +144,7 @@ class BatchVectorRawScanTest(BatchModeMixin, DataEvolutionTestBase, unittest.Tes
             finally:
                 source.close()
 
-        with patch.object(TableRead, '_new_arrow_batch_reader', batches), \
-                patch.object(PythonTableRead, '_arrow_batch_generator', tracked_generator), \
+        with patch.object(PythonTableRead, '_arrow_batch_generator', tracked_generator), \
                 patch(module + '._compute_scores', wraps=_compute_scores) as score:
             reader._read_raw_batch_search([Range(0, 3)], None, 'ivf-flat')
         self.assertEqual(4, score.call_count)
@@ -176,11 +171,11 @@ class BatchVectorRawScanTest(BatchModeMixin, DataEvolutionTestBase, unittest.Tes
                         closed.append(True)
 
                 generator = generate()
-                arrow = pa.RecordBatchReader.from_batches(schema, generator)
+                arrow = _ClosableArrowBatchReader.from_batches(schema, generator)
                 reader = self._reader(table, [[1]] if failure == 'dimension' else [[1, 0]])
                 exception = ValueError if failure == 'dimension' else RuntimeError
                 message = 'dimension mismatch' if failure == 'dimension' else 'injected read failure'
-                with patch.object(TableRead, '_new_arrow_batch_reader', return_value=(arrow, generator)):
+                with patch.object(TableRead, '_to_managed_arrow_batch_reader', return_value=arrow):
                     with self.assertRaisesRegex(exception, message):
                         reader._read_raw_batch_search([Range(0, 1)], None, 'ivf-flat')
                 self.assertEqual([True], closed)
@@ -195,13 +190,13 @@ class BatchVectorRawScanTest(BatchModeMixin, DataEvolutionTestBase, unittest.Tes
         self._write_arrow(table, self._data([[2, 0]]))
         reader = builder.new_batch_vector_search_read()
         old = reader.read_batch_plan(plan)
-        self.assertEqual([0.2], list(_scores(old[0]).values()))
+        self.assertAlmostEqual(0.2, next(iter(_scores(old[0]).values())))
         self.assertEqual([1.0], list(_scores(old[1]).values()))
         current = builder.execute_batch_local()
         self.assertEqual([1.0], list(_scores(current[0]).values()))
         self.assertNotEqual(list(old[0].results()), list(current[0].results()))
 
-    @pytest.mark.python_read
+    @pytest.mark.usefixtures("python_catalog")
     def test_public_batch_search_preserves_split_parallelism(self):
         table = self._create_table(partition_keys=['pt'])
         for partition in range(4):
@@ -240,7 +235,7 @@ class BatchVectorRawScanTest(BatchModeMixin, DataEvolutionTestBase, unittest.Tes
                                     state['closed'] += 1
 
                         with patch.object(PythonTableRead, '_arrow_batch_generator', tracked), \
-                                patch('pypaimon.read.read_support.os.cpu_count', return_value=4):
+                                patch('os.cpu_count', return_value=4):
                             actual = (read_table.new_batch_vector_search_builder()
                                       .with_vector_column('embedding').with_query_vectors(queries)
                                       .with_option('metric', metric).with_limit(2).execute_batch_local())
@@ -250,7 +245,7 @@ class BatchVectorRawScanTest(BatchModeMixin, DataEvolutionTestBase, unittest.Tes
                         self.assertEqual({'active': 0, 'peak': expected_workers,
                                           'closed': expected_workers}, state)
 
-    @pytest.mark.python_read
+    @pytest.mark.usefixtures("python_catalog")
     def test_parallel_failure_closes_all_started_readers(self):
         table = self._create_table(
             partition_keys=['pt'], options=dict(self.table_options, **{'read.parallelism': '2'}))

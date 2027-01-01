@@ -610,7 +610,10 @@ class ArrowSchemaMetadata {
             ArrowTypeInfo type = ArrowTypeInfo.simple(TYPE_DECIMAL);
             type.precisionValue = decimalType.getPrecision();
             type.scale = decimalType.getScale();
-            type.bitWidth = DECIMAL_BIT_WIDTH_128;
+            type.bitWidth =
+                    decimalType.getPrecision() > DecimalType.MAX_DECIMAL128_PRECISION
+                            ? 256
+                            : DECIMAL_BIT_WIDTH_128;
             return type;
         }
 

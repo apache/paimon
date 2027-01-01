@@ -36,6 +36,7 @@ import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.LowerTransform;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaUtils;
@@ -110,6 +111,19 @@ public class SnapshotsTableTest extends TableTestBase {
         List<InternalRow> expectedRow = getExpectedResult(new long[] {1, 2});
         List<InternalRow> result = read(snapshotsTable);
         assertThat(result).containsExactlyInAnyOrderElementsOf(expectedRow);
+    }
+
+    @Test
+    public void testSnapshotExpiresDuringScan() throws Exception {
+        ReadBuilder builder = snapshotsTable.newReadBuilder();
+        List<Long> ids = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                builder.newRead().createReader(builder.newScan().plan().splits().get(0))) {
+            // Expire the first snapshot after the reader has determined the range.
+            snapshotManager.deleteSnapshot(1L);
+            reader.forEachRemaining(row -> ids.add(row.getLong(0)));
+        }
+        assertThat(ids).containsExactly(2L);
     }
 
     @Test
@@ -200,6 +214,15 @@ public class SnapshotsTableTest extends TableTestBase {
         assertThat(readWithFilter(noMatch, true)).isEmpty();
         assertThat(readWithFilter(match, true))
                 .containsExactlyElementsOf(getExpectedResult(new long[] {2}));
+    }
+
+    @Test
+    public void testInFilterWithDuplicateIds() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(snapshotsTable.rowType());
+        int id = builder.indexOf("snapshot_id");
+        Predicate predicate = builder.in(id, Arrays.asList(1L, 1L));
+
+        assertThat(readWithFilter(predicate, true, id)).containsExactly(GenericRow.of(1L));
     }
 
     @Test

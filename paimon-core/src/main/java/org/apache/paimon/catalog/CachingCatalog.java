@@ -43,7 +43,6 @@ import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Weig
 import javax.annotation.Nullable;
 
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -223,13 +222,20 @@ public class CachingCatalog extends DelegateCatalog {
         super.dropDatabase(name, ignoreIfNotExists, cascade);
         databaseCache.invalidate(name);
         if (cascade) {
-            List<Identifier> tables = new ArrayList<>();
-            for (Identifier identifier : tableCache.asMap().keySet()) {
-                if (identifier.getDatabaseName().equals(name)) {
-                    tables.add(identifier);
+            tableCache.asMap().keySet().stream()
+                    .filter(identifier -> identifier.getDatabaseName().equals(name))
+                    .forEach(this::invalidateCache);
+            if (partitionCache != null) {
+                synchronized (partitionCacheLock) {
+                    partitionCache.asMap().keySet().stream()
+                            .filter(identifier -> identifier.getDatabaseName().equals(name))
+                            .forEach(this::invalidateCache);
+                    // Stop in-flight loads from repopulating the cache after the drop.
+                    partitionLoadTokens.asMap().keySet().stream()
+                            .filter(identifier -> identifier.getDatabaseName().equals(name))
+                            .forEach(this::invalidateCache);
                 }
             }
-            tables.forEach(tableCache::invalidate);
         }
     }
 
@@ -307,6 +313,10 @@ public class CachingCatalog extends DelegateCatalog {
 
     private void invalidateCache(Identifier identifier) {
         tableCache.invalidate(identifier);
+        invalidatePartitionCache(identifier);
+    }
+
+    private void invalidatePartitionCache(Identifier identifier) {
         if (partitionCache != null) {
             synchronized (partitionCacheLock) {
                 partitionLoadTokens.invalidate(identifier);
@@ -450,9 +460,7 @@ public class CachingCatalog extends DelegateCatalog {
     public void createPartitions(Identifier identifier, List<Map<String, String>> partitions)
             throws TableNotExistException {
         wrapped.createPartitions(identifier, partitions);
-        if (partitionCache != null) {
-            partitionCache.invalidate(identifier);
-        }
+        invalidatePartitionCache(identifier);
     }
 
     @Override
@@ -471,26 +479,33 @@ public class CachingCatalog extends DelegateCatalog {
                 statistics,
                 replaceStatistics,
                 partitionOptions);
-        if (partitionCache != null) {
-            partitionCache.invalidate(identifier);
-        }
+        invalidatePartitionCache(identifier);
     }
 
     @Override
     public void dropPartitions(Identifier identifier, List<Map<String, String>> partitions)
             throws TableNotExistException {
         wrapped.dropPartitions(identifier, partitions);
-        if (partitionCache != null) {
-            partitionCache.invalidate(identifier);
-        }
+        invalidatePartitionCache(identifier);
     }
 
     @Override
     public void alterPartitions(Identifier identifier, List<PartitionStatistics> partitions)
             throws TableNotExistException {
         wrapped.alterPartitions(identifier, partitions);
+        invalidatePartitionCache(identifier);
+    }
+
+    @Override
+    public void markDonePartitions(Identifier identifier, List<Map<String, String>> partitions)
+            throws TableNotExistException {
+        wrapped.markDonePartitions(identifier, partitions);
         if (partitionCache != null) {
-            partitionCache.invalidate(identifier);
+            synchronized (partitionCacheLock) {
+                // also stops a pending load from caching the listing it read before the mark
+                partitionLoadTokens.invalidate(identifier);
+                partitionCache.invalidate(identifier);
+            }
         }
     }
 

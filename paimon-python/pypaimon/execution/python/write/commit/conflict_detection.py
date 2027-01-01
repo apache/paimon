@@ -21,16 +21,16 @@ Conflict detection for commit operations.
 
 import bisect
 
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
-from pypaimon.manifest.index_manifest_file import IndexManifestFile
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.manifest.schema.file_entry import FileEntry
 from pypaimon.schema.data_types import RowType
-from pypaimon.utils.file_store_path_factory import _escape_partition_component
 from pypaimon.utils.range import Range
-from pypaimon.utils.range_helper import RangeHelper
-from pypaimon.write.row_id_conflict import RowIdExistenceConflict, resolve_write_fields
-from pypaimon.execution.python.write.commit.commit_scanner import CommitScanner
+from pypaimon.execution.python.utils.range_helper import RangeHelper
+from pypaimon.execution.common.row_id import RowIdExistenceConflict
+from pypaimon.execution.python.write.commit.row_id_fields import resolve_write_fields
+from pypaimon.execution.python.write.commit.commit_scanner import CommitScanner, merge_entries
 
 
 class RowIdColumnConflictChecker:
@@ -172,14 +172,14 @@ class ConflictDetection:
             commit_kind,
             delta_index_entries=None):
         try:
-            FileEntry.merge_entries(delta_entries)
+            merge_entries(delta_entries)
         except Exception as e:
             return RuntimeError(
                 "File deletion conflicts detected! Give up committing. " + str(e))
 
         all_entries = list(base_entries) + list(delta_entries)
         try:
-            merged_entries = FileEntry.merge_entries(all_entries)
+            merged_entries = merge_entries(all_entries)
         except Exception as e:
             return RuntimeError(
                 "File deletion conflicts detected! Give up committing. " + str(e))
@@ -247,12 +247,7 @@ class ConflictDetection:
         if not values:
             return "<non-partitioned>"
         try:
-            path_factory = self.table.path_factory()
-            partition_values = path_factory._canonical_partition(values)
-            return "/".join(
-                "{}={}".format(_escape_partition_component(key), _escape_partition_component(partition_values[i]))
-                for i, key in enumerate(path_factory.partition_keys)
-            )
+            return "/".join(self.table.path_factory().partition_path_components(values))
         except Exception:
             # Formatting diagnostics must not hide the original commit conflict.
             return str(values)
@@ -292,17 +287,9 @@ class ConflictDetection:
 
         delete_entries = [entry for entry in hash_entries if entry.kind == 1]
         add_entries = [entry for entry in hash_entries if entry.kind == 0]
-        current_entries = []
-        if latest_snapshot is not None and latest_snapshot.index_manifest is not None:
-            current_entries = [
-                entry for entry in IndexManifestFile(self.table).read(
-                    latest_snapshot.index_manifest)
-                if entry.kind == 0
-                and entry.index_file.index_type == IndexManifestFile.HASH_INDEX
-            ]
-
         current_names = {
-            entry.index_file.file_name for entry in current_entries
+            entry.index_file.file_name for entry in IndexManifestFile(self.table).read_snapshot(latest_snapshot)
+            if entry.kind == 0 and entry.index_file.index_type == IndexManifestFile.HASH_INDEX
         }
         for delete in delete_entries:
             if delete.index_file.file_name not in current_names:
@@ -348,14 +335,9 @@ class ConflictDetection:
         add_entries = [entry for entry in dv_entries if entry.kind == 0]
         delete_names = {entry.index_file.file_name for entry in delete_entries}
 
-        current_entries = []
-        if latest_snapshot is not None and latest_snapshot.index_manifest is not None:
-            current_entries = [
-                entry for entry in IndexManifestFile(self.table).read(
-                    latest_snapshot.index_manifest)
-                if entry.kind == 0
-                and entry.index_file.index_type == IndexManifestFile.DELETION_VECTORS_INDEX
-            ]
+        current_entries = IndexManifestFile(self.table).read_snapshot(
+            latest_snapshot,
+            lambda entry: entry.kind == 0 and entry.index_file.index_type == IndexManifestFile.DELETION_VECTORS_INDEX)
 
         current_names = {entry.index_file.file_name for entry in current_entries}
         for delete in delete_entries:
@@ -404,11 +386,10 @@ class ConflictDetection:
         ]
 
     def check_global_index_row_id_existence(self, base_entries, delta_index_entries=None):
-        if not self.data_evolution_enabled:
-            return None
-
         indexes_to_check = self.global_index_file_additions(delta_index_entries)
-        if not indexes_to_check:
+        if not indexes_to_check or self.table.is_primary_key_table:
+            return None
+        if not self.table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
             return None
 
         data_ranges = {}
@@ -459,7 +440,9 @@ class ConflictDetection:
             if stale is not None and (
                     current.file.first_row_id != stale.file.first_row_id
                     or current.file.row_count != stale.file.row_count):
-                return RowIdExistenceConflict._from_delete(stale, current)
+                return RowIdExistenceConflict(
+                    stale.file.file_name, stale.file.first_row_id, stale.file.row_count, stale.bucket,
+                    current.file.first_row_id, current.file.row_count, entry=stale)
 
         if next_row_id is None:
             return None
@@ -499,7 +482,8 @@ class ConflictDetection:
             key = (entry.partition, entry.bucket,
                    entry.file.first_row_id, entry.file.row_count)
             if key not in existing_index:
-                return RowIdExistenceConflict(entry)
+                return RowIdExistenceConflict(
+                    entry.file.file_name, entry.file.first_row_id, entry.file.row_count, entry.bucket, entry=entry)
 
         return None
 
@@ -613,8 +597,7 @@ class ConflictDetection:
             count=entry.file.row_count,
         )
 
-    def check_row_id_from_snapshot(
-            self, latest_snapshot, commit_entries, check_compaction=True):
+    def check_row_id_from_snapshot(self, latest_snapshot, commit_entries):
         if not self.data_evolution_enabled:
             return None
         if self._row_id_check_from_snapshot is None:
@@ -634,15 +617,6 @@ class ConflictDetection:
                 "{snapshot}.".format(snapshot=self._row_id_check_from_snapshot))
         check_next_row_id = check_snapshot.next_row_id
 
-        # Pair each delta with its anchor file type so a parquet-only
-        # compact does not flag a blob delta whose .blob anchor is intact.
-        delta_signatures = []
-        for f in delta_files:
-            r = f.row_id_range()
-            if r is not None:
-                delta_signatures.append(
-                    (DataFileMeta.is_blob_file(f.file_name), r.from_, r.to))
-
         for snapshot_id in range(
                 self._row_id_check_from_snapshot + 1,
                 latest_snapshot.id + 1):
@@ -653,11 +627,8 @@ class ConflictDetection:
                     "{} cannot be found.".format(snapshot_id))
 
             if snapshot.commit_kind == "COMPACT":
-                if check_compaction:
-                    err = self._compact_conflicts_with_delta(
-                        snapshot, delta_signatures, column_checker, commit_entries)
-                    if err is not None:
-                        return err
+                # Physical row coverage is checked against the current files.
+                # Only logical updates can conflict with the staged columns.
                 continue
 
             incremental_entries = self.commit_scanner.read_incremental_entries_from_changed_partitions(
@@ -674,47 +645,4 @@ class ConflictDetection:
                             "the same file, which can render some updates "
                             "ineffective.")
 
-        return None
-
-    def _compact_conflicts_with_delta(self, snapshot, delta_signatures,
-                                      column_checker, commit_entries):
-        """Return RuntimeError if a COMPACT snapshot deleted a same-kind
-        anchor file whose row-id range AND write columns overlap any
-        staged delta; otherwise None.
-
-        File-type match guards against `write_cols=None` ambiguity (an
-        initial full-row parquet does not actually contain blob columns);
-        column_checker guards against unrelated column-write shards
-        (compacting an f1-only parquet must not block an f2 update on
-        the same row range).
-        """
-        if not delta_signatures:
-            return None
-        raw_entries = self.commit_scanner.read_incremental_raw_entries_from_changed_partitions(
-            snapshot, commit_entries)
-        for entry in raw_entries:
-            if entry.kind != 1:
-                continue
-            file_range = entry.file.row_id_range()
-            if file_range is None:
-                continue
-            deleted_is_blob = DataFileMeta.is_blob_file(entry.file.file_name)
-            for delta_is_blob, from_, to in delta_signatures:
-                if delta_is_blob != deleted_is_blob:
-                    continue
-                if file_range.from_ > to or from_ > file_range.to:
-                    continue
-                if not column_checker.conflicts_with(entry.file):
-                    continue
-                return RuntimeError(
-                    "Blob/row-id update conflicts with concurrent COMPACT "
-                    "(snapshot {sid}): anchor file {name} [{ff}, {ft}] "
-                    "was compacted away, overlaps staged delta "
-                    "[{df}, {dt}].".format(
-                        sid=snapshot.id,
-                        name=entry.file.file_name,
-                        ff=file_range.from_,
-                        ft=file_range.to,
-                        df=from_,
-                        dt=to))
         return None

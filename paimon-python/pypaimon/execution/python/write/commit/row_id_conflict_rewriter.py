@@ -19,14 +19,16 @@ from typing import List, Optional
 
 import pyarrow as pa
 
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.schema.data_file import partial_file_write_cols
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
-from pypaimon.read.split import DataSplit
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
+from pypaimon.table.source.split import DataSplit
 from pypaimon.read.table_read import TableRead
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.range import Range
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
 
 
@@ -58,7 +60,7 @@ class RowIdConflictRewriter:
     ) -> Optional[RowIdRewriteResult]:
         if self.max_rewrite_size <= 0:
             return None
-        if self.table.options.deletion_vectors_enabled(False):
+        if self.table.options.get(CoreOptions.DELETION_VECTORS_ENABLED):
             return None
 
         current_exact_ranges = {
@@ -101,48 +103,22 @@ class RowIdConflictRewriter:
                 )
             )
 
-        new_messages = []
-        try:
-            files_info = RowIdFileIndex.from_entries(
-                self.table,
-                latest_snapshot.id,
-                base_entries,
-            )
-            groups = self._group_by_write_columns(candidates)
-            for column_names, entries in groups:
-                update_tables = [
-                    self._read_staged_update(entry, column_names)
-                    for entry in entries
-                ]
-                update_data = (
-                    update_tables[0]
-                    if len(update_tables) == 1
-                    else pa.concat_tables(update_tables)
-                )
-                row_ids = update_data[SpecialFields.ROW_ID.name].to_pylist()
-                if len(row_ids) != len(set(row_ids)):
-                    raise RuntimeError(
-                        "Automatic row-id conflict rewrite cannot merge "
-                        "overlapping staged files for columns {}.".format(
-                            column_names)
-                    )
-                from pypaimon.write.write_builder import _new_update_by_row_id
+        from pypaimon.execution.python.write.builder import create_row_id_update
 
-                updater = _new_update_by_row_id(
-                    self.table, self.commit_user, self.commit_identifier,
-                    _precomputed_files_info=files_info)
-                try:
-                    new_messages.extend(
-                        updater.update_columns(update_data, column_names)
-                    )
-                except Exception:
-                    # Never delete files from CommitMessage on failure.
-                    # A commit can succeed even when its response raises an exception.
-                    raise
-        except Exception:
-            # Preserve prepared outputs from earlier groups as well.
-            # Never infer deletion ownership from CommitMessage.
-            raise
+        # Reuse the current index and commit identity. Any prepared files
+        # remain owned by the commit attempt if a subsequent group fails.
+        files_info = RowIdFileIndex.from_entries(self.table, latest_snapshot.id, base_entries)
+        new_messages = []
+        for column_names, entries in self._group_by_write_columns(candidates):
+            tables = [self._read_staged_update(entry, column_names) for entry in entries]
+            update_data = tables[0] if len(tables) == 1 else pa.concat_tables(tables)
+            row_ids = update_data[SpecialFields.ROW_ID.name].to_pylist()
+            if len(row_ids) != len(set(row_ids)):
+                raise RuntimeError(
+                    "Automatic row-id conflict rewrite cannot merge "
+                    f"overlapping staged files for columns {column_names}.")
+            updater = create_row_id_update(self.table, self.commit_user, self.commit_identifier, files_info)
+            new_messages.extend(updater.update_columns(update_data, column_names))
 
         rewritten_entries = [
             entry for entry in delta_entries if id(entry) not in candidate_ids
@@ -229,7 +205,7 @@ class RowIdConflictRewriter:
         )
         if schema is None:
             raise RuntimeError(f"Schema {file.schema_id} not found")
-        return schema.partial_file_write_cols(file.write_cols)
+        return partial_file_write_cols(schema, file.write_cols)
 
     def _read_staged_update(self, entry, column_names):
         read_fields = [self.table.field_dict[name] for name in column_names]

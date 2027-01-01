@@ -29,7 +29,7 @@ from parameterized import parameterized
 from pypaimon.common.file_io import FileIO
 from pypaimon.multimodal import VideoFrameCollator, VideoMetadataCache
 from pypaimon.multimodal.lerobot.dataset import _decode_video_rows
-from pypaimon.table.row.blob import Blob, VideoFrameDescriptor
+from pypaimon.table.row.blob import VideoFrameDescriptor
 
 
 class _CachedIndex:
@@ -207,7 +207,7 @@ class RawVideoRemuxTest(unittest.TestCase):
     def test_read_only_packet_duration(self):
         from fractions import Fraction
         from unittest.mock import MagicMock, patch
-        from pypaimon.multimodal.video import _remux_raw_hevc
+        from pypaimon.multimodal.video import _remux_raw_source
 
         class Packet:
             size = 1
@@ -247,13 +247,13 @@ class RawVideoRemuxTest(unittest.TestCase):
                 mp4 = MagicMock()
                 mp4.__enter__.return_value.streams.video[0].frames = len(packets)
                 av.open.side_effect = [source, output, mp4]
-                args = (Blob.from_data(b"source"), os.path.join(directory, "out.mp4"), Fraction(1, 30), True)
+                args = (lambda: io.BytesIO(b"source"), os.path.join(directory, "out.mp4"), Fraction(1, 30), True)
                 with patch("pypaimon.multimodal.video._require_video_av", return_value=av):
                     if duration in (0, None):
                         with self.assertRaisesRegex(ValueError, "no duration"):
-                            _remux_raw_hevc(*args)
+                            _remux_raw_source(*args)
                     else:
-                        self.assertEqual(2, _remux_raw_hevc(*args))
+                        self.assertEqual(2, _remux_raw_source(*args))
                         self.assertEqual(2, output.mux.call_count)
                         first_dts = packets[0].dts * packets[0].time_base
                         for i, packet in enumerate(packets):
@@ -262,6 +262,31 @@ class RawVideoRemuxTest(unittest.TestCase):
                             self.assertEqual(Fraction(i, 30), packet.dts * packet.time_base - first_dts)
                             self.assertEqual(Fraction(1, 30), packet.duration * packet.time_base)
                 output.__exit__.assert_called_once()
+
+    def test_is_raw_annexb_prefix(self):
+        from pypaimon.multimodal.video import _is_raw_annexb_prefix
+
+        self.assertTrue(_is_raw_annexb_prefix(b"\x00\x00\x00\x01\x67\x42\x00\x1e"))
+        self.assertTrue(_is_raw_annexb_prefix(b"\x00\x00\x01\x40\x01\x0c"))
+        self.assertTrue(_is_raw_annexb_prefix(b"\x00\x00\x00\x00\x01\x67"))
+        self.assertFalse(_is_raw_annexb_prefix(b"\x00\x00\x00\x18ftypisom"))
+        self.assertFalse(_is_raw_annexb_prefix(b"\x00\x00\x00\x08moov\x00\x00"))
+        self.assertFalse(_is_raw_annexb_prefix(b"\x00\x00\x00\x20mdat\x00\x00"))
+        self.assertFalse(_is_raw_annexb_prefix(b"\x00\x00\x00\x08free"))
+        self.assertFalse(_is_raw_annexb_prefix(b""))
+        self.assertFalse(_is_raw_annexb_prefix(b"\x00\x00\x01"))
+        self.assertFalse(_is_raw_annexb_prefix(b"not-a-video"))
+
+    def test_should_probe_raw_video(self):
+        from pypaimon.multimodal.video import _should_probe_raw_video
+
+        self.assertFalse(_should_probe_raw_video("/data/video.mp4"))
+        self.assertFalse(_should_probe_raw_video("oss://bucket/episode.MP4"))
+        self.assertFalse(_should_probe_raw_video("https://example.com/a.mp4?token=1"))
+        self.assertFalse(_should_probe_raw_video("/data/video.mov"))
+        self.assertTrue(_should_probe_raw_video("/data/video.h264"))
+        self.assertTrue(_should_probe_raw_video("oss://bucket/video.h265"))
+        self.assertTrue(_should_probe_raw_video("/data/raw_stream"))
 
 
 class ImageVideoEncoderTest(unittest.TestCase):
@@ -1378,7 +1403,7 @@ class VideoFrameCollatorTest(unittest.TestCase):
             for packet in stream.encode():
                 container.mux(packet)
         payload = target.getvalue()
-        from pypaimon.common.mp4_moov import MoovLocator
+        from pypaimon.execution.python.common.mp4_moov import MoovLocator
         locator = MoovLocator()
         locator.feed(payload)
         moov_offset, moov_length = locator.finish()

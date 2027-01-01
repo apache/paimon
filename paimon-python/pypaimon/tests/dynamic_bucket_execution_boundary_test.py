@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Shared bucket configuration and Native routing stay outside Python execution."""
+"""Native routing stays outside Python execution."""
 
 from pathlib import Path
 import subprocess
@@ -26,19 +26,16 @@ import pyarrow as pa
 from pypaimon import CatalogFactory, Schema
 
 
-def test_native_bucket_execution_does_not_load_python_routing_or_hash_restoration(tmp_path):
+def test_bucket_execution_does_not_load_python_routing_or_hash_restoration(tmp_path):
     warehouse = str(tmp_path / 'warehouse')
     catalog = CatalogFactory.create({'warehouse': warehouse})
     catalog.create_database('default', True)
     catalog.create_table('default.records', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int64()), ('value', pa.string()), ('p', pa.string())]),
         primary_keys=['id', 'p'], partition_keys=['p'], options={
-            'bucket': '-1', 'dynamic-bucket.target-row-num': '1', 'write.native.enabled': 'true',
+            'bucket': '-1', 'dynamic-bucket.target-row-num': '1',
         }), False)
-    table = catalog.get_table('default.records').copy({
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-    })
+    table = catalog.get_table('default.records')
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
@@ -47,6 +44,19 @@ def test_native_bucket_execution_does_not_load_python_routing_or_hash_restoratio
     finally:
         writer.close()
         commit.close()
+
+    from pypaimon.common.options import CoreOptions
+    from pypaimon.execution.python.write.bucket_metadata import bucket_read_builder, resolve_bucket_snapshot
+    from pypaimon.execution.python.write.dynamic_bucket import (
+        MAX_DYNAMIC_BUCKETS, to_signed_int32, validate_bucket_id, validate_max_buckets,
+    )
+    validate_max_buckets(MAX_DYNAMIC_BUCKETS)
+    validate_bucket_id(MAX_DYNAMIC_BUCKETS - 1)
+    assert to_signed_int32(0xffffffff) == -1
+    snapshot = resolve_bucket_snapshot(table)
+    assert resolve_bucket_snapshot(table, 0) is None
+    read_builder = bucket_read_builder(table, ('p',), snapshot)
+    assert read_builder.table.options.get(CoreOptions.SCAN_SNAPSHOT_ID) == snapshot.id
 
     source = r'''
 import importlib.abc
@@ -62,25 +72,11 @@ class BlockPythonExecution(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, BlockPythonExecution())
 from pypaimon import CatalogFactory
-from pypaimon.index import dynamic_bucket as shared
-from pypaimon.write.backend_dispatch import (
-    create_dynamic_bucket_assigner, create_dynamic_bucket_assigner_router,
-)
-
-# Only configuration, limits and validation remain in the shared module.
-for name in ['DynamicBucketAssigner', '_PartitionIndex', '_iter_hashes', 'compute_assigner']:
-    assert not hasattr(shared, name), name
-shared.validate_max_buckets(shared.MAX_DYNAMIC_BUCKETS)
-shared.validate_bucket_id(shared.SHORT_MAX_VALUE)
-assert shared.to_signed_int32(0xffffffff) == -1
 
 catalog = CatalogFactory.create({'warehouse': sys.argv[1]})
 table = catalog.get_table('default.records')
-snapshot = shared.resolve_bucket_snapshot(table)
+snapshot = table.latest_snapshot()
 assert snapshot is not None and snapshot.index_manifest is not None
-assert shared.resolve_bucket_snapshot(table, 0) is None
-read_builder = shared.bucket_read_builder(table, ('p',), snapshot)
-assert read_builder.table.options.scan_snapshot_id() == snapshot.id
 
 # Native adapters pass the captured baseline and Arrow inputs to the SDK;
 # neither constructor nor execution may import the Python HASH implementation.
@@ -95,16 +91,15 @@ sdk.DynamicBucketAssigner.return_value.restore_snapshot_id = snapshot.id
 sdk.DynamicBucketAssigner.return_value.assign.return_value = buckets
 native_table = Mock()
 with patch.dict(sys.modules, {'pypaimon_rust.datafusion': sdk}), \
-        patch('pypaimon.execution.native.write.input_routing.native_runtime_available', return_value=True), \
-        patch('pypaimon.execution.native.write.input_routing.create_native_write_table', return_value=native_table):
-    router = create_dynamic_bucket_assigner_router(table, 1, 1)
+        patch('pypaimon.execution.native.table._native_table', return_value=native_table):
+    router = table._write.create_dynamic_bucket_assigner_router(table, 1, 1)
     assert router.route(rows).equals(routing)
-    assigner = create_dynamic_bucket_assigner(table, 1, 1, 0, base_snapshot_id=snapshot.id)
+    assigner = table._write.create_dynamic_bucket_assigner(table, 1, 1, 0, base_snapshot_id=snapshot.id)
     assert assigner.restore_snapshot_id == snapshot.id
     assert assigner.assign(rows, hashes).equals(buckets)
 sdk.DynamicBucketAssigner.assert_called_once_with(
     native_table, 1, 1, 0, restore_snapshot_id=snapshot.id, overwrite=False)
-sdk.DynamicBucketAssigner.return_value.assign.assert_called_once_with(rows, key_hashes=hashes)
+sdk.DynamicBucketAssigner.return_value.assign.assert_called_once_with(rows, hashes)
 native_table.new_batch_write_builder.assert_not_called()
 assert not any(name.startswith('pypaimon.execution.python') for name in sys.modules)
 '''

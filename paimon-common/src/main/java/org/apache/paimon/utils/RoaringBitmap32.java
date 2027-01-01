@@ -58,6 +58,15 @@ public class RoaringBitmap32 {
         roaringBitmap.add(x);
     }
 
+    /** Adds an inclusive range of physical positions. */
+    public void addRange(Range range) {
+        if (range.from == range.to) {
+            add(Math.toIntExact(range.from));
+        } else {
+            roaringBitmap.add(range.from, range.to + 1);
+        }
+    }
+
     public void and(RoaringBitmap32 other) {
         roaringBitmap.and(other.roaringBitmap);
     }
@@ -82,6 +91,22 @@ public class RoaringBitmap32 {
     public boolean containsRange(long startInclusive, long endExclusive) {
         return roaringBitmap.rangeCardinality(startInclusive, endExclusive)
                 == endExclusive - startInclusive;
+    }
+
+    /** Returns the number of set positions in the given non-negative, half-open range. */
+    public long rangeCardinality(long startInclusive, long endExclusive) {
+        if (startInclusive >= endExclusive) {
+            return 0L;
+        }
+        long clampedStart = Math.max(0L, startInclusive);
+        long maxExclusive = (long) MAX_VALUE + 1L;
+        if (clampedStart >= maxExclusive) {
+            return 0L;
+        }
+        long clampedEnd = Math.min(endExclusive, maxExclusive);
+        return clampedStart >= clampedEnd
+                ? 0L
+                : roaringBitmap.rangeCardinality(clampedStart, clampedEnd);
     }
 
     public boolean isEmpty() {

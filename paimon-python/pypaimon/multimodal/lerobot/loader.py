@@ -30,11 +30,11 @@ from urllib.parse import unquote, urlparse
 
 import pyarrow as pa
 
+from pypaimon.multimodal import video_options
 from pypaimon.multimodal.arrow_utils import strict_arrow_table
-from pypaimon.multimodal.hdf5 import _SnapshotRecorder
+from pypaimon.write.commit_callback import SnapshotIdRecorder
 from pypaimon.multimodal.lerobot.schema import _feature_shape
 from pypaimon.multimodal.table import _target_schema
-from pypaimon.table.row.blob import VideoFrameDescriptor
 
 
 _DECLARED_NUMERIC_RANGES = {
@@ -91,7 +91,7 @@ def _write_dataset(
 
 
 def _commit_messages(table_commit, messages, *, snapshot_properties=None):
-    snapshot_recorder = _SnapshotRecorder()
+    snapshot_recorder = SnapshotIdRecorder()
     table_commit.add_commit_callback(snapshot_recorder)
     table_commit.commit(messages, snapshot_properties=snapshot_properties)
     if snapshot_recorder.snapshot_id is None:
@@ -113,9 +113,8 @@ def _abort_messages(table, messages):
 def _prepare_dataset(
         table, dataset, info, source, source_schema, batch_size, metadata,
         video_fields=(), episode_indices=None, transform=None, on_prepared=None):
-    from pypaimon.common.options import CoreOptions
     remux_file_keys = metadata.get("_remux_file_keys")
-    remux_videos = table.options.options.get(CoreOptions.WRITE_LEROBOT_REMUX_EPISODES) or bool(remux_file_keys)
+    remux_videos = table.options.get(video_options.WRITE_LEROBOT_REMUX_EPISODES) or bool(remux_file_keys)
     if video_fields and remux_videos:
         from pypaimon.multimodal.video_remux import _require_remux_av
         _require_remux_av()
@@ -177,6 +176,7 @@ def _prepare_dataset(
                 source_schema,
                 episode=source_episode,
                 video_sources=video_sources,
+                file_io=table.file_io,
             )
             seen_tasks = _validate_frame_controls(
                 batch,
@@ -392,7 +392,7 @@ def _control_integer(value, name, frame_index):
 
 def _read_batch(
         dataset, info, begin, end, schema, episode=None,
-        video_sources=None):
+        video_sources=None, file_io=None):
     read_batch = getattr(dataset, "read_batch", None)
     if callable(read_batch):
         raw = read_batch(begin, end)
@@ -427,8 +427,11 @@ def _read_batch(
                 begin,
                 end,
                 video_sources if video_sources is not None else {},
-                video_timestamp_type,
+                video_timestamp_type, file_io,
             )
+            arrays.append(values.cast(field.type))
+            fields.append(field)
+            continue
         elif name not in raw.column_names:
             raise ValueError(
                 "LeRobot data is missing metadata feature %s." % name)
@@ -452,7 +455,7 @@ def _read_batch(
 
 def _video_frame_descriptors(
         dataset, info, episode, video_rows, name, feature, begin, end, cache,
-        timestamp_type):
+        timestamp_type, file_io=None):
     if episode is None:
         raise ValueError("LeRobot video import requires Episode metadata.")
     episode_begin = _nonnegative_integer(
@@ -504,12 +507,13 @@ def _video_frame_descriptors(
         last_timestamp = from_timestamp + (episode_length - 1) / dataset_fps
         descriptors = cache.descriptors(
             uri, from_timestamp, to_timestamp,
-            [sample_timestamps[ordinal] for ordinal in ordinals], source_length=length,
+            [sample_timestamps[ordinal] for ordinal in ordinals], source_length=length, file_io=file_io,
             required_timestamps=_video_timestamps_for_remux(sample_timestamps, from_timestamp, last_timestamp),
             task_key=source_key, task_timestamps=partial(_task_remux_timestamps, sample_timestamps, dataset_fps))
         if descriptors is not None:
             return descriptors
-    return [VideoFrameDescriptor(uri, 0, length, ordinal).serialize() for ordinal in ordinals]
+    from pypaimon.multimodal.blob_read import blob_codec
+    return blob_codec(file_io).video_frame_descriptors(uri, 0, length, pa.array(ordinals, type=pa.int64()))
 
 
 def _video_timestamps_for_remux(samples, start, last, extra_slack=0):

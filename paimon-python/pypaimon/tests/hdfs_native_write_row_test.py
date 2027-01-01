@@ -21,7 +21,7 @@ import unittest
 
 import pyarrow as pa
 
-from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
+from pypaimon.execution.python.filesystem.hdfs_native_file_io import HdfsNativeFileIO
 from pypaimon.execution.python.read.reader.format_row_reader import (FormatRowReader)
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.execution.python.write.format_file_writer import write_row_file

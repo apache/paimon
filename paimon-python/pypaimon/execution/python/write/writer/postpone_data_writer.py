@@ -18,8 +18,8 @@
 
 import pyarrow as pa
 
-from pypaimon.common.options.core_options import ChangelogProducer
-from pypaimon.table.row.key_value import KeyValue
+from pypaimon.execution.python.common.table_options import ChangelogProducer
+from pypaimon.execution.python.table.row.key_value import KeyValue
 from pypaimon.execution.python.write.writer.key_value_data_writer import KeyValueDataWriter
 
 

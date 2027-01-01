@@ -16,102 +16,28 @@
 # under the License.
 
 import calendar
+import time
 from datetime import datetime, timedelta
 from typing import List
 
 
-def parse_duration(text: str) -> int:
-    if text is None:
-        raise ValueError("text cannot be None")
-
-    trimmed = text.strip().lower()
-    if not trimmed:
-        raise ValueError("argument is an empty- or whitespace-only string")
-
-    pos = 0
-    while pos < len(trimmed) and trimmed[pos].isdigit():
-        pos += 1
-
-    number_str = trimmed[:pos]
-    unit_str = trimmed[pos:].strip()
-
-    if not number_str:
-        raise ValueError("text does not start with a number")
-
-    try:
-        value = int(number_str)
-    except ValueError:
-        raise ValueError(
-            f"The value '{number_str}' cannot be re represented as 64bit number (numeric overflow)."
-        )
-
-    if not unit_str:
-        result_ms = value
-    elif unit_str in ('ns', 'nano', 'nanosecond', 'nanoseconds'):
-        result_ms = value / 1_000_000
-    elif unit_str in ('µs', 'micro', 'microsecond', 'microseconds'):
-        result_ms = value / 1_000
-    elif unit_str in ('ms', 'milli', 'millisecond', 'milliseconds'):
-        result_ms = value
-    elif unit_str in ('s', 'sec', 'second', 'seconds'):
-        result_ms = value * 1000
-    elif unit_str in ('m', 'min', 'minute', 'minutes'):
-        result_ms = value * 60 * 1000
-    elif unit_str in ('h', 'hour', 'hours'):
-        result_ms = value * 60 * 60 * 1000
-    elif unit_str in ('d', 'day', 'days'):
-        result_ms = value * 24 * 60 * 60 * 1000
-    else:
-        supported_units = (
-            'DAYS: (d | day | days), '
-            'HOURS: (h | hour | hours), '
-            'MINUTES: (m | min | minute | minutes), '
-            'SECONDS: (s | sec | second | seconds), '
-            'MILLISECONDS: (ms | milli | millisecond | milliseconds), '
-            'MICROSECONDS: (µs | micro | microsecond | microseconds), '
-            'NANOSECONDS: (ns | nano | nanosecond | nanoseconds)'
-        )
-        raise ValueError(
-            f"Time interval unit label '{unit_str}' does not match any of the recognized units: "
-            f"{supported_units}"
-        )
-
-    result_ms_int = int(round(result_ms))
-
-    if result_ms_int < 0:
-        raise ValueError(f"Duration cannot be negative: {text}")
-
-    return result_ms_int
-
-
-# Unit label -> nanoseconds. Mirrors the aliases accepted by ``parse_duration``
-# (and Java ``TimeUtils.parseDuration``); a bare number with no unit is treated
-# as milliseconds, matching ``parse_duration``.
-_UNIT_TO_NANOS = {
-    'ns': 1, 'nano': 1, 'nanosecond': 1, 'nanoseconds': 1,
-    'µs': 1_000, 'micro': 1_000, 'microsecond': 1_000, 'microseconds': 1_000,
-    'ms': 1_000_000, 'milli': 1_000_000, 'millisecond': 1_000_000, 'milliseconds': 1_000_000,
-    's': 1_000_000_000, 'sec': 1_000_000_000, 'second': 1_000_000_000, 'seconds': 1_000_000_000,
-    'm': 60_000_000_000, 'min': 60_000_000_000, 'minute': 60_000_000_000, 'minutes': 60_000_000_000,
-    'h': 3_600_000_000_000, 'hour': 3_600_000_000_000, 'hours': 3_600_000_000_000,
-    'd': 86_400_000_000_000, 'day': 86_400_000_000_000, 'days': 86_400_000_000_000,
-}
+# Unit aliases are shared by option parsing and exact tag retention.
+_DURATION_UNITS = (
+    ('DAYS', 86_400_000_000_000, ('d', 'day', 'days')),
+    ('HOURS', 3_600_000_000_000, ('h', 'hour', 'hours')),
+    ('MINUTES', 60_000_000_000, ('m', 'min', 'minute', 'minutes')),
+    ('SECONDS', 1_000_000_000, ('s', 'sec', 'second', 'seconds')),
+    ('MILLISECONDS', 1_000_000, ('ms', 'milli', 'millisecond', 'milliseconds')),
+    ('MICROSECONDS', 1_000, ('µs', 'micro', 'microsecond', 'microseconds')),
+    ('NANOSECONDS', 1, ('ns', 'nano', 'nanosecond', 'nanoseconds')),
+)
+_UNIT_TO_NANOS = {unit: scale for _, scale, units in _DURATION_UNITS for unit in units}
 
 
 def parse_duration_nanos(text: str) -> int:
-    """Parse a duration string to an integer nanosecond count.
-
-    This is the full-precision integer counterpart of :func:`parse_duration`
-    (which returns rounded milliseconds): it accepts the same unit aliases and
-    the same "bare number means milliseconds" convention, but keeps sub-millisecond
-    units exactly (``"1ns"`` -> ``1``, ``"500micro"`` -> ``500_000``) instead of
-    rounding them to zero. Use it where sub-millisecond precision must not be
-    silently dropped. ``parse_duration`` is intentionally left untouched so its
-    millisecond contract (relied on by option parsing) does not change.
-    """
+    """Parse an exact duration. A bare number denotes milliseconds."""
     if text is None:
         raise ValueError("text cannot be None")
-
     trimmed = text.strip().lower()
     if not trimmed:
         raise ValueError("argument is an empty- or whitespace-only string")
@@ -119,40 +45,20 @@ def parse_duration_nanos(text: str) -> int:
     pos = 0
     while pos < len(trimmed) and trimmed[pos].isdigit():
         pos += 1
-
-    number_str = trimmed[:pos]
-    unit_str = trimmed[pos:].strip()
-
-    if not number_str:
+    if not pos:
         raise ValueError("text does not start with a number")
-
-    try:
-        value = int(number_str)
-    except ValueError:
+    value = int(trimmed[:pos])
+    unit = trimmed[pos:].strip() or 'ms'
+    if unit not in _UNIT_TO_NANOS:
+        supported = ', '.join(f"{name}: ({' | '.join(units)})" for name, _, units in _DURATION_UNITS)
         raise ValueError(
-            f"The value '{number_str}' cannot be re represented as 64bit number (numeric overflow)."
-        )
+            f"Time interval unit label '{unit}' does not match any of the recognized units: {supported}")
+    return value * _UNIT_TO_NANOS[unit]
 
-    if not unit_str:
-        nanos_per_unit = 1_000_000  # bare number is milliseconds
-    elif unit_str in _UNIT_TO_NANOS:
-        nanos_per_unit = _UNIT_TO_NANOS[unit_str]
-    else:
-        supported_units = (
-            'DAYS: (d | day | days), '
-            'HOURS: (h | hour | hours), '
-            'MINUTES: (m | min | minute | minutes), '
-            'SECONDS: (s | sec | second | seconds), '
-            'MILLISECONDS: (ms | milli | millisecond | milliseconds), '
-            'MICROSECONDS: (µs | micro | microsecond | microseconds), '
-            'NANOSECONDS: (ns | nano | nanosecond | nanoseconds)'
-        )
-        raise ValueError(
-            f"Time interval unit label '{unit_str}' does not match any of the recognized units: "
-            f"{supported_units}"
-        )
 
-    return value * nanos_per_unit
+def parse_duration(text: str) -> int:
+    """Return milliseconds, rounding sub-millisecond values to the nearest even tie."""
+    return round(parse_duration_nanos(text), -6) // 1_000_000
 
 
 # ---------------------------------------------------------------------------
@@ -218,38 +124,6 @@ def json_seconds_to_duration(seconds) -> timedelta:
     return timedelta(seconds=seconds)
 
 
-def duration_to_iso8601(td: timedelta) -> str:
-    """Render a non-negative ``timedelta`` like ``java.time.Duration.toString()``.
-
-    Examples: 1 day -> ``PT24H`` (Duration has no day unit), 30 min ->
-    ``PT30M``, 5 s -> ``PT5S``, zero -> ``PT0S``. Matches what Paimon's Java
-    ``$tags`` system table surfaces for ``time_retained``. Retentions only ever
-    come from ``parse_duration``, which rejects negatives, so only the
-    non-negative form is supported.
-    """
-    total_micros = (
-        td.days * 86_400_000_000 + td.seconds * 1_000_000 + td.microseconds
-    )
-    if total_micros <= 0:
-        return "PT0S"
-
-    total_seconds, micros = divmod(total_micros, 1_000_000)
-    hours, rem = divmod(total_seconds, 3600)
-    minutes, secs = divmod(rem, 60)
-
-    buf = "PT"
-    if hours != 0:
-        buf += "{}H".format(hours)
-    if minutes != 0:
-        buf += "{}M".format(minutes)
-    if secs != 0 or micros != 0 or buf == "PT":
-        frac = ""
-        if micros != 0:
-            frac = "." + ("%06d" % micros).rstrip("0")
-        buf += "{}{}S".format(secs, frac)
-    return buf
-
-
 def local_datetime_to_millis(dt: datetime) -> int:
     """Convert a naive ``LocalDateTime`` to epoch millis, treating it as UTC.
 
@@ -281,3 +155,41 @@ def local_datetime_to_system_zone_millis(dt: datetime) -> int:
     # sub-second part to millis to match Instant.toEpochMilli().
     epoch_seconds = int(dt.replace(microsecond=0).timestamp())
     return epoch_seconds * 1000 + dt.microsecond // 1000
+
+
+_GREGORIAN_CYCLE_SECONDS = 146097 * 86400
+# Match the finite zone lookup window used by the Native temporal helpers.
+_MIN_ZONE_SECONDS = -377705023201
+_MAX_ZONE_SECONDS = 253402207200
+
+
+def local_offset(seconds):
+    # libc can lose DST in very large years. Java's final transition rules
+    # repeat every Gregorian 400-year cycle, including month/day/weekday/time.
+    # Query an equivalent date in 2370..2770, after recorded transitions.
+    if seconds > _MAX_ZONE_SECONDS:
+        seconds = seconds % _GREGORIAN_CYCLE_SECONDS + _GREGORIAN_CYCLE_SECONDS
+    elif seconds < _MIN_ZONE_SECONDS:
+        # Before recorded history Java uses its first wall offset.
+        seconds = _MIN_ZONE_SECONDS
+    local = time.localtime(seconds)
+    offset = getattr(local, 'tm_gmtoff', None)
+    if offset is not None:
+        return offset
+    return -(time.altzone if local.tm_isdst > 0 else time.timezone)
+
+
+def local_to_utc_seconds(seconds):
+    # Inspect both sides of a possible transition. In an overlap both offsets
+    # are valid: Java chooses the earlier instant. In a gap neither is valid:
+    # applying the earlier offset shifts the wall clock forward through the gap.
+    offsets = {local_offset(seconds + delta) for delta in (-172800, 0, 172800)}
+    candidates = [seconds - offset for offset in offsets]
+    valid = [utc for utc in candidates if utc + local_offset(utc) == seconds]
+    return min(valid) if valid else max(candidates)
+
+
+def local_to_epoch_millis(millis: int) -> int:
+    """Resolve local TIMESTAMP fields in the process time zone, preserving pre-epoch fractions."""
+    seconds, fraction = divmod(millis, 1000)
+    return local_to_utc_seconds(seconds) * 1000 + fraction

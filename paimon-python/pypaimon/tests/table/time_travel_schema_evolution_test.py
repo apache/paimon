@@ -18,15 +18,18 @@
 from pathlib import Path
 from unittest.mock import patch
 
+import pickle
 import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.read.datasource.split_provider import CatalogSplitProvider
+from pypaimon.common.json_util import JSON
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
+from pypaimon.ray.split_provider import CatalogSplitProvider
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, PyarrowFieldParser
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.row.blob import BlobDescriptor, BlobViewStruct
-from pypaimon.write.backend_dispatch import python_commit
+from pypaimon.tests.commit_utils import python_commit
 
 
 class TestTimeTravelSchemaEvolution:
@@ -68,13 +71,96 @@ class TestTimeTravelSchemaEvolution:
         builder = table.new_read_builder()
         return builder.new_read().to_arrow(builder.new_scan().plan().splits()).to_pylist()
 
+    def test_snapshot_pinning_and_explicit_time_travel_after_rename(self):
+        initial = self._create([DataField(0, 'id', AtomicType('INT'))])
+        self._write(initial, {'id': 1})
+        self.catalog.alter_table('test.t', [SchemaChange.rename_column('id', 'renamed')])
+        current = self.catalog.get_table('test.t')
+
+        snapshot, latest = current.snapshot_view(None)
+        for view in (current.pin_read_view(), current.copy_with_snapshot(snapshot), latest):
+            assert view.field_names == ['renamed']
+            assert self._read(view) == [{'renamed': 1}]
+
+        window = current.copy({'scan.file-creation-time-millis': '4102444800000'})
+        _, explicit = window.snapshot_view(1)
+        for view in (current.copy({'scan.snapshot-id': '1'}), explicit):
+            assert view.field_names == ['id']
+            assert self._read(view) == [{'id': 1}]
+
+    def test_snapshot_view_reuses_captured_metadata_after_schema_change(self):
+        initial = self._create([DataField(0, 'id', AtomicType('INT'))])
+        self._write(initial, {'id': 1})
+        self.catalog.alter_table('test.t', [SchemaChange.rename_column('id', 'renamed')])
+        current = self.catalog.get_table('test.t')
+        self._write(current, {'renamed': 2})
+        window = current.copy({'incremental-between': '1,2', 'read.batch-size': '7'})
+        selected = current.copy_without_time_travel({'scan.mode': 'from-snapshot', 'scan.snapshot-id': '2'})
+        _, explicit = selected.snapshot_view(1)
+        assert self._read(explicit) == [{'id': 1}]
+        assert selected.options()['scan.snapshot-id'] == '2'
+        captured = window.snapshot(1)
+        window.file_io.delete(window.snapshot_manager().get_snapshot_path(1))
+
+        with patch.object(type(window), 'snapshot', return_value=captured) as lookup:
+            snapshot, view = window.snapshot_view(1)
+        lookup.assert_called_once_with(1)
+        assert snapshot is captured
+        assert view.resolve_snapshot().id == captured.id
+        assert view.options()['read.batch-size'] == '7'
+        assert window.options()['incremental-between'] == '1,2'
+        assert self._read(view) == [{'id': 1}]
+        worker = pickle.loads(pickle.dumps(view))
+        assert self._read(worker.copy({'read.batch-size': '3'})) == [{'id': 1}]
+
+    def test_explicit_snapshot_and_time_travel_keep_the_same_sequence_order(self):
+        self.catalog.create_table('test.t', Schema.from_pyarrow_schema(
+            pa.schema([('id', pa.int64()), ('seq', pa.int64())]), primary_keys=['id'],
+            options={'bucket': '1', 'sequence.field': 'seq', 'write-only': 'true'}), False)
+        table = self.catalog.get_table('test.t')
+        self._write(table, {'id': 1, 'seq': 10})
+        self._write(table, {'id': 1, 'seq': 20})
+        key = 'sequence.field.sort-order'
+        self.catalog.alter_table('test.t', [SchemaChange.set_option(key, 'descending')])
+        current = self.catalog.get_table('test.t')
+        _, explicit = current.snapshot_view(2)
+        for view in [current.copy({'scan.snapshot-id': '2'}), explicit, table.copy_with_latest_schema()]:
+            assert view.options()[key] == 'descending'
+            assert self._read(view) == [{'id': 1, 'seq': 10}]
+
+    def test_sequence_field_follows_schema_across_rename_and_reuse(self):
+        self.catalog.create_table('test.t', Schema.from_pyarrow_schema(
+            pa.schema([('id', pa.int64()), ('seq', pa.int64())]), primary_keys=['id'],
+            options={'bucket': '1', 'sequence.field': 'seq', 'write-only': 'true'}), False)
+        old = self.catalog.get_table('test.t')
+        self._write(old, {'id': 1, 'seq': 20})
+        self._write(old, {'id': 1, 'seq': 10})
+        self.catalog.alter_table('test.t', [SchemaChange.rename_column('seq', 'rev')])
+        self.catalog.alter_table('test.t', [SchemaChange.add_column('seq', AtomicType('BIGINT'))])
+        current = self.catalog.get_table('test.t')
+        self._write(current, {'id': 1, 'rev': 5, 'seq': 500})
+        refreshed = old.copy_with_latest_schema()
+        assert refreshed.field_names == current.field_names
+        assert refreshed.options()['sequence.field'] == 'seq'
+        _, past = current.snapshot_view(2)
+        assert past.options()['sequence.field'] == 'seq'
+        assert current.options()['sequence.field'] == 'rev'
+        view = current.pin_read_view()
+        assert view.options()['sequence.field'] == 'rev'
+        assert self._read(view) == [{'id': 1, 'rev': 20, 'seq': None}]
+        pinned = old.pin_read_view()
+        assert pinned.field_names == old.field_names
+        assert pinned.options()['sequence.field'] == 'seq'
+        assert self._read(pinned) == [{'id': 1, 'seq': 20}]
+        historical = current.copy({'scan.snapshot-id': '2'}).pin_read_view()
+        assert historical.options()['sequence.field'] == 'seq'
+        assert self._read(historical) == [{'id': 1, 'seq': 20}]
+        assert old.copy({'sequence.field': 'id'}).copy_with_latest_schema().options()['sequence.field'] == 'id'
+
     def _create_branched_table(self, fields, row):
         table = self._create(fields, {
             'row-tracking.enabled': 'false',
             'data-evolution.enabled': 'false',
-            'scan.native-plan.enabled': 'false',
-            'read.native.enabled': 'false',
-            'write.native.enabled': 'false',
         })
         self._write(table, row)
         table.create_tag('base', 1)
@@ -155,7 +241,7 @@ class TestTimeTravelSchemaEvolution:
         pytest.param(True, True, id='retained-tag'),
         pytest.param(False, False, id='main-only-schema'),
     ])
-    def test_fast_forward_rejects_conflicting_historical_schema(self, tag_only, evolve_branch):
+    def test_fast_forward_with_conflicting_historical_schema(self, tag_only, evolve_branch):
         main, dev = self._write_divergent_branches(evolve_branch)
         if tag_only:
             main.create_tag('historical', 2)
@@ -167,6 +253,20 @@ class TestTimeTravelSchemaEvolution:
         self._expire_through(dev, 2)
         if tag_only:
             self._expire_through(main, 2)
+
+        if isinstance(self.catalog, RustCatalog):
+            # Java replaces schemas independently of snapshots and tags below EARLIEST.
+            retained = Path(main.table_path) / ('tag/tag-historical' if tag_only else 'snapshot/snapshot-2')
+            original = retained.read_bytes()
+            self.catalog.fast_forward('test.t', 'dev')
+
+            current = self.catalog.get_table('test.t')
+            assert current.snapshot_manager().try_get_earliest_snapshot().id == 3
+            assert retained.read_bytes() == original
+            assert current.table_schema == dev.table_schema
+            assert sorted(self._read(current), key=lambda row: row['id']) == sorted(
+                self._read(dev), key=lambda row: row['id'])
+            return
 
         def main_metadata():
             root = Path(main.table_path)
@@ -184,16 +284,15 @@ class TestTimeTravelSchemaEvolution:
         assert sorted(self._read(history), key=lambda row: row['id']) == [
             {'id': 1, 'main_col': None}, {'id': 2, 'main_col': 'historical value'}]
 
-    def test_fast_forward_preserves_file_schema_of_retained_snapshot(self):
+    def test_fast_forward_with_retained_snapshot_file_schema(self):
         main, dev = self._write_divergent_branches()
-        # Give both branches identical schema 2, including its creation time.
-        with patch('time.time', return_value=main.table_schema.time_millis / 1000):
-            for table, column in ((main, 'main_col'), (dev, 'branch_col')):
-                self.catalog.alter_table(table.identifier, [
-                    SchemaChange.rename_column(column, 'shared_col')])
+        # Schema 2 has the same fields on both branches, with independent creation times.
+        for table, column in ((main, 'main_col'), (dev, 'branch_col')):
+            self.catalog.alter_table(table.identifier, [
+                SchemaChange.rename_column(column, 'shared_col')])
         main = self.catalog.get_table('test.t')
         dev = self.catalog.get_table('test.t$branch_dev')
-        assert main.table_schema == dev.table_schema
+        assert JSON.to_dict(main.schema()) == dict(JSON.to_dict(dev.schema()), timeMillis=main.schema().time_millis)
         self._write(main, {'id': 3, 'shared_col': 'main tip'})
         for row_id in (3, 4):
             self._write(dev, {'id': row_id, 'shared_col': 'branch tip'})
@@ -201,6 +300,19 @@ class TestTimeTravelSchemaEvolution:
         self._expire_through(dev, 3)
         retained = main.snapshot_manager().try_get_earliest_snapshot()
         assert (retained.id, retained.schema_id) == (3, 2)
+
+        if isinstance(self.catalog, RustCatalog):
+            self.catalog.fast_forward('test.t', 'dev')
+            current = self.catalog.get_table('test.t')
+            assert current.snapshot_manager().try_get_earliest_snapshot().id == 4
+            assert current.schema_manager.get_schema(1) == dev.schema_manager.get_schema(1)
+
+            history = self.catalog.get_table('test.t').copy({'scan.snapshot-id': '3'})
+            # The old snapshot is retained but its file-level schema 1 was replaced.
+            assert sorted(row['id'] for row in self._read(history)) == [1, 2, 3]
+            assert sorted(self._read(current), key=lambda row: row['id']) == sorted(
+                self._read(dev), key=lambda row: row['id'])
+            return
 
         with pytest.raises(RuntimeError, match=r'schema 1 .*retained'):
             self.catalog.fast_forward('test.t', 'dev')
@@ -291,11 +403,11 @@ class TestTimeTravelSchemaEvolution:
         assert main.table_schema.options['file.compression'] == 'none'
 
     @pytest.mark.parametrize('external', [False, True])
-    def test_branch_copy_loads_rest_branch_metadata(self, native_rest_catalog, external):
+    def test_branch_copy_loads_rest_branch_metadata(self, rest_client, external):
         from pypaimon.common.file_io import FileIO
-        from pypaimon.schema.schema_manager import SchemaManager
+        from pypaimon.execution.python.schema_manager import SchemaManager
 
-        catalog = native_rest_catalog
+        catalog = rest_client
         name = 'default.branch_copy'
         fields = [DataField(0, 'id', AtomicType('INT'))]
         options = {}
@@ -305,7 +417,11 @@ class TestTimeTravelSchemaEvolution:
             options['path'] = path
         catalog.create_table(name, Schema(fields=fields, options=options), False)
         main = catalog.get_table(name)
-        assert main.copy({'branch': 'dev'}).current_branch() == 'dev'
+        if isinstance(catalog, RustCatalog):
+            with pytest.raises(ValueError, match='dev.*does not exist'):
+                main.copy({'branch': 'dev'})
+        else:
+            assert main.copy({'branch': 'dev'}).current_branch() == 'dev'
         catalog.create_branch(name, 'dev')
         catalog.alter_table(name + '$branch_dev', [
             SchemaChange.add_column('quality', AtomicType('STRING'))])
@@ -315,12 +431,17 @@ class TestTimeTravelSchemaEvolution:
         assert switched.fields == direct.fields
         assert switched.table_schema.options['path'] == direct.table_schema.options['path']
         assert switched.file_io is main.file_io
-        assert switched.catalog_environment.identifier == direct.identifier
-        assert switched.catalog_environment.uuid is None
-        assert switched.catalog_environment.rest_table_response == main.catalog_environment.rest_table_response
+        assert switched.identifier == direct.identifier
+        if isinstance(catalog, RustCatalog):
+            assert switched._native.branch() == 'dev'
+            assert switched.uuid() == direct.uuid()
+        else:
+            assert switched.catalog_environment.identifier == direct.identifier
+            assert switched.catalog_environment.uuid is None
+            assert switched.catalog_environment.rest_table_response == main.catalog_environment.rest_table_response
 
-    def test_branch_copy_rejects_relocated_rest_table(self, native_rest_catalog):
-        catalog = native_rest_catalog
+    def test_branch_copy_rejects_relocated_rest_table(self, rest_client):
+        catalog = rest_client
         name = 'default.relocated'
         fields = [DataField(0, 'id', AtomicType('INT'))]
         catalog.create_table(name, Schema(fields=fields), False)
@@ -335,11 +456,13 @@ class TestTimeTravelSchemaEvolution:
             dev.copy({'branch': 'main'})
 
     def test_commit_retry_refreshes_snapshot_schema(self, monkeypatch):
+        # Retry injection patches the Python snapshot publisher.
+        self.catalog = CatalogFactory.create({'warehouse': str(self.root / 'warehouse'), 'native.enabled': False})
         original = self._create([DataField(0, 'id', AtomicType('INT'))])
         self._write(original, {'id': 1})
         builder = original.new_batch_write_builder()
         writer, commit = builder.new_write(), builder.new_commit()
-        snapshot_commit = python_commit(commit).file_store_commit.snapshot_commit
+        snapshot_commit = python_commit(commit).snapshot_commit
         publish = snapshot_commit.commit
         attempted_schemas = []
 
@@ -462,7 +585,7 @@ class TestTimeTravelSchemaEvolution:
         source.write_bytes(payload)
         messages = self._write(original, {'id': 1, 'payload': BlobDescriptor(
             source.as_uri(), 0, len(payload)).serialize()})
-        assert all(f.file_name.endswith('.parquet') for msg in messages for f in msg.new_files)
+        assert all(f.file_name.endswith('.parquet') for msg in messages for f in msg.written_files())
         self.catalog.alter_table('test.t', [
             SchemaChange.drop_column('payload'),
             SchemaChange.add_column('reference', AtomicType('BYTES'), '__BLOB_DESCRIPTOR_FIELD'),
@@ -487,7 +610,13 @@ class TestTimeTravelSchemaEvolution:
         current = self.catalog.get_table('test.t')
 
         for value in ('payload_v2', None):
-            historical = current.copy({'vector-field': value}).copy({'scan.snapshot-id': '1'})
+            configured = current.copy({'vector-field': value})
+            pinned = configured.copy_with_snapshot(current.snapshot(1))
+            worker = pickle.loads(pickle.dumps(pinned))
+            for source in (configured, worker):
+                _, captured = source.snapshot_view(1)
+                assert captured.table_schema.options.get('vector-field') == value
+            historical = configured.copy({'scan.snapshot-id': '1'})
             repeated = historical.copy({'read.batch-size': '7'})
             assert repeated.table_schema.options.get('vector-field') == value
             assert repeated._applied_dynamic_options == {

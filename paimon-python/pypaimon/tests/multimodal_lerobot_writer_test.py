@@ -23,18 +23,21 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import numpy as np
 import pyarrow as pa
+import pytest
 
 import pypaimon.multimodal as pmm
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.multimodal.lerobot import PaimonLeRobotWriter
 from pypaimon.multimodal.lerobot.metadata import _append_arrow, _overwrite_arrow
 from pypaimon.multimodal.lerobot.writer import _aggregate_stats, _read_arrow
 from pypaimon.multimodal.table import _target_schema
+from pypaimon.table.source.plan import SplitPlan, plan_snapshot_id
 from pypaimon.read.table_scan import TableScan
-from pypaimon.write import table_commit as table_commit_module
+from pypaimon.execution.common.commit import BatchCommit
 
 try:
     from PIL import Image
@@ -63,7 +66,9 @@ class _OSSCompanionTable:
 
     def __init__(self, table):
         self._table = table
-        self.table_path = "oss://mock-bucket/" + str(table.identifier)
+
+    def location(self):
+        return "oss://mock-bucket/" + str(self._table.identifier)
 
     def copy(self, options):
         return self._table.copy(options)
@@ -87,12 +92,12 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
+    @pytest.mark.python_only
     def test_selects_companion_writers_on_create_and_reopen(self):
         features = {"action": {"dtype": "float32", "shape": (1,), "names": None}}
         get_table = self.connection.catalog.get_table
-        native_companion_calls = []
         companion_commits = []
-        prepare_native_commit = table_commit_module.prepare_native_commit
+        commit = BatchCommit.commit
 
         def mock_oss_companions(identifier):
             table = get_table(identifier)
@@ -102,32 +107,18 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
                 return _OSSCompanionTable(table)
             return table
 
-        def fail_native_companion_write(table, *args, **kwargs):
-            if table.identifier.get_object_name().endswith(
-                    ("_episodes", "_datasets")):
-                native_companion_calls.append(table.identifier)
-                native = Mock(table=table, stream=False)
-                native._prepare_native_arrow_data.side_effect = lambda data: data
-                native.write_arrow_batch.side_effect = ValueError(
-                    "Jindo create dir is not supported")
-                return native
-            return None
-
-        def fail_native_companion_commit(owner, messages, *, batch=False):
-            if (owner.table.identifier.get_object_name().endswith(
-                    ("_episodes", "_datasets"))
-                    and any(not message.is_empty() for message in messages)):
-                companion_commits.append(owner.table.identifier)
-                if owner.table.options.native_commit_enabled():
-                    raise ValueError("Jindo write is not supported")
-            return prepare_native_commit(owner, messages, batch=batch)
+        def record_commit(owner, messages, *args, **kwargs):
+            name = owner.table.identifier.get_object_name()
+            if name.endswith(("_episodes", "_datasets")) and any(not m.is_empty() for m in messages):
+                self.assertFalse(is_rust_table(owner.table))
+                companion_commits.append(name)
+            return commit(owner, messages, *args, **kwargs)
 
         with patch.object(self.connection.catalog, "get_table",
                           side_effect=mock_oss_companions), patch(
-                "pypaimon.execution.native.write.native_write.create_native_write",
-                side_effect=fail_native_companion_write), patch(
-                "pypaimon.write.table_commit.prepare_native_commit",
-                side_effect=fail_native_companion_commit):
+                "pypaimon.execution.native.write.builder.create_native_write",
+                side_effect=AssertionError("Python table created a Rust writer")), patch.object(
+                BatchCommit, "commit", record_commit):
             for value in (1.0, 2.0):
                 writer = PaimonLeRobotWriter(
                     self.connection, "reopened_writers", fps=10, features=features)
@@ -138,8 +129,9 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
                 writer.save_episode()
                 writer.finalize()
 
-        self.assertEqual([], native_companion_calls)
-        self.assertEqual(4, len(companion_commits))
+        self.assertCountEqual(
+            ["reopened_writers_episodes", "reopened_writers_datasets"] * 2,
+            companion_commits)
         self.assertEqual(2, len(_catalog_rows(
             self.connection, "reopened_writers_episodes")))
 
@@ -684,7 +676,7 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
         writer = PaimonLeRobotWriter(self.connection, "lost_episode", fps=10, features=features)
         writer.add_frame({"action": np.array([1], np.float32), "task": "pick"})
         writer.save_episode()
-        commit = table_commit_module.BatchTableCommit.commit
+        commit = BatchCommit.commit
 
         def lose_response(owner, *args, **kwargs):
             result = commit(owner, *args, **kwargs)
@@ -692,7 +684,7 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
                 raise OSError("injected lost Episode response")
             return result
 
-        with patch.object(table_commit_module.BatchTableCommit, "commit", lose_response):
+        with patch.object(BatchCommit, "commit", lose_response):
             with self.assertRaisesRegex(OSError, "injected lost Episode response"):
                 writer.finalize()
         episodes = _catalog_rows(self.connection, "lost_episode_episodes")
@@ -876,7 +868,7 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
             plan = plan_scan(scan)
             if scan.table.table_path == episodes_path:
                 self.assertEqual(3, len(plan.splits()))
-                return plan._with_splits(reversed(plan.splits()))
+                return SplitPlan(list(reversed(plan.splits())), plan_snapshot_id(plan))
             return plan
 
         def record_aggregation(parts, mapping):

@@ -267,7 +267,7 @@ public class BaseVariantReader {
                         result.setField(i, fieldValue);
                     }
                 } else if (unshreddedObject != null) {
-                    DataField field = ((RowType) targetType).getField(i);
+                    DataField field = ((RowType) targetType).getFields().get(i);
                     String fieldName = field.name();
                     DataType fieldType = field.type();
                     GenericVariant unshreddedField = unshreddedObject.getFieldByKey(fieldName);

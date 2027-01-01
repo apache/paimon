@@ -20,12 +20,12 @@ import struct
 import unittest
 from pathlib import Path
 
-from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.common.binary_io import decode_modified_utf8, decode_str_array, encode_modified_utf8
+from pypaimon.execution.python.read.scan_distribution import filter_files
+from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-from pypaimon.read.query_auth_split import QueryAuthSplit
-from pypaimon.read.split_serializer import (
-    _decode_modified_utf8, _decode_str_array, _encode_modified_utf8,
-    deserialize_split_v1, serialize_split_v1)
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
+from pypaimon.common.split_serializer import deserialize_split_v1, serialize_split_v1
 from pypaimon.schema.data_types import AtomicType, DataField
 
 # Hand-built BinaryArray<string> == ["id", "longcolumn12"]: hits both the inline
@@ -40,7 +40,7 @@ _BINARY_ARRAY_STR = (
 # Golden SplitSerializer v1: DataSplit, partition [2026, 7], bucket 3,
 # bucket_path "dt=20260706/bucket-3", files file-a/file-b, dv on file-b.
 # Captured from the Java SplitSerializer (the reference wire format); live
-# pypaimon_rust byte-compat is covered by native_plan_integration_test.
+# pypaimon_rust byte-compat is covered by split_interoperability_test.
 _GOLDEN_DATA_SPLIT_V1 = base64.b64decode(
     "U1BMSVRfVjEAAAABAAAAAd7D0jAsGexmAAAACAAAAAAAAAAqAAAAHAAAAAIAAAAAAAAAAOoHAAAA"
     "AAAABwAAAAAAAAAAAAADABRkdD0yMDI2MDcwNi9idWNrZXQtMwEAAAAIAAAAAAAAAAACAAABcAAA"
@@ -146,6 +146,8 @@ class SplitSerializerTest(unittest.TestCase):
                 frame = serialize_split_v1(QueryAuthSplit(inner, auth))
                 copy = deserialize_split_v1(frame, self._partition_fields())
                 self.assertEqual(serialize_split_v1(copy), frame)
+                expected = None if auth is not None and auth.filter else inner.merged_row_count()
+                self.assertEqual(copy.merged_row_count(), expected)
                 if auth is None:
                     self.assertIsNone(copy.auth_result)
                 else:
@@ -196,12 +198,34 @@ class SplitSerializerTest(unittest.TestCase):
             (dv.dv_index_path, dv.offset, dv.length, dv.cardinality),
             ('dv/file-b', 2, 10, 3))
 
+    def test_filter_file_evaluates_once_and_keeps_matching_deletion_vectors(self):
+        split = deserialize_split_v1(_GOLDEN_DATA_SPLIT_V1, self._partition_fields())
+        visited = []
+
+        def keep_second(file):
+            visited.append(file.file_name)
+            return len(visited) == 2
+
+        selected = filter_files(split, keep_second)
+        self.assertEqual(visited, ['file-a', 'file-b'])
+        self.assertEqual(selected.files, [split.files[1]])
+        self.assertEqual(selected.data_deletion_files, [split.data_deletion_files[1]])
+        self.assertIsNone(filter_files(split, lambda file: False))
+
     def test_streaming_java_flag_survives_decoding_and_selection(self):
         data = bytearray(_GOLDEN_DATA_SPLIT_V1)
         data[-2] = 1
         split = deserialize_split_v1(bytes(data), self._partition_fields())
         self.assertTrue(split.is_streaming)
-        selected = split.filter_file(lambda file: file.file_name == 'file-b')
+        seen = []
+
+        def keep(file):
+            seen.append(file.file_name)
+            return file.file_name == 'file-b'
+
+        selected = filter_files(split, keep)
+        self.assertEqual(seen, ['file-a', 'file-b'])
+        self.assertEqual(selected.data_deletion_files, [split.data_deletion_files[1]])
         self.assertTrue(selected.is_streaming)
         self.assertEqual(selected.snapshot_id, split.snapshot_id)
         indexed = IndexedSplit(selected, [])
@@ -235,11 +259,15 @@ class SplitSerializerTest(unittest.TestCase):
         self.assertEqual(
             [(r.from_, r.to) for r in split.row_ranges()], [(1, 4), (11, 13)])
         self.assertEqual(split.scores(), [0.5, 0.25, 0.125])
+        self.assertEqual(7, split.row_count)
+        self.assertIsNone(split.merged_row_count())
+        split.data_split().data_deletion_files = [None, None]
+        self.assertEqual(7, split.merged_row_count())
 
     def test_decode_modified_utf8_supplementary_char(self):
         # Java writeUTF encodes U+1F600 as a CESU-8 surrogate pair; must recombine.
         self.assertEqual(
-            _decode_modified_utf8(bytes([0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80])),
+            decode_modified_utf8(bytes([0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80])),
             '\U0001F600')
 
     def test_deserialize_v9_data_and_indexed_splits(self):
@@ -342,16 +370,16 @@ class SplitSerializerTest(unittest.TestCase):
     def test_modified_utf8_roundtrip_nul_bmp_and_supplementary(self):
         value = 'a\x00\u07ff\u0800\U0001f600'
         self.assertEqual(
-            _decode_modified_utf8(_encode_modified_utf8(value)), value)
+            decode_modified_utf8(encode_modified_utf8(value)), value)
 
     def test_modified_utf8_roundtrip_unpaired_surrogates(self):
         value = '\ud800x\udc00'
         self.assertEqual(
-            _decode_modified_utf8(_encode_modified_utf8(value)), value)
+            decode_modified_utf8(encode_modified_utf8(value)), value)
 
     def test_modified_utf8_rejects_oversized_value(self):
         with self.assertRaisesRegex(ValueError, 'too long'):
-            _encode_modified_utf8('\u0800' * 21846)
+            encode_modified_utf8('\u0800' * 21846)
 
     def test_serializer_rejects_mismatched_deletion_files(self):
         split = deserialize_split_v1(
@@ -375,10 +403,10 @@ class SplitSerializerTest(unittest.TestCase):
 
     def test_decode_str_array_inline_and_pointer(self):
         # Covers both element encodings: inline (<=7 bytes) and var pointer (>7).
-        self.assertEqual(_decode_str_array(_BINARY_ARRAY_STR), ['id', 'longcolumn12'])
-        self.assertIsNone(_decode_str_array(None))
+        self.assertEqual(decode_str_array(_BINARY_ARRAY_STR), ['id', 'longcolumn12'])
+        self.assertIsNone(decode_str_array(None))
         # Empty array: count 0 + empty null bitset.
-        self.assertEqual(_decode_str_array(bytes([0, 0, 0, 0])), [])
+        self.assertEqual(decode_str_array(bytes([0, 0, 0, 0])), [])
 
     def test_bad_magic_and_version_raise(self):
         good = _GOLDEN_DATA_SPLIT_V1

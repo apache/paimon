@@ -21,7 +21,7 @@ from typing import Dict, List, Optional
 
 import pyarrow as pa
 
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.common.options import CoreOptions, Options
 from pypaimon.common.json_util import json_field
 from pypaimon.schema.data_types import DataField, PyarrowFieldParser, VectorType
 
@@ -49,7 +49,7 @@ class Schema:
         self.options = options if options is not None else {}
         self.comment = comment
 
-        primary_key_nullable = CoreOptions.primary_key_nullable_from_dict(self.options)
+        primary_key_nullable = Options(self.options).get(CoreOptions.PRIMARY_KEY_NULLABLE)
         if primary_key_nullable and not self.primary_keys:
             raise ValueError(
                 "Option 'primary-key.nullable' can only be enabled for a table "
@@ -67,7 +67,7 @@ class Schema:
                 normalized_fields.append(field)
             self.fields = normalized_fields
 
-        changelog_producer = self.options.get(CoreOptions.CHANGELOG_PRODUCER.key(), 'none')
+        changelog_producer = self.options.get(CoreOptions.CHANGELOG_PRODUCER_KEY, 'none')
         if changelog_producer != 'none' and not self.primary_keys:
             raise ValueError(
                 f"Cannot set 'changelog-producer' to '{changelog_producer}' on a table without primary keys. "
@@ -78,41 +78,18 @@ class Schema:
     def from_pyarrow_schema(pa_schema: pa.Schema, partition_keys: Optional[List[str]] = None,
                             primary_keys: Optional[List[str]] = None, options: Optional[Dict] = None,
                             comment: Optional[str] = None):
-        # Convert PyArrow schema to Paimon fields
         fields = PyarrowFieldParser.to_paimon_schema(pa_schema)
-
-        # Check if Vector type with dedicated file format
-        vector_names = [
-            field.name for field in fields
-            if isinstance(field.type, VectorType)
-        ]
-        vector_file_format = options.get(CoreOptions.VECTOR_FILE_FORMAT.key(), '') if options else ''
-
-        if vector_names and vector_file_format:
-            if options is None:
-                options = {}
-
-            if len(fields) <= len(vector_names):
-                raise ValueError(
-                    "Table with VECTOR type column must have other normal columns."
-                )
-
-            partition_key_set = set(partition_keys) if partition_keys else set()
-            vector_partitions = [n for n in vector_names if n in partition_key_set]
-            if vector_partitions:
+        if options and options.get(CoreOptions.VECTOR_FILE_FORMAT.key()):
+            vectors = [field.name for field in fields if isinstance(field.type, VectorType)]
+            if vectors and len(fields) == len(vectors):
+                raise ValueError("Table with VECTOR type column must have other normal columns.")
+            if set(vectors).intersection(partition_keys or []):
                 raise ValueError(
                     "The vector-store columns can not be part of partition keys."
                 )
-
-            required_options = {
-                CoreOptions.ROW_TRACKING_ENABLED.key(): 'true',
-                CoreOptions.DATA_EVOLUTION_ENABLED.key(): 'true',
-            }
-            missing = [
-                f"{k}='{v}'" for k, v in required_options.items()
-                if options.get(k) != v
-            ]
-            if missing:
+            required = (CoreOptions.ROW_TRACKING_ENABLED, CoreOptions.DATA_EVOLUTION_ENABLED)
+            missing = [f"{opt.key()}='true'" for opt in required if options.get(opt.key()) != 'true']
+            if vectors and missing:
                 raise ValueError(
                     f"Table with vector-store file format requires: {', '.join(missing)}."
                 )

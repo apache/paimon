@@ -18,17 +18,19 @@
 
 from copy import copy
 
-from pypaimon.table.source.search_types import (PrimaryKeyFullTextSearchSplit, PrimaryKeyFullTextScanPlan)
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
+from pypaimon.execution.python.read.predicate import evaluate
+from pypaimon.execution.python.read.search.search_types import (
+    PrimaryKeyFullTextSearchSplit, PrimaryKeyFullTextScanPlan)
 
-from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.index.index_file_handler import IndexFileHandler
-from pypaimon.index.pk.primary_key_index_source_meta import (
+from pypaimon.table.source.indexed_split import IndexedSplit
+from pypaimon.execution.python.index.pk.primary_key_index_source_meta import (
     PrimaryKeyIndexSourceMeta)
 from pypaimon.execution.python.index.pk.primary_key_index_source_policy import (
     should_read as _should_read_source)
-from pypaimon.read.query_auth_split import QueryAuthSplit
-from pypaimon.read.split import DataSplit
-from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
+from pypaimon.table.source.split import DataSplit
+from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 from pypaimon.execution.python.read.search.global_index_live_row_filter import table_at_snapshot
 from pypaimon.execution.python.read.search.full_text_scan import FullTextScan
 
@@ -47,8 +49,6 @@ class PrimaryKeyFullTextScan(FullTextScan):
             return PrimaryKeyFullTextScanPlan(0, [])
 
         scan_table = table_at_snapshot(self._table, snapshot)
-        scan_table = scan_table.copy_without_time_travel({
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
         builder = scan_table.new_read_builder()
         if self._partition_filter is not None:
             builder = builder.with_partition_filter(self._partition_filter)
@@ -60,7 +60,7 @@ class PrimaryKeyFullTextScan(FullTextScan):
             if isinstance(split, DataSplit):
                 source_splits.append(split)
 
-        entries = IndexFileHandler(table=scan_table).scan(
+        entries = IndexManifestFile(scan_table).read_snapshot(
             snapshot, lambda entry: _matches(
                 entry, self._definition.field_id,
                 self._definition.index_type, self._partition_filter))
@@ -74,7 +74,7 @@ def _matches(entry, field_id, index_type, partition_filter):
             and meta is not None and meta.source_meta is not None
             and meta.index_field_id == field_id
             and (partition_filter is None
-                 or partition_filter.test(entry.partition)))
+                 or evaluate(partition_filter, entry.partition)))
 
 
 def _partition_key(partition):

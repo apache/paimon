@@ -25,9 +25,9 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from pypaimon.api.api_response import SemanticViewDefinition
-from pypaimon.api.model import CreateModelRequest
-from pypaimon.api.rest_api import RESTApi
+from pypaimon.catalog.metadata import PartitionStatistics, SemanticViewDefinition
+from pypaimon.execution.python.rest.model import CreateModelRequest
+from pypaimon.execution.python.rest.rest_api import RESTApi
 from pypaimon.catalog.model import ModelField, ProviderModelDefinition
 from pypaimon.common.identifier import Identifier
 from pypaimon.function.function import FunctionImpl
@@ -41,8 +41,8 @@ from pypaimon.management.policy_type import PolicyType
 from pypaimon.management.resource_type import ResourceType
 from pypaimon.management.row_filter import RowFilter
 from pypaimon.schema.schema import Schema
+from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.snapshot.snapshot import Snapshot
-from pypaimon.snapshot.snapshot_commit import PartitionStatistics
 from pypaimon.table.instant import Instant
 
 # RESTApi methods with no entry in dlf_openapi_actions; they are signed without an action.
@@ -69,7 +69,8 @@ _ARGUMENTS = {
     bool: False,
     Identifier: Identifier.create("db", "t"),
     Schema: Schema(),
-    List: [FunctionChange.set_option("k", "v")],  # serializes for alter_table and alter_function
+    List: [FunctionChange.set_option("k", "v")],
+    List[SchemaChange]: [SchemaChange.set_option("k", "v")],
     List[Dict[str, str]]: [{"dt": "1"}],
     List[PartitionStatistics]: [],
     Snapshot: Snapshot(version=3, id=1, schema_id=0, base_manifest_list="b", delta_manifest_list="d",

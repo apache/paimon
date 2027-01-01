@@ -20,10 +20,31 @@
 from importlib import import_module
 
 
-def _raise_if_native_fork_safety_error(error):
-    """Propagate native fork errors without probing or initializing the SDK."""
-    from pypaimon.write.backend_dispatch import propagate_fork_safety_error
-    propagate_fork_safety_error(error)
+def unsupported_native(operation):
+    """Explain how to select Python without changing the current table's backend."""
+    raise NotImplementedError(
+        "Unsupported Rust operation ({}). Set native.enabled=false when creating the catalog "
+        "or opening the table with Table.from_path().".format(operation))
+
+
+def propagate_fork_safety_error(error):
+    """Recognize an already-loaded SDK error without loading another backend."""
+    import sys
+    runtime = sys.modules.get('pypaimon_rust')
+    error_type = getattr(runtime, 'ForkSafetyError', None)
+    if error_type is None:
+        return
+    current, seen = error, set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, error_type):
+            raise current
+        current = current.__cause__ or current.__context__
+
+
+def require_native_runtime():
+    if not native_runtime_available():
+        unsupported_native('pypaimon-rust is unavailable')
 
 
 def native_runtime_available() -> bool:
@@ -36,26 +57,3 @@ def native_runtime_available() -> bool:
     except ImportError:
         return False
     return True
-
-
-def native_http_blob_retry_supported() -> bool:
-    """Whether native default BLOB concurrency can tolerate HTTP throttling."""
-    try:
-        return getattr(import_module('pypaimon_rust'), 'HTTP_BLOB_RETRY_SUPPORTED', False) is True
-    except ImportError:
-        return False
-
-
-def native_pk_vector_pruned_sources_supported() -> bool:
-    """Whether native PK vector search accepts pruned-source ANN subsets.
-
-    Remove once pypaimon-rust minimum version > 0.5.0 includes this support.
-    """
-    try:
-        return getattr(
-            import_module('pypaimon_rust'),
-            'PK_VECTOR_PRUNED_SOURCES_SUPPORTED',
-            False,
-        ) is True
-    except ImportError:
-        return False

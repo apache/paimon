@@ -24,7 +24,7 @@ from pypaimon.ray.data_evolution_merge_into import (
     WhenNotMatched,
     merge_into,
 )
-from pypaimon.ray.data_evolution_merge_transform import (
+from pypaimon.table.data_evolution_merge_into import (
     source_col,
     target_col,
     lit,

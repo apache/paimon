@@ -24,19 +24,14 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.source.plan import plan_snapshot_id
+from pypaimon.table.source.split import split_files
+from pypaimon.tests.commit_utils import python_messages
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.native.runtime import (native_runtime_available)
 
 
 SCHEMA = pa.schema([('id', pa.int64()), ('v', pa.string())])
-
-
-@pytest.fixture(params=[False, pytest.param(
-    True, marks=[pytest.mark.native_plan, pytest.mark.skipif(
-        not native_runtime_available(), reason='native planning required')])],
-    ids=['python', 'native'])
-def native(request):
-    return request.param
 
 
 def _table(tmp_path, engine, dv, mor):
@@ -44,7 +39,7 @@ def _table(tmp_path, engine, dv, mor):
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         SCHEMA, primary_keys=['id'], options={
-            'bucket': '1', 'merge-engine': engine,
+            'write-only': 'true', 'bucket': '1', 'merge-engine': engine,
             'deletion-vectors.enabled': str(dv).lower(),
             'deletion-vectors.merge-on-read': str(mor).lower(),
             'source.split.target-size': '1 b',
@@ -60,7 +55,7 @@ def _write(table, rows, timestamp, level=0, overwrite=False):
     writer, commit = builder.new_write(), builder.new_commit()
     try:
         writer.write_arrow(pa.Table.from_pylist(rows, schema=SCHEMA))
-        messages = writer.prepare_commit()
+        messages = python_messages(writer.prepare_commit())
         # A unique-key file marked L1 models the output of Java compaction.
         # Subsequent unmerged updates stay at L0.
         for message in messages:
@@ -76,12 +71,12 @@ def _write(table, rows, timestamp, level=0, overwrite=False):
     table.file_io.write_file(path, json.dumps(snapshot), overwrite=True)
 
 
-def _read(table, native, predicate=None):
-    builder = table.copy({'scan.native-plan.enabled': str(native).lower()}).new_read_builder()
+def _read(table, predicate=None):
+    builder = table.new_read_builder()
     if predicate is not None:
         builder.with_filter(predicate)
     scan = builder.new_scan()
-    if native:
+    if isinstance(table, RustTable):
         with patch(
                 'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                 side_effect=AssertionError('native fallback')):
@@ -97,60 +92,85 @@ def _read(table, native, predicate=None):
     ('deduplicate', True, True, False),
     ('deduplicate', False, False, False),
 ])
-def test_batch_scan_level_filter_and_value_predicate(tmp_path, native, engine, dv, mor, skip_l0):
+def test_batch_scan_level_filter_and_value_predicate(tmp_path, engine, dv, mor, skip_l0):
     table = _table(tmp_path, engine, dv, mor)
     _write(table, [{'id': 1, 'v': 'base'}], 100, level=1)
     _write(table, [{'id': 1, 'v': 'updated'}, {'id': 2, 'v': 'new'}], 200)
     expected = ([{'id': 1, 'v': 'base'}] if skip_l0 else
                 [{'id': 1, 'v': 'updated'}, {'id': 2, 'v': 'new'}])
-    plan, rows = _read(table, native)
+    plan, rows = _read(table)
     assert rows == expected
-    assert plan.snapshot_id == 2
-    assert sum(len(split.files) for split in plan.splits()) == (1 if skip_l0 else 2)
+    assert plan_snapshot_id(plan) == 2
+    assert sum(len(split_files(split)) for split in plan.splits()) == (1 if skip_l0 else 2)
     pb = table.new_read_builder().new_predicate_builder()
     for value in ('base', 'updated', 'absent'):
-        _, rows = _read(table, native, pb.equal('v', value))
+        _, rows = _read(table, pb.equal('v', value))
         assert rows == [row for row in expected if row['v'] == value]
-    assert _read(table.copy({'scan.snapshot-id': '1'}), native)[1] == [{'id': 1, 'v': 'base'}]
+    assert _read(table.copy({'scan.snapshot-id': '1'}))[1] == [{'id': 1, 'v': 'base'}]
 
 
 @pytest.mark.parametrize('engine,dv', [('first-row', False), ('deduplicate', True)])
 def test_write_and_incremental_scans_keep_l0(tmp_path, engine, dv):
-    table = _table(tmp_path, engine, dv, False).copy({'scan.native-plan.enabled': 'false'})
+    table = _table(tmp_path, engine, dv, False)
     _write(table, [{'id': 1, 'v': 'base'}], 100, level=1)
     _write(table, [{'id': 1, 'v': 'updated'}, {'id': 2, 'v': 'new'}], 200)
     scan = table.new_read_builder().new_scan()
-    assert sum(len(split.files) for split in scan.plan().splits()) == 1
-    assert sum(len(split.files) for split in scan.plan_all().splits()) == 2
-    assert sum(len(split.files) for split in scan.plan().splits()) == 1
+    assert sum(len(split_files(split)) for split in scan.plan().splits()) == 1
+    assert sum(len(split_files(split)) for split in scan.plan(all_files=True).splits()) == 2
+    assert sum(len(split_files(split)) for split in scan.plan().splits()) == 1
     incremental = table.copy({'incremental-between-timestamp': '100,200'})
-    assert _read(incremental, False)[1] == [{'id': 1, 'v': 'updated'}, {'id': 2, 'v': 'new'}]
+    plan = incremental.new_read_builder().new_scan().plan()
+    assert [file.level for split in plan.splits() for file in split_files(split)] == [0]
+    assert _read(incremental)[1] == [{'id': 1, 'v': 'updated'}, {'id': 2, 'v': 'new'}]
 
 
 @pytest.mark.parametrize('override', [None, 'false'])
-def test_copy_can_disable_persisted_merge_on_read(tmp_path, native, override):
+def test_copy_can_disable_persisted_merge_on_read(tmp_path, override):
     table = _table(tmp_path, 'deduplicate', True, True)
     _write(table, [{'id': 1, 'v': 'base'}], 100, level=1)
     _write(table, [{'id': 1, 'v': 'updated'}], 200)
-    assert _read(table, native)[1] == [{'id': 1, 'v': 'updated'}]
+    assert _read(table)[1] == [{'id': 1, 'v': 'updated'}]
     table = table.copy({'deletion-vectors.merge-on-read': override})
-    assert _read(table, native)[1] == [{'id': 1, 'v': 'base'}]
+    assert _read(table)[1] == [{'id': 1, 'v': 'base'}]
+
+
+@pytest.mark.parametrize('engine,dv', [('first-row', False), ('deduplicate', True)])
+def test_listing_partitions_includes_level_zero_without_changing_batch_scan(tmp_path, engine, dv):
+    from pypaimon.tests.table_utils import partition_rows
+    from pypaimon.table.source.split import split_partition
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    catalog.create_table('default.parts', Schema.from_pyarrow_schema(
+        SCHEMA, partition_keys=['v'], primary_keys=['v', 'id'], options={
+            'write-only': 'true', 'bucket': '1', 'merge-engine': engine,
+            'deletion-vectors.enabled': str(dv).lower(),
+        }), False)
+    table = catalog.get_table('default.parts')
+    _write(table, [{'id': 1, 'v': 'base'}], 100, level=1)
+    _write(table, [{'id': 2, 'v': 'pending'}], 200)
+    scan = table.new_read_builder().new_scan()
+    split, = scan.plan().splits()
+    assert split_partition(split).values == ['base']
+    assert sorted(row['partition'] for row in partition_rows(table)) == ['v=base', 'v=pending']
+    parts = catalog.list_partitions_paged('default.parts').elements
+    assert sorted(part.spec['v'] for part in parts) == ['base', 'pending']
+    assert len(scan.plan().splits()) == 1
 
 
 def test_first_row_streaming_and_overwrite_see_uncompacted_files(tmp_path):
-    from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
-
     table = _table(tmp_path, 'first-row', False, False)
     _write(table, [{'id': 1, 'v': 'before'}], 100)
-    assert _read(table, False)[1] == []
-    stream = AsyncStreamingTableScan(table, prefetch_enabled=False)
-    plan = stream._create_initial_plan(table.snapshot_manager().get_latest_snapshot())
-    assert sum(len(split.files) for split in plan.splits()) == 1
+    assert _read(table)[1] == []
+    stream = table.new_stream_read_builder().new_streaming_scan()
+    plan = stream.plan()
+    stream.close()
+    assert sum(len(split_files(split)) for split in plan.splits()) == 1
     assert table.new_read_builder().new_read().to_arrow(plan.splits()).to_pylist() == [
         {'id': 1, 'v': 'before'}]
 
     _write(table, [{'id': 2, 'v': 'after'}], 200, overwrite=True)
     builder = table.new_read_builder()
-    plan = builder.new_scan().plan_all()
-    assert sum(len(split.files) for split in plan.splits()) == 1
+    plan = builder.new_scan().plan(all_files=True)
+    assert sum(len(split_files(split)) for split in plan.splits()) == 1
     assert builder.new_read().to_arrow(plan.splits()).to_pylist() == [{'id': 2, 'v': 'after'}]

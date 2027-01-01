@@ -21,38 +21,22 @@ import math
 
 import numpy as np
 
-from pypaimon.globalindex.global_index_reader import GlobalIndexReader, _completed_future
+from pypaimon.execution.python.globalindex.batch_vector_reader import _BatchVectorReader
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
-from pypaimon.globalindex.vindex_input import VindexReaderResources, _filter_bytes
-from pypaimon.globalindex.vindex_options import NPROBE_PARAMETER, L_SEARCH_PARAMETER
+from pypaimon.execution.python.globalindex.vindex.vindex_input import VindexReaderResources, _filter_bytes
+from pypaimon.execution.python.globalindex.vindex_options import L_SEARCH_PARAMETER, NPROBE_PARAMETER
 
 
-class PythonVindexVectorGlobalIndexReader(VindexReaderResources, GlobalIndexReader):
+class PythonVindexVectorGlobalIndexReader(VindexReaderResources, _BatchVectorReader):
     """Python SDK implementation selected only when Native is unavailable."""
 
-    def visit_vector_search(self, vector_search):
-        results = self._run_search(
-            [vector_search.vector],
-            vector_search.limit,
-            vector_search.include_row_ids,
-            vector_search.options,
-        )
-        return _completed_future(results[0])
-
-    def visit_batch_vector_search(self, batch_vector_search):
-        results = self._run_search(
-            batch_vector_search.vectors,
-            batch_vector_search.limit,
-            batch_vector_search.include_row_ids,
-            batch_vector_search.options,
-        )
-        return _completed_future(results)
+    def __init__(self, file_io, index_path, io_metas, options=None, *, metric_only=False):
+        super().__init__(file_io, index_path, io_metas, options)
+        self._metric_only = metric_only
+        self._metadata = None
+        self._search_params_type = None
 
     def _run_search(self, vectors, limit, include_row_ids, query_options):
-        if include_row_ids is not None and include_row_ids.is_empty():
-            return [None] * len(vectors)
-        self._ensure_loaded()
-
         queries = self._validate_queries(vectors)
         n = len(queries)
         effective_k = self._effective_k(limit, include_row_ids)
@@ -62,6 +46,8 @@ class PythonVindexVectorGlobalIndexReader(VindexReaderResources, GlobalIndexRead
         options = query_options or {}
         params = _search_params(self._search_params_type, options, effective_k)
         filter_bytes = _filter_bytes(include_row_ids)
+        metric = self._metadata.metric
+        index_type = getattr(self._metadata, "index_type", None)
 
         if hasattr(self._reader, "search_batch"):
             # The batch ABI pads short results; the scalar ABI requires exactly K.
@@ -70,13 +56,13 @@ class PythonVindexVectorGlobalIndexReader(VindexReaderResources, GlobalIndexRead
                 params,
                 filter_bytes=filter_bytes,
             )
-            return _batch_results(batch_result, n, effective_k, self._metadata.metric)
+            return _batch_results(batch_result, n, effective_k, metric, index_type)
 
         results = []
         for query in queries:
             ids, distances = self._reader.search(
                 query, params, filter_bytes=filter_bytes)
-            results.append(_result_from_scores(ids, distances, self._metadata.metric))
+            results.append(_result_from_scores(ids, distances, metric, index_type))
         return results
 
     def _validate_queries(self, vectors):
@@ -110,39 +96,46 @@ class PythonVindexVectorGlobalIndexReader(VindexReaderResources, GlobalIndexRead
         except ImportError as error:
             raise ImportError(
                 "paimon-vindex is required to read vindex vector indexes. "
-                "Install paimon-vindex==0.5.0 or pypaimon[vindex].") from error
+                "Install paimon-vindex==0.7.0 or pypaimon[vindex].") from error
         self._search_params_type = SearchParams
         return VectorIndexReader(index_input)
 
     def _initialize_reader(self, reader):
         self._metadata = reader.metadata()
-        reader.optimize_for_search()
+        # Preparing for ANN search can read additional index data beyond the header,
+        # such as IVF centroids, PQ codebooks, and list offsets.
+        if not self._metric_only:
+            reader.optimize_for_search()
 
 
-def _build_scores(ids, distances, metric):
+def _build_scores(ids, distances, metric, index_type=None):
+    # Native IVF-PQ top-K search returns the squared L2 distance of normalized vectors for
+    # cosine, which is twice the cosine distance returned by other index types.
+    scale = 0.5 if metric == "cosine" and index_type == "ivf_pq" else 1.0
     id_to_scores = {}
     for row_id, distance in zip(ids, distances):
         row_id = int(row_id)
         if row_id < 0:
             continue
-        id_to_scores[row_id] = _convert_distance_to_score(float(distance), metric)
+        id_to_scores[row_id] = _convert_distance_to_score(scale * float(distance), metric)
     return id_to_scores
 
 
-def _result_from_scores(ids, distances, metric):
-    id_to_scores = _build_scores(ids, distances, metric)
+def _result_from_scores(ids, distances, metric, index_type=None):
+    id_to_scores = _build_scores(ids, distances, metric, index_type)
     if not id_to_scores:
         return None
     return DictBasedScoredIndexResult(id_to_scores)
 
 
-def _batch_results(batch_result, vector_count, effective_k, metric):
+def _batch_results(batch_result, vector_count, effective_k, metric, index_type=None):
     if hasattr(batch_result, "ids_for_query"):
         return [
             _result_from_scores(
                 batch_result.ids_for_query(i),
                 batch_result.distances_for_query(i),
                 metric,
+                index_type,
             )
             for i in range(vector_count)
         ]
@@ -153,6 +146,7 @@ def _batch_results(batch_result, vector_count, effective_k, metric):
             _values_for_query(ids, i, effective_k),
             _values_for_query(distances, i, effective_k),
             metric,
+            index_type,
         )
         for i in range(vector_count)
     ]

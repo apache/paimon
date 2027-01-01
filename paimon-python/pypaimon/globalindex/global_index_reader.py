@@ -17,10 +17,11 @@
 
 """Global index reader interface."""
 
-import threading
 from abc import ABC, abstractmethod
 from concurrent.futures import Future
 from typing import List, Optional
+
+from pypaimon.common.futures import collect_futures
 
 
 class FieldRef:
@@ -39,46 +40,6 @@ def _completed_future(value):
     return f
 
 
-def _map_future(source, transform):
-    """Create a new Future whose result is transform(source.result())."""
-    result = Future()
-
-    def on_done(f):
-        try:
-            result.set_result(transform(f.result()))
-        except Exception as e:
-            result.set_exception(e)
-
-    source.add_done_callback(on_done)
-    return result
-
-
-def _collect_futures(futures):
-    """Collect futures in input order without blocking the caller."""
-    result = Future()
-    if not futures:
-        result.set_result([])
-        return result
-
-    remaining = [len(futures)]
-    lock = threading.Lock()
-
-    def on_done(_):
-        with lock:
-            remaining[0] -= 1
-            is_last = remaining[0] == 0
-        if not is_last:
-            return
-        try:
-            result.set_result([future.result() for future in futures])
-        except Exception as e:
-            result.set_exception(e)
-
-    for future in futures:
-        future.add_done_callback(on_done)
-    return result
-
-
 class GlobalIndexReader(ABC):
     """Index reader for global index. All visit methods return Future[Optional[GlobalIndexResult]]."""
 
@@ -91,60 +52,32 @@ class GlobalIndexReader(ABC):
         """Fan out asynchronously; result ``i`` maps to ``vectors[i]``."""
         singles = [self.visit_vector_search(batch_vector_search.for_index(i))
                    for i in range(batch_vector_search.vector_count)]
-        return _collect_futures(singles)
+        return collect_futures(singles)
 
     def visit_full_text_search(self, full_text_search: 'FullTextSearch') -> 'Future[Optional[GlobalIndexResult]]':
         raise NotImplementedError("Full-text search not supported by this reader")
 
-    def visit_equal(self, field_ref: FieldRef, literal: object) -> 'Future[Optional[GlobalIndexResult]]':
+    # A reader may implement only a subset of scalar predicates. None tells the
+    # evaluator to keep the candidates for a residual filter.
+    def _literal(self, field_ref: FieldRef, literal: object) -> 'Future[Optional[GlobalIndexResult]]':
         return _completed_future(None)
 
-    def visit_not_equal(self, field_ref: FieldRef, literal: object) -> 'Future[Optional[GlobalIndexResult]]':
+    def _null_check(self, field_ref: FieldRef) -> 'Future[Optional[GlobalIndexResult]]':
         return _completed_future(None)
 
-    def visit_less_than(self, field_ref: FieldRef, literal: object) -> 'Future[Optional[GlobalIndexResult]]':
+    def _membership(self, field_ref: FieldRef, literals: List[object]) -> 'Future[Optional[GlobalIndexResult]]':
         return _completed_future(None)
 
-    def visit_less_or_equal(self, field_ref: FieldRef, literal: object) -> 'Future[Optional[GlobalIndexResult]]':
+    def _range(self, field_ref: FieldRef, min_v: object, max_v: object) -> 'Future[Optional[GlobalIndexResult]]':
         return _completed_future(None)
 
-    def visit_greater_than(self, field_ref: FieldRef, literal: object) -> 'Future[Optional[GlobalIndexResult]]':
-        return _completed_future(None)
-
-    def visit_greater_or_equal(self, field_ref: FieldRef, literal: object) -> 'Future[Optional[GlobalIndexResult]]':
-        return _completed_future(None)
-
-    def visit_is_null(self, field_ref: FieldRef) -> 'Future[Optional[GlobalIndexResult]]':
-        return _completed_future(None)
-
-    def visit_is_not_null(self, field_ref: FieldRef) -> 'Future[Optional[GlobalIndexResult]]':
-        return _completed_future(None)
-
-    def visit_in(self, field_ref: FieldRef, literals: List[object]) -> 'Future[Optional[GlobalIndexResult]]':
-        return _completed_future(None)
-
-    def visit_not_in(self, field_ref: FieldRef, literals: List[object]) -> 'Future[Optional[GlobalIndexResult]]':
-        return _completed_future(None)
-
-    def visit_starts_with(self, field_ref: FieldRef, literal: object) -> 'Future[Optional[GlobalIndexResult]]':
-        return _completed_future(None)
-
-    def visit_ends_with(self, field_ref: FieldRef, literal: object) -> 'Future[Optional[GlobalIndexResult]]':
-        return _completed_future(None)
-
-    def visit_contains(self, field_ref: FieldRef, literal: object) -> 'Future[Optional[GlobalIndexResult]]':
-        return _completed_future(None)
-
-    def visit_like(self, field_ref: FieldRef, literal: object) -> 'Future[Optional[GlobalIndexResult]]':
-        return _completed_future(None)
-
-    def visit_between(self, field_ref: FieldRef, min_v: object, max_v: object) -> 'Future[Optional[GlobalIndexResult]]':
-        return _completed_future(None)
-
-    def visit_not_between(
-        self, field_ref: FieldRef, min_v: object, max_v: object
-    ) -> 'Future[Optional[GlobalIndexResult]]':
-        return _completed_future(None)
+    visit_equal = visit_not_equal = _literal
+    visit_less_than = visit_less_or_equal = _literal
+    visit_greater_than = visit_greater_or_equal = _literal
+    visit_starts_with = visit_ends_with = visit_contains = visit_like = _literal
+    visit_is_null = visit_is_not_null = _null_check
+    visit_in = visit_not_in = _membership
+    visit_between = visit_not_between = _range
 
     @abstractmethod
     def close(self) -> None:

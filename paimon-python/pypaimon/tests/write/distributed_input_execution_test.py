@@ -23,11 +23,13 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.write.dynamic_bucket import DynamicBucketAssigner
-from pypaimon.read.plan import Plan
-from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
+from pypaimon.execution.python.read.plan import Plan
+from pypaimon.common.split_serializer import deserialize_split_v1, serialize_split_v1
 from pypaimon.execution.python.write.input_routing import DynamicBucketInputRouter, FixedBucketInputRouter
+from pypaimon.tests.table_utils import python_schema
 
 
 def _table(tmp_path, bucket):
@@ -37,7 +39,6 @@ def _table(tmp_path, bucket):
         pa.schema([('id', pa.int64()), ('value', pa.string()), ('p', pa.string())]),
         partition_keys=['p'], primary_keys=['id', 'p'], options={
             'bucket': bucket, 'dynamic-bucket.target-row-num': '1',
-            'write.native.enabled': 'true',
         }), False)
     return catalog.get_table('default.t')
 
@@ -67,7 +68,7 @@ def test_ray_fixed_grouping_executes_input_router_without_python_extractor(tmp_p
     rows = pa.table({'id': [1, 2, 1], 'value': ['a', 'b', 'c'], 'p': ['p', 'p', 'q']})
     actual = udf(rows)
     assert actual.column_names[:3] == rows.column_names
-    assert actual.column(3).to_pylist() == FixedBucketInputRouter(table.table_schema).extract_partition_bucket_batch(
+    assert actual.column(3).to_pylist() == FixedBucketInputRouter(python_schema(table)).extract_partition_bucket_batch(
         rows.to_batches()[0])[1]
     assert dataset.map_batches.return_value.groupby.call_args[0][0] == ['p', actual.column_names[3]]
 
@@ -75,7 +76,7 @@ def test_ray_fixed_grouping_executes_input_router_without_python_extractor(tmp_p
 def test_daft_fixed_and_dynamic_routing_do_not_construct_python_extractors(tmp_path, forbid_python_execution):
     daft = pytest.importorskip('daft')
     from pypaimon.daft.daft_datasink import make_dynamic_routing_udf, make_fixed_bucket_udf
-    from pypaimon.index.dynamic_bucket import to_signed_int32
+    from pypaimon.execution.python.write.dynamic_bucket import to_signed_int32
     from pypaimon.execution.python.write.dynamic_bucket import compute_assigner
 
     table = _table(tmp_path, '4')
@@ -83,11 +84,11 @@ def test_daft_fixed_and_dynamic_routing_do_not_construct_python_extractors(tmp_p
     columns = [daft.col(name) for name in table.field_names]
     fixed = daft.from_pydict(rows).with_column('bucket', make_fixed_bucket_udf(table)(*columns)).to_pydict()
     batch = pa.table(rows).to_batches()[0]
-    assert fixed['bucket'] == FixedBucketInputRouter(table.table_schema).extract_partition_bucket_batch(batch)[1]
+    assert fixed['bucket'] == FixedBucketInputRouter(python_schema(table)).extract_partition_bucket_batch(batch)[1]
     # Only input hashing belongs to this stage; it must not construct even a
     # transient SimpleDynamicBucketAssigner or persistent HASH-index maintainer.
     dynamic = _table(tmp_path / 'dynamic', '-1')
-    router = DynamicBucketInputRouter(dynamic.table_schema)
+    router = DynamicBucketInputRouter(python_schema(dynamic))
     _, partition_hashes, key_hashes = router.extract_hashes_batch(batch)
     routed = daft.from_pydict(rows).select(
         *columns, make_dynamic_routing_udf(dynamic, 2, 2, 'assigner', 'hash')(*columns)).to_pydict()
@@ -98,7 +99,7 @@ def test_daft_fixed_and_dynamic_routing_do_not_construct_python_extractors(tmp_p
 def _seed_snapshot(table):
     # Seed real data and complete HASH indexes before guarding every Pure
     # executor constructor, so an empty-table shortcut cannot hide the leak.
-    pure = table.copy({'write.native.enabled': 'false', 'commit.native.enabled': 'false'})
+    pure = table
     builder = pure.new_batch_write_builder()
     writer = builder.new_write()
     writer.write_arrow(pa.table({'id': [1], 'value': ['old'], 'p': ['p']}))
@@ -107,7 +108,7 @@ def _seed_snapshot(table):
     writer.close()
     commit.close()
     snapshot = table.snapshot_manager().get_latest_snapshot()
-    splits = pure.new_read_builder().new_scan().plan_all().splits()
+    splits = pure.new_read_builder().new_scan().plan(all_files=True).splits()
     plan = Plan([deserialize_split_v1(
         serialize_split_v1(split), table.partition_keys_fields,
         table.trimmed_primary_keys_fields) for split in splits])
@@ -123,7 +124,7 @@ def test_daft_dynamic_assignment_dispatches_pinned_snapshot_and_arrow_hashes(tmp
     table = _table(tmp_path, '-1')
     snapshot, _ = _seed_snapshot(table)
     rows = {'id': [2, 1], 'value': ['other', 'new'], 'p': ['p', 'p']}
-    router = DynamicBucketInputRouter(table.table_schema)
+    router = DynamicBucketInputRouter(python_schema(table))
     _, _, hashes = router.extract_hashes_batch(pa.table(rows).to_batches()[0])
     rows.update(assigner=[0, 0], hash=hashes)
     execution = Mock()
@@ -139,11 +140,10 @@ def test_daft_dynamic_assignment_dispatches_pinned_snapshot_and_arrow_hashes(tmp
             'execution.python.write.dynamic_bucket.DynamicBucketAssigner.__init__',
         ]:
             stack.enter_context(patch('pypaimon.' + target, side_effect=AssertionError(target)))
-        stack.enter_context(patch('pypaimon.daft.daft_datasink._load_worker_table', return_value=table))
-        factory = stack.enter_context(patch(
-            'pypaimon.write.backend_dispatch.create_dynamic_bucket_assigner', return_value=execution))
-        native_plan = stack.enter_context(patch(
-            'pypaimon.execution.native.read.plan.native_plan', side_effect=AssertionError('Read authorization')))
+        factory = stack.enter_context(patch.object(
+            table._write, 'create_dynamic_bucket_assigner', return_value=execution))
+        native_scan = stack.enter_context(patch(
+            'pypaimon.execution.native.read.create_scan', side_effect=AssertionError('Read authorization')))
         udf = make_dynamic_bucket_assignment_udf(
             table, 1, 1, 'bucket', 'hash', 'base_snapshot',
             ignore_existing=ignore_existing, base_snapshot_id=snapshot.id)
@@ -152,7 +152,7 @@ def test_daft_dynamic_assignment_dispatches_pinned_snapshot_and_arrow_hashes(tmp
         result = daft.from_arrow(frame).select(udf(*[daft.col(name) for name in rows])).to_pydict()
     assert result['bucket'] == ([0, 1] if ignore_existing else [1, 0])
     assert result['base_snapshot'] == [0 if ignore_existing else snapshot.id] * 2
-    native_plan.assert_not_called()
+    native_scan.assert_not_called()
     factory.assert_called_once_with(
         table, 1, 1, 0, ignore_existing=ignore_existing, base_snapshot_id=snapshot.id)
     transported = execution.assign.call_args[0][0]
@@ -161,17 +161,16 @@ def test_daft_dynamic_assignment_dispatches_pinned_snapshot_and_arrow_hashes(tmp
 
 
 def test_selected_python_dynamic_assigner_validates_real_live_buckets(tmp_path):
-    table = _table(tmp_path, '-1').copy({
-        'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'})
+    table = _table(tmp_path, '-1')
     snapshot, _ = _seed_snapshot(table)
     # A real data file without its HASH index must still fail validation. The
     # selected Python assigner obtains complete live metadata from its own
     # scanner even though the original table requests Native writes.
-    with patch('pypaimon.execution.python.write.dynamic_bucket.IndexFileHandler') as indexes, \
-            patch('pypaimon.execution.native.read.plan.native_plan',
-                  side_effect=AssertionError('Selected Python assigner entered Native')) as native_plan:
-        indexes.return_value.scan.return_value = []
+    with patch.object(IndexManifestFile, 'read_snapshot') as indexes, \
+            patch('pypaimon.execution.native.read.create_scan',
+                  side_effect=AssertionError('Selected Python assigner entered Native')) as native_scan:
+        indexes.return_value = []
         assigner = DynamicBucketAssigner(table, 1, 1, 0, 1, -1, snapshot=snapshot)
         with pytest.raises(RuntimeError, match='no complete HASH index.*0'):
             assigner.assign(('p',), 0, 123)
-    native_plan.assert_not_called()
+    native_scan.assert_not_called()

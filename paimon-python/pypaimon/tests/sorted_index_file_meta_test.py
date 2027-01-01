@@ -59,6 +59,13 @@ class SortedIndexFileMetaTest(unittest.TestCase):
         self.assertTrue(meta.has_nulls)
         self.assertTrue(meta.only_nulls())
 
+    def test_null_and_empty_keys_have_distinct_wire_flags(self):
+        for first, last, flags in ((None, b'', 1), (b'', None, 2), (None, None, 3), (b'', b'', 0)):
+            meta = SortedIndexFileMeta(first, last, True)
+            expected = _meta_bytes(first, last, True, flags)
+            self.assertEqual(expected, meta.serialize())
+            self.assertEqual(meta, SortedIndexFileMeta.deserialize(expected))
+
     def test_legacy_all_null_metadata(self):
         meta = SortedIndexFileMeta.deserialize(_meta_bytes(None, None, True))
 

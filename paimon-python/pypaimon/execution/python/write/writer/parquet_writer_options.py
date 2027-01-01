@@ -17,11 +17,12 @@
 
 import pyarrow as pa
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 
 
 def create_parquet_writer_options(options: CoreOptions):
-    enabled = options.parquet_write_page_index_enabled()
+    enabled = options.get(py_options.PARQUET_WRITE_PAGE_INDEX_ENABLED)
     if int(pa.__version__.split('.')[0]) >= 13:
         return {'write_page_index': True if enabled is None else enabled}
     if enabled:

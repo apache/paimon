@@ -30,17 +30,18 @@ from unittest import mock
 import fastavro
 import pyarrow as pa
 
-from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
+from pypaimon.execution.python.catalog.filesystem_catalog import FileSystemCatalog
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions
+from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.data.timestamp import Timestamp
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.manifest.schema.manifest_entry import (MANIFEST_ENTRY_SCHEMA,
-                                                     ManifestEntry)
-from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
+from pypaimon.execution.python.manifest.avro import MANIFEST_ENTRY_SCHEMA, MANIFEST_FILE_META_SCHEMA
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
+from pypaimon.execution.python.manifest.manifest_file_meta import ManifestFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.schema.schema import Schema
@@ -157,9 +158,7 @@ def _write_zstandard_manifest_list_file(table, list_name):
     """Write a manifest list Avro object file using the zstandard codec (same as Java may emit)."""
     from io import BytesIO
     import fastavro
-    from pypaimon.manifest.manifest_list_manager import ManifestListManager
-    from pypaimon.manifest.schema.manifest_file_meta import (
-        MANIFEST_FILE_META_SCHEMA, ManifestFileMeta)
+    from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
     from pypaimon.table.row.generic_row import GenericRowSerializer
 
     meta = ManifestFileMeta(
@@ -302,16 +301,11 @@ class ManifestFileManagerTest(_ManifestManagerSetup):
         return table, manager, entries
 
     def test_partition_and_bucket_filters_skip_file_decoding(self):
-        import pypaimon.manifest.manifest_file_manager as manager_module
+        import pypaimon.execution.python.manifest.manifest_file_manager as manager_module
 
-        _, manager, entries = self._partitioned_manifest()
+        table, manager, entries = self._partitioned_manifest()
         name = 'selective-manifest.avro'
         manager.write(name, entries)
-
-        class KeepPartition:
-            @staticmethod
-            def test(row):
-                return row.get_field(0) == 'keep'
 
         with mock.patch.object(
                 manager_module, '_read_record',
@@ -322,7 +316,7 @@ class ManifestFileManagerTest(_ManifestManagerSetup):
             actual = manager.read(
                 name,
                 early_entry_filter=lambda bucket, _: bucket == 1,
-                partition_filter=KeepPartition())
+                partition_filter=PredicateBuilder(table.partition_keys_fields).equal('pt', 'keep'))
 
         self.assertEqual([entry.file.file_name for entry in actual],
                          ['selected.parquet'])
@@ -330,7 +324,7 @@ class ManifestFileManagerTest(_ManifestManagerSetup):
         self.assertEqual(skip_record.call_count, 2)
 
     def test_single_manifest_read_does_not_create_executor(self):
-        import pypaimon.manifest.manifest_file_manager as manager_module
+        import pypaimon.execution.python.manifest.manifest_file_manager as manager_module
 
         _, manager, entries = self._partitioned_manifest()
         manifests = manager.rolling_write(
@@ -348,7 +342,7 @@ class ManifestFileManagerTest(_ManifestManagerSetup):
             ['selected.parquet', 'partition-pruned.parquet'])
 
     def test_reordered_manifest_fields_use_compatible_reader(self):
-        import pypaimon.manifest.manifest_file_manager as manager_module
+        import pypaimon.execution.python.manifest.manifest_file_manager as manager_module
 
         table, manager, entries = self._partitioned_manifest()
         schema = copy.deepcopy(MANIFEST_ENTRY_SCHEMA)
@@ -398,13 +392,8 @@ class ManifestFileManagerTest(_ManifestManagerSetup):
         with table.file_io.new_output_stream('{}/{}'.format(manager.manifest_path, name)) as output:
             output.write(buffer.getvalue())
 
-        class KeepPartition:
-            @staticmethod
-            def test(row):
-                return row.get_field(0) == 'keep'
-
         actual = manager.read(name, early_entry_filter=lambda bucket, _: bucket == 1,
-                              partition_filter=KeepPartition())
+                              partition_filter=PredicateBuilder(table.partition_keys_fields).equal('pt', 'keep'))
         self.assertEqual([entry.file.file_name for entry in actual], ['selected.parquet'])
 
     def test_manifest_bucket_and_level_stats(self):
@@ -704,7 +693,7 @@ class ManifestListManagerTest(_ManifestManagerSetup):
             time_millis=1234567890, total_record_count=100, delta_record_count=10,
         )
 
-    def test_read_base_returns_only_base_manifest(self):
+    def test_read_base_and_delta_manifest_lists(self):
         manager = self._make_manager()
 
         base_meta = ManifestFileMeta(
@@ -721,10 +710,11 @@ class ManifestListManagerTest(_ManifestManagerSetup):
         manager.write("delta-manifest-list", [delta_meta])
 
         snapshot = self._make_snapshot("base-manifest-list", "delta-manifest-list")
-        result = manager.read_base(snapshot)
-
-        self.assertEqual(len(result), 1)
-        self.assertEqual(result[0].file_name, "manifest-base.avro")
+        self.assertEqual([m.file_name for m in manager.read_base(snapshot)], [base_meta.file_name])
+        self.assertEqual([m.file_name for m in manager.read_delta(snapshot)], [delta_meta.file_name])
+        self.assertEqual([m.file_name for m in manager.read_all(snapshot)],
+                         [base_meta.file_name, delta_meta.file_name])
+        self.assertEqual(manager.read_all(None), [])
 
     def test_scan_uses_manifest_sizes_without_file_status(self):
         for disk in (False, True):

@@ -17,209 +17,31 @@
 
 """Shuffle-free Ray join for tables clustered by the first join key.
 
-Ranges use manifest/key stats with a Parquet-footer fallback. Missing stats are
-safe: affected splits join every overlapping range and are filtered in memory.
+Plan ranges from file statistics in the manifests. Splits without reliable
+bounds participate in every range and are filtered in memory.
 """
 
-import logging
-import threading
 from typing import Any, Dict, List, Optional
 
+from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.ray.join_common import (
     OnSpec,
-    get_table,
     key_type,
     norm_on,
-    pin_latest_snapshot,
     read_splits,
 )
 
 __all__ = ["range_join"]
 
-_LOG = logging.getLogger(__name__)
-
 _MAX_RANGES = 512
-# Cap total re-read to this many full scans of the read bytes (see _bounded_ranges).
-_REREAD_BUDGET = 2
 
 
-def _stats_range(stats, field_id, key_type):
-    """Read matching field-id/type bounds from manifest stats."""
-    from pypaimon.schema.data_types import PyarrowFieldParser
-
-    min_row, max_row = stats.min_values, stats.max_values
-    min_fields = getattr(min_row, "fields", []) or []
-    max_fields = getattr(max_row, "fields", []) or []
-    idx = next((i for i, field in enumerate(min_fields) if field.id == field_id), None)
-    if idx is None or idx >= len(max_fields) or max_fields[idx].id != field_id:
-        return None
-    try:
-        stored_type = PyarrowFieldParser.from_paimon_type(min_fields[idx].type)
-        max_type = PyarrowFieldParser.from_paimon_type(max_fields[idx].type)
-        if stored_type != key_type or max_type != key_type:
-            return None
-        lo, hi = min_row.get_field(idx), max_row.get_field(idx)
-    except Exception:
-        return None
-    return None if lo is None or hi is None else (lo, hi)
-
-
-def _file_stats_range(file, field_id, key_type):
-    """Prefer key stats, then value stats."""
-    return (_stats_range(file.key_stats, field_id, key_type)
-            or _stats_range(file.value_stats, field_id, key_type))
-
-
-def _file_identity(file):
-    # External paths disambiguate imported files.
-    return file.external_path or file.file_name
-
-
-def _manifest_stats_by_file(table, field_id, key_type, snapshot_id):
-    """Read active-file stats for the pinned snapshot."""
-    from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-    from pypaimon.manifest.manifest_list_manager import ManifestListManager
-
-    try:
-        snapshot = table.snapshot_manager().get_snapshot_by_id(snapshot_id)
-        manifests = ManifestListManager(table).read_all(snapshot)
-        entries = ManifestFileManager(table).read_entries_parallel(
-            manifests, drop_stats=False)
-    except Exception as e:
-        # Stats are optional.
-        _LOG.warning(
-            "range_join: manifest stats read failed (%s); falling back to file footers", e)
-        return {}
-
-    by_file, ambiguous = {}, set()
-    for entry in entries:
-        file = entry.file
-        rng = _file_stats_range(file, field_id, key_type)
-        if rng is None:
-            continue
-        identity = _file_identity(file)
-        previous = by_file.get(identity)
-        if previous is not None and previous != rng:
-            ambiguous.add(identity)
-        else:
-            by_file[identity] = rng
-    for identity in ambiguous:
-        by_file.pop(identity, None)
-    return by_file
-
-
-def _parquet_col_range(metadata, col):
-    """Min/max of ``col`` across a parquet file's row groups; None when a row group
-    lacks usable stats for ``col``."""
-    lo, hi = None, None
-    for i in range(metadata.num_row_groups):
-        rg = metadata.row_group(i)
-        stats = None
-        for j in range(rg.num_columns):
-            if rg.column(j).path_in_schema == col:
-                stats = rg.column(j).statistics
-                break
-        if stats is None or not stats.has_min_max:
-            return None
-        lo = stats.min if lo is None else min(lo, stats.min)
-        hi = stats.max if hi is None else max(hi, stats.max)
-    return None if lo is None else (lo, hi)
-
-
-def _footer_col_type(metadata, col):
-    """The arrow type ``col`` is stored as in this parquet file; None if unavailable."""
-    try:
-        return metadata.schema.to_arrow_schema().field(col).type
-    except Exception:
-        return None
-
-
-def _split_key_range(
-        split, name_for_schema, field_id, key_type, file_io, manifest_stats):
-    """Split bounds from key/manifest stats, then Parquet footers."""
-    import pyarrow.parquet as pq
-    lo, hi = None, None
-    for f in split.files:
-        rng = (_file_stats_range(f, field_id, key_type)
-               or manifest_stats.get(_file_identity(f)))
-        if rng is not None:
-            lo = rng[0] if lo is None else min(lo, rng[0])
-            hi = rng[1] if hi is None else max(hi, rng[1])
-            continue
-        col = name_for_schema(f.schema_id)
-        if col is None:
-            return None, None
-        path = f.external_path if f.external_path else f.file_path
-        if path is None or not path.endswith(".parquet"):
-            return None, None
-        try:
-            stream = file_io.new_input_stream(path)
-            try:
-                metadata = pq.read_metadata(stream)
-            finally:
-                stream.close()
-        except Exception as e:
-            # Footer read can fail (e.g. local-cache streams aren't seekable): degrade to
-            # unknown, but warn -- the fallback would otherwise be silent.
-            _LOG.warning("range_join: parquet footer read failed for %s (%s); treating "
-                         "its range as unknown", path, e)
-            return None, None
-        if _footer_col_type(metadata, col) != key_type:
-            return None, None
-        rng = _parquet_col_range(metadata, col)
-        if rng is None:
-            return None, None
-        lo = rng[0] if lo is None else min(lo, rng[0])
-        hi = rng[1] if hi is None else max(hi, rng[1])
-    if lo is None:
-        return None, None
-    return lo, hi
-
-
-def _range_stats_trusted(table, splits, range_col):
-    """Whether stored bounds still enclose the read value."""
-    from pypaimon.read.query_auth_split import QueryAuthSplit
-
-    masked = any(isinstance(s, QueryAuthSplit) and s.auth_result.column_masking
-                 and range_col in s.auth_result.column_masking for s in splits)
-    # Merge engines may rewrite non-PK values.
-    return not masked and not (
-        table.primary_keys and range_col not in table.primary_keys)
-
-
-def _plan_ranged_splits(table_id, catalog_options, projection, range_col, partitions=None):
-    """Plan ``(split, min, max)`` entries on the driver."""
-    import os
-    from concurrent.futures import ThreadPoolExecutor
+def _range_scan(table, projection, partitions):
     from pypaimon.common.predicate_builder import PredicateBuilder
-    from pypaimon.schema.data_types import PyarrowFieldParser
-    table = get_table(table_id, catalog_options, None, "range_join")
-    schema_id = table.table_schema.id
-    snapshot_id = pin_latest_snapshot(table)
-    if snapshot_id is None:
-        return [], schema_id
-    file_io = table.file_io
-    key_type = PyarrowFieldParser.from_paimon_schema(
-        table.table_schema.fields).field(range_col).type
-
-    # Range key's physical name in a file's schema, by field id (rename/swap safe).
-    # Cached; current-schema files skip the schema load.
-    key_field_id = next(f.id for f in table.table_schema.fields if f.name == range_col)
-    name_cache, cache_lock = {schema_id: range_col}, threading.Lock()
-
-    def name_for_schema(sid):
-        with cache_lock:
-            if sid in name_cache:
-                return name_cache[sid]
-        try:
-            fields = table.schema_manager.get_schema(sid).fields
-            name = next((f.name for f in fields if f.id == key_field_id), None)
-        except Exception:
-            name = None
-        with cache_lock:
-            name_cache[sid] = name
-        return name
-
+    schema_id = table.schema().id
+    table = table._pin_latest_snapshot()
+    if table is None:
+        return None, schema_id
     rb = table.new_read_builder()
     if partitions:
         # Build the partition predicate before projection, so its field list still has
@@ -230,90 +52,7 @@ def _plan_ranged_splits(table_id, catalog_options, projection, range_col, partit
              for c, v in partitions.items()]))
     if projection is not None:
         rb = rb.with_projection(projection)
-    splits = list(rb.new_scan().plan().splits())
-    # Merges or masking can move values beyond stored bounds.
-    if not _range_stats_trusted(table, splits, range_col):
-        return [(s, None, None) for s in splits], schema_id
-    manifest_stats = _manifest_stats_by_file(
-        table, key_field_id, key_type, snapshot_id)
-    workers = min(16, (os.cpu_count() or 4) * 4, len(splits) or 1)
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        bounds = pool.map(
-            lambda s: _split_key_range(
-                s, name_for_schema, key_field_id, key_type, file_io, manifest_stats),
-            splits)
-    return [(s, lo, hi) for s, (lo, hi) in zip(splits, bounds)], schema_id
-
-
-def _cut_points(ranged_sides, num_ranges):
-    """Pick ``num_ranges - 1`` cut values from row-count-weighted file boundaries."""
-    points = []
-    for ranged in ranged_sides:
-        for split, lo, hi in ranged:
-            if lo is None:
-                continue
-            rows = sum(f.row_count for f in split.files)
-            points.append((lo, rows / 2.0))
-            points.append((hi, rows / 2.0))
-    if not points:
-        return []
-    points.sort(key=lambda p: p[0])
-    total = sum(w for _, w in points)
-    cuts, acc, k = [], 0.0, 1
-    for value, weight in points:
-        acc += weight
-        if k >= num_ranges:
-            break
-        if acc >= total * k / num_ranges:
-            if not cuts or value > cuts[-1]:  # strictly increasing
-                cuts.append(value)
-                k += 1
-    return cuts
-
-
-def _split_rows(split):
-    return sum(f.row_count for f in split.files)
-
-
-def _split_bytes(split):
-    # Re-read cost is bytes, not rows: a wide-row split is cheap by rows, costly by I/O.
-    return sum(f.file_size for f in split.files)
-
-
-def _total_reads(l_ranged, r_ranged, ranges):
-    """Bytes physically read = each split's bytes times the ranges it overlaps (each range
-    reads the whole split and clips). Counts unknown-stats and wide known splits alike."""
-    reads = 0
-    for ranged in (l_ranged, r_ranged):
-        for split, lo, hi in ranged:
-            spans = sum(1 for r_lo, r_hi in ranges if _overlaps(lo, hi, r_lo, r_hi))
-            reads += _split_bytes(split) * spans
-    return reads
-
-
-def _bounded_ranges(l_ranged, r_ranged, num_ranges):
-    """Cut into ``num_ranges`` ranges, halving until total re-read <= _REREAD_BUDGET full
-    scans of bytes, so poorly clustered input can't cost far more than one scan."""
-    total_bytes = sum(_split_bytes(s)
-                      for ranged in (l_ranged, r_ranged) for s, _, _ in ranged)
-    budget = _REREAD_BUDGET * max(1, total_bytes)
-    while True:
-        ranges = _ranges_from_cuts(_cut_points((l_ranged, r_ranged), num_ranges))
-        if num_ranges <= 1 or _total_reads(l_ranged, r_ranged, ranges) <= budget:
-            return ranges
-        num_ranges = max(1, num_ranges // 2)
-
-
-def _ranges_from_cuts(cuts):
-    # Half-open [lo, hi); None = unbounded end.
-    bounds = [None] + cuts + [None]
-    return [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
-
-
-def _overlaps(lo, hi, r_lo, r_hi):
-    if lo is None:  # unknown split range: belongs to every range
-        return True
-    return (r_lo is None or hi >= r_lo) and (r_hi is None or lo < r_hi)
+    return rb.new_scan(), schema_id
 
 
 def _restrict_to_range(arrow_table, col, lo, hi):
@@ -375,8 +114,8 @@ def range_join(
         # ranges plus null-key handling; only inner is supported for now.
         raise ValueError(f"range_join currently supports only join_type='inner'; got {join_type!r}.")
 
-    ltable = get_table(left, catalog_options, None, "range_join")
-    rtable = get_table(right, catalog_options, None, "range_join")
+    catalog = CatalogFactory.create(catalog_options)
+    ltable, rtable = catalog.get_table(left), catalog.get_table(right)
 
     # Partition filters must name partition columns, else they'd be silently ignored.
     for name, tbl, parts in (("left_partitions", ltable, left_partitions),
@@ -415,7 +154,6 @@ def range_join(
         # NaN falls out of every range while the hash join still matches it -> drops rows.
         reason = "FLOAT/DOUBLE"
     elif "LOCAL TIME ZONE" in range_key_type or "TIMESTAMP_LTZ" in range_key_type:
-        # Footer stats decode to naive datetimes; a tz-aware column can't compare to them.
         reason = "TIMESTAMP WITH LOCAL TIME ZONE"
     if reason:
         raise ValueError(
@@ -440,10 +178,8 @@ def range_join(
             "key names and the right non-key columns; project or rename the overlap away.")
 
     l_range_col, r_range_col = lkeys[0], rkeys[0]
-    l_ranged, l_schema_id = _plan_ranged_splits(
-        left, catalog_options, left_projection, l_range_col, left_partitions)
-    r_ranged, r_schema_id = _plan_ranged_splits(
-        right, catalog_options, right_projection, r_range_col, right_partitions)
+    left_scan, l_schema_id = _range_scan(ltable, left_projection, left_partitions)
+    right_scan, r_schema_id = _range_scan(rtable, right_projection, right_partitions)
 
     def _empty():
         empty = read_splits(
@@ -452,16 +188,11 @@ def range_join(
             keys=lkeys, right_keys=rkeys, join_type=join_type)
         return ray.data.from_arrow(empty)
 
-    if not l_ranged or not r_ranged:  # inner join: one empty side, empty result
+    if left_scan is None or right_scan is None:
         return _empty()
-
-    if num_ranges is None:
-        num_ranges = max(len(l_ranged), len(r_ranged))
-    elif not isinstance(num_ranges, int) or num_ranges < 1:
+    if num_ranges is not None and (not isinstance(num_ranges, int) or num_ranges < 1):
         raise ValueError(f"num_ranges must be an int >= 1; got {num_ranges!r}.")
-    num_ranges = max(1, min(_MAX_RANGES, num_ranges))  # cap tasks even when explicit
-    # Reduce ranges until total re-read stays bounded -- see _bounded_ranges.
-    ranges = _bounded_ranges(l_ranged, r_ranged, num_ranges)
+    groups = left_scan.group_by_range(right_scan, l_range_col, r_range_col, num_ranges, _MAX_RANGES)
 
     def _join_range(left_splits, right_splits, lo, hi):
         # No predicate pushdown: the range key may be schema-evolved (e.g. a file stored
@@ -480,12 +211,10 @@ def range_join(
     # ``@ray.remote()`` (empty parens) is rejected by Ray, so wrap conditionally.
     remote_fn = ray.remote(**ray_remote_args)(_join_range) if ray_remote_args else ray.remote(_join_range)
     refs = []
-    for r_lo, r_hi in ranges:
-        ls = [s for s, lo, hi in l_ranged if _overlaps(lo, hi, r_lo, r_hi)]
-        rs = [s for s, lo, hi in r_ranged if _overlaps(lo, hi, r_lo, r_hi)]
-        if not ls or not rs:  # inner join: a one-sided range can't match
+    for group in groups:
+        if not group.left or not group.right:  # inner join: a one-sided range can't match
             continue
-        refs.append(remote_fn.remote(ls, rs, r_lo, r_hi))
+        refs.append(remote_fn.remote(group.left, group.right, group.lower, group.upper))
     if not refs:
         return _empty()
     # Keep each range's result as a distributed object ref -- never pulled into the driver.

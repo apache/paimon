@@ -142,9 +142,7 @@ public class ChangelogCompactTaskTest {
         options.put(
                 CoreOptions.CHANGELOG_PRODUCER.key(),
                 CoreOptions.ChangelogProducer.INPUT.toString());
-        options.put(
-                CoreOptions.SCAN_TIMESTAMP_MILLIS.key(),
-                String.valueOf(System.currentTimeMillis()));
+        String startTime = String.valueOf(System.currentTimeMillis());
         options.put(CoreOptions.DATA_FILE_EXTERNAL_PATHS.key(), String.join(",", externalPaths));
         options.put(
                 CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(),
@@ -205,7 +203,11 @@ public class ChangelogCompactTaskTest {
         commit.commit(messages);
         commit.close();
 
-        StreamDataTableScan scan = table.newStreamScan();
+        StreamDataTableScan scan =
+                table.copy(
+                                Collections.singletonMap(
+                                        CoreOptions.SCAN_TIMESTAMP_MILLIS.key(), startTime))
+                        .newStreamScan();
         List<String> actual = new ArrayList<>();
         while (actual.size() < numRecords) {
             TableScan.Plan plan = scan.plan();

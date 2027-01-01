@@ -19,13 +19,12 @@
 
 import json
 import os
-import shutil
 import tempfile
 import unittest
-from unittest.mock import Mock
 
 from pypaimon.consumer.consumer import Consumer
-from pypaimon.consumer.consumer_manager import ConsumerManager
+from pypaimon.execution.python.consumer_manager import PythonConsumerManager
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 
 
 class ConsumerTest(unittest.TestCase):
@@ -67,48 +66,16 @@ class ConsumerManagerTest(unittest.TestCase):
     """Tests for ConsumerManager."""
 
     def setUp(self):
-        """Create a temporary directory for testing."""
-        self.tempdir = tempfile.mkdtemp()
-        self.table_path = os.path.join(self.tempdir, "test_table")
-        os.makedirs(self.table_path)
-
-        # Create mock file_io
-        self.file_io = Mock()
-        self._setup_file_io_mock()
-
-    def tearDown(self):
-        """Clean up temporary directory."""
-        shutil.rmtree(self.tempdir, ignore_errors=True)
-
-    def _setup_file_io_mock(self):
-        """Setup file_io mock to use real filesystem."""
-        def read_file_utf8(path):
-            with open(path, 'r') as f:
-                return f.read()
-
-        def overwrite_file_utf8(path, content):
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, 'w') as f:
-                f.write(content)
-
-        def exists(path):
-            return os.path.exists(path)
-
-        def delete_quietly(path):
-            if os.path.exists(path):
-                os.remove(path)
-
-        self.file_io.read_file_utf8 = read_file_utf8
-        self.file_io.overwrite_file_utf8 = overwrite_file_utf8
-        self.file_io.exists = exists
-        self.file_io.delete_quietly = delete_quietly
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.table_path = directory.name
+        self.manager = PythonConsumerManager(LocalFileIO(self.table_path), self.table_path)
 
     def test_consumer_manager_reset_consumer(self):
         """reset_consumer should write consumer state to file."""
-        manager = ConsumerManager(self.file_io, self.table_path)
         consumer = Consumer(next_snapshot=42)
 
-        manager.reset_consumer("my-consumer", consumer)
+        self.manager.reset_consumer("my-consumer", consumer)
 
         # Verify file exists
         consumer_file = os.path.join(self.table_path, "consumer", "consumer-my-consumer")
@@ -122,8 +89,6 @@ class ConsumerManagerTest(unittest.TestCase):
 
     def test_consumer_manager_get_consumer(self):
         """consumer() should read consumer state from file."""
-        manager = ConsumerManager(self.file_io, self.table_path)
-
         # Write consumer file directly
         consumer_dir = os.path.join(self.table_path, "consumer")
         os.makedirs(consumer_dir, exist_ok=True)
@@ -132,72 +97,61 @@ class ConsumerManagerTest(unittest.TestCase):
             f.write('{"nextSnapshot": 42}')
 
         # Read via manager
-        consumer = manager.consumer("my-consumer")
+        consumer = self.manager.consumer("my-consumer")
 
         self.assertIsNotNone(consumer)
         self.assertEqual(consumer.next_snapshot, 42)
 
     def test_consumer_manager_get_nonexistent_consumer(self):
         """consumer() should return None for non-existent consumer."""
-        manager = ConsumerManager(self.file_io, self.table_path)
-
-        consumer = manager.consumer("nonexistent")
+        consumer = self.manager.consumer("nonexistent")
 
         self.assertIsNone(consumer)
 
     def test_consumer_manager_delete_consumer(self):
         """delete_consumer should remove consumer file."""
-        manager = ConsumerManager(self.file_io, self.table_path)
-
         # Create consumer first
-        manager.reset_consumer("my-consumer", Consumer(next_snapshot=42))
+        self.manager.reset_consumer("my-consumer", Consumer(next_snapshot=42))
         consumer_file = os.path.join(self.table_path, "consumer", "consumer-my-consumer")
         self.assertTrue(os.path.exists(consumer_file))
 
         # Delete
-        manager.delete_consumer("my-consumer")
+        self.manager.delete_consumer("my-consumer")
 
         self.assertFalse(os.path.exists(consumer_file))
 
     def test_consumer_manager_update_consumer(self):
         """reset_consumer should update existing consumer."""
-        manager = ConsumerManager(self.file_io, self.table_path)
-
         # Create initial consumer
-        manager.reset_consumer("my-consumer", Consumer(next_snapshot=42))
+        self.manager.reset_consumer("my-consumer", Consumer(next_snapshot=42))
 
         # Update
-        manager.reset_consumer("my-consumer", Consumer(next_snapshot=100))
+        self.manager.reset_consumer("my-consumer", Consumer(next_snapshot=100))
 
         # Verify updated
-        consumer = manager.consumer("my-consumer")
+        consumer = self.manager.consumer("my-consumer")
         self.assertEqual(consumer.next_snapshot, 100)
 
     def test_consumer_path(self):
         """Consumer files should be in {table_path}/consumer/consumer-{id}."""
-        manager = ConsumerManager(self.file_io, self.table_path)
-
-        path = manager._consumer_path("test-id")
+        path = self.manager._consumer_path("test-id")
 
         expected = f"{self.table_path}/consumer/consumer-test-id"
         self.assertEqual(path, expected)
 
     def test_validate_rejects_empty(self):
-        manager = ConsumerManager(self.file_io, self.table_path)
         with self.assertRaises(ValueError):
-            manager._consumer_path("")
+            self.manager._consumer_path("")
 
     def test_validate_rejects_path_separators(self):
-        manager = ConsumerManager(self.file_io, self.table_path)
         for bad_id in ("foo/bar", "foo\\bar"):
             with self.assertRaises(ValueError, msg=bad_id):
-                manager._consumer_path(bad_id)
+                self.manager._consumer_path(bad_id)
 
     def test_validate_rejects_relative_components(self):
-        manager = ConsumerManager(self.file_io, self.table_path)
         for bad_id in (".", ".."):
             with self.assertRaises(ValueError, msg=bad_id):
-                manager._consumer_path(bad_id)
+                self.manager._consumer_path(bad_id)
 
 
 if __name__ == '__main__':

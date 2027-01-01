@@ -48,7 +48,9 @@ import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeChecks;
 import org.apache.paimon.types.DataTypeRoot;
+import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.GeographyType;
 import org.apache.paimon.types.GeometryType;
 import org.apache.paimon.types.IntType;
@@ -290,7 +292,19 @@ public class SchemaValidation {
                 fieldsInNormalFile.add(field);
             }
         }
-        fileFormat.validateDataFields(new RowType(fieldsInNormalFile));
+        RowType normalFileType = new RowType(fieldsInNormalFile);
+        fileFormat.validateDataFields(normalFileType);
+        if (DataTypeChecks.containsDecimal256(normalFileType)) {
+            checkArgument(
+                    !"orc".equalsIgnoreCase(options.changelogFileFormat()),
+                    "ORC does not support DECIMAL precision above 38 in %s.",
+                    CoreOptions.CHANGELOG_FILE_FORMAT.key());
+            checkArgument(
+                    options.fileFormatPerLevel().values().stream()
+                            .noneMatch("orc"::equalsIgnoreCase),
+                    "ORC does not support DECIMAL precision above 38 in %s.",
+                    CoreOptions.FILE_FORMAT_PER_LEVEL.key());
+        }
 
         for (Map.Entry<Integer, String> entry : options.fileFormatPerLevel().entrySet()) {
             if (!"avro".equalsIgnoreCase(entry.getValue())) {
@@ -666,6 +680,10 @@ public class SchemaValidation {
             return;
         }
         checkArgument(
+                !DataTypeChecks.containsDecimal256(dataType),
+                "Iceberg metadata does not support DECIMAL precision above %s, including in schema history.",
+                DecimalType.MAX_DECIMAL128_PRECISION);
+        checkArgument(
                 !containsType(dataType, SchemaValidation::isUnpublishableType),
                 "Columns of type %s or %s cannot be published as Iceberg metadata. The schema "
                         + "history counts too, so dropping such a column does not make an existing "
@@ -896,7 +914,8 @@ public class SchemaValidation {
                                 for (String field : fields) {
                                     checkArgument(
                                             DEFAULT_AGG_FUNCTION.equals(field)
-                                                    || fieldNames.contains(field),
+                                                    || fieldNames.contains(field)
+                                                    || isColumnStatsMode(k, fieldNames),
                                             String.format(
                                                     "Field %s can not be found in table schema.",
                                                     field));
@@ -925,6 +944,17 @@ public class SchemaValidation {
                                 }
                             }
                         });
+    }
+
+    private static boolean isColumnStatsMode(String key, List<String> fieldNames) {
+        // StatsCollectorFactories looks up the entire column name, including literal dots.
+        String prefix = FIELDS_PREFIX + ".";
+        String suffix = "." + CoreOptions.STATS_MODE_SUFFIX;
+        return key.startsWith(prefix)
+                && key.endsWith(suffix)
+                && key.length() > prefix.length() + suffix.length()
+                && fieldNames.contains(
+                        key.substring(prefix.length(), key.length() - suffix.length()));
     }
 
     private static void validateSequenceGroupSortOrder(TableSchema schema, CoreOptions options) {

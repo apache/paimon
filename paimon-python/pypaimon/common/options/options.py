@@ -15,6 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from datetime import timedelta
+
 from pypaimon.common.options.config_option import ConfigOption
 from pypaimon.common.options.options_utils import OptionsUtils
 
@@ -31,23 +33,16 @@ class Options:
         return self.data
 
     def get(self, key: ConfigOption, default=None):
-        """
-        Get the value for the given ConfigOption, with type conversion.
-        Args:
-            key: The ConfigOption to get the value for
-            default: The default value to return if the ConfigOption is not found
-        Returns:
-            The converted value according to the ConfigOption's type, or default if not found
-        """
-        main_key = key.key()
-        if main_key in self.data:
-            raw_value = self.data[main_key]
-            if raw_value is not None:
-                return OptionsUtils.convert_value(raw_value, key.get_clazz())
-
-        return default if default is not None else key.default_value()
+        """Return the typed value or the caller's override of the configured default."""
+        value = self.data.get(key.key())
+        if value is None:
+            return key.default_value() if default is None else default
+        return OptionsUtils.convert_value(value, key.get_clazz())
 
     def set(self, key: ConfigOption, value):
+        """Store non-negative timedelta options in microseconds, leaving millisecond rounding to get()."""
+        if isinstance(value, timedelta) and key.get_clazz() is timedelta and value >= timedelta(0):
+            value = f"{value // timedelta(microseconds=1)} micro"
         self.data[key.key()] = OptionsUtils.convert_to_string(value)
 
     def contains(self, key: ConfigOption):

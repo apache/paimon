@@ -19,8 +19,8 @@
 
 import pyarrow as pa
 
-from pypaimon.utils.temporal_string import format_time, format_timestamp_parts
-from pypaimon.utils.temporal_utils import _epoch_day_to_date, _local_offset
+from pypaimon.execution.python.utils.temporal_utils import _signed, format_timestamp_millis, metadata_local_millis
+from pypaimon.utils.temporal_string import format_time
 from pypaimon.table.row.generic_row import _parse_type_precision_scale
 
 
@@ -54,21 +54,11 @@ def temporal_to_string(array, source_type=None, target_type=None):
         if timestamp:
             millis = value * 1000 if unit == 's' else value // (ticks // 1000)
             # Arrow seconds may exceed Java's signed millisecond storage.
-            millis = (millis + (1 << 63)) % (1 << 64) - (1 << 63)
-            seconds = millis // 1000
+            millis = _signed(millis, 64)
             if local_zone:
-                millis += _local_offset(seconds) * 1000
-                millis = (millis + (1 << 63)) % (1 << 64) - (1 << 63)
-                seconds = millis // 1000
+                millis = metadata_local_millis(millis)
             sub_milli = value % (ticks // 1000) * (1000000000 // ticks) if ticks > 1000 else 0
-            nanos = millis % 1000 * 1000000 + sub_milli
-            day, second_of_day = divmod(seconds, 86400)
-            day = (day + (1 << 31)) % (1 << 32) - (1 << 31)
-            year, month, day = _epoch_day_to_date(day)
-            hour, second_of_day = divmod(second_of_day, 3600)
-            minute, second = divmod(second_of_day, 60)
-            text = format_timestamp_parts(year, month, day, hour, minute, second,
-                                          nanos, precision)
+            text = format_timestamp_millis(millis, sub_milli, precision)
         else:
             text = format_time(value, precision)
         if length is not None:

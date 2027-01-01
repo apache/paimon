@@ -24,14 +24,12 @@ under the License.
 
 # Installation
 
-Install PyPaimon in the Python environment used by your application. The base
-package supports Python 3.6 and newer; optional integrations have higher minimum
-versions. For the examples in this guide, use Python 3.10 or newer, or Python 3.11
-or newer if you need Vortex.
+Use Python 3.10 or newer for the examples in these guides. On these versions,
+pip installs `pypaimon-rust` with PyPaimon and Rust is the default execution backend.
 
 ## Install the package
 
-Create and activate a virtual environment. On macOS or Linux:
+On macOS or Linux, create a virtual environment and install PyPaimon.
 
 ```shell
 python3 -m venv .venv
@@ -45,67 +43,39 @@ The package includes the core catalog, table, Arrow, and pandas APIs, as well as
 the `paimon` command. Core table reads and writes do not require a JVM or a
 running Flink or Spark cluster.
 
-On Python 3.10 and newer, installation also includes `pypaimon-rust>=0.5.0`.
-Split planning, reads, writes, updates, and commits use Native execution by
-default when supported. Python 3.6–3.9 and unsupported operations use Python
-execution. To select Python execution explicitly for a table, disable all four
-options:
-
-```python
-table = table.copy({
-    "scan.native-plan.enabled": "false",
-    "read.native.enabled": "false",
-    "write.native.enabled": "false",
-    "commit.native.enabled": "false",
-})
-```
-
-The options are independent; disabling only native reads does not disable native
-split planning or writes. Explicit `scan.native-plan.enabled=false` selects the
-Python planner even when native reads are enabled. Explicit
-`write.native.enabled=false` also selects Python row-ID update routing.
-REST catalog management continues to use the Python
-REST client.
-
 ## Optional dependencies
 
-Install only the extras needed by your workload. Quote package names containing
+Install the extras needed by your workload. Quote package names containing
 brackets so shells such as zsh do not interpret them as filename patterns.
-The minimum versions below reflect this checkout's package requirements;
-dependency availability can also depend on the operating system.
 
-| Workload | Install | Python requirement |
-| --- | --- | --- |
-| Distributed Ray processing | `python -m pip install 'pypaimon[ray]'` | 3.8+ |
-| Daft DataFrames | `python -m pip install 'pypaimon[daft]'` | 3.10+ |
-| PyTorch datasets | `python -m pip install 'pypaimon[torch]'` | Must also satisfy the selected PyTorch version |
-| SQL queries | `python -m pip install 'pypaimon[sql]'` | 3.10+ |
-| Conditional merge expressions | `python -m pip install 'pypaimon[datafusion]'` | 3.10+ |
-| HDF5 import | `python -m pip install 'pypaimon[hdf5]'` | 3.8+ |
-| ROSBag import | `python -m pip install 'pypaimon[rosbag]'` | 3.10+ |
-| LeRobot datasets | `python -m pip install 'pypaimon[lerobot]'` | 3.10+ |
-| Mosaic files | `python -m pip install 'pypaimon[mosaic]'` | 3.9+ |
-| Lance dataset export | `python -m pip install 'pypaimon[lance]'` | 3.10+ |
-| Vortex files | `python -m pip install 'pypaimon[vortex]'` | 3.11+ |
-| IVF-PQ vector indexes | `python -m pip install 'pypaimon[vindex]'` | 3.9+ |
-| Full-text indexes | `python -m pip install 'pypaimon[full-text]'` | 3.8+ |
-| Native HDFS access | `python -m pip install 'pypaimon[hdfs]'` | 3.10+, non-Windows |
+| Workload | Install |
+| --- | --- |
+| Distributed Ray processing | `python -m pip install 'pypaimon[ray]'` |
+| Daft DataFrames | `python -m pip install 'pypaimon[daft]'` |
+| PyTorch datasets | `python -m pip install 'pypaimon[torch]'` |
+| HDF5 import | `python -m pip install 'pypaimon[hdf5]'` |
+| ROSBag import | `python -m pip install 'pypaimon[rosbag]'` |
+| LeRobot datasets | `python -m pip install 'pypaimon[lerobot]'` |
+| Lance dataset export | `python -m pip install 'pypaimon[lance]'` |
 
-Extras can be combined, for example:
+You can install several extras together.
 
 ```shell
 python -m pip install 'pypaimon[daft,ray]'
 ```
 
-For OSS access options, see [Catalogs and Tables](./catalogs) and
-[PyJindoSDK](./pyjindosdk-support). Parquet and the multimodal API's default file
-formats do not require a file-format extra.
+The Rust backend includes HDFS and ViewFS support, vector and full-text indexes,
+and SQL queries. For OSS access options, see [Catalogs and Tables](./catalogs)
+and [PyJindoSDK](./pyjindosdk-support).
 
 ## Install from source
 
-These docs describe the current source tree. A published package may not yet
-include every feature described here. From the repository root, install the
-Python module with:
+These guides describe the current source tree. A published package may
+not yet include every feature. Development builds require the Rust bindings from the
+[revision pinned in CI](https://github.com/apache/paimon/blob/@@BRANCH@@/.github/workflows/ci-python.yml).
+Build and install that wheel before installing PyPaimon from this checkout.
+
+Run the following command from the repository root to install the Python module.
 
 ```shell
 python -m pip install ./paimon-python
@@ -132,20 +102,20 @@ Install the wheel with `python -m pip install dist/*.whl`.
 
 ## Optional OSS C++ backend
 
-Native OSS reads require a `pypaimon-rust` build with `storage-oss-cpp` and
-bridge discovery, plus `pypaimon_oss_cpp` on each worker. The library path is
-detected automatically; set `fs.oss.cpp.library.path` only for a manually
-installed bridge.
+Native reads, writes and commits share the same OSS backend and credentials.
+OpenDAL's built-in OSS service is the default (`fs.oss.impl=legacy`).
+Set `fs.oss.impl=jindo` or `fs.oss.impl=cpp` to select an SDK.
 
-Set `fs.oss.impl=cpp` in the catalog and enable `scan.native-plan.enabled` and
-`read.native.enabled` on the table. Python I/O uses Jindo by default, or set
-`fs.oss.python.impl=legacy`. The C++ backend is read-only; use `spawn`, not
-`fork`, for workers.
+The C++ backend requires a `pypaimon-rust` build with `storage-oss-cpp`
+and bridge discovery, plus `pypaimon_oss_cpp` on each worker. Writes need
+the ABI v3 bridge. ABI v2 supports reads only. Set
+`fs.oss.cpp.library.path` only for a manually installed bridge. Use `spawn`
+for workers.
 
 ## Verify the installation
 
 ```shell
-python -c "from pypaimon import CatalogFactory, Schema; print('PyPaimon is ready')"
+python -c "from pypaimon import CatalogFactory, Schema; from pypaimon.sql import SQLContext; print('PyPaimon is ready')"
 paimon --help
 ```
 

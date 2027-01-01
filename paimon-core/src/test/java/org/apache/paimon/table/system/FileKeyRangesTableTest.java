@@ -28,11 +28,16 @@ import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.predicate.UpperTransform;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.TableTestBase;
+import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.utils.InstantiationUtil;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -77,6 +82,60 @@ public class FileKeyRangesTableTest extends TableTestBase {
         write(table, GenericRow.of(1, 1, 10), GenericRow.of(1, 2, 20));
         // snapshot 2: write more rows
         write(table, GenericRow.of(2, 1, 30), GenericRow.of(2, 2, 40));
+    }
+
+    @Test
+    public void testKeyRangesAtTagBeforeTruncate() throws Exception {
+        table.createTag("first", 1L);
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.truncateTable();
+        }
+
+        assertThat(read(fileKeyRangesTable)).isEmpty();
+        assertThat(
+                        read(
+                                fileKeyRangesTable.copy(
+                                        Collections.singletonMap("scan.tag-name", "first"))))
+                .extracting(row -> row.getString(0).toString())
+                .containsExactlyInAnyOrder("{1}", "{2}");
+    }
+
+    @Test
+    public void testReadOnlyFilesSelectedAtPlanning() throws Exception {
+        ReadBuilder reader =
+                fileKeyRangesTable
+                        .copy(
+                                Collections.singletonMap(
+                                        "scan.timestamp-millis", String.valueOf(Long.MAX_VALUE)))
+                        .newReadBuilder();
+        List<Split> splits = reader.newScan().plan().splits();
+        write(table, GenericRow.of(3, 1, 50), GenericRow.of(3, 3, 60));
+
+        List<String> partitions = new ArrayList<>();
+        for (Split split : splits) {
+            Split restored = InstantiationUtil.clone(split);
+            reader.newRead()
+                    .createReader(restored)
+                    .forEachRemaining(row -> partitions.add(row.getString(0).toString()));
+        }
+        assertThat(partitions).containsExactlyInAnyOrder("{1}", "{1}", "{2}", "{2}");
+    }
+
+    @Test
+    public void testSnapshotDoesNotAddFallbackOnlyPartitions() throws Exception {
+        table.createBranch("backup");
+        table.schemaManager()
+                .copyWithBranch("backup")
+                .commitChanges(SchemaChange.setOption("snapshot.num-retained.min", "5"));
+        FileStoreTable backup = table.switchToBranch("backup");
+        write(backup, GenericRow.of(10, 3, 99));
+        write(table, GenericRow.of(11, 1, 99));
+
+        FileKeyRangesTable ranges =
+                new FileKeyRangesTable(new FallbackReadFileStoreTable(table, backup, true));
+        assertThat(read(ranges.copy(Collections.singletonMap("scan.snapshot-id", "3"))))
+                .extracting(row -> row.getString(0).toString())
+                .containsExactlyInAnyOrder("{1}", "{1}", "{1}", "{2}", "{2}");
     }
 
     @Test
@@ -134,6 +193,28 @@ public class FileKeyRangesTableTest extends TableTestBase {
             String[] parts = row.split("-");
             assertThat(parts[1]).isEqualTo("0");
         }
+    }
+
+    @Test
+    public void testBucketFilterOrder() throws Exception {
+        write(table, GenericRow.of(3, 1, 50));
+
+        PredicateBuilder builder = new PredicateBuilder(FileKeyRangesTable.TABLE_TYPE);
+        Predicate lower = builder.greaterThan(1, 0);
+        Predicate upper = builder.lessThan(1, 2);
+        assertThat(readPartBucketLevel(PredicateBuilder.and(lower, upper)))
+                .containsExactly("{1}-1-0");
+        assertThat(readPartBucketLevel(PredicateBuilder.and(upper, lower)))
+                .containsExactly("{1}-1-0");
+    }
+
+    @Test
+    public void testLevelFilterOrder() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(FileKeyRangesTable.TABLE_TYPE);
+        Predicate lower = builder.greaterThan(5, 0);
+        Predicate upper = builder.lessThan(5, 3);
+        assertThat(readPartBucketLevel(PredicateBuilder.and(lower, upper))).isEmpty();
+        assertThat(readPartBucketLevel(PredicateBuilder.and(upper, lower))).isEmpty();
     }
 
     @Test

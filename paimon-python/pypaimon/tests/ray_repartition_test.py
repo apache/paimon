@@ -40,6 +40,7 @@ explicitly selected. These tests cover:
     default and retain the legacy path through explicit ``off`` mode.
 """
 
+import datetime
 import glob
 import os
 import shutil
@@ -49,6 +50,7 @@ import unittest
 import pyarrow as pa
 import ray
 
+from pypaimon.table.source.split import split_files
 from pypaimon import CatalogFactory, Schema
 
 
@@ -85,9 +87,6 @@ class RayShuffleTest(unittest.TestCase):
                     partition_keys=None, options=None):
         identifier = 'default.{}'.format(table_name)
         options = dict(options or {})
-        # Pytest's patched defaults do not propagate to Ray worker processes.
-        options.setdefault('write.native.enabled', str(
-            os.environ.get('PYPAIMON_TEST_NATIVE_WRITE') == '1').lower())
         schema = Schema.from_pyarrow_schema(
             pa_schema,
             primary_keys=primary_keys,
@@ -136,7 +135,7 @@ class RayShuffleTest(unittest.TestCase):
         ])
         table_name = 'test_append_only_fixed_bucket_roundtrip'
         identifier = self._make_table(
-            table_name, pa_schema, options={'bucket': '4'},
+            table_name, pa_schema, options={'bucket': '4', 'bucket-key': 'id'},
         )
 
         rows = pa.Table.from_pydict(
@@ -469,6 +468,34 @@ class RayShuffleTest(unittest.TestCase):
         )
         self.assertEqual(20, len(self._read_table(identifier)))
 
+    def test_explicit_postpone_plan_is_complete_and_skips_inference(self):
+        from contextlib import closing
+        from unittest.mock import patch
+        from pypaimon.tests.commit_utils import plan_counts
+
+        schema = pa.schema([('id', pa.int32()), ('pt', pa.string())])
+        identifier = self._make_table(
+            'ray_postpone_plan', schema, primary_keys=['pt', 'id'], partition_keys=['pt'],
+            options={'bucket': '-2', 'postpone.default-bucket-num': '2'})
+        table = CatalogFactory.create(self.catalog_options).get_table(identifier)
+        data = ray.data.from_arrow(pa.table({'id': [1, 2], 'pt': ['a', 'b']}, schema=schema))
+
+        def write(counts):
+            builder = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan(counts)
+            with closing(builder.new_write()) as writer:
+                return writer.write_ray(data, hash_fixed_precluster='off')
+
+        counts = {('a',): 3, ('b',): 5}
+        with patch('pypaimon.ray.write._collect_partition_stats', side_effect=AssertionError('re-planned input')):
+            with self.assertRaisesRegex(Exception, 'Missing bucket plan|does not contain an input partition'):
+                write({('a',): 3})
+            self.assertIsNone(table.latest_snapshot())
+            result = write(counts)
+        self.assertEqual(2, result.row_count)
+        self.assertEqual(table.latest_snapshot().id, result.snapshot_id)
+        self.assertEqual(counts, plan_counts(table._write.create_postpone_bucket_planner(table).current_plan()))
+        self.assertEqual([1, 2], sorted(self._read_table(identifier)['id'].tolist()))
+
     def test_partitioned_fixed_bucket_roundtrip(self):
         """Partitioned table — confirms the post-groupby schema does not
         end up with duplicated partition-key or bucket columns."""
@@ -603,7 +630,7 @@ class RayShuffleTest(unittest.TestCase):
         data_files = [
             data_file
             for split in table.new_read_builder().new_scan().plan().splits()
-            for data_file in split.files
+            for data_file in split_files(split)
         ]
         self.assertEqual(len(data_files), 1)
         self.assertEqual(data_files[0].row_count, 1)
@@ -738,6 +765,37 @@ class RayShuffleTest(unittest.TestCase):
         result = read_paimon(identifier, self.catalog_options).to_pandas()
         self.assertEqual(len(result), 10)
         self.assertEqual(set(result['id']), set(range(10)))
+
+    def test_grouped_writes_route_by_table_types(self):
+        from pypaimon.ray import write_paimon
+
+        pa_schema = pa.schema([
+            pa.field('day', pa.date32(), nullable=False),
+            pa.field('id', pa.int32(), nullable=False),
+            ('value', pa.float32()),
+        ])
+        # The first day only occurs in the NumPy blocks.
+        rows = [{'day': datetime.date(2024, 1, 5 + i // 20 + i % 2), 'id': i, 'value': i / 2} for i in range(40)]
+        # NumPy batches turn DATE into a timestamp.
+        source = ray.data.from_arrow(pa.Table.from_pylist(rows, schema=pa_schema))
+        dataset = source.limit(20).repartition(2).map_batches(lambda batch: batch).union(
+            ray.data.from_arrow(pa.Table.from_pylist(rows[20:], schema=pa_schema)))
+
+        for name, options, mode in (
+                ('fixed', {'bucket': '2'}, 'map_groups'),
+                ('postpone', {'bucket': '-2', 'postpone.default-bucket-num': '2'}, 'auto'),
+                ('inferred', {'bucket': '-2'}, 'auto')):
+            with self.subTest(name):
+                table_name = 'test_route_types_' + name
+                identifier = self._make_table(
+                    table_name, pa_schema, primary_keys=['day', 'id'],
+                    partition_keys=['day'], options=options)
+                write_paimon(dataset, identifier, self.catalog_options, hash_fixed_precluster=mode)
+
+                result = self._read_table(identifier).sort_values('id')
+                self.assertEqual(result.to_dict('records'), rows)
+                files = self._count_data_files(table_name)
+                self.assertEqual(len({os.path.dirname(path) for path in files}), len(files))
 
 
 if __name__ == '__main__':

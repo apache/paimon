@@ -15,7 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.write.backend_dispatch import python_commit
+from pypaimon.table.source.split import split_files
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.tests.commit_utils import bucket_plan, message_files, plan_counts, python_commit, python_messages
 import datetime
 import glob
 import os
@@ -25,6 +27,7 @@ import unittest
 from contextlib import contextmanager
 from unittest.mock import Mock, patch
 
+from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon import CatalogFactory, Schema
 from pypaimon.schema.arrow_schema import read_arrow_schema
@@ -37,8 +40,7 @@ from pypaimon.build_info import full_version as build_full_version
 from pypaimon.common.json_util import JSON
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
-from pypaimon.write.table_write import TableWrite
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.execution.python.write.table_write import PythonTableWrite
 from pypaimon.execution.python.write.row_key_extractor import create_row_key_extractor
 from pypaimon.execution.python.write.writer.append_only_data_writer import AppendOnlyDataWriter
@@ -46,10 +48,9 @@ from pypaimon.execution.python.write.writer.append_only_data_writer import Appen
 
 class TableWriteTest(unittest.TestCase):
     def test_large_string_compatibility_rejects_other_type_changes(self):
-        writer = object.__new__(TableWrite)
-        writer._execution = PythonTableWrite(writer)
-        writer._execution.file_store_write = Mock(write_cols=None)
-        writer._execution.table_pyarrow_schema = pa.schema([
+        writer = object.__new__(PythonTableWrite)
+        writer.file_store_write = Mock(write_cols=None)
+        writer.table_pyarrow_schema = pa.schema([
             ('id', pa.int32()),
             ('nested', pa.struct([pa.field('text', pa.string(), nullable=False)])),
         ])
@@ -57,7 +58,7 @@ class TableWriteTest(unittest.TestCase):
             ('id', pa.int32()),
             ('nested', pa.struct([pa.field('text', pa.large_string(), nullable=False)])),
         ])
-        writer._execution._validate_pyarrow_schema(valid)
+        writer._validate_pyarrow_schema(valid)
         invalid = [
             valid.set(0, pa.field('id', pa.int64())),
             pa.schema(list(reversed(list(valid)))),
@@ -69,7 +70,7 @@ class TableWriteTest(unittest.TestCase):
         for schema in invalid:
             with self.subTest(schema=schema):
                 with self.assertRaisesRegex(ValueError, 'consistent'):
-                    writer._execution._validate_pyarrow_schema(schema)
+                    writer._validate_pyarrow_schema(schema)
 
     @parameterized.expand([('append', False, '-1'), ('primary', True, '1'), ('postpone', True, '-2')])
     def test_large_string_input_roundtrip(self, mode, primary_key, bucket):
@@ -235,15 +236,14 @@ class TableWriteTest(unittest.TestCase):
 
     @staticmethod
     def _mock_table_write(partitions, buckets, schema):
-        table_write = object.__new__(TableWrite)
-        table_write._execution = PythonTableWrite(table_write)
+        table_write = object.__new__(PythonTableWrite)
         table_write.table = Mock(
             is_primary_key_table=False, options=CoreOptions(Options({})),
             fields=Schema.from_pyarrow_schema(schema).fields)
-        table_write._execution.table_pyarrow_schema = schema
-        table_write._execution.row_key_extractor = Mock()
-        table_write._execution.file_store_write = Mock(write_cols=None)
-        table_write._execution.row_key_extractor.extract_partition_bucket_groups.side_effect = (
+        table_write.table_pyarrow_schema = schema
+        table_write.row_key_extractor = Mock()
+        table_write.file_store_write = Mock(write_cols=None)
+        table_write.row_key_extractor.extract_partition_bucket_groups.side_effect = (
             lambda data: TableWriteTest._groups_from_rows(
                 partitions, buckets, data.num_rows))
         return table_write
@@ -260,7 +260,7 @@ class TableWriteTest(unittest.TestCase):
             table_write.write_arrow_batch(data)
 
         take.assert_not_called()
-        written = table_write._execution.file_store_write.write.call_args[0][2]
+        written = table_write.file_store_write.write.call_args[0][2]
         self.assertIs(data, written)
 
     def test_write_arrow_batch_uses_zero_copy_for_contiguous_groups(self):
@@ -275,7 +275,7 @@ class TableWriteTest(unittest.TestCase):
             table_write.write_arrow_batch(data)
 
         take.assert_not_called()
-        calls = table_write._execution.file_store_write.write.call_args_list
+        calls = table_write.file_store_write.write.call_args_list
         self.assertEqual(2, len(calls))
         self.assertEqual({'id': [0, 1], 'payload': [b'a', b'b']},
                          calls[0][0][2].to_pydict())
@@ -298,7 +298,7 @@ class TableWriteTest(unittest.TestCase):
             table_write.write_arrow_batch(data)
 
         self.assertEqual(2, take.call_count)
-        calls = table_write._execution.file_store_write.write.call_args_list
+        calls = table_write.file_store_write.write.call_args_list
         self.assertEqual({'id': [0, 2], 'payload': [b'a', b'c']},
                          calls[0][0][2].to_pydict())
         self.assertEqual({'id': [1, 3], 'payload': [b'b', b'd']},
@@ -313,22 +313,21 @@ class TableWriteTest(unittest.TestCase):
             'id': [0, 1, 2, 3],
             'payload': [b'a', b'b', b'c', b'd'],
         })
-        table_write = object.__new__(TableWrite)
-        table_write._execution = PythonTableWrite(table_write)
+        table_write = object.__new__(PythonTableWrite)
         table_write.table = Mock(
             is_primary_key_table=False, options=CoreOptions(Options({})),
             fields=Schema.from_pyarrow_schema(data.schema).fields)
-        table_write._execution.table_pyarrow_schema = data.schema
-        table_write._execution.file_store_write = Mock(write_cols=None)
-        table_write._execution.row_key_extractor = Mock()
-        table_write._execution.row_key_extractor.extract_partition_bucket_groups.return_value = [
+        table_write.table_pyarrow_schema = data.schema
+        table_write.file_store_write = Mock(write_cols=None)
+        table_write.row_key_extractor = Mock()
+        table_write.row_key_extractor.extract_partition_bucket_groups.return_value = [
             (('p1',), 0, pa.array([0, 2, 3], type=pa.int64())),
             (('p2',), 0, pa.array([1], type=pa.int64())),
         ]
 
         table_write.write_arrow_batch(data)
 
-        calls = table_write._execution.file_store_write.write.call_args_list
+        calls = table_write.file_store_write.write.call_args_list
         self.assertEqual(2, len(calls))
         # Order-sensitive: sequence numbers are assigned in the delivered order.
         self.assertEqual([0, 2, 3], calls[0][0][2].column('id').to_pylist())
@@ -341,15 +340,14 @@ class TableWriteTest(unittest.TestCase):
             'id': [0, 1, 2, 3],
             'payload': [b'a', b'b', b'c', b'd'],
         })
-        table_write = object.__new__(TableWrite)
-        table_write._execution = PythonTableWrite(table_write)
+        table_write = object.__new__(PythonTableWrite)
         table_write.table = Mock(
             is_primary_key_table=False, options=CoreOptions(Options({})),
             fields=Schema.from_pyarrow_schema(data.schema).fields)
-        table_write._execution.table_pyarrow_schema = data.schema
-        table_write._execution.file_store_write = Mock(write_cols=None)
-        table_write._execution.row_key_extractor = Mock()
-        table_write._execution.row_key_extractor.extract_partition_bucket_groups.return_value = [
+        table_write.table_pyarrow_schema = data.schema
+        table_write.file_store_write = Mock(write_cols=None)
+        table_write.row_key_extractor = Mock()
+        table_write.row_key_extractor.extract_partition_bucket_groups.return_value = [
             (('p0',), 0, pa.array([0], type=pa.int64())),
             (('p1',), 0, pa.array([1, 2, 3], type=pa.int64())),
         ]
@@ -358,7 +356,7 @@ class TableWriteTest(unittest.TestCase):
             table_write.write_arrow_batch(data)
 
         take.assert_not_called()
-        calls = table_write._execution.file_store_write.write.call_args_list
+        calls = table_write.file_store_write.write.call_args_list
         self.assertEqual([1, 2, 3], calls[1][0][2].column('id').to_pylist())
 
     def _unaware_partitioned_extractor(self, name, partition_keys):
@@ -493,7 +491,7 @@ class TableWriteTest(unittest.TestCase):
         with patch.object(pa.TableGroupBy, 'aggregate', raise_missing_kernel):
             self.assertFalse(rk._probe_arrow_group_by())
 
-    @pytest.mark.python_commit
+    @pytest.mark.usefixtures("python_catalog")
     def test_write_snapshot(self):
         schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'])
         self.catalog.create_table('default.test_write_snapshot', schema, False)
@@ -542,7 +540,7 @@ class TableWriteTest(unittest.TestCase):
 
         self.assertEqual([{'id': 1, 'value': 3}], self._read_sorted(table, 'id').to_pylist())
         splits = table.new_read_builder().new_scan().plan().splits()
-        self.assertEqual(3, max(file.max_sequence_number for split in splits for file in split.files))
+        self.assertEqual(3, max(file.max_sequence_number for split in splits for file in split_files(split)))
         self.assertEqual(value, selected.table_schema.options[selector])
 
     def test_write_row_append_only_partitioned_table(self):
@@ -640,7 +638,7 @@ class TableWriteTest(unittest.TestCase):
         ('table', [], False, 2, 4), ('partition', ['dt'], False, 2, 4),
         ('overwrite', ['dt'], True, 2, 4), ('fewer_buckets', ['dt'], False, 4, 2),
     ])
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_write_bucket_count(self, name, partition_keys, overwrite, previous, new):
         identifier = 'default.bucket_count_' + name
         self.catalog.create_table(identifier, Schema.from_pyarrow_schema(
@@ -694,7 +692,7 @@ class TableWriteTest(unittest.TestCase):
         sort_keys = [('dt', 'ascending'), ('id', 'ascending')]
         self.assertEqual(expected.to_pylist(), self._read_sorted(table, sort_keys).to_pylist())
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_write_bucket_count_with_blob_writer(self):
         from pypaimon.execution.python.write.file_store_write import FileStoreWrite
 
@@ -715,7 +713,7 @@ class TableWriteTest(unittest.TestCase):
         finally:
             writer.close()
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_multi_prepare_commit_ao(self):
         schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'])
         self.catalog.create_table('default.test_append_only_parquet', schema, False)
@@ -758,7 +756,7 @@ class TableWriteTest(unittest.TestCase):
         table_commit.commit(cm, 2)
         table_write.close()
         table_commit.close()
-        self.assertEqual(2, table_write._execution.file_store_write.commit_identifier)
+        self.assertEqual(2, table_write.file_store_write.commit_identifier)
 
         read_builder = table.new_read_builder()
         table_read = read_builder.new_read()
@@ -840,7 +838,7 @@ class TableWriteTest(unittest.TestCase):
         actual = table_read.to_arrow(splits).sort_by('user_id')
         self.assertEqual(expected, actual)
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_multi_prepare_commit_pk(self):
         schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'], primary_keys=['user_id', 'dt'],
                                             options={'bucket': '2'})
@@ -884,7 +882,7 @@ class TableWriteTest(unittest.TestCase):
         table_commit.commit(cm, 2)
         table_write.close()
         table_commit.close()
-        self.assertEqual(2, table_write._execution.file_store_write.commit_identifier)
+        self.assertEqual(2, table_write.file_store_write.commit_identifier)
 
         read_builder = table.new_read_builder()
         table_read = read_builder.new_read()
@@ -913,15 +911,9 @@ class TableWriteTest(unittest.TestCase):
 
         write_builder = table.new_postpone_fixed_bucket_write_builder()
         table_write = write_builder.new_write()
-        from pypaimon.write.postpone_batch_table_write import (
-            PostponeFixedBucketBatchTableWrite,
-            PostponeFixedBucketWriteBuilder,
-        )
-        from pypaimon.write.write_dispatch import NativePostponeFixedBucketTableWrite
-        self.assertIsInstance(
-            write_builder, PostponeFixedBucketWriteBuilder)
-        self.assertIsInstance(
-            table_write, (PostponeFixedBucketBatchTableWrite, NativePostponeFixedBucketTableWrite))
+        from pypaimon.table.sink import BatchTableWrite, BatchWriteBuilder
+        self.assertIsInstance(write_builder, BatchWriteBuilder)
+        self.assertIsInstance(table_write, BatchTableWrite)
         table_commit = write_builder.new_commit()
         table_write.write_arrow(expect)
         commit_messages = table_write.prepare_commit()
@@ -933,7 +925,7 @@ class TableWriteTest(unittest.TestCase):
         self.assertTrue(os.path.exists(self.warehouse + "/default.db/test_postpone/snapshot/snapshot-1"))
         self.assertTrue(os.path.exists(self.warehouse + "/default.db/test_postpone/manifest"))
         self.assertEqual(len(glob.glob(self.warehouse + "/default.db/test_postpone/manifest/*")), 3)
-        self.assertEqual({2}, {message.total_buckets for message in commit_messages})
+        self.assertEqual({2}, {message.total_buckets for message in python_messages(commit_messages)})
         self.assertEqual(
             1,
             len(glob.glob(
@@ -971,7 +963,7 @@ class TableWriteTest(unittest.TestCase):
         finally:
             write.abort()
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_write_fixed_bucket_after_postpone(self):
         table = self._create_postpone_table(
             'default.fixed_bucket_after_postpone', self.postpone_pa_schema,
@@ -990,7 +982,7 @@ class TableWriteTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'new bucket num 4, but the previous bucket num is 2'):
             self._commit_arrow(self.catalog.get_table('default.fixed_bucket_after_postpone'), data)
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_postpone_checks_restored_bucket_count(self):
         from pypaimon.execution.python.write.file_store_write import PostponeFixedBucketFileStoreWrite
 
@@ -1036,8 +1028,8 @@ class TableWriteTest(unittest.TestCase):
         }, schema=self.pk_pa_schema)
 
         messages = self._commit_arrow(table, expected)
-        self.assertEqual({-2}, {message.bucket for message in messages})
-        files = [file for message in messages for file in message.new_files]
+        self.assertEqual({-2}, {message.bucket for message in python_messages(messages)})
+        files = [file for message in messages for file in message_files(message)]
         self.assertEqual(1, len(files))
         self.assertIn('/bucket-postpone/', files[0].file_path)
         self.assertTrue(table.file_io.exists(files[0].file_path))
@@ -1066,7 +1058,7 @@ class TableWriteTest(unittest.TestCase):
             messages = write.prepare_commit()
             total_buckets = {
                 tuple(message.partition): message.total_buckets
-                for message in messages
+                for message in python_messages(messages)
             }
             self.assertEqual(1, total_buckets[('small',)])
             self.assertEqual(3, total_buckets[('large',)])
@@ -1077,8 +1069,6 @@ class TableWriteTest(unittest.TestCase):
         )
 
     def test_postpone_size_inference_matches_java_binary_row(self):
-        from pypaimon.write.postpone_bucket import PostponeBucketPlanner
-
         pa_schema = pa.schema([
             pa.field('id', pa.int32(), nullable=False),
             pa.field('key', pa.string(), nullable=False),
@@ -1099,15 +1089,13 @@ class TableWriteTest(unittest.TestCase):
             'value': ['v'] * 1000,
         }, schema=pa_schema)
 
-        planner = PostponeBucketPlanner(
+        planner = PythonPostponeBucketPlanner(
             table, known_num_buckets={})
         stats = planner.input_partition_stats(data)
         self.assertEqual((1000, 32000), stats[()])
-        self.assertEqual(2, planner.plan(stats).num_buckets(()))
+        self.assertEqual(2, planner.plan(stats)[()])
 
     def test_postpone_stats_skip_known_partitions(self):
-        from pypaimon.write.postpone_bucket import PostponeBucketPlanner
-
         table = self._create_postpone_table(
             'default.test_postpone_skip_known_stats',
             pa_schema=self.postpone_pa_schema,
@@ -1119,7 +1107,7 @@ class TableWriteTest(unittest.TestCase):
             'dt': ['known', 'new'],
             'value': ['x', 'y'],
         }, schema=self.postpone_pa_schema)
-        planner = PostponeBucketPlanner(
+        planner = PythonPostponeBucketPlanner(
             table,
             known_num_buckets={('known',): 2}
         )
@@ -1128,8 +1116,9 @@ class TableWriteTest(unittest.TestCase):
             {('new',)}, set(planner.input_partition_stats(data)))
 
     def test_postpone_size_inference_supports_java_type_surface(self):
-        from pypaimon.write.postpone_bucket import PostponeBucketPlanner
+        from pypaimon.data.generic_variant import GenericVariant
 
+        variant = GenericVariant.from_python(None)
         variant_type = pa.struct([
             pa.field('value', pa.binary(), nullable=False),
             pa.field('metadata', pa.binary(), nullable=False),
@@ -1154,19 +1143,17 @@ class TableWriteTest(unittest.TestCase):
             'attributes': [[('a', 1)]],
             'nested': [{'label': 'x'}],
             'embedding': [[1.0, 2.0]],
-            'payload': [{'value': b'\x00', 'metadata': b'\x01'}],
+            'payload': [{'value': variant.value(), 'metadata': variant.metadata()}],
             'event_time': [datetime.datetime(
                 2026, 1, 1, tzinfo=datetime.timezone.utc
             )],
         }, schema=pa_schema)
 
-        planner = PostponeBucketPlanner(
+        planner = PythonPostponeBucketPlanner(
             table, known_num_buckets={})
         self.assertEqual((1, 176), planner.input_partition_stats(data)[()])
 
     def test_postpone_size_inference_supports_nested_vector(self):
-        from pypaimon.write.postpone_bucket import PostponeBucketPlanner
-
         pa_schema = pa.schema([
             pa.field('id', pa.int32(), nullable=False),
             ('embeddings', pa.list_(pa.list_(pa.float32(), 2))),
@@ -1181,12 +1168,11 @@ class TableWriteTest(unittest.TestCase):
             'embeddings': [[[1.0, 2.0], [3.0, 4.0]]],
         }, schema=pa_schema)
 
-        planner = PostponeBucketPlanner(
+        planner = PythonPostponeBucketPlanner(
             table, known_num_buckets={})
         self.assertEqual((1, 80), planner.input_partition_stats(data)[()])
 
     def test_postpone_default_bucket_function_matches_java(self):
-        from pypaimon.write.postpone_bucket import PostponeBucketPlan
         from pypaimon.execution.python.write.row_key_extractor import (
             PostponeFixedBucketRowKeyExtractor,
         )
@@ -1201,7 +1187,7 @@ class TableWriteTest(unittest.TestCase):
             primary_keys=['key'],
         )
         extractor = PostponeFixedBucketRowKeyExtractor(
-            table, PostponeBucketPlan({(): 4}))
+            table, {(): 4})
         data = pa.RecordBatch.from_pydict({
             'key': ['hello-java'],
             'value': ['v'],
@@ -1270,7 +1256,7 @@ class TableWriteTest(unittest.TestCase):
         result = read_builder.new_read().to_arrow(splits)
         self.assertEqual(1, result.num_rows)
 
-    def test_postpone_variant_key_reopens_and_scans(self):
+    def test_postpone_rejects_variant_primary_key(self):
         from pypaimon.data.generic_variant import GenericVariant
 
         identifier = 'default.test_postpone_variant_key'
@@ -1280,20 +1266,12 @@ class TableWriteTest(unittest.TestCase):
             pa.field('key', variant_array.type, nullable=False),
             pa.field('value', pa.string()),
         ])
-        table = self._create_postpone_table(
-            identifier, pa_schema, primary_keys=['key'])
-        data = pa.Table.from_arrays(
-            [variant_array, pa.array(['v'])], schema=pa_schema)
-        self._commit_arrow(table, data, fixed_bucket=True)
-
-        reopened = self.catalog.get_table(identifier)
-        read_builder = reopened.new_read_builder()
-        splits = read_builder.new_scan().plan().splits()
-        result = read_builder.new_read().to_arrow(splits)
-        self.assertEqual(1, result.num_rows)
+        with self.assertRaisesRegex(ValueError, "VARIANT type of primary key field 'key' is unsupported"):
+            self._create_postpone_table(identifier, pa_schema, primary_keys=['key'])
+        self.assertNotIn('test_postpone_variant_key', self.catalog.list_tables('default'))
 
     @parameterized.expand([('mod',), ('hive',)])
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_postpone_rejects_unsupported_bucket_function(
             self, bucket_function):
         pa_schema = pa.schema([
@@ -1335,7 +1313,7 @@ class TableWriteTest(unittest.TestCase):
                 'value': ['x' * 500],
             }, schema=self.postpone_pa_schema))
             messages = write.prepare_commit()
-            self.assertEqual({3}, {message.total_buckets for message in messages})
+            self.assertEqual({3}, {message.total_buckets for message in python_messages(messages)})
             commit.commit(messages)
 
         self.assertEqual(
@@ -1362,7 +1340,7 @@ class TableWriteTest(unittest.TestCase):
                 'value': ['x'] * 8,
             }, schema=self.postpone_pa_schema))
             messages = write.prepare_commit()
-            self.assertEqual({8}, {message.total_buckets for message in messages})
+            self.assertEqual({8}, {message.total_buckets for message in python_messages(messages)})
             commit.commit(messages)
 
         self.assertEqual(
@@ -1400,7 +1378,7 @@ class TableWriteTest(unittest.TestCase):
             messages = write.prepare_commit()
             total_buckets = {
                 tuple(message.partition): message.total_buckets
-                for message in messages
+                for message in python_messages(messages)
             }
             self.assertEqual(8, total_buckets[('rows',)])
             self.assertEqual(8, total_buckets[('mixed',)])
@@ -1409,10 +1387,6 @@ class TableWriteTest(unittest.TestCase):
         self.assertEqual(16, self._read_sorted(table, 'id').num_rows)
 
     def test_postpone_target_row_num_uses_only_new_input(self):
-        from pypaimon.write.postpone_bucket import (
-            PostponeBucketPlanner,
-        )
-
         table = self._create_postpone_table(
             'default.test_postpone_existing_row_count',
             partition_keys=['dt'],
@@ -1427,19 +1401,12 @@ class TableWriteTest(unittest.TestCase):
             self.pk_expected.schema.get_field_index('dt'), self.pk_expected.schema.field('dt'),
             pa.array(['p'] * self.pk_expected.num_rows))
         pending = self._commit_arrow(table, staged)
-        self.assertEqual({-2}, {message.bucket for message in pending})
-        append_planner = PostponeBucketPlanner(table)
-        append_plan = append_planner.plan({('p',): (1, 10)})
-        self.assertEqual(1, append_plan.num_buckets(('p',)))
-
-        overwrite_planner = PostponeBucketPlanner(
-            table,
-            known_num_buckets={}
-        )
-        overwrite_plan = overwrite_planner.plan(
-            {('p',): (1, 10)}
-        )
-        self.assertEqual(1, overwrite_plan.num_buckets(('p',)))
+        self.assertEqual({-2}, {message.bucket for message in python_messages(pending)})
+        for overwrite in (False, True):
+            planner = table._write.create_postpone_bucket_planner(table, overwrite=overwrite)
+            stats = planner.input_statistics(staged.slice(0, 1))
+            plan = planner.plan(pa.RecordBatchReader.from_batches(stats.schema, [stats]))
+            self.assertEqual({('p',): 1}, plan_counts(plan))
 
     def test_postpone_worker_bucket_plan_mismatch_fails_commit(self):
         table = self._create_postpone_table(
@@ -1466,8 +1433,8 @@ class TableWriteTest(unittest.TestCase):
             }, schema=self.postpone_pa_schema))
             small_messages = small_write.prepare_commit()
             large_messages = large_write.prepare_commit()
-            self.assertEqual({1}, {m.total_buckets for m in small_messages})
-            self.assertEqual({3}, {m.total_buckets for m in large_messages})
+            self.assertEqual({1}, {m.total_buckets for m in python_messages(small_messages)})
+            self.assertEqual({3}, {m.total_buckets for m in python_messages(large_messages)})
             with self.assertRaisesRegex(RuntimeError, 'Total buckets'):
                 commit.commit(small_messages + large_messages)
         finally:
@@ -1502,11 +1469,11 @@ class TableWriteTest(unittest.TestCase):
             }, schema=self.postpone_pa_schema))
             messages = (
                 small_write.prepare_commit() + large_write.prepare_commit())
-            self.assertEqual({1, 3}, {m.total_buckets for m in messages})
+            self.assertEqual({1, 3}, {m.total_buckets for m in python_messages(messages)})
             paths = [
                 file.external_path or file.file_path
                 for message in messages
-                for file in message.new_files
+                for file in message_files(message)
             ]
 
             with self.assertRaisesRegex(RuntimeError, 'Total buckets'):
@@ -1519,8 +1486,6 @@ class TableWriteTest(unittest.TestCase):
             commit.close()
 
     def test_postpone_overwrite_allows_bucket_rescale(self):
-        from pypaimon.write.postpone_bucket import PostponeBucketPlan
-
         table = self._create_postpone_table(
             'default.test_postpone_overwrite_rescale',
             pa_schema=self.postpone_pa_schema,
@@ -1535,8 +1500,7 @@ class TableWriteTest(unittest.TestCase):
             'id': [1], 'dt': ['p'], 'value': ['old'],
         }, schema=self.postpone_pa_schema), fixed_bucket=True)
 
-        builder = table.new_postpone_fixed_bucket_write_builder()
-        builder.with_bucket_plan(PostponeBucketPlan({('p',): 3}))
+        builder = table._write.postpone_write_builder(table, bucket_plan(table, {('p',): 3}))
         builder.overwrite({'dt': 'p'})
         write = builder.new_write()
         commit = builder.new_commit()
@@ -1545,7 +1509,7 @@ class TableWriteTest(unittest.TestCase):
                 'id': [2], 'dt': ['p'], 'value': ['new'],
             }, schema=self.postpone_pa_schema))
             messages = write.prepare_commit()
-            self.assertEqual({3}, {m.total_buckets for m in messages})
+            self.assertEqual({3}, {m.total_buckets for m in python_messages(messages)})
             commit.commit(messages)
         finally:
             write.close()
@@ -1554,7 +1518,7 @@ class TableWriteTest(unittest.TestCase):
         self.assertEqual(
             [2], self._read_sorted(table, 'id').column('id').to_pylist())
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_postpone_batch_fixed_bucket_reuses_existing_bucket_num(self):
         table = self._create_postpone_table(
             'default.test_postpone_reuse',
@@ -1578,17 +1542,11 @@ class TableWriteTest(unittest.TestCase):
         copied_table = table.copy({
             'postpone.batch-write-fixed-bucket.max-parallelism': 3,
         })
-        from pypaimon.write.postpone_bucket import PostponeBucketPlanner
-
-        planner = PostponeBucketPlanner(copied_table)
+        planner = PythonPostponeBucketPlanner(copied_table)
         plan = planner.plan({('p2',): (1, 10)})
-        copied_write = (
-            copied_table.new_postpone_fixed_bucket_write_builder()
-            .with_bucket_plan(plan)
-            .new_write()
-        )
-        self.assertEqual(2, copied_write._execution.row_key_extractor.num_buckets(('p1',)))
-        self.assertEqual(3, copied_write._execution.row_key_extractor.num_buckets(('p2',)))
+        copied_write = copied_table._write.postpone_write_builder(copied_table, plan).new_write()
+        self.assertEqual(2, copied_write.row_key_extractor.num_buckets(('p1',)))
+        self.assertEqual(3, copied_write.row_key_extractor.num_buckets(('p2',)))
         copied_write.close()
 
     def test_postpone_reuses_bucket_num_for_int_date_partition(self):
@@ -1632,7 +1590,7 @@ class TableWriteTest(unittest.TestCase):
             messages = second_write.prepare_commit()
             total_buckets = {
                 tuple(message.partition): message.total_buckets
-                for message in messages
+                for message in python_messages(messages)
             }
             self.assertEqual(2, total_buckets[(7, day)])
             self.assertEqual(3, total_buckets[(8, day)])
@@ -1670,7 +1628,7 @@ class TableWriteTest(unittest.TestCase):
             }, schema=self.pk_pa_schema))
             messages = fixed_write.prepare_commit()
             # Legacy -2 files do not define a real bucket count.
-            self.assertEqual({2}, {m.total_buckets for m in messages})
+            self.assertEqual({2}, {m.total_buckets for m in python_messages(messages)})
             fixed_commit.commit(messages)
 
         scanner = PythonTableScan(fixed.new_read_builder().new_scan())._file_scanner()
@@ -1691,6 +1649,7 @@ class TableWriteTest(unittest.TestCase):
         actual = self._read_sorted(fixed, 'user_id')
         self.assertEqual([2], actual.column('user_id').to_pylist())
 
+    @pytest.mark.usefixtures("python_catalog")
     def test_postpone_overwrite_updates_catalog_bucket_count(self):
         table = self._create_postpone_table(
             'default.test_postpone_overwrite_bucket_statistics',
@@ -1718,13 +1677,13 @@ class TableWriteTest(unittest.TestCase):
                 'dt': ['p1'],
             }, schema=self.pk_pa_schema))
             messages = write.prepare_commit()
-            real_commit = python_commit(commit).file_store_commit.snapshot_commit.commit
+            real_commit = python_commit(commit).snapshot_commit.commit
 
             def capture_statistics(base_snapshot_uuid, snapshot, statistics):
                 captured_statistics.extend(statistics)
                 return real_commit(base_snapshot_uuid, snapshot, statistics)
 
-            python_commit(commit).file_store_commit.snapshot_commit.commit = capture_statistics
+            python_commit(commit).snapshot_commit.commit = capture_statistics
             commit.commit(messages)
 
         self.assertEqual(2, captured_statistics[0].total_buckets)
@@ -1732,6 +1691,7 @@ class TableWriteTest(unittest.TestCase):
             [2], self._read_sorted(fixed, 'user_id').column('user_id').to_pylist()
         )
 
+    @pytest.mark.usefixtures("python_catalog")
     def test_postpone_concurrent_new_partition_bucket_num_conflict(self):
         table_two_buckets = self._create_postpone_table(
             'default.test_postpone_concurrent_bucket_num',
@@ -1770,13 +1730,13 @@ class TableWriteTest(unittest.TestCase):
 
             messages_two = write_two.prepare_commit()
             messages_three = write_three.prepare_commit()
-            self.assertEqual({2}, {m.total_buckets for m in messages_two})
-            self.assertEqual({3}, {m.total_buckets for m in messages_three})
+            self.assertEqual({2}, {m.total_buckets for m in python_messages(messages_two)})
+            self.assertEqual({3}, {m.total_buckets for m in python_messages(messages_three)})
 
             losing_paths = [
                 file.external_path or file.file_path
                 for message in messages_three
-                for file in message.new_files
+                for file in message_files(message)
             ]
             self.assertTrue(all(
                 table_three_buckets.file_io.exists(path)
@@ -1791,7 +1751,7 @@ class TableWriteTest(unittest.TestCase):
                     return False
                 raise AssertionError('Bucket conflict should precede another CAS')
 
-            python_commit(commit_three).file_store_commit.snapshot_commit.commit = (
+            python_commit(commit_three).snapshot_commit.commit = (
                 fail_cas_after_concurrent_commit)
             with self.assertRaisesRegex(RuntimeError, "Total buckets"):
                 commit_three.commit(messages_three)
@@ -1806,6 +1766,7 @@ class TableWriteTest(unittest.TestCase):
             commit_two.close()
             commit_three.close()
 
+    @pytest.mark.usefixtures("python_catalog")
     def test_uncertain_commit_with_unavailable_snapshot_fails_closed(self):
         table = self._create_postpone_table(
             'default.test_uncertain_commit_with_unavailable_snapshot',
@@ -1824,10 +1785,10 @@ class TableWriteTest(unittest.TestCase):
             data_paths = [
                 file.external_path or file.file_path
                 for message in messages
-                for file in message.new_files
+                for file in message_files(message)
             ]
             uncertain_error = TimeoutError('lost commit response')
-            file_store_commit = python_commit(commit).file_store_commit
+            file_store_commit = python_commit(commit)
             file_store_commit.commit_max_retries = 1
             snapshot_commit = file_store_commit.snapshot_commit
             real_commit = snapshot_commit.commit
@@ -2146,7 +2107,7 @@ class TableWriteTest(unittest.TestCase):
         actual = self._read_sorted(table, 'id')
         self.assertEqual(expected, actual)
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_validate_schema_allows_binary_family_for_write_cols(self):
         pa_schema = pa.schema([
             ('id', pa.int32()),
@@ -2159,13 +2120,13 @@ class TableWriteTest(unittest.TestCase):
 
         write_builder = table.new_batch_write_builder()
         table_write = write_builder.new_write()
-        table_write._execution._validate_pyarrow_schema(pa.schema([
+        table_write._validate_pyarrow_schema(pa.schema([
             ('id', pa.int32()),
             ('payload', pa.binary(4)),
         ]))
 
         table_write.with_write_type(['payload'])
-        table_write._execution._validate_pyarrow_schema(pa.schema([
+        table_write._validate_pyarrow_schema(pa.schema([
             ('payload', pa.binary(4)),
         ]))
 
@@ -2203,7 +2164,8 @@ class TableWriteTest(unittest.TestCase):
         pa_schema = pa.schema([('name', pa.string())])
         schema = Schema.from_pyarrow_schema(pa_schema, partition_keys=[])
         self.catalog.create_table('default.test_rolling_recursion', schema, True)
-        table = self.catalog.get_table('default.test_rolling_recursion')
+        from pypaimon.tests.table_utils import python_table
+        table = python_table(self.catalog.get_table('default.test_rolling_recursion'))
 
         row_value = 'x' * 100
         sample = pa.Table.from_batches([
@@ -2212,8 +2174,8 @@ class TableWriteTest(unittest.TestCase):
         # Set target just above single chunk nbytes so best_split=1 every time
         target = sample.nbytes + 1
 
-        options = CoreOptions.copy(table.options)
-        options.set(CoreOptions.TARGET_FILE_SIZE, str(target))
+        options = CoreOptions(table.options.copy())
+        options.set(py_options.TARGET_FILE_SIZE, str(target))
         writer = AppendOnlyDataWriter(
             table=table, partition=(), bucket=0,
             max_seq_number=0, options=options,

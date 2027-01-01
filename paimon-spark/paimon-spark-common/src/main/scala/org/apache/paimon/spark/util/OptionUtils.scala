@@ -27,7 +27,7 @@ import org.apache.paimon.table.Table
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.SQLConfHelper
-import org.apache.spark.sql.internal.StaticSQLConf
+import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 
 import java.util.{Collections, HashMap => JHashMap, Map => JMap}
 import java.util.regex.Pattern
@@ -41,8 +41,11 @@ object OptionUtils extends SQLConfHelper with Logging {
   private val PAIMON_SPARK_SESSION_EXTENSIONS =
     "org.apache.paimon.spark.extensions.PaimonSparkSessionExtensions"
 
-  def paimonExtensionEnabled(sparkSession: SparkSession): Boolean = {
-    sparkSession.sessionState.conf
+  def paimonExtensionEnabled(sparkSession: SparkSession): Boolean =
+    paimonExtensionEnabled(sparkSession.sessionState.conf)
+
+  def paimonExtensionEnabled(sqlConf: SQLConf): Boolean = {
+    sqlConf
       .getConf(StaticSQLConf.SPARK_SESSION_EXTENSIONS)
       .getOrElse(Seq.empty)
       .contains(PAIMON_SPARK_SESSION_EXTENSIONS)
@@ -172,19 +175,9 @@ object OptionUtils extends SQLConfHelper with Logging {
       extraOptions.containsKey(CoreOptions.SCAN_TIMESTAMP_MILLIS.key())
     ) {
       // VERSION AS OF and TIMESTAMP AS OF replace the session's time travel selection.
-      Seq(
-        CoreOptions.SCAN_MODE,
-        CoreOptions.SCAN_VERSION,
-        CoreOptions.SCAN_SNAPSHOT_ID,
-        CoreOptions.SCAN_TAG_NAME,
-        CoreOptions.SCAN_WATERMARK,
-        CoreOptions.SCAN_TIMESTAMP,
-        CoreOptions.SCAN_TIMESTAMP_MILLIS
-      ).foreach {
-        option =>
-          mergedOptions.remove(option.key())
-          option.fallbackKeys().asScala.foreach(key => mergedOptions.remove(key.getKey))
-      }
+      CoreOptions.TIME_TRAVEL_KEYS.asScala.foreach(mergedOptions.remove)
+      mergedOptions.remove(CoreOptions.SCAN_MODE.key())
+      CoreOptions.SCAN_MODE.fallbackKeys().asScala.foreach(key => mergedOptions.remove(key.getKey))
     }
     mergedOptions.putAll(extraOptions)
     mergedOptions

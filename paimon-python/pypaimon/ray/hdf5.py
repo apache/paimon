@@ -41,11 +41,10 @@ def load_from_hdf5(
     if not callable(transform):
         raise ValueError("transform must be callable.")
 
+    from functools import partial
     from pypaimon.catalog.catalog_factory import CatalogFactory
-    from pypaimon.common.options import Options
     from pypaimon.multimodal.hdf5 import (
         Hdf5LoadResult,
-        _Hdf5SourceFileIO,
         _discover_hdf5_files,
         _path_values,
         _validate_source_kerberos,
@@ -58,7 +57,9 @@ def load_from_hdf5(
     validated_options = _validated_source_options(source_options)
     path_values = _path_values(paths)
     _validate_source_kerberos(path_values, validated_options)
-    source_file_io = _Hdf5SourceFileIO(Options(validated_options))
+    catalog = CatalogFactory.create(catalog_options)
+    open_source = partial(catalog._source_file_io, validated_options)
+    source_file_io = open_source()
     try:
         files = _discover_hdf5_files(path_values, source_file_io)
     finally:
@@ -71,7 +72,7 @@ def load_from_hdf5(
             snapshot_id=None,
         )
 
-    table = CatalogFactory.create(catalog_options).get_table(table_identifier)
+    table = catalog.get_table(table_identifier)
     target_schema = _target_schema(table)
     inputs = ray_data.from_items(
         [{"path": source.path} for source in files],
@@ -81,7 +82,7 @@ def load_from_hdf5(
         _TransformHdf5File,
         fn_constructor_kwargs={
             "transform": transform,
-            "source_options": validated_options,
+            "open_source": open_source,
             "target_schema": target_schema,
         },
         batch_format="pyarrow",
@@ -108,19 +109,17 @@ def load_from_hdf5(
 
 class _TransformHdf5File:
 
-    def __init__(self, *, transform, source_options, target_schema):
+    def __init__(self, *, transform, open_source, target_schema):
         self.transform = transform
-        self.source_options = source_options
+        self.open_source = open_source
         self.target_schema = target_schema
 
     def __call__(self, batch):
         if batch.num_rows != 1:
             raise ValueError("Ray HDF5 transform requires one source per batch.")
 
-        from pypaimon.common.options import Options
         from pypaimon.multimodal.hdf5 import (
             Hdf5File,
-            _Hdf5SourceFileIO,
             _transform_hdf5_file,
         )
 
@@ -132,7 +131,7 @@ class _TransformHdf5File:
             ) from error
 
         source = Hdf5File(path=batch["path"][0].as_py())
-        source_file_io = _Hdf5SourceFileIO(Options(self.source_options))
+        source_file_io = self.open_source()
         try:
             for table in _transform_hdf5_file(
                     source,

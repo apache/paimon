@@ -23,7 +23,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
-from pypaimon.common.predicate_builder import PredicateBuilder
+from pypaimon.table.source.search_filters import SearchFilters
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.globalindex.vector_search_result import (
     ScoredGlobalIndexResult,
@@ -149,6 +149,8 @@ class HybridSearchRouteBuilder:
     def execute_local(self):
         return self.search_builder.execute_local()
 
+    execute = execute_local
+
 
 class HybridSearchBuilder(ABC):
     """Builder to build hybrid search."""
@@ -231,18 +233,27 @@ class HybridSearchBuilder(ABC):
         pass
 
     def execute_local(self) -> ScoredGlobalIndexResult:
-        from pypaimon.table.source.search_dispatch import execute_hybrid_search
-        return execute_hybrid_search(self)
+        return self._execute()
 
     def execute(self, executor=None) -> ScoredGlobalIndexResult:
         """Execute complete routes with an optional search-task scheduler."""
         if executor is None:
             return self.execute_local()
-        from pypaimon.table.source.search_dispatch import execute_hybrid_search
-        return execute_hybrid_search(self, executor)
+        return self._execute(executor)
+
+    def _execute(self, executor=None):
+        return self._search().execute_hybrid(self, executor)
+
+    def _search(self):
+        table = getattr(self, "_table", None)
+        if table is None:
+            # Custom hybrid implementations can supply their own routes without a table.
+            from pypaimon.execution.python.read.search import factories
+            return factories
+        return table._search
 
 
-class HybridSearchBuilderImpl(HybridSearchBuilder):
+class HybridSearchBuilderImpl(SearchFilters, HybridSearchBuilder):
     """Implementation for HybridSearchBuilder."""
 
     def __init__(self, table):
@@ -253,42 +264,12 @@ class HybridSearchBuilderImpl(HybridSearchBuilder):
         self._filter = None
         self._partition_filter = None
 
-    def execute_local(self) -> ScoredGlobalIndexResult:
-        from pypaimon.table.source.search_dispatch import execute_hybrid_search
-        return execute_hybrid_search(self)
-
-    def execute(self, executor=None) -> ScoredGlobalIndexResult:
-        if executor is None:
-            return self.execute_local()
-        from pypaimon.table.source.search_dispatch import execute_hybrid_search
-        return execute_hybrid_search(self, executor)
-
     def with_limit(self, limit: int) -> 'HybridSearchBuilder':
         self._limit = limit
         return self
 
     def with_ranker(self, ranker: str) -> 'HybridSearchBuilder':
         self._ranker = _normalize_ranker(ranker)
-        return self
-
-    def with_filter(self, predicate) -> 'HybridSearchBuilder':
-        if predicate is None:
-            return self
-        partition_filter, data_filter = self._split_partition_filter(predicate)
-        if partition_filter is not None:
-            self._add_partition_filter(partition_filter)
-        if data_filter is not None:
-            if self._filter is None:
-                self._filter = data_filter
-            else:
-                self._filter = PredicateBuilder.and_predicates(
-                    [self._filter, data_filter])
-        return self
-
-    def with_partition_filter(self, partition_filter) -> 'HybridSearchBuilder':
-        if partition_filter is not None:
-            self._add_partition_filter(
-                self._validate_and_rebuild_partition_filter(partition_filter))
         return self
 
     def add_route(self, route: HybridSearchRoute) -> 'HybridSearchBuilder':
@@ -298,15 +279,14 @@ class HybridSearchBuilderImpl(HybridSearchBuilder):
         return self
 
     def route_builders(self) -> List[HybridSearchRouteBuilder]:
-        from pypaimon.table.source.search_dispatch import hybrid_route_builders
-        return hybrid_route_builders(self)
+        return self._search().route_builders(self)
 
     def to_route_result(
             self, route_builder: HybridSearchRouteBuilder,
             result: GlobalIndexResult) -> HybridSearchRouteResult:
         # This is public result-type validation, independent of execution. Keep
         # scored objects intact, including custom score getters and metadata.
-        if isinstance(result, ScoredGlobalIndexResult):
+        if result.is_scored():
             scored = result
         elif result.results().is_empty():
             scored = ScoredGlobalIndexResult.create_empty()
@@ -314,92 +294,17 @@ class HybridSearchBuilderImpl(HybridSearchBuilder):
             raise ValueError(
                 "Hybrid search requires scored index results, but got: %s"
                 % result.__class__.__name__)
-        return HybridSearchRouteResult(route_builder.route, scored)
+        if isinstance(route_builder, HybridSearchRouteBuilder):
+            return HybridSearchRouteResult(route_builder.route, scored)
+        from pypaimon.execution.native.read.native_hybrid_search import native_route_result
+        return native_route_result(route_builder, scored)
 
     def rank(self, route_results: List[HybridSearchRouteResult]) -> ScoredGlobalIndexResult:
-        from pypaimon.table.source.search_dispatch import rank_hybrid_results
-        return rank_hybrid_results(self, route_results)
+        self._validate_search()
+        return self._search().rank(self, route_results)
 
     def _validate_search(self):
         if not self._routes:
             raise ValueError("Routes cannot be empty")
         if self._limit <= 0:
             raise ValueError("Limit must be positive, got: %s" % self._limit)
-
-    def _new_vector_search_builder(self, route):
-        builder = (
-            self._table.new_vector_search_builder()
-            .with_vector_column(route.field_name)
-            .with_query_vector(route.vector)
-            .with_limit(route.limit)
-            .with_options(route.options)
-        )
-        if self._partition_filter is not None:
-            builder.with_partition_filter(self._partition_filter)
-        if self._filter is not None:
-            builder.with_filter(self._filter)
-        return builder
-
-    def _new_full_text_search_builder(self, route):
-        builder = (
-            self._table.new_full_text_search_builder()
-            .with_query(route.field_name, route.full_text_query)
-            .with_limit(route.limit)
-        )
-        if self._partition_filter is not None:
-            builder.with_partition_filter(self._partition_filter)
-        if self._filter is not None:
-            builder.with_filter(self._filter)
-        return builder
-
-    def _split_partition_filter(self, predicate):
-        partition_keys = list(self._table.partition_keys or [])
-        if not partition_keys:
-            return None, predicate
-        from pypaimon.read.push_down_utils import _get_all_fields, _split_and
-        partition_key_set = set(partition_keys)
-        pk_to_idx = {name: idx for idx, name in enumerate(partition_keys)}
-        partition_parts = []
-        data_parts = []
-        for part in _split_and(predicate):
-            if _get_all_fields(part).issubset(partition_key_set):
-                partition_parts.append(
-                    self._rebuild_leaf_indices_by_name(part, pk_to_idx))
-            else:
-                data_parts.append(part)
-        return (
-            PredicateBuilder.and_predicates(partition_parts),
-            PredicateBuilder.and_predicates(data_parts),
-        )
-
-    def _validate_and_rebuild_partition_filter(self, partition_filter):
-        partition_keys = list(self._table.partition_keys or [])
-        if not partition_keys:
-            raise ValueError(
-                "with_partition_filter called on a non-partitioned table")
-        from pypaimon.read.push_down_utils import _get_all_fields
-        referenced = _get_all_fields(partition_filter)
-        extras = referenced - set(partition_keys)
-        if extras:
-            raise ValueError(
-                "Partition filter must reference only partition keys "
-                "(%s); got non-partition field(s): %s"
-                % (partition_keys, sorted(extras)))
-        return self._rebuild_leaf_indices_by_name(
-            partition_filter,
-            {name: idx for idx, name in enumerate(partition_keys)})
-
-    def _add_partition_filter(self, partition_filter):
-        if self._partition_filter is None:
-            self._partition_filter = partition_filter
-        else:
-            self._partition_filter = PredicateBuilder.and_predicates(
-                [self._partition_filter, partition_filter])
-
-    @classmethod
-    def _rebuild_leaf_indices_by_name(cls, predicate, name_to_idx):
-        if predicate.method in ('and', 'or'):
-            return predicate.new_literals(
-                [cls._rebuild_leaf_indices_by_name(c, name_to_idx)
-                 for c in (predicate.literals or [])])
-        return predicate.new_index(name_to_idx[predicate.field])

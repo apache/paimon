@@ -64,6 +64,14 @@ def _parse_table_identifier(table_identifier: str, label: str = 'table identifie
     sys.exit(1)
 
 
+def _open_table_catalog(args):
+    """Open the catalog and resolve the table used by branch and tag commands."""
+    from pypaimon.cli.cli import create_catalog, load_catalog_config
+
+    identifier = _parse_table_identifier(args.table)
+    return create_catalog(load_catalog_config(args.config)), identifier
+
+
 def cmd_table_read(args):
     """
     Execute the 'table read' command.
@@ -92,7 +100,7 @@ def cmd_table_read(args):
         table = catalog.get_table(table_identifier)
         if snapshot_id is not None:
             target += f" at snapshot {snapshot_id}"
-            _, table = _resolve_snapshot_view(table, snapshot_id)
+            _, table = table.snapshot_view(snapshot_id)
     except Exception as e:
         print(f"Error: Failed to get {target}: {e}", file=sys.stderr)
         sys.exit(1)
@@ -100,7 +108,7 @@ def cmd_table_read(args):
     # Build read pipeline
     read_builder = table.new_read_builder()
     
-    field_names = [field.name for field in table.table_schema.fields]
+    field_names = table.field_names
     available_fields = set(field_names)
 
     # Parse select and where options
@@ -124,10 +132,10 @@ def cmd_table_read(args):
     if where_clause:
         from pypaimon.common.where_parser import parse_where_clause
         try:
-            predicate = parse_where_clause(where_clause, table.table_schema.fields)
+            predicate = parse_where_clause(where_clause, table.fields)
             if predicate is not None:
                 read_builder = read_builder.with_filter(predicate)
-        except ValueError as e:
+        except (ValueError, NotImplementedError) as e:
             print(f"Error: Invalid WHERE clause: {e}", file=sys.stderr)
             sys.exit(1)
 
@@ -135,7 +143,7 @@ def cmd_table_read(args):
     # are included in the projection so the filter can work correctly.
     if user_columns:
         if predicate is not None:
-            from pypaimon.read.push_down_utils import predicate_field_names
+            from pypaimon.common.predicate_utils import predicate_field_names
             extra_where_columns = sorted(predicate_field_names(predicate).difference(user_columns))
         read_builder = read_builder.with_projection(user_columns + extra_where_columns)
 
@@ -148,28 +156,26 @@ def cmd_table_read(args):
     
     # Scan and read
     try:
-        scan = read_builder.new_scan()
-        plan = scan.plan()
-        splits = plan.splits()
-    
-        read = read_builder.new_read()
-
-        # Read splits incrementally, stopping early when limit is reached
+        from pypaimon.common.read_support import close_read_source
+        plan = read_builder.new_scan().plan()
+        if limit and where_clause:
+            # Restrict the reader after planning all candidates for the filter.
+            read_builder.with_limit(limit)
+        reader = read_builder.new_read().to_arrow_batch_reader(plan)
         rows = []
-        for split in splits:
-            if limit and len(rows) >= limit:
-                break
-            partial = read.to_arrow([split])
-            if limit:
-                partial = partial.slice(0, limit - len(rows))
-
-            # Drop extra columns that were added only for where-clause filtering
-            if extra_where_columns:
-                partial = partial.drop([col for col in extra_where_columns if col in partial.column_names])
-
-            # Table.to_pylist is unavailable in PyArrow 6.
-            columns = partial.to_pydict()
-            rows.extend(dict(zip(columns, row)) for row in zip(*columns.values()))
+        try:
+            for batch in reader:
+                if limit:
+                    batch = batch.slice(0, limit - len(rows))
+                # RecordBatch.to_pylist is unavailable in PyArrow 6.
+                columns = batch.to_pydict()
+                for name in extra_where_columns:
+                    columns.pop(name, None)
+                rows.extend(dict(zip(columns, row)) for row in zip(*columns.values()))
+                if limit and len(rows) >= limit:
+                    break
+        finally:
+            close_read_source(reader, sys.exc_info()[1])
 
         output_format = getattr(args, 'format', 'table')
         if output_format == 'json':
@@ -209,13 +215,13 @@ def cmd_table_explain(args):
         table = catalog.get_table(table_identifier)
         if snapshot_id is not None:
             target += f" at snapshot {snapshot_id}"
-            _, table = _resolve_snapshot_view(table, snapshot_id)
+            _, table = table.snapshot_view(snapshot_id)
     except Exception as e:
         print(f"Error: Failed to get {target}: {e}", file=sys.stderr)
         sys.exit(1)
 
     read_builder = table.new_read_builder()
-    available_fields = set(field.name for field in table.table_schema.fields)
+    available_fields = set(table.field_names)
 
     select_columns = getattr(args, 'select', None)
     if select_columns:
@@ -231,10 +237,10 @@ def cmd_table_explain(args):
     if where_clause:
         from pypaimon.common.where_parser import parse_where_clause
         try:
-            predicate = parse_where_clause(where_clause, table.table_schema.fields)
+            predicate = parse_where_clause(where_clause, table.fields)
             if predicate:
                 read_builder = read_builder.with_filter(predicate)
-        except ValueError as e:
+        except (ValueError, NotImplementedError) as e:
             print(f"Error: Invalid WHERE clause: {e}", file=sys.stderr)
             sys.exit(1)
 
@@ -289,8 +295,6 @@ def cmd_table_full_text_search(args):
         args: Parsed command line arguments.
     """
     from pypaimon.cli.cli import load_catalog_config, create_catalog
-    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
-    from pypaimon.table.file_store_table import FileStoreTable
 
     config_path = args.config
     config = load_catalog_config(config_path)
@@ -307,8 +311,7 @@ def cmd_table_full_text_search(args):
     limit = args.limit
 
     try:
-        if isinstance(table, FileStoreTable):
-            table = table._copy_with_snapshot(TimeTravelUtil.resolve_snapshot(table))
+        table = table.pin_read_view()
         builder = table.new_full_text_search_builder()
         builder.with_query(args.column, args.query)
         builder.with_limit(limit)
@@ -327,7 +330,7 @@ def cmd_table_full_text_search(args):
     select_columns = args.select
     if select_columns:
         projection = [col.strip() for col in select_columns.split(',')]
-        available_fields = set(field.name for field in table.table_schema.fields)
+        available_fields = set(table.field_names)
         invalid_columns = [col for col in projection if col not in available_fields]
         if invalid_columns:
             print(f"Error: Column(s) {invalid_columns} do not exist in table '{table_identifier}'.",
@@ -337,9 +340,7 @@ def cmd_table_full_text_search(args):
 
     scan = read_builder.new_scan().with_global_index_result(result)
     plan = scan.plan()
-    splits = plan.splits()
-    read = read_builder.new_read()
-    df = read.to_pandas(splits)
+    df = read_builder.new_read().to_pandas(plan)
 
     output_format = getattr(args, 'format', 'table')
     if output_format == 'json':
@@ -363,13 +364,11 @@ def cmd_table_get(args):
     snapshot_id = getattr(args, 'snapshot_id', None)
     try:
         if snapshot_id is not None:
-            snapshot = table.snapshot_manager().get_snapshot_by_id(snapshot_id)
-            if snapshot is None:
-                raise ValueError(f"Snapshot {snapshot_id} not found for table '{args.table}'.")
+            snapshot = table.snapshot(snapshot_id)
             schema_id = snapshot.schema_id
             if schema_id is None:
                 raise ValueError(f"Snapshot {snapshot_id} does not contain a schema ID.")
-        table_schema = table.table_schema if schema_id is None else table.schema_manager.get_schema(schema_id)
+        table_schema = table.schema() if schema_id is None else table.schema_manager.get_schema(schema_id)
         if table_schema is None:
             raise ValueError(f"Schema {schema_id} not found for table '{args.table}'.")
         
@@ -401,18 +400,15 @@ def cmd_table_list_schemas(args):
     """
     table = _open_schema_table(args)
     try:
-        manager = table.schema_manager
-        schemas = []
-        for schema_id in sorted(manager._list_versioned_files()):
-            schema = manager.get_schema(schema_id)
-            if schema is None:
-                continue
-            schemas.append(schema)
-            if args.limit is not None and len(schemas) >= args.limit:
-                break
-        
+        schemas = table.schema_manager.list_all(args.limit)
+
         if args.format == 'json':
-            print(json.dumps([json.loads(JSON.to_json(s)) for s in schemas], ensure_ascii=False, indent=2))
+            from pypaimon.schema.data_types import DataField
+            records = [JSON.to_dict(schema) for schema in schemas]
+            for record in records:
+                # The CLI always spells out nullability for nested types.
+                record['fields'] = [DataField.from_dict(f).to_dict() for f in record['fields']]
+            print(json.dumps(records, ensure_ascii=False, indent=2))
         elif not schemas:
             print(f"No schemas found for table '{args.table}'.")
         else:
@@ -420,7 +416,8 @@ def cmd_table_list_schemas(args):
             rows = []
             for s in schemas:
                 row = [str(s.id)]
-                for value in ([f.to_dict() for f in s.fields], s.partition_keys, s.primary_keys, s.options):
+                options = dict(sorted(s.options.items()))
+                for value in ([f.to_dict() for f in s.fields], s.partition_keys, s.primary_keys, options):
                     row.append(json.dumps(value, ensure_ascii=False, separators=(',', ':')))
                 update_time = _snapshot_commit_time(s.time_millis) if s.time_millis is not None else '-'
                 row.extend([s.comment, update_time])
@@ -443,19 +440,13 @@ def cmd_table_snapshot(args):
     Args:
         args: Parsed command line arguments.
     """
-    manager = _open_snapshot_manager(args)
+    table = _open_schema_table(args)
     snapshot_id = getattr(args, 'snapshot_id', None)
     try:
-        snapshot = (
-            # Get latest snapshot
-            manager.get_latest_snapshot() if snapshot_id is None
-            else manager.get_snapshot_by_id(snapshot_id)
-        )
+        snapshot = table.latest_snapshot() if snapshot_id is None else table.snapshot(snapshot_id)
         if snapshot is None:
-            if snapshot_id is None:
-                raise ValueError(f"No snapshot found for table '{args.table}'.")
-            raise ValueError(f"Snapshot {snapshot_id} not found for table '{args.table}'.")
-        
+            raise ValueError(f"No snapshot found for table '{args.table}'.")
+
         if getattr(args, 'format', 'json') == 'json':
             # Output snapshot as JSON
             print(JSON.to_json(snapshot, indent=2))
@@ -482,21 +473,10 @@ def cmd_table_list_snapshots(args):
     Args:
         args: Parsed command line arguments.
     """
-    manager = _open_snapshot_manager(args)
+    table = _open_schema_table(args)
     try:
-        snapshots = []
-        for snapshot_id in manager.list_snapshot_ids():
-            try:
-                snapshot = manager.get_snapshot_by_id(snapshot_id)
-            except FileNotFoundError:
-                # Expiration can remove a file between listing and opening it.
-                continue
-            if snapshot is None:
-                continue
-            snapshots.append(snapshot)
-            if args.limit is not None and len(snapshots) >= args.limit:
-                break
-        
+        snapshots = table.snapshot_manager().list_snapshots(args.limit)
+
         if args.format == 'json':
             # Preserve Snapshot's JSON field names, optional values and integers.
             print(json.dumps([json.loads(JSON.to_json(s)) for s in snapshots], ensure_ascii=False, indent=2))
@@ -517,6 +497,11 @@ def cmd_table_list_snapshots(args):
         sys.exit(1)
 
 
+def _check_raw_file_access(table):
+    if table.options.query_auth_enabled:
+        raise NotImplementedError('Raw file metadata is not supported on a query-auth table.')
+
+
 def cmd_table_list_manifests(args):
     """
     Execute the 'table list-manifests' command.
@@ -526,44 +511,13 @@ def cmd_table_list_manifests(args):
     Args:
         args: Parsed command line arguments.
     """
-    from pypaimon.manifest.manifest_list_manager import ManifestListManager
-    from pypaimon.utils.row_to_string import cast_row_to_string
-
-    table = _open_manifest_table(args)
+    table = _open_schema_table(args)
     try:
-        manager = table.snapshot_manager()
-        snapshot = (manager.get_latest_snapshot() if args.snapshot_id is None
-                    else manager.get_snapshot_by_id(args.snapshot_id))
-        if snapshot is None and args.snapshot_id is not None:
-            raise ValueError(f"Snapshot {args.snapshot_id} not found for table '{args.table}'.")
+        _check_raw_file_access(table)
+        snapshot = table.latest_snapshot() if args.snapshot_id is None else table.snapshot(args.snapshot_id)
 
-        manifests = []
-        kinds = ('base', 'delta', 'changelog') if args.type == 'all' else (args.type,)
-        if snapshot is not None:
-            list_manager = ManifestListManager(table)
-            for kind in kinds:
-                list_name = getattr(snapshot, kind + '_manifest_list')
-                if not list_name:
-                    continue
-                list_size = getattr(snapshot, kind + '_manifest_list_size')
-                for meta in list_manager.read(list_name, list_size):
-                    manifests.append({
-                        'type': kind,
-                        'manifest_list': list_name,
-                        'file_name': meta.file_name,
-                        'file_size': meta.file_size,
-                        'num_added_files': meta.num_added_files,
-                        'num_deleted_files': meta.num_deleted_files,
-                        'schema_id': meta.schema_id,
-                        'min_partition_stats': cast_row_to_string(meta.partition_stats.min_values),
-                        'max_partition_stats': cast_row_to_string(meta.partition_stats.max_values),
-                        'min_row_id': meta.min_row_id,
-                        'max_row_id': meta.max_row_id,
-                    })
-                    if args.limit is not None and len(manifests) >= args.limit:
-                        break
-                if args.limit is not None and len(manifests) >= args.limit:
-                    break
+        manifests = [] if snapshot is None else table.list_manifests(
+            snapshot, kind=args.type, limit=args.limit)
 
         snapshot_id = snapshot.id if snapshot is not None else None
         if args.format == 'json':
@@ -575,13 +529,11 @@ def cmd_table_list_manifests(args):
                 print(f"No manifests found for table '{args.table}'.")
                 return
             import pandas as pd
-            columns = ['file_name', 'file_size', 'num_added_files', 'num_deleted_files', 'schema_id',
-                       'min_partition_stats', 'max_partition_stats', 'min_row_id', 'max_row_id']
-            for kind in kinds:
-                group = [meta for meta in manifests if meta['type'] == kind]
-                if not group:
-                    continue
-                print('\n{} ({}):'.format(kind, group[0]['manifest_list']))
+            from itertools import groupby
+            from pypaimon.table.system.manifests_table import TABLE_TYPE
+            columns = [field.name for field in TABLE_TYPE.fields]
+            for (kind, name), group in groupby(manifests, key=lambda row: (row['type'], row['manifest_list'])):
+                print('\n{} ({}):'.format(kind, name))
                 # Convert before Pandas can coerce nullable row IDs to floats.
                 rows = [[_snapshot_display_value(meta[column]) for column in columns] for meta in group]
                 print(pd.DataFrame(rows, columns=columns).to_string(index=False))
@@ -599,21 +551,14 @@ def cmd_table_manifest(args):
     Args:
         args: Parsed command line arguments.
     """
-    from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-
-    table = _open_manifest_table(args)
+    table = _open_schema_table(args)
     try:
-        name = args.file
-        if not name or name in ('.', '..') or any(char in name for char in ('/', '\\', '\x00')):
-            raise ValueError('--file must be a file name within the table manifest directory.')
-        manager = ManifestFileManager(table)
-        # Reading a single file preserves DELETE entries and their original order.
-        entries = manager.read(name, drop_stats=False)
+        _check_raw_file_access(table)
         result = {
             'table': args.table,
-            'manifest_file': name,
-            'manifest_path': manager.manifest_path + '/' + name,
-            'entries': [_manifest_entry_to_dict(table, entry) for entry in entries],
+            'manifest_file': args.file,
+            'manifest_path': table.path_factory().manifest_path() + '/' + args.file,
+            'entries': table.inspect_manifest(args.file),
         }
         result = _manifest_json_value(result)
         if getattr(args, 'format', 'json') == 'json':
@@ -627,6 +572,22 @@ def cmd_table_manifest(args):
         sys.exit(1)
 
 
+def _file_metadata_view(table, snapshot_id):
+    _check_raw_file_access(table)
+    return table.snapshot_view(snapshot_id)
+
+
+def _read_system_table(view, name, limit, bucket=None):
+    from pypaimon.table.system.system_table_loader import load
+
+    builder = load(name, view).new_read_builder()
+    if bucket is not None:
+        builder.with_filter(builder.new_predicate_builder().equal('bucket', bucket))
+    if limit is not None:
+        builder.with_limit(limit)
+    return builder.new_read().to_arrow(builder.new_scan().plan().splits())
+
+
 def cmd_table_list_files(args):
     """
     Execute the 'table list-files' command.
@@ -636,23 +597,10 @@ def cmd_table_list_files(args):
     Args:
         args: Parsed command line arguments.
     """
-    from pypaimon.table.file_store_table import FileStoreTable
-    from pypaimon.table.system.files_table import FilesTable
-
     table = _open_schema_table(args)
     try:
-        if not isinstance(table, FileStoreTable):
-            raise ValueError('File listing is not supported for this table type; expected a FileStoreTable.')
-        if table.options.query_auth_enabled:
-            raise NotImplementedError('Raw file metadata is not supported on a query-auth table.')
-        # Pin the resolved snapshot, including an empty table, before reading its live files.
-        snapshot, view = _resolve_snapshot_view(table, args.snapshot_id, for_query=False)
-        files = FilesTable(view)._build_arrow_table()
-        if args.bucket is not None:
-            import pyarrow.compute as pc
-            files = files.filter(pc.equal(files.column('bucket'), args.bucket))
-        if args.limit is not None:
-            files = files.slice(0, args.limit)
+        snapshot, view = _file_metadata_view(table, args.snapshot_id)
+        files = _read_system_table(view, 'files', args.limit, args.bucket)
         files = files.rename_columns(['delete_row_count' if name == 'deleteRowCount' else name
                                       for name in files.column_names])
         snapshot_id = snapshot.id if snapshot is not None else None
@@ -692,15 +640,13 @@ def cmd_table_file(args):
     import pyarrow.fs as pafs
     import pyarrow.parquet as pq
 
-    from pypaimon.table.file_store_table import FileStoreTable
-    from pypaimon.table.system.files_table import _data_file_format
+    from pypaimon.utils.path import format_identifier
     from pypaimon.table.system.system_table import SystemTable
 
     table = _open_schema_table(args)
     try:
         base_table = table.base_table if isinstance(table, SystemTable) else table
-        if isinstance(base_table, FileStoreTable) and base_table.options.query_auth_enabled:
-            raise NotImplementedError('Raw file metadata is not supported on a query-auth table.')
+        _check_raw_file_access(base_table)
         status = None
         missing = None
         non_file_found = False
@@ -725,7 +671,7 @@ def cmd_table_file(args):
             if non_file_found:
                 raise ValueError('--file must point to a regular file.')
             raise missing
-        file_format = _data_file_format(basename(status.path)).lower()
+        file_format = format_identifier(basename(status.path)).lower()
         if file_format != 'parquet':
             raise ValueError('Unsupported file format. Only Parquet files are supported.')
         with table.file_io.new_input_stream(io_path) as stream:
@@ -782,24 +728,19 @@ def cmd_table_list_indexes(args):
     Args:
         args: Parsed command line arguments.
     """
-    from pypaimon.table.file_store_table import FileStoreTable
-    from pypaimon.table.system.table_indexes_table import TableIndexesTable
-
     table = _open_schema_table(args)
     try:
-        if not isinstance(table, FileStoreTable):
-            raise ValueError('Cannot list indexes for this table type (expected a FileStoreTable).')
-        snapshot, view = _resolve_snapshot_view(table, args.snapshot_id)
-        indexes = TableIndexesTable(view)._build_arrow_table()
-        if indexes.num_rows == 0 and snapshot is not None and snapshot.index_manifest:
-            # The system table also returns no rows when its referenced manifest is missing.
-            view.file_io.get_file_status(f"{view.path_factory().manifest_path()}/{snapshot.index_manifest}")
-        if args.limit is not None:
-            indexes = indexes.slice(0, args.limit)
+        snapshot, view = table.snapshot_view(args.snapshot_id)
         snapshot_id = snapshot.id if snapshot is not None else None
-        # Column conversion preserves nullable integers and nested deletion-vector ranges on PyArrow 6.
-        columns = indexes.to_pydict()
-        rows = [dict(snapshot_id=snapshot_id, **dict(zip(columns, values))) for values in zip(*columns.values())]
+        rows = []
+        if snapshot is not None and snapshot.index_manifest:
+            indexes = _read_system_table(view, 'table_indexes', args.limit)
+            if indexes.num_rows == 0:
+                # Distinguish an empty manifest from a missing file for the CLI.
+                view.file_io.get_file_status(f"{view.path_factory().manifest_path()}/{snapshot.index_manifest}")
+            # Keep nullable integers and nested deletion-vector ranges on PyArrow 6.
+            columns = indexes.to_pydict()
+            rows = [dict(snapshot_id=snapshot_id, **dict(zip(columns, values))) for values in zip(*columns.values())]
         if args.format == 'json':
             print(json.dumps({'table': args.table, 'snapshot_id': snapshot_id, 'indexes': rows},
                              ensure_ascii=False, indent=2, allow_nan=False))
@@ -823,21 +764,10 @@ def cmd_table_list_file_indexes(args):
     Args:
         args: Parsed command line arguments.
     """
-    from pypaimon.table.file_store_table import FileStoreTable
-    from pypaimon.table.system.file_indexes_table import FileIndexesTable
-
     table = _open_schema_table(args)
     try:
-        if not isinstance(table, FileStoreTable):
-            raise ValueError('Cannot list file indexes for this table type (expected a FileStoreTable).')
-        if table.options.query_auth_enabled:
-            raise NotImplementedError(
-                "System table 'file_indexes' is not supported on a query-auth table: it reports "
-                "raw file statistics, which column masking cannot be applied to.")
-        snapshot, view = _resolve_snapshot_view(table, args.snapshot_id)
-        indexes = FileIndexesTable(view)._build_arrow_table()
-        if args.limit is not None and indexes.num_rows > args.limit:
-            indexes = indexes.slice(0, args.limit)
+        snapshot, view = _file_metadata_view(table, args.snapshot_id)
+        indexes = _read_system_table(view, 'file_indexes', args.limit)
         snapshot_id = snapshot.id if snapshot is not None else None
         columns = indexes.to_pydict()
         rows = [dict(snapshot_id=snapshot_id, **dict(zip(columns, values))) for values in zip(*columns.values())]
@@ -864,21 +794,10 @@ def cmd_table_list_file_key_ranges(args):
     Args:
         args: Parsed command line arguments.
     """
-    from pypaimon.table.file_store_table import FileStoreTable
-    from pypaimon.table.system.file_key_ranges_table import FileKeyRangesTable
-
     table = _open_schema_table(args)
     try:
-        if not isinstance(table, FileStoreTable):
-            raise ValueError('Cannot list file key ranges for this table type (expected a FileStoreTable).')
-        if table.options.query_auth_enabled:
-            raise NotImplementedError(
-                "System table 'file_key_ranges' is not supported on a query-auth table: it reports "
-                "raw file statistics, which column masking cannot be applied to.")
-        snapshot, view = _resolve_snapshot_view(table, args.snapshot_id)
-        ranges = FileKeyRangesTable(view)._build_arrow_table()
-        if args.limit is not None:
-            ranges = ranges.slice(0, args.limit)
+        snapshot, view = _file_metadata_view(table, args.snapshot_id)
+        ranges = _read_system_table(view, 'file_key_ranges', args.limit)
         snapshot_id = snapshot.id if snapshot is not None else None
         columns = ranges.to_pydict()
         rows = [dict(snapshot_id=snapshot_id, **dict(zip(columns, values))) for values in zip(*columns.values())]
@@ -897,6 +816,38 @@ def cmd_table_list_file_key_ranges(args):
         sys.exit(1)
 
 
+def cmd_table_list_row_ranges(args):
+    """
+    Execute the 'table list-row-ranges' command.
+
+    Lists independently rewritable row ID ranges in a Data Evolution snapshot.
+
+    Args:
+        args: Parsed command line arguments.
+    """
+    table = _open_schema_table(args)
+    try:
+        snapshot, view = _file_metadata_view(table, args.snapshot_id)
+        ranges = _read_system_table(view, 'row_ranges', args.limit)
+        snapshot_id = snapshot.id if snapshot is not None else None
+        # $row_ranges already includes snapshot_id. Display it first like the other metadata commands.
+        names = ['snapshot_id'] + [name for name in ranges.column_names if name != 'snapshot_id']
+        columns = ranges.select(names).to_pydict()
+        rows = [dict(zip(names, values)) for values in zip(*columns.values())]
+        if args.format == 'json':
+            print(json.dumps({'table': args.table, 'snapshot_id': snapshot_id, 'row_ranges': rows},
+                             ensure_ascii=False, indent=2, allow_nan=False))
+        elif not rows:
+            print(f"No row ranges found for table '{args.table}' (snapshot {_snapshot_display_value(snapshot_id)}).")
+        else:
+            import pandas as pd
+            values = [[_snapshot_display_value(value) for value in row.values()] for row in rows]
+            print(pd.DataFrame(values, columns=names).to_string(index=False))
+    except Exception as e:
+        print(f"Error: Failed to list row ranges for table '{args.table}': {e}", file=sys.stderr)
+        sys.exit(1)
+
+
 def cmd_table_rollback(args):
     """
     Execute the 'table rollback' command.
@@ -909,7 +860,6 @@ def cmd_table_rollback(args):
         args: Parsed command line arguments.
     """
     from pypaimon.cli.cli import load_catalog_config, create_catalog
-    from pypaimon.table.file_store_table import FileStoreTable
 
     config = load_catalog_config(args.config)
     catalog = create_catalog(config)
@@ -919,11 +869,6 @@ def cmd_table_rollback(args):
         table = catalog.get_table(table_identifier)
     except Exception as e:
         print(f"Error: Failed to get table '{table_identifier}': {e}", file=sys.stderr)
-        sys.exit(1)
-
-    if not isinstance(table, FileStoreTable):
-        print(f"Error: Table '{table_identifier}' is not a FileStoreTable. "
-              f"Rollback operation is not supported for this table type.", file=sys.stderr)
         sys.exit(1)
 
     try:
@@ -1048,7 +993,7 @@ def cmd_table_import(args):
             sys.exit(1)
         
         if df.empty:
-            print("Warning: No data found in file '{input_file}'.", file=sys.stderr)
+            print(f"Warning: No data found in file '{input_file}'.", file=sys.stderr)
             return
         
     except FileNotFoundError:
@@ -1068,8 +1013,8 @@ def cmd_table_import(args):
         
         # Get table schema and convert DataFrame to match it
         import pyarrow as pa
-        from pypaimon.schema.data_types import PyarrowFieldParser
-        pa_schema = PyarrowFieldParser.from_paimon_schema(table.table_schema.fields)
+        from pypaimon.common.read_projection import table_arrow_schema
+        pa_schema = table_arrow_schema(table)
         
         # Convert DataFrame to PyArrow Table with the correct schema
         table_data = pa.Table.from_pandas(df, schema=pa_schema)
@@ -1359,7 +1304,7 @@ def cmd_table_drop_partition(args):
 
 
 def _open_schema_table(args):
-    """Load a file-store table for the schema inspection commands."""
+    """Load a table through the configured catalog."""
     from pypaimon.cli.cli import load_catalog_config, create_catalog
     
     # Parse table identifier
@@ -1381,141 +1326,14 @@ def _open_schema_table(args):
         sys.exit(1)
 
 
-def _resolve_snapshot_view(table, snapshot_id, *, for_query=True):
-    """Pin a file-store scan to one snapshot and resolve its read schema and layout."""
-    from pypaimon.table.file_store_table import FileStoreTable
-
-    if not isinstance(table, FileStoreTable):
-        raise ValueError('Reading a snapshot requires a FileStoreTable.')
-    manager = table.snapshot_manager()
-    if snapshot_id is None:
-        snapshot = manager.get_latest_snapshot()
-        # list-files displays the current schema's column statistics when no ID is specified.
-        if snapshot is None or not for_query:
-            return snapshot, table._copy_with_snapshot(snapshot)
-    else:
-        snapshot = manager.get_snapshot_by_id(snapshot_id)
-        if snapshot is None:
-            raise ValueError(f"Snapshot {snapshot_id} not found for table '{table.identifier.get_full_name()}'.")
-    dynamic_options = getattr(table, '_applied_dynamic_options', {})
-    layout_keys = {'partition.default-name', 'partition.legacy-name', 'data-file.path-directory'}
-    if snapshot.schema_id == table.table_schema.id and (not for_query or layout_keys.isdisjoint(dynamic_options)):
-        return snapshot, table._copy_with_snapshot(snapshot)
-    if snapshot.schema_id is None:
-        raise ValueError(f"Snapshot {snapshot.id} does not contain a schema ID.")
-
-    schema = table.schema_manager.get_schema(snapshot.schema_id)
-    if schema is None:
-        raise ValueError(f"Schema {snapshot.schema_id} not found for snapshot {snapshot.id}.")
-    options = table._exclude_current_schema_field_options(schema, table.options.options, set(dynamic_options))
-    if for_query:
-        # Use the snapshot's directory layout and honor explicit overrides of its merge options.
-        merge_keys = {'bucket', 'bucket-key', 'merge-engine', 'sequence.field', 'sequence.field.sort-order',
-                      'ignore-delete', 'changelog-producer', 'deletion-vectors.enabled',
-                      'deletion-vectors.merge-on-read'}
-        prefixes = ('fields.', 'aggregation.', 'partial-update.', 'deduplicate.', 'first-row.')
-        merge_keys.update(key for key in options.keys() | schema.options.keys() if key.startswith(prefixes))
-        for key in layout_keys | (merge_keys - dynamic_options.keys()):
-            if key in schema.options:
-                options[key] = schema.options[key]
-            else:
-                options.pop(key, None)
-    view = FileStoreTable(table.file_io, table.identifier, table.table_path,
-                          schema.copy(new_options=options), table.catalog_environment)
-    view._applied_dynamic_options = dict(dynamic_options)
-    return snapshot, view._copy_with_snapshot(snapshot)
-
-
-def _open_snapshot_manager(args):
-    """Load a file-store table for the snapshot inspection commands."""
-    from pypaimon.cli.cli import load_catalog_config, create_catalog
-    from pypaimon.table.file_store_table import FileStoreTable
-    
-    # Parse table identifier
-    table_identifier = _parse_table_identifier(args.table)
-    
-    try:
-        # Load catalog configuration
-        config = load_catalog_config(args.config)
-        
-        # Create catalog
-        catalog = create_catalog(config)
-        
-        # Get table
-        table = catalog.get_table(table_identifier)
-        
-        # Check if table is FileStoreTable
-        if not isinstance(table, FileStoreTable):
-            raise ValueError('Snapshot operation is not supported for this table type; '
-                             'expected a FileStoreTable.')
-        return table.snapshot_manager()
-    except Exception as e:
-        print(f"Error: Failed to get table '{table_identifier}': {e}", file=sys.stderr)
-        sys.exit(1)
-
-
-def _open_manifest_table(args):
-    """Load a file-store table for the manifest inspection commands."""
-    from pypaimon.table.file_store_table import FileStoreTable
-
-    table = _open_schema_table(args)
-    if not isinstance(table, FileStoreTable):
-        print('Error: Manifest inspection is not supported for this table type; expected a FileStoreTable.',
-              file=sys.stderr)
-        sys.exit(1)
-    return table
-
-
-def _manifest_entry_to_dict(table, entry):
-    """Keep all stored file metadata and add the resolved data-file path and format."""
-    from dataclasses import fields
-    from pypaimon.table.system.files_table import _data_file_format, _metadata_file_path
-
-    meta = entry.file
-    file = {field.name: getattr(meta, field.name) for field in fields(meta)}
-    if table.primary_keys and meta.schema_id != table.table_schema.id:
-        schema = table.schema_manager.get_schema(meta.schema_id)
-        key_names = [name for name in schema.primary_keys if name not in schema.partition_keys]
-        # Key types cannot change, but the reader uses the latest key names.
-        # Restore the names recorded by this file's schema after a rename.
-        for name in ('min_key', 'max_key', 'key_stats'):
-            file[name] = _manifest_json_value(file[name], key_names)
-    file['file_path'] = _metadata_file_path(table, entry)
-    file['file_format'] = _data_file_format(meta.file_name)
-    file['file_source'] = {0: 'APPEND', 1: 'COMPACT'}.get(meta.file_source, meta.file_source)
-    return {
-        'kind': {0: 'ADD', 1: 'DELETE'}.get(entry.kind, entry.kind),
-        'partition': entry.partition,
-        'bucket': entry.bucket,
-        'total_buckets': entry.total_buckets,
-        'file': file,
-    }
-
-
-def _manifest_json_value(value, field_names=None):
+def _manifest_json_value(value):
     """Render decoded metadata without losing integers, decimal precision or binary values."""
     import base64
     import math
     from datetime import date, time
     from decimal import Decimal
     from pypaimon.data.timestamp import Timestamp
-    from pypaimon.manifest.schema.simple_stats import SimpleStats
-    from pypaimon.table.row.internal_row import InternalRow
 
-    if isinstance(value, InternalRow):
-        names = [field.name for field in value.fields] if field_names is None else field_names
-        # Empty stats can retain schema fields even when the stored row has no values.
-        return {name: _manifest_json_value(value.get_field(i)) for i, name in enumerate(names[:len(value)])}
-    if isinstance(value, SimpleStats):
-        counts = value.null_counts
-        names = [field.name for field in value.min_values.fields] if field_names is None else field_names
-        return {
-            'min_values': _manifest_json_value(value.min_values, names),
-            'max_values': _manifest_json_value(value.max_values, names),
-            'null_counts': None if counts is None else {
-                name: counts[i] if i < len(counts) else None for i, name in enumerate(names)
-            },
-        }
     if isinstance(value, dict):
         return {key: _manifest_json_value(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
@@ -1549,7 +1367,7 @@ def _table_file_paths(table, path):
     if literal == uri:
         return
 
-    table_uri = file_uri(getattr(table, 'table_path', None))
+    table_uri = file_uri(table.location())
     if table_uri and '%' in table_uri:
         # Metadata paths have a URI-encoded table root and literal partition directories.
         logical_root = Path(to_file_io_path(table_uri))
@@ -1838,6 +1656,25 @@ def add_table_subcommands(table_parser):
     )
     list_file_key_ranges_parser.set_defaults(func=cmd_table_list_file_key_ranges)
 
+    # table list-row-ranges command
+    list_row_ranges_parser = table_subparsers.add_parser(
+        'list-row-ranges', help='List independently rewritable row ID ranges in a Data Evolution table'
+    )
+    list_row_ranges_parser.add_argument('table', help='Table identifier in format: database.table')
+    list_row_ranges_parser.add_argument(
+        '--snapshot-id', type=_positive_int, default=None,
+        help='Snapshot ID to inspect (default: the latest snapshot)'
+    )
+    list_row_ranges_parser.add_argument(
+        '--limit', '-l', type=_positive_int, default=None,
+        help='Maximum number of row ID ranges to display (default: all)'
+    )
+    list_row_ranges_parser.add_argument(
+        '--format', '-f', choices=['table', 'json'], default='table',
+        help='Output format: table (default) or json'
+    )
+    list_row_ranges_parser.set_defaults(func=cmd_table_list_row_ranges)
+
     # table rollback command
     rollback_parser = table_subparsers.add_parser(
         'rollback',
@@ -1932,7 +1769,7 @@ def add_table_subcommands(table_parser):
         '--pattern', '-p',
         type=str,
         default=None,
-        help='Partition name pattern to filter partitions (e.g., "dt=2024*")'
+        help='Partition name pattern for REST catalogs (e.g., "dt=2024*")'
     )
     list_partitions_parser.add_argument(
         '--format', '-f',

@@ -27,19 +27,18 @@ import pytest
 from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.execution.python.read.split_read import SplitRead
 from pypaimon.multimodal.query import BatchVectorQuery
-from pypaimon.table.source.primary_key_scored_result import (
-    PrimaryKeyScoredResult, PrimaryKeySearchPosition, _partition_bytes,
-)
+from pypaimon.execution.python.read.search.primary_key_splits import _partition_bytes
+from pypaimon.table.source.primary_key_scored_result import PrimaryKeyScoredResult, PrimaryKeySearchPosition
 from pypaimon.tests.primary_key_global_index_golden_test import GOLDEN_ARCHIVE
+from pypaimon.tests.split_utils import python_split
 
 
 @pytest.fixture(params=[1, 3])
 def table(tmp_path, request):
     with tarfile.open(GOLDEN_ARCHIVE, "r:gz") as archive:
         archive.extractall(tmp_path)
-    return CatalogFactory.create({"warehouse": str(tmp_path)}).get_table(
+    return CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": "false"}).get_table(
         "default.test_pk_vector_golden").copy({
-            "read.native.enabled": "false", "scan.native-plan.enabled": "false",
             "read.parallelism": str(request.param), "read.batch-size": "2",
         })
 
@@ -130,7 +129,7 @@ def test_disjoint_queries_keep_multi_file_lookup(table, tmp_path):
     split_counts = []
 
     def read(reader, splits):
-        split_counts.append(len(splits))
+        split_counts.append(len(splits.splits() if hasattr(splits, "splits") else splits))
         return to_arrow(reader, splits)
 
     with patch.object(TableRead, "to_arrow", read):
@@ -151,25 +150,35 @@ def test_post_filter_keeps_per_query_membership_and_limit(table):
     assert [t.num_rows for t in actual] == [0, 2, 0]
 
 
-def test_shared_lookup_respects_deletion_positions(table, tmp_path):
+@pytest.mark.parametrize("deleted_position,expected_counts", [
+    (1, [1, 1, 2]),
+    (3, [2, 2, 2]),
+])
+def test_shared_lookup_respects_deletion_positions(table, tmp_path, deleted_position, expected_counts):
     from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
+    from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
     from pypaimon.table.source.deletion_file import DeletionFile
 
     plan = source_plan(table)
     source = copy.deepcopy(plan.splits()[0].data_split)
     vector = BitmapDeletionVector()
-    vector.delete(1)
+    vector.delete(deleted_position)
     data = vector.serialize()
     path = tmp_path / "deleted.dv"
     path.write_bytes(data)
-    source.data_deletion_files = [DeletionFile(str(path), 0, len(data) - 8, 1)]
+    deletion = DeletionFile(str(path), 0, len(data) - 8, 1)
+    source.data_deletion_files = [deletion]
     results = [result(plan.snapshot_id, source, rows) for rows in ([0, 1], [1, 2], [0, 2])]
     execution = query(table, 3, ["id"])
     expected = [execution._read_global_index_result(r) for r in results]
-    actual, opened = lookup_reads(execution, results)
+    with patch.object(DeletionVector, "read", wraps=DeletionVector.read) as read:
+        actual, opened = lookup_reads(execution, results)
+    read.assert_called_once()
     assert [t.to_pylist() for t in actual] == [t.to_pylist() for t in expected]
-    assert [t.num_rows for t in actual] == [1, 1, 2]
+    assert [t.num_rows for t in actual] == expected_counts
     assert len(opened) == 1
+    for item in results:
+        assert item.splits[0].data_split().data_deletion_files == [deletion]
 
 
 def test_limit_is_applied_after_scattering_shared_rows(table):
@@ -226,3 +235,48 @@ def test_same_file_name_in_different_buckets_has_distinct_rows(table, projection
         assert actual[0].column("id").to_pylist() == [1, 3, 101]
     assert len(opened) == 2
     assert {path for path, _ in opened} == {left.files[0].file_path, file.file_path}
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_primary_key_search_respects_read_parallelism(tmp_path, count):
+    with tarfile.open(GOLDEN_ARCHIVE, "r:gz") as archive:
+        archive.extractall(tmp_path)
+    table = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": "true"}).get_table(
+        "default.test_pk_vector_golden")
+    with pytest.raises(ValueError, match=r"read.parallelism must be >= 1"):
+        query(table.copy({"read.parallelism": "0"}), count, ["id"]).to_arrow()
+    batches = query(table.copy({"read.parallelism": "2"}), count, ["id"]).to_arrow()
+    assert [batch.column("id").to_pylist() for batch in batches] == [[1, 2]] * count
+
+
+@pytest.mark.parametrize("projection", [["id", "id"], ["embedding", "id"], None])
+@pytest.mark.parametrize("deleted", [False, True])
+@pytest.mark.parametrize("predicate", [None, "id >= 3"])
+@pytest.mark.parametrize("batch_size", [2, 1024])
+def test_batch_lookup_matches_independent_scans(tmp_path, projection, deleted, predicate, batch_size):
+    from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
+    from pypaimon.table.source.deletion_file import DeletionFile
+
+    with tarfile.open(GOLDEN_ARCHIVE, "r:gz") as archive:
+        archive.extractall(tmp_path)
+    table = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": "true"}).get_table(
+        "default.test_pk_vector_golden").copy({"read.batch-size": str(batch_size)})
+    plan = source_plan(table)
+    source = python_split(plan.splits()[0].data_split())
+    if deleted:
+        vector = BitmapDeletionVector()
+        vector.delete(1)
+        data = vector.serialize()
+        path = tmp_path / "deleted.dv"
+        path.write_bytes(data)
+        source.data_deletion_files = [DeletionFile(str(path), 0, len(data) - 8, 1)]
+    snapshot_id = plan.snapshot().id
+    results = [result(snapshot_id, source, rows) for rows in ([0, 2], [1, 2], [], [0, 2])]
+    execution = query(table, projection=projection, limit=1)
+    if predicate is not None:
+        execution = execution.where(predicate)
+    expected = [execution._read_global_index_result(r) for r in results]
+    with patch.object(type(execution), "_read_global_index_result", side_effect=AssertionError("per-query read")):
+        actual = execution._read_batch_results(results)
+    assert [t.num_rows for t in actual] == [1, 1, 0, 1]
+    assert all(a.equals(b) for a, b in zip(actual, expected))

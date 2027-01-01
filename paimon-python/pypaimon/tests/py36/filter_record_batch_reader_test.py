@@ -27,10 +27,11 @@ import pyarrow as pa
 import pytest
 from parameterized import parameterized
 
+from pypaimon.execution.python.read.predicate import TESTERS
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.python.read.reader.filter_record_batch_reader import (FilterRecordBatchReader)
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField
 
 
@@ -361,6 +362,16 @@ def test_row_filter_timestamp_boundaries(unit, raw, literal):
     reader.close()
 
 
+def test_row_filter_with_decimal256_projection():
+    batch = pa.RecordBatch.from_arrays([
+        pa.array(['keep', 'skip']),
+        pa.array([Decimal('1e-38'), Decimal('2')], type=pa.decimal256(76, 38))
+    ], names=['name', 'amount'])
+    reader = FilterRecordBatchReader(_Batches([batch]), Predicate('like', 0, 'name', ['keep']))
+    assert reader.read_arrow_batch().column('amount').to_pylist() == [Decimal('1e-38')]
+    reader.close()
+
+
 @pytest.mark.parametrize('unit', ['s', 'ms', 'us', 'ns'])
 @pytest.mark.parametrize('tz', [None, 'UTC'])
 def test_row_filter_timestamp_units_and_timezones(unit, tz):
@@ -507,12 +518,12 @@ def test_row_filter_reuses_timestamp_literals_across_batches():
     ('notIn', [pa.scalar(1, type=pa.time64('ns')), None], []),
 ])
 def test_time_scalar_filter_on_millisecond_column(method, literals, expected):
-    from pypaimon.read.read_builder import _normalize_filter
+    from pypaimon.common.predicate_utils import normalize_filter
 
     batch = pa.RecordBatch.from_arrays([
         pa.array([1, 2, 3, 4]), pa.array([0, 1000, 2000, None], type=pa.time32('ms')),
     ], ['id', 'tm'])
-    predicate = _normalize_filter(Predicate(method, 1, 'tm', literals), [])
+    predicate = normalize_filter(Predicate(method, 1, 'tm', literals), [])
     reader = FilterRecordBatchReader(_Batches([batch]), predicate)
     result = reader.read_arrow_batch()
     assert ([] if result is None else result.column('id').to_pylist()) == expected
@@ -524,7 +535,7 @@ def test_time_scalar_filter_on_millisecond_column(method, literals, expected):
 ])
 @pytest.mark.parametrize('arrow_literal', [False, True])
 def test_row_filter_skips_subunit_membership_literals(monkeypatch, method, has_null, expected, arrow_literal):
-    from pypaimon.read.read_builder import _normalize_filter
+    from pypaimon.common.predicate_utils import normalize_filter
 
     batch = pa.RecordBatch.from_arrays([
         pa.array(['keep'] * 4), pa.array([-1, 0, 1, None], type=pa.timestamp('us')),
@@ -537,7 +548,7 @@ def test_row_filter_skips_subunit_membership_literals(monkeypatch, method, has_n
     predicate = Predicate('and', None, None, [
         Predicate('like', 0, 'name', ['k%p']), Predicate(method, 1, 'ts', values),
     ])
-    tester = Predicate.testers[method]
+    tester = TESTERS[method]
     compare = tester.test_by_value
 
     def check_candidates(value, literals):
@@ -545,7 +556,7 @@ def test_row_filter_skips_subunit_membership_literals(monkeypatch, method, has_n
         return compare(value, literals)
 
     monkeypatch.setattr(tester, 'test_by_value', check_candidates)
-    reader = FilterRecordBatchReader(_Batches([batch]), _normalize_filter(predicate, []))
+    reader = FilterRecordBatchReader(_Batches([batch]), normalize_filter(predicate, []))
     result = reader.read_arrow_batch()
     assert ([] if result is None else result.column('ts').cast(pa.int64()).to_pylist()) == expected
     reader.close()

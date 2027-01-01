@@ -20,9 +20,10 @@ import tempfile
 import unittest
 import uuid
 
-from pypaimon.api.api_response import ConfigResponse
-from pypaimon.api.auth import BearTokenAuthProvider
-from pypaimon.api.rest_api import RESTApi, IllegalArgumentError
+from pypaimon.execution.python.rest.api_response import ConfigResponse
+from pypaimon.execution.python.rest.auth import BearTokenAuthProvider
+from pypaimon.execution.python.rest.rest_api import RESTApi
+from pypaimon.catalog.catalog_exception import IllegalArgumentError
 from pypaimon.catalog.catalog_exception import (
     FunctionNotExistException,
     FunctionAlreadyExistException,
@@ -30,7 +31,7 @@ from pypaimon.catalog.catalog_exception import (
     DefinitionNotExistException,
 )
 from pypaimon.catalog.catalog_context import CatalogContext
-from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
 from pypaimon.function.function import FunctionImpl
@@ -74,6 +75,44 @@ def _mock_function(identifier: Identifier) -> FunctionImpl:
         comment="comment",
         options={},
     )
+
+
+def test_create_function_in_another_database(rest_client):
+    rest_client.create_database("dst", True)
+    source = Identifier.create("default", "area")
+    target = Identifier.create("dst", "area")
+    rest_client.create_function(source, _mock_function(source))
+    rest_client.create_function(target, rest_client.get_function(source))
+    assert rest_client.get_function(target) == _mock_function(target)
+
+
+def test_function_metadata_round_trip(rest_client):
+    identifier = Identifier.create("default", "area")
+    function = _mock_function(identifier)
+    rest_client.create_function(identifier, function, False)
+
+    def check_metadata():
+        stored = rest_client.get_function(identifier)
+        page = rest_client.list_function_details_paged("default")
+        assert page.elements == [stored]
+        assert rest_client.list_functions_paged_globally().elements == [identifier]
+        assert stored.input_params() == function.input_params()
+        assert stored.return_params() == function.return_params()
+        return stored
+
+    assert check_metadata() == function
+    rest_client.alter_function(identifier, [
+        FunctionChange.set_option("k", "v"),
+        FunctionChange.remove_option("k"),
+        FunctionChange.update_comment(None),
+        FunctionChange.add_definition("extra", FunctionDefinition.sql("x")),
+        FunctionChange.update_definition("extra", FunctionDefinition.sql("x + 1")),
+        FunctionChange.drop_definition("flink"),
+    ])
+    stored = check_metadata()
+    assert stored.options() == {} and stored.comment() is None
+    assert stored.definition("extra") == FunctionDefinition.sql("x + 1")
+    assert stored.definition("flink") is None
 
 
 class RESTFunctionTest(unittest.TestCase):

@@ -25,6 +25,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.source.split import split_files
+from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.table.row.offset_row import OffsetRow
 from pypaimon.table.row.vector import Vector
@@ -265,7 +267,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
         # Verify file names: should have both normal files and .vector.vortex
         all_files = []
         for msg in commit_messages:
-            all_files.extend(msg.new_files)
+            all_files.extend(message_files(msg))
 
         normal_files = [f for f in all_files if not DataFileMeta.is_vector_file(f.file_name)]
         vector_files = [f for f in all_files if DataFileMeta.is_vector_file(f.file_name)]
@@ -294,9 +296,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
         self.assertEqual(embed_by_id[2], [4.0, 5.0, 6.0])
         self.assertEqual(embed_by_id[3], [7.0, 8.0, 9.0])
 
-    @pytest.mark.python_plan
-    @pytest.mark.python_write
-    @pytest.mark.python_commit
+    @pytest.mark.usefixtures("python_catalog")
     def test_vector_table_partial_update_shared_vector_file(self):
         from pypaimon.utils.range import Range
 
@@ -329,7 +329,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
         writer.write_arrow(initial)
         messages = writer.prepare_commit()
         self.assertEqual([['embedding', 'embedding_v2']], [
-            file.write_cols for message in messages for file in message.new_files
+            file.write_cols for message in messages for file in message_files(message)
             if DataFileMeta.is_vector_file(file.file_name)
         ])
         commit = builder.new_commit()
@@ -349,7 +349,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
         updater = builder.new_update().with_update_type(['embedding'])
         messages = updater.update_by_arrow_with_row_id(updates)
         self.assertEqual([['embedding']], [
-            file.write_cols for message in messages for file in message.new_files
+            file.write_cols for message in messages for file in message_files(message)
             if DataFileMeta.is_vector_file(file.file_name)
         ])
         commit = builder.new_commit()
@@ -373,7 +373,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
         builder = table.new_batch_write_builder()
         writer = builder.new_write().with_write_type(['embedding'])
         writer.write_arrow(pa.table({'embedding': pa.array([None], type=vector_type)}))
-        messages = writer.prepare_commit()
+        messages = python_messages(writer.prepare_commit())
         files = [file for message in messages for file in message.new_files]
         self.assertEqual(1, len(files))
         self.assertTrue(DataFileMeta.is_vector_file(files[0].file_name))
@@ -388,9 +388,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
         self.assertEqual(dict(expected, _ROW_ID=[row_id, second_row_id]),
                          read(['embedding_v2', '_ROW_ID', 'embedding']).to_pydict())
 
-    @pytest.mark.python_plan
-    @pytest.mark.python_write
-    @pytest.mark.python_commit
+    @pytest.mark.usefixtures("python_catalog")
     def test_vector_updates_across_inline_and_dedicated_files(self):
         from pypaimon.schema.schema_change import SchemaChange
 
@@ -433,9 +431,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
             expected['embedding'] = [[3., 3.]]
             self.assertEqual(expected, result)
 
-    @pytest.mark.python_plan
-    @pytest.mark.python_write
-    @pytest.mark.python_commit
+    @pytest.mark.usefixtures("python_catalog")
     def test_null_predicates_after_switching_to_dedicated_vector_files(self):
         from pypaimon.schema.schema_change import SchemaChange
 
@@ -481,9 +477,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
                 self.assertTrue(splits)
                 self.assertEqual(expected, reader.new_read().to_arrow(splits).to_pydict())
 
-    @pytest.mark.python_plan
-    @pytest.mark.python_write
-    @pytest.mark.python_commit
+    @pytest.mark.usefixtures("python_catalog")
     def test_rolled_vector_updates(self):
         vortex = pytest.importorskip('vortex')
         cases = [
@@ -494,9 +488,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
             with self.subTest(layout=case):
                 self._assert_rolled_vector_update(vortex, *case)
 
-    @pytest.mark.python_plan
-    @pytest.mark.python_write
-    @pytest.mark.python_commit
+    @pytest.mark.usefixtures("python_catalog")
     def test_rolled_update_of_shared_vector_file(self):
         vortex = pytest.importorskip('vortex')
         for updated_row_count in (80, 72):
@@ -504,9 +496,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
                 self._assert_rolled_vector_update(
                     vortex, '1MB', '1KB', updated_row_count, False, shared_vector_file=True)
 
-    @pytest.mark.python_plan
-    @pytest.mark.python_write
-    @pytest.mark.python_commit
+    @pytest.mark.usefixtures("python_catalog")
     def test_rolled_vector_backfill_decodes_parquet_anchor_once(self):
         from pypaimon.execution.python.read.reader.format_pyarrow_reader import FormatPyArrowReader
         from pypaimon.schema.data_types import AtomicType, VectorType
@@ -599,7 +589,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
         table = self.catalog.get_table(table_name)
         builder = table.new_read_builder()
         splits = builder.new_scan().plan().splits()
-        files = [file for split in splits for file in split.files]
+        files = [file for split in splits for file in split_files(split)]
         normal_files = [file for file in files if not DataFileMeta.is_vector_file(file.file_name)]
         self.assertEqual([row_count], [file.row_count for file in normal_files])
         updated_ranges = [(start, updated_rows_per_file)
@@ -676,7 +666,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
             writer = writer.with_write_type(data.column_names)
         for batch in data.to_batches(max_chunksize=rows_per_batch):
             writer.write_arrow(pa.Table.from_batches([batch]))
-        messages = writer.prepare_commit()
+        messages = python_messages(writer.prepare_commit())
         if first_row_id is not None:
             # Stage a replacement for each rolled vector range.
             for message in messages:
@@ -717,7 +707,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
         ))
         initial_messages = w.prepare_commit()
         initial_files = [
-            file for message in initial_messages for file in message.new_files
+            file for message in initial_messages for file in message_files(message)
         ]
         normal_file = next(
             file for file in initial_files
@@ -882,7 +872,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
             ))
         commit_messages = w.prepare_commit()
         normal_files = [
-            f for msg in commit_messages for f in msg.new_files
+            f for msg in commit_messages for f in message_files(msg)
             if not DataFileMeta.is_vector_file(f.file_name)
         ]
         self.assertGreaterEqual(len(normal_files), 2)
@@ -905,7 +895,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
         updater = update_builder.new_update().new_update_by_row_id()
         msgs = updater.update_columns(update_data, ['name'])
         update_normal_files = [
-            f for msg in msgs for f in msg.new_files
+            f for msg in msgs for f in message_files(msg)
             if not DataFileMeta.is_vector_file(f.file_name)
         ]
         self.assertGreaterEqual(len(update_normal_files), 2)

@@ -18,10 +18,11 @@
 import os
 from typing import List, Set, Tuple
 
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
-from pypaimon.read.plan import Plan
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
+from pypaimon.execution.python.read.plan import Plan
 from pypaimon.execution.python.read.scanner.append_table_split_generator import \
     AppendTableSplitGenerator
 from pypaimon.snapshot.snapshot import Snapshot
@@ -36,15 +37,15 @@ class IncrementalDiffScanner:
     """
 
     def __init__(self, table):
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.execution.python.file_store_table import FileStoreTable
 
         self.table: FileStoreTable = table
         self.manifest_list_manager = ManifestListManager(table)
         self.manifest_file_manager = ManifestFileManager(table)
 
         options = self.table.options
-        self.target_split_size = options.source_split_target_size()
-        self.open_file_cost = options.source_split_open_file_cost()
+        self.target_split_size = options.get(py_options.SOURCE_SPLIT_TARGET_SIZE).get_bytes()
+        self.open_file_cost = options.get(py_options.SOURCE_SPLIT_OPEN_FILE_COST).get_bytes()
 
     def scan(self, start_snapshot: Snapshot, end_snapshot: Snapshot) -> Plan:
         """Scan files added between start (exclusive) and end (inclusive) snapshots."""
@@ -72,7 +73,7 @@ class IncrementalDiffScanner:
         start_manifest_files = self.manifest_list_manager.read_all(start_snapshot)
         end_manifest_files = self.manifest_list_manager.read_all(end_snapshot)
 
-        max_workers = self.table.options.scan_manifest_parallelism(os.cpu_count() or 8)
+        max_workers = self.table.options.get(py_options.SCAN_MANIFEST_PARALLELISM, os.cpu_count() or 8)
 
         start_entries = self.manifest_file_manager.read_entries_parallel(
             start_manifest_files,

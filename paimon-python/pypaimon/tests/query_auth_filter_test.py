@@ -47,11 +47,10 @@ def arrow_rows(data):
 @pytest.fixture(params=['append', 'primary-key', 'data-evolution',
                         'partitioned-append', 'partitioned-primary-key'])
 def table(request, tmp_path):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
+    catalog = CatalogFactory.create({'native.enabled': False, 'warehouse': str(tmp_path / 'warehouse')})
     catalog.create_database('db', True)
     fields = pa.schema([('id', pa.int32()), ('secret', pa.string()), ('salt', pa.string())])
-    options = {'file.format': 'parquet', 'write.native.enabled': 'false',
-               'source.split.target-size': '1 b', 'source.split.open-file-cost': '1 b'}
+    options = {'file.format': 'parquet', 'source.split.target-size': '1 b', 'source.split.open-file-cost': '1 b'}
     if request.param == 'data-evolution':
         options.update({'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true'})
     primary_key = 'primary-key' in request.param
@@ -155,9 +154,8 @@ def test_limit_is_applied_after_masked_filter(table):
     assert read(table, predicate, projection=['id'], limit=1) == [{'id': 2}]
 
 
-def test_plan_all_authorizes_every_column_before_exposing_inventory(table):
+def test_all_files_requires_authorization_for_every_column(table):
     from pypaimon.catalog.catalog_exception import TableNoPermissionException
-    table = table.copy({'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'})
     selected = []
 
     def auth(select):
@@ -170,7 +168,7 @@ def test_plan_all_authorizes_every_column_before_exposing_inventory(table):
     scan = table.new_read_builder().with_projection(['id']).new_scan()
     assert scan.plan().splits()
     with pytest.raises(TableNoPermissionException):
-        scan.plan_all()
+        scan.plan(all_files=True)
     assert selected == [['id'], None]
 
 
@@ -290,16 +288,11 @@ def test_explain_keeps_masked_filter_candidates(table):
 
 
 @pytest.mark.parametrize('table', ['partitioned-append', 'partitioned-primary-key'], indirect=True)
-@pytest.mark.parametrize('file_scanner_selector', [False, True])
-def test_explicit_partition_filter_on_masked_key_is_rejected(table, file_scanner_selector):
+def test_explicit_partition_filter_on_masked_key_is_rejected(table):
     authorize(table, rules())
     predicate = PredicateBuilder(table.fields).equal('secret', 'alpha')
     builder = table.new_read_builder()
-    if file_scanner_selector:
-        scan = builder.new_scan()
-        scan.file_scanner.partition_key_predicate = predicate.new_index(0)
-    else:
-        scan = builder.with_partition_filter(predicate).new_scan()
+    scan = builder.with_partition_filter(predicate).new_scan()
     with pytest.raises(ValueError, match='partition filters cannot reference masked columns'):
         scan.plan()
 
@@ -315,9 +308,9 @@ def test_file_partition_selection_survives_masked_predicate_pruning(
     if derived_partition:
         predicate = predicates.and_predicates([predicate, predicates.equal('secret', 'alpha')])
     builder = table.new_read_builder().with_filter(predicate).with_projection(['id'])
+    if selected_partition is not None:
+        builder.with_partition_filter(predicates.equal('secret', selected_partition))
     scan = builder.new_scan()
-    scan.file_scanner.partition_key_predicate = (
-        None if selected_partition is None else predicates.equal('secret', selected_partition).new_index(0))
     plan = scan.plan()
     expected = ({'alpha'} if derived_partition else {'alpha', 'beta', 'gamma'})
     if selected_partition is not None:
@@ -355,7 +348,7 @@ def test_write_scan_restores_filter_after_rules_are_removed(table):
     assert scanner.predicate is None
     assert scanner.auth_has_non_partition_filter
     state[0] = None
-    splits = scan.plan_all().splits()
+    splits = scan.plan(all_files=True).splits()
     scanner = scan._execution._file_scanner()
     assert scanner.predicate == predicate
     assert not scanner.auth_has_non_partition_filter
@@ -411,9 +404,9 @@ def test_chunk_shuffle_keeps_safe_authorized_chunks(table, with_partition_filter
 
 
 def table_from_rows(tmp_path, fields, rows, primary_keys=None):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
+    catalog = CatalogFactory.create({'native.enabled': False, 'warehouse': str(tmp_path / 'warehouse')})
     catalog.create_database('db', True)
-    options = {'file.format': 'parquet', 'write.native.enabled': 'false'}
+    options = {'file.format': 'parquet'}
     if primary_keys:
         options['bucket'] = '1'
     catalog.create_table('db.t', Schema.from_pyarrow_schema(
@@ -613,3 +606,70 @@ def test_unmasked_null_comparison_after_merge_matches_no_rows(tmp_path):
     authorize(table, rules())
     predicate = PredicateBuilder(table.fields).not_equal('score', None)
     assert read(table, predicate, projection=['id', 'score']) == []
+
+
+def test_data_evolution_widened_split_read_aligns_outer_flat_read_type(tmp_path):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
+    catalog.create_database('db', True)
+    fields = pa.schema([
+        ('id', pa.int32()),
+        ('attributes', pa.map_(pa.string(), pa.int64())),
+        ('secret', pa.string()),
+    ])
+    options = {
+        'bucket': '-1',
+        'file.format': 'parquet',
+        'data-evolution.enabled': 'true',
+        'row-tracking.enabled': 'true',
+    }
+    catalog.create_table('db.t', Schema.from_pyarrow_schema(fields, options=options), False)
+    table = catalog.get_table('db.t')
+    builder = table.new_batch_write_builder()
+    writer = builder.new_write()
+    try:
+        writer.write_arrow(pa.Table.from_pydict({
+            'id': [1, 2],
+            'attributes': [[('first', 10)], []],
+            'secret': ['alpha', 'beta'],
+        }, schema=fields))
+        builder.new_commit().commit(writer.prepare_commit())
+    finally:
+        writer.close()
+
+    update_builder = table.new_batch_write_builder()
+    messages = update_builder.new_update().with_update_type(['secret']).update_by_arrow_with_row_id(
+        pa.Table.from_pydict({
+            '_ROW_ID': pa.array([0], type=pa.int64()),
+            'secret': pa.array(['alpha_v2'], type=pa.string()),
+        })
+    )
+    update_builder.new_commit().commit(messages)
+
+    table = catalog.get_table('db.t')
+    projection = ['id', "attributes['first']"]
+    builder = table.new_read_builder().with_projection(projection)
+    builder.with_filter(PredicateBuilder(table.fields).equal('secret', 'alpha_v2'))
+    assert arrow_rows(builder.new_read().to_arrow(builder.new_scan().plan().splits())) == [
+        {'id': 1, 'attributes_first': 10}]
+
+    # The flat adapter and its widened split read are specific to Python.
+    from pypaimon.tests.table_utils import python_table
+    table = python_table(table)
+    read_builder = table.new_read_builder().with_projection(projection)
+    splits = read_builder.new_scan().plan().splits()
+    assert len(splits[0].files) == 2
+    table_read = read_builder.new_read()
+    secret_field = next(field for field in table.fields if field.name == 'secret')
+    widened_read_type = list(table_read._execution._adapter_read_type) + [secret_field]
+
+    split_read = PythonTableRead(table_read)._create_split_read(splits[0], read_type=widened_read_type)
+    reader = split_read.create_reader()
+    try:
+        batches = list(iter(reader.read_arrow_batch, None))
+    finally:
+        reader.close()
+    assert split_read.outer_flat_read_type == widened_read_type
+    assert arrow_rows(pa.Table.from_batches(batches)) == [
+        {'id': 1, 'attributes_first': 10, 'secret': 'alpha_v2'},
+        {'id': 2, 'attributes_first': None, 'secret': 'beta'},
+    ]

@@ -119,6 +119,13 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
         return other;
     }
 
+    public FileStoreTable branchTable(boolean isFallback) {
+        if (wrappedFirst) {
+            return isFallback ? other : wrapped;
+        }
+        return isFallback ? wrapped : other;
+    }
+
     @Override
     public FileStoreTable copy(Map<String, String> dynamicOptions) {
         return new FallbackReadFileStoreTable(
@@ -134,7 +141,6 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
         String versionKey = CoreOptions.SCAN_VERSION.key();
         if (!coreOptions().isChainTable()
                 && wrapped.coreOptions().scanSnapshotId() != null
-                && other.coreOptions().scanSnapshotId() != null
                 && Objects.equals(otherOptions.get(snapshotKey), wrapped.options().get(snapshotKey))
                 && Objects.equals(
                         otherOptions.get(versionKey), wrapped.options().get(versionKey))) {
@@ -251,9 +257,7 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
         String scanSnapshotId = options.get(scanSnapshotIdOptionKey);
         String scanVersionOptionKey = CoreOptions.SCAN_VERSION.key();
         String scanVersion = options.get(scanVersionOptionKey);
-        if (scanSnapshotId == null
-                && scanVersion != null
-                && scanVersion.chars().allMatch(Character::isDigit)) {
+        if (scanVersion != null && scanVersion.chars().allMatch(Character::isDigit)) {
             result.remove(scanVersionOptionKey);
             // Preserve the meaning of a forwarded numeric version across branches.
             if (wrapped.tagManager().tagExists(scanVersion)) {
@@ -296,10 +300,8 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
 
     /** Resolve both branches once for data reads and partition listing. */
     public FileStoreTable pinBranchSnapshots(Snapshot current) {
-        // A fixed snapshot on one branch does not pin the other branch.
-        if (coreOptions().isChainTable()
-                || (coreOptions().scanSnapshotId() != null
-                        && other.coreOptions().scanSnapshotId() != null)) {
+        // rewriteOtherOptions already aligned a snapshot ID across the two branches.
+        if (coreOptions().isChainTable() || coreOptions().scanSnapshotId() != null) {
             return this;
         }
         return new PinnedBranchTable(this, current);
@@ -346,13 +348,9 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
         if (other.snapshotManager().latestSnapshotId() == null) {
             return null;
         }
-        CoreOptions options = other.coreOptions();
         String tag = coreOptions().scanTagName();
-        // Align by time only when there is no selector or the shared tag is missing.
-        if (!TimeTravelUtil.hasTimeTravelOptions(options.toConfiguration())
-                || (tag != null
-                        && (tag.equals(options.scanTagName()) || tag.equals(options.scanVersion()))
-                        && !other.tagManager().tagExists(tag))) {
+        if (!TimeTravelUtil.hasTimeTravelOptions(coreOptions().toConfiguration())
+                || (tag != null && !other.tagManager().tagExists(tag))) {
             Snapshot snapshot = otherSnapshotAt(current.timeMillis());
             if (snapshot != null) {
                 validateSnapshotTime(current, snapshot);

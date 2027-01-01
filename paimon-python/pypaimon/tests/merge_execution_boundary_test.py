@@ -47,16 +47,14 @@ class BlockExecution(importlib.abc.MetaPathFinder):
             raise AssertionError('Unexpected execution import: ' + fullname)
 sys.meta_path.insert(0, BlockExecution())
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.data_evolution_merge_into import merge_into, WhenMatched, WhenNotMatched
-from pypaimon.write.merge_types import source_col
+from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched
+from pypaimon.table.data_evolution_merge_into import source_col
 
-catalog = CatalogFactory.create({'warehouse': warehouse})
+catalog = CatalogFactory.create({'warehouse': warehouse, 'native.enabled': engine == 'native'})
 catalog.create_database('default', True)
 schema = pa.schema([('id', pa.int64()), ('value', pa.int32())])
 catalog.create_table('default.data', Schema.from_pyarrow_schema(schema, options={
     'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-    'write.native.enabled': str(engine == 'native').lower(), 'commit.native.enabled': 'false',
-    'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
 }), False)
 table = catalog.get_table('default.data')
 data = pa.table({'id': [1, 2], 'value': [9, 7]}, schema=schema)
@@ -70,8 +68,8 @@ if engine == 'python':
     finally:
         writer.close()
     builder = table.new_batch_write_builder()
-    messages = merge_into(table, data, on=['id'], when_matched=matched,
-                          when_not_matched=[WhenNotMatched('*')], commit_user=builder.commit_user)
+    messages = builder.new_update().merge_into(data, on=['id'], when_matched=matched,
+                          when_not_matched=[WhenNotMatched('*')])
     builder.new_commit().commit(messages)
     read = table.new_read_builder()
     assert read.new_read().to_arrow(read.new_scan().plan().splits()).sort_by('id').to_pylist() == [
@@ -83,19 +81,16 @@ else:
     builder = core.new_batch_write_builder.return_value
     builder.with_commit_user.return_value = builder
     writer = builder.new_update.return_value
-    writer.merge_into.return_value = []
+    writer.merge_from.return_value = []
     def assignment(batch):
-        assert batch.column_names == ['s.id', 's.value', 't.id', 't.value']
-        return batch.column('s.value')
+        raise AssertionError('the Python adapter must not invoke callbacks')
     matched = [WhenMatched.update({'value': assignment}, condition='s.value > t.value')]
-    with patch('pypaimon.execution.native.write.native_merge_into._native_row_id_table', return_value=core), \
-            patch('pypaimon.execution.native.write.native_merge_into.from_native_commit_messages',
-                  side_effect=lambda table, messages: messages):
-        assert merge_into(table, data, on=['id'], when_matched=matched, commit_user='test') == []
-    writer.merge_into.assert_called_once()
-    callback = writer.merge_into.call_args[1]['when_matched'][0].assignments['value'].value
-    assert callback(pa.table({'t.id': [1], 't.value': [3], 's.value': [9]})).to_pylist() == [9]
-    assert writer.merge_into.call_args[1]['when_matched'][0].condition == '\"s.value\" > \"t.value\"'
+    with patch('pypaimon.execution.native.table._native_table', return_value=core):
+        assert table.new_batch_write_builder().new_update().merge_into(data, on=['id'], when_matched=matched) == []
+    writer.merge_from.assert_called_once()
+    callback = writer.merge_from.call_args.kwargs['when_matched'][0][1]['value'].value
+    assert callback is assignment
+    assert writer.merge_from.call_args.kwargs['when_matched'][0][0] == 's.value > t.value'
 assert not any(name.startswith('pypaimon.ray') or name == blocked
                or name.startswith(blocked + '.') for name in sys.modules)
 """

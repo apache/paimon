@@ -26,7 +26,7 @@ import pyarrow.fs as pafs
 
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import HdfsOptions
+from pypaimon.execution.python.common.options import HdfsOptions
 
 
 def _install_fake_hdfs_native():
@@ -52,7 +52,7 @@ def _uninstall_fake_hdfs_native():
     sys.modules.pop("hdfs_native.fsspec", None)
     # Also drop the cached HdfsNativeFileIO so a re-import sees the new fake
     sys.modules.pop(
-        "pypaimon.filesystem.hdfs_native_file_io", None)
+        "pypaimon.execution.python.filesystem.hdfs_native_file_io", None)
 
 
 class HdfsOptionsTest(unittest.TestCase):
@@ -92,7 +92,7 @@ class HdfsNativeFileIORoutingTest(unittest.TestCase):
     def test_explicit_pyarrow_routes_to_pyarrow(self):
         # No hdfs-native module needed; should go straight to pyarrow.
         with patch(
-            "pypaimon.filesystem.pyarrow_file_io.PyArrowFileIO.__init__",
+            "pypaimon.execution.python.filesystem.pyarrow_file_io.PyArrowFileIO.__init__",
             return_value=None,
         ):
             fio = FileIO.get(
@@ -105,7 +105,7 @@ class HdfsNativeFileIORoutingTest(unittest.TestCase):
         # Simulate the missing optional SDK even when it is installed locally.
         _uninstall_fake_hdfs_native()
         with patch.dict(sys.modules, {"hdfs_native": None}), patch(
-            "pypaimon.filesystem.pyarrow_file_io.PyArrowFileIO.__init__",
+            "pypaimon.execution.python.filesystem.pyarrow_file_io.PyArrowFileIO.__init__",
             return_value=None,
         ):
             fio = FileIO.get("hdfs://ns/foo", Options({}))
@@ -130,7 +130,7 @@ class HdfsNativeFileIORoutingTest(unittest.TestCase):
     def test_env_var_override_when_option_absent(self):
         _install_fake_hdfs_native()
         with patch(
-            "pypaimon.filesystem.pyarrow_file_io.PyArrowFileIO.__init__",
+            "pypaimon.execution.python.filesystem.pyarrow_file_io.PyArrowFileIO.__init__",
             return_value=None,
         ):
             with patch.dict(os.environ, {"PYPAIMON_HDFS_IMPL": "pyarrow"}):
@@ -169,7 +169,7 @@ class HdfsNativeFileIOInitTest(unittest.TestCase):
         _uninstall_fake_hdfs_native()
 
     def _make(self, path, props=None):
-        from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import HdfsNativeFileIO
         return HdfsNativeFileIO(path, Options(props or {}))
 
     def test_constructs_client_with_url(self):
@@ -235,7 +235,7 @@ class HdfsNativeFileIOInitTest(unittest.TestCase):
         _, kwargs = self._client_cls.call_args
         self.assertEqual(kwargs.get("config_dir"), "/opt/conf")
 
-    @patch("pypaimon.filesystem._kerberos.subprocess.run")
+    @patch("pypaimon.execution.python.filesystem._kerberos.subprocess.run")
     def test_kerberos_principal_keytab_triggers_kinit(self, mock_kinit):
         mock_kinit.return_value = MagicMock()
         with tempfile.NamedTemporaryFile(suffix=".keytab") as keytab_file:
@@ -261,7 +261,7 @@ class HdfsNativeFileIOInitTest(unittest.TestCase):
             })
         self.assertIn("must be both set or both unset", str(ctx.exception))
 
-    @patch("pypaimon.filesystem._kerberos.subprocess.run")
+    @patch("pypaimon.execution.python.filesystem._kerberos.subprocess.run")
     def test_kerberos_preserves_FILE_prefix_on_krb5ccname(self, mock_kinit):
         # If KRB5CCNAME had a `FILE:` qualifier, the rewrite after kinit
         # must keep it so GSSAPI cache-type detection isn't perturbed.
@@ -277,9 +277,9 @@ class HdfsNativeFileIOInitTest(unittest.TestCase):
                 self.assertEqual(
                     os.environ["KRB5CCNAME"], "FILE:/tmp/kc_test")
 
-    @patch("pypaimon.filesystem._kerberos.get_ticket_cache_path",
+    @patch("pypaimon.execution.python.filesystem._kerberos.get_ticket_cache_path",
            return_value="/tmp/freshly_kinit_cache")
-    @patch("pypaimon.filesystem._kerberos.subprocess.run")
+    @patch("pypaimon.execution.python.filesystem._kerberos.subprocess.run")
     def test_kerberos_warns_when_overwriting_different_cache(
         self, mock_kinit, _mock_cache,
     ):
@@ -292,7 +292,7 @@ class HdfsNativeFileIOInitTest(unittest.TestCase):
                             {"KRB5CCNAME": "/tmp/some_other_cache"},
                             clear=True):
                 with self.assertLogs(
-                    "pypaimon.filesystem.hdfs_native_file_io",
+                    "pypaimon.execution.python.filesystem.hdfs_native_file_io",
                     level="WARNING",
                 ) as log_ctx:
                     self._make("hdfs://ns1/foo", {
@@ -305,9 +305,9 @@ class HdfsNativeFileIOInitTest(unittest.TestCase):
                     log_ctx.output,
                 )
 
-    @patch("pypaimon.filesystem._kerberos.get_ticket_cache_path",
+    @patch("pypaimon.execution.python.filesystem._kerberos.get_ticket_cache_path",
            return_value="/tmp/kc_test")
-    @patch("pypaimon.filesystem._kerberos.subprocess.run")
+    @patch("pypaimon.execution.python.filesystem._kerberos.subprocess.run")
     def test_kerberos_no_warning_when_cache_unchanged(
         self, mock_kinit, _mock_cache,
     ):
@@ -321,7 +321,7 @@ class HdfsNativeFileIOInitTest(unittest.TestCase):
                 # assertNoLogs is 3.10+; patch warning explicitly so older
                 # interpreters keep working too.
                 logger = _logging.getLogger(
-                    "pypaimon.filesystem.hdfs_native_file_io")
+                    "pypaimon.execution.python.filesystem.hdfs_native_file_io")
                 with patch.object(logger, "warning") as warn:
                     self._make("hdfs://ns1/foo", {
                         "security.kerberos.login.principal": "user@REALM",
@@ -340,7 +340,7 @@ class HdfsNativeFileIOOpsTest(unittest.TestCase):
         self._fake, self._client_cls, self._wo_cls = _install_fake_hdfs_native()
         self._mock_client = MagicMock(name="ClientInstance")
         self._client_cls.return_value = self._mock_client
-        from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import HdfsNativeFileIO
         self.fio = HdfsNativeFileIO("hdfs://ns/", Options({}))
 
     def tearDown(self):
@@ -371,6 +371,7 @@ class HdfsNativeFileIOOpsTest(unittest.TestCase):
         self.assertEqual(info.size, 42)
         self.assertEqual(info.type, pafs.FileType.File)
         self.assertIsNotNone(info.mtime)
+        self.assertEqual(info.mtime_ns, 1700000000000000000)
 
     def test_list_status(self):
         self._mock_client.list_status.return_value = iter([
@@ -430,7 +431,7 @@ class HdfsNativeAdaptersTest(unittest.TestCase):
         _uninstall_fake_hdfs_native()
 
     def test_writer_adapter_tracks_position_and_closes_once(self):
-        from pypaimon.filesystem.hdfs_native_file_io import _HdfsWriterAdapter
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import _HdfsWriterAdapter
         fw = MagicMock()
         fw.write.side_effect = lambda buf: len(buf)
         adapter = _HdfsWriterAdapter(fw)
@@ -442,7 +443,7 @@ class HdfsNativeAdaptersTest(unittest.TestCase):
         fw.close.assert_called_once()
 
     def test_reader_adapter_seek_and_read(self):
-        from pypaimon.filesystem.hdfs_native_file_io import _HdfsReaderAdapter
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import _HdfsReaderAdapter
         fr = MagicMock()
         fr.tell.side_effect = [20, 30]
         fr.read.return_value = b"x" * 10
@@ -455,7 +456,7 @@ class HdfsNativeAdaptersTest(unittest.TestCase):
         self.assertEqual(adapter.tell(), 30)
 
     def test_reader_adapter_read_negative_reads_all(self):
-        from pypaimon.filesystem.hdfs_native_file_io import _HdfsReaderAdapter
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import _HdfsReaderAdapter
         fr = MagicMock()
         fr.read.return_value = b"all-content"
         adapter = _HdfsReaderAdapter(fr)
@@ -463,7 +464,7 @@ class HdfsNativeAdaptersTest(unittest.TestCase):
         fr.read.assert_called_once_with(-1)
 
     def test_reader_adapter_close_releases_underlying(self):
-        from pypaimon.filesystem.hdfs_native_file_io import _HdfsReaderAdapter
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import _HdfsReaderAdapter
         fr = MagicMock()
         adapter = _HdfsReaderAdapter(fr)
         adapter.close()
@@ -489,7 +490,7 @@ class ViewFsFallbackTest(unittest.TestCase):
 
     def setUp(self):
         _install_fake_hdfs_native()
-        from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import HdfsNativeFileIO
         self.Fio = HdfsNativeFileIO
 
     def tearDown(self):
@@ -623,7 +624,7 @@ class ToFilesystemPathTest(unittest.TestCase):
         _uninstall_fake_hdfs_native()
 
     def _make(self, root):
-        from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import HdfsNativeFileIO
         return HdfsNativeFileIO(root, Options({}))
 
     def test_viewfs_uri_same_cluster_returns_path(self):
@@ -672,7 +673,7 @@ class ToFilesystemPathTest(unittest.TestCase):
         )
 
     def test_exists_passes_path_only_to_client(self):
-        from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import HdfsNativeFileIO
         fio = HdfsNativeFileIO("viewfs://cluster1/", Options({}))
         client = sys.modules["hdfs_native"].Client.return_value
         client.get_file_info.return_value = MagicMock(
@@ -697,7 +698,7 @@ class FilesystemPropertyTest(unittest.TestCase):
         _uninstall_fake_hdfs_native()
 
     def _make(self, root, props=None, xml_entries=None):
-        from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import HdfsNativeFileIO
         if xml_entries:
             d = tempfile.mkdtemp()
             self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
@@ -785,11 +786,11 @@ class PickleTest(unittest.TestCase):
         _uninstall_fake_hdfs_native()
 
     def _make(self, path, props=None):
-        from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import HdfsNativeFileIO
         return HdfsNativeFileIO(path, Options(props or {}))
 
     def test_reduce_returns_class_and_args(self):
-        from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import HdfsNativeFileIO
         fio = self._make("viewfs://cluster1/some/sub/path",
                          {"dfs.nameservices": "ns1"})
         cls, args = fio.__reduce__()
@@ -833,7 +834,7 @@ class PickleTest(unittest.TestCase):
         # Roundtrip via the highest pickle protocol.
         blob = pickle.dumps(fio, protocol=pickle.HIGHEST_PROTOCOL)
         restored = pickle.loads(blob)
-        from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import HdfsNativeFileIO
         self.assertIsInstance(restored, HdfsNativeFileIO)
         self.assertEqual(restored.properties.to_map(),
                          {"dfs.foo": "bar", "fs.viewfs.x": "y"})
@@ -865,7 +866,7 @@ class HdfsNativeWriteFormatTest(unittest.TestCase):
     def setUp(self):
         self._fake, self._client_cls, _ = _install_fake_hdfs_native()
         self._client_cls.return_value = MagicMock(name="ClientInstance")
-        from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import HdfsNativeFileIO
         self.fio = HdfsNativeFileIO("hdfs://ns/", Options({}))
 
     def tearDown(self):

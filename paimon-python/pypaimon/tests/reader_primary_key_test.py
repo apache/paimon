@@ -24,6 +24,9 @@ from datetime import datetime, timezone
 
 import pyarrow as pa
 
+from pypaimon.tests.split_utils import split_raw
+from pypaimon.table.source.split import split_files
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon import CatalogFactory, Schema
 from pypaimon.schema.arrow_schema import read_arrow_schema
@@ -75,7 +78,7 @@ class PkReaderTest(unittest.TestCase):
         splits = table_scan.plan().splits()
         value_kind_field_found = False
         for split in splits:
-            for file in split.files:
+            for file in split_files(split):
                 file_path = file.file_path
                 table_path = os.path.join(self.warehouse, 'default.db', 'test_pk_parquet')
                 full_path = os.path.join(table_path, file_path)
@@ -344,7 +347,7 @@ class PkReaderTest(unittest.TestCase):
         schema = Schema.from_pyarrow_schema(self.pa_schema,
                                             partition_keys=['dt'],
                                             primary_keys=['user_id', 'dt'],
-                                            options={'bucket': '1'})
+                                            options={'write-only': 'true', 'bucket': '1'})
         self.catalog.create_table('default.test_pk_limit', schema, False)
         table = self.catalog.get_table('default.test_pk_limit')
 
@@ -377,7 +380,7 @@ class PkReaderTest(unittest.TestCase):
         read_builder = table.new_read_builder()
         table_scan = read_builder.new_scan()
         all_splits = table_scan.plan().splits()
-        merge_splits = [s for s in all_splits if not s.raw_convertible]
+        merge_splits = [s for s in all_splits if not split_raw(s)]
         self.assertGreater(
             len(merge_splits), 0,
             "Should have at least one merge split to test limit with merge scenario")
@@ -415,12 +418,12 @@ class PkReaderTest(unittest.TestCase):
         t1 = snapshot_manager.get_snapshot_by_id(1).time_millis
         t2 = snapshot_manager.get_snapshot_by_id(2).time_millis
         # test 1
-        table = table.copy({CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(timestamp - 1) + ',' + str(timestamp)})
+        table = table.copy({py_options.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(timestamp - 1) + ',' + str(timestamp)})
         read_builder = table.new_read_builder()
         actual = self._read_test_table(read_builder)
         self.assertEqual(len(actual), 0)
         # The full incremental window retains both committed versions of user_id=2.
-        table = table.copy({CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(timestamp) + ',' + str(t2)})
+        table = table.copy({py_options.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(timestamp) + ',' + str(t2)})
         read_builder = table.new_read_builder()
         actual = self._read_test_table(read_builder).sort_by([
             ('user_id', 'ascending'), ('behavior', 'ascending')])
@@ -432,7 +435,7 @@ class PkReaderTest(unittest.TestCase):
         }, schema=read_arrow_schema(table.fields))
         self.assertEqual(expected, actual)
         # test 3
-        table = table.copy({CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(t1) + ',' + str(t2)})
+        table = table.copy({py_options.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(t1) + ',' + str(t2)})
         read_builder = table.new_read_builder()
         actual = self._read_test_table(read_builder).sort_by('user_id')
         expected = pa.Table.from_pydict({
@@ -447,7 +450,7 @@ class PkReaderTest(unittest.TestCase):
         schema = Schema.from_pyarrow_schema(self.pa_schema,
                                             partition_keys=['dt'],
                                             primary_keys=['user_id', 'dt'],
-                                            options={'bucket': '2'})
+                                            options={'write-only': 'true', 'bucket': '2'})
         self.catalog.create_table('default.test_incremental_read_multi_snapshots', schema, False)
         table = self.catalog.get_table('default.test_incremental_read_multi_snapshots')
         write_builder = table.new_batch_write_builder()
@@ -469,7 +472,7 @@ class PkReaderTest(unittest.TestCase):
         t10 = snapshot_manager.get_snapshot_by_id(10).time_millis
         t20 = snapshot_manager.get_snapshot_by_id(20).time_millis
 
-        table_inc = table.copy({CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP.key(): f"{t10},{t20}"})
+        table_inc = table.copy({py_options.INCREMENTAL_BETWEEN_TIMESTAMP.key(): f"{t10},{t20}"})
         read_builder = table_inc.new_read_builder()
         actual = self._read_test_table(read_builder).sort_by('user_id')
 
@@ -571,7 +574,7 @@ class PkReaderTest(unittest.TestCase):
             schema = Schema.from_pyarrow_schema(self.pa_schema,
                                                 partition_keys=['dt'],
                                                 primary_keys=['user_id', 'dt'],
-                                                options={'bucket': '2'})
+                                                options={'write-only': 'true', 'bucket': '2'})
             self.catalog.create_table(table_name, schema, False)
             table = self.catalog.get_table(table_name)
 

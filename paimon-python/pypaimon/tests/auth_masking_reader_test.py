@@ -26,7 +26,7 @@ from pypaimon.execution.python.read.reader.auth_masking_reader import (
     AuthMaskingReader,
     ColumnProjectReader,
 )
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 
 
 _NO_LENGTH = object()
@@ -1029,7 +1029,7 @@ class TestPickleTableQueryAuthFn(unittest.TestCase):
 
     def test_auth_fn_is_pickleable(self):
         import pickle
-        from pypaimon.catalog.catalog_environment import _TableQueryAuthFn
+        from pypaimon.execution.python.catalog.catalog_environment import _TableQueryAuthFn
 
         fn = _TableQueryAuthFn(None, "db.table")
         restored = pickle.loads(pickle.dumps(fn))

@@ -476,6 +476,90 @@ class CachingCatalogTest extends CatalogTestBase {
     }
 
     @Test
+    public void testDropDatabaseCascadeInvalidatesPartitionCache() throws Exception {
+        Catalog wrapped = Mockito.mock(Catalog.class);
+        TestableCachingCatalog catalog =
+                new TestableCachingCatalog(wrapped, EXPIRATION_TTL, ticker);
+        Identifier table = new Identifier("db", "orders");
+        Identifier branch = new Identifier("db", "orders", "audit");
+        // Listed through the catalog without loading the table itself.
+        Identifier partitionOnlyBranch = new Identifier("db", "orders", "history");
+        Identifier otherTable = new Identifier("db", "items");
+        Identifier otherDatabaseTable = new Identifier("other_db", "orders");
+        List<Partition> oldPartitions =
+                singletonList(new Partition(singletonMap("pt", "old"), 0, 0, 0, 0, -1, false));
+        List<Partition> newPartitions =
+                singletonList(new Partition(singletonMap("pt", "new"), 0, 0, 0, 0, -1, false));
+
+        for (Identifier identifier :
+                new Identifier[] {table, branch, otherTable, otherDatabaseTable}) {
+            when(wrapped.getTable(identifier)).thenReturn(Mockito.mock(Table.class));
+            when(wrapped.listPartitions(identifier)).thenReturn(oldPartitions);
+            catalog.getTable(identifier);
+            catalog.listPartitions(identifier);
+        }
+        when(wrapped.listPartitions(partitionOnlyBranch)).thenReturn(oldPartitions);
+        catalog.listPartitions(partitionOnlyBranch);
+
+        assertThat(catalog.tableCache().asMap())
+                .containsOnlyKeys(table, branch, otherTable, otherDatabaseTable);
+        assertThat(catalog.partitionCache().asMap())
+                .containsOnlyKeys(
+                        table, branch, partitionOnlyBranch, otherTable, otherDatabaseTable);
+
+        catalog.dropDatabase("db", false, true);
+
+        assertThat(catalog.tableCache().asMap()).containsOnlyKeys(otherDatabaseTable);
+        assertThat(catalog.partitionCache().asMap()).containsOnlyKeys(otherDatabaseTable);
+
+        // Recreating a table with the same name must not read the dropped table's partitions.
+        when(wrapped.listPartitions(table)).thenReturn(newPartitions);
+        assertThat(catalog.listPartitions(table)).isEqualTo(newPartitions);
+    }
+
+    @Test
+    public void testMarkDonePartitionsInvalidatesPartitionCache() throws Exception {
+        Catalog wrapped = Mockito.mock(Catalog.class);
+        TestableCachingCatalog catalog =
+                new TestableCachingCatalog(wrapped, EXPIRATION_TTL, ticker);
+        Identifier identifier = new Identifier("db", "tbl");
+        Map<String, String> spec = singletonMap("dt", "20260717");
+        Partition pending = new Partition(spec, 0, 0, 0, 0, -1, false);
+        Partition done = new Partition(spec, 0, 0, 0, 0, -1, true);
+        when(wrapped.listPartitions(identifier))
+                .thenReturn(singletonList(pending), singletonList(done));
+
+        assertThat(catalog.listPartitions(identifier)).containsExactly(pending);
+        catalog.markDonePartitions(identifier, singletonList(spec));
+
+        Mockito.verify(wrapped).markDonePartitions(identifier, singletonList(spec));
+        assertThat(catalog.listPartitions(identifier)).containsExactly(done);
+    }
+
+    @Test
+    public void testLoadOverlappingMarkDonePartitionsIsNotCached() throws Exception {
+        Catalog wrapped = Mockito.mock(Catalog.class);
+        TestableCachingCatalog catalog =
+                new TestableCachingCatalog(wrapped, EXPIRATION_TTL, ticker);
+        Identifier identifier = new Identifier("db", "tbl");
+        Map<String, String> spec = singletonMap("dt", "20260717");
+        Partition pending = new Partition(spec, 0, 0, 0, 0, -1, false);
+        Partition done = new Partition(spec, 0, 0, 0, 0, -1, true);
+        when(wrapped.listPartitions(identifier))
+                .thenAnswer(
+                        invocation -> {
+                            // the mark happens after the listing was read, before it is cached
+                            catalog.markDonePartitions(identifier, singletonList(spec));
+                            return singletonList(pending);
+                        })
+                .thenReturn(singletonList(done));
+
+        catalog.listPartitions(identifier);
+
+        assertThat(catalog.listPartitions(identifier)).containsExactly(done);
+    }
+
+    @Test
     public void testCreatePartitionsInvalidatesPartitionCache() throws Exception {
         Catalog wrapped = Mockito.mock(Catalog.class);
         TestableCachingCatalog catalog =
@@ -553,6 +637,69 @@ class CachingCatalogTest extends CatalogTestBase {
                 .createPartitions(
                         identifier, singletonList(spec), true, null, false, partitionOptions);
         assertThat(catalog.listPartitions(identifier)).containsExactly(created);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"create", "createWithStatistics", "alter", "drop"})
+    public void testPartitionChangeDuringLoad(String operation) throws Exception {
+        Catalog wrapped = Mockito.mock(Catalog.class);
+        TestableCachingCatalog catalog =
+                new TestableCachingCatalog(wrapped, EXPIRATION_TTL, ticker);
+        Identifier table = new Identifier("db", "orders");
+        Map<String, String> spec = singletonMap("dt", "20260717");
+        Partition partition = new Partition(spec, 3, 300, 1, 1000, -1, false);
+        List<Partition> before =
+                operation.startsWith("create")
+                        ? emptyList()
+                        : singletonList(new Partition(spec, 1, 100, 1, 500, -1, false));
+        List<Partition> after = "drop".equals(operation) ? emptyList() : singletonList(partition);
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        when(wrapped.listPartitions(table))
+                .thenAnswer(
+                        invocation -> {
+                            started.countDown();
+                            assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+                            return before;
+                        })
+                .thenReturn(after);
+
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<List<Partition>> pending = executor.submit(() -> catalog.listPartitions(table));
+            assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+            switch (operation) {
+                case "create":
+                    catalog.createPartitions(table, singletonList(spec));
+                    break;
+                case "createWithStatistics":
+                    catalog.createPartitions(
+                            table,
+                            singletonList(spec),
+                            true,
+                            singletonList(partition),
+                            false,
+                            null);
+                    break;
+                case "alter":
+                    catalog.alterPartitions(table, singletonList(partition));
+                    break;
+                case "drop":
+                    catalog.dropPartitions(table, singletonList(spec));
+                    break;
+                default:
+                    throw new AssertionError(operation);
+            }
+            // Cache the new listing before the earlier request returns.
+            assertThat(catalog.listPartitions(table)).isEqualTo(after);
+            release.countDown();
+            assertThat(pending.get(10, TimeUnit.SECONDS)).isEqualTo(before);
+            assertThat(catalog.listPartitions(table)).isEqualTo(after);
+            Mockito.verify(wrapped, Mockito.times(2)).listPartitions(table);
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+        }
     }
 
     @Test

@@ -25,6 +25,7 @@ import org.apache.paimon.spark.procedure.AlterViewDialectProcedure;
 import org.apache.paimon.spark.procedure.ClearConsumersProcedure;
 import org.apache.paimon.spark.procedure.CompactChainTableProcedure;
 import org.apache.paimon.spark.procedure.CompactDatabaseProcedure;
+import org.apache.paimon.spark.procedure.CompactGlobalIndexProcedure;
 import org.apache.paimon.spark.procedure.CompactManifestProcedure;
 import org.apache.paimon.spark.procedure.CompactProcedure;
 import org.apache.paimon.spark.procedure.CopyFilesProcedure;
@@ -55,6 +56,7 @@ import org.apache.paimon.spark.procedure.MaterializeDeletionVectorsProcedure;
 import org.apache.paimon.spark.procedure.MergeBranchProcedure;
 import org.apache.paimon.spark.procedure.MigrateDatabaseProcedure;
 import org.apache.paimon.spark.procedure.MigrateTableProcedure;
+import org.apache.paimon.spark.procedure.PlanCompactionProcedure;
 import org.apache.paimon.spark.procedure.Procedure;
 import org.apache.paimon.spark.procedure.ProcedureBuilder;
 import org.apache.paimon.spark.procedure.PurgeFilesProcedure;
@@ -121,6 +123,7 @@ public class SparkProcedures {
         procedureBuilders.put("expire_tags", ExpireTagsProcedure::builder);
         procedureBuilders.put("create_branch", CreateBranchProcedure::builder);
         procedureBuilders.put("create_global_index", CreateGlobalIndexProcedure::builder);
+        procedureBuilders.put("compact_global_index", CompactGlobalIndexProcedure::builder);
         procedureBuilders.put("add_global_index_fields", AddGlobalIndexFieldsProcedure::builder);
         procedureBuilders.put("add_global_index_shards", AddGlobalIndexShardsProcedure::builder);
         procedureBuilders.put("drop_global_index_fields", DropGlobalIndexFieldsProcedure::builder);
@@ -128,6 +131,7 @@ public class SparkProcedures {
         procedureBuilders.put("delete_branch", DeleteBranchProcedure::builder);
         procedureBuilders.put("rename_branch", RenameBranchProcedure::builder);
         procedureBuilders.put("compact", CompactProcedure::builder);
+        procedureBuilders.put("plan_compaction", PlanCompactionProcedure::builder);
         procedureBuilders.put(
                 "materialize_deletion_vectors", MaterializeDeletionVectorsProcedure::builder);
         procedureBuilders.put("sort_data_evolution", SortDataEvolutionProcedure::builder);

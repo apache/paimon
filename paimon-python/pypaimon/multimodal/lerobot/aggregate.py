@@ -29,11 +29,11 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.globalindex.index_types import BITMAP_IDENTIFIER, BTREE_IDENTIFIER
-from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.multimodal.arrow_utils import strict_arrow_table
 from pypaimon.multimodal.lerobot.loader import (
     _commit_messages, _prepare_dataset, _video_fps,
@@ -41,8 +41,8 @@ from pypaimon.multimodal.lerobot.loader import (
 from pypaimon.multimodal.lerobot.metadata import (
     _EPISODE_CONTROL_COLUMNS, _TABLE_SUFFIXES, _MissingEpisodeTasks, _append_arrow,
     _commit_metadata, _companion_identifier, _companion_table_identifiers,
-    _dataset_fps, _episode_task_indices, _episode_task_names, _json_value,
-    _load_dataset_metadata, _metadata_write_tables, _plan_metadata_tables, _prepare_metadata_tables,
+    _dataset_fps, _episode_task_indices, _episode_task_names, _initial_import_table, _json_value,
+    _load_dataset_metadata, _plan_metadata_tables, _prepare_metadata_tables,
     _repair_task_metadata, _source_episode_tables, _tag_snapshot_id, _validated_episode_tables,
 )
 from pypaimon.multimodal.lerobot.schema import (
@@ -120,7 +120,7 @@ def _recover_incomplete_append(connection, table_name):
         rollbacks = _initial_append_rollbacks(frames, episodes, datasets)
         if not rollbacks:
             return []
-        marker = rollbacks[0][1].snapshot_manager().get_latest_snapshot().properties[_INITIAL_APPEND_PROPERTY]
+        marker = rollbacks[0][1].latest_snapshot().properties[_INITIAL_APPEND_PROPERTY]
         # Advance the Dataset UUID before rolling back components: a timed-out
         # REST request may still publish against the previous empty snapshot.
         fence = datasets.copy({"snapshot.ignore-empty-commit": "false"})
@@ -136,15 +136,14 @@ def _recover_incomplete_append(connection, table_name):
     expected = {"frames": ranges[-1][4], "episodes": ranges[-1][2]}
     restored = []
     for name, table in (("frames", frames), ("episodes", episodes)):
-        manager = table.snapshot_manager()
-        latest = manager.get_latest_snapshot()
+        latest = table.latest_snapshot()
         if (latest.next_row_id if latest is not None else 0) == expected[name]:
             continue
         if latest is None or latest.next_row_id < expected[name]:
             raise RuntimeError(
                 "LeRobot %s has fewer rows than Dataset metadata; rollback "
                 "cannot restore the group." % name)
-        previous = next((snapshot for snapshot in reversed(manager.list_snapshots())
+        previous = next((snapshot for snapshot in reversed(table.snapshot_manager().list_snapshots())
                          if snapshot.next_row_id == expected[name]), None)
         if previous is None:
             raise RuntimeError(
@@ -156,7 +155,7 @@ def _recover_incomplete_append(connection, table_name):
 
 
 def _initial_append_rollbacks(frames, episodes, datasets):
-    components = [(name, table, table.snapshot_manager().get_latest_snapshot())
+    components = [(name, table, table.latest_snapshot())
                   for name, table in (("frames", frames), ("episodes", episodes))]
     active = [snapshot for _, _, snapshot in components
               if snapshot is not None and snapshot.next_row_id != 0]
@@ -166,19 +165,18 @@ def _initial_append_rollbacks(frames, episodes, datasets):
     rollbacks = []
     try:
         boundary = json.loads(marker)
-        if boundary["group"] != frames.table_path:
+        if boundary["group"] != frames.location():
             raise ValueError("Different table group.")
         for name, table, latest in components + [
-                ("datasets", datasets, datasets.snapshot_manager().get_latest_snapshot())]:
+                ("datasets", datasets, datasets.latest_snapshot())]:
             recorded = boundary["snapshots"][name]
-            manager = table.snapshot_manager()
-            baseline = manager.get_snapshot_by_id(recorded["id"])
-            if baseline is None or not baseline.uuid or baseline.uuid != recorded["uuid"] or baseline.next_row_id != 0 \
+            baseline = table.snapshot(recorded["id"])
+            if not baseline.uuid or baseline.uuid != recorded["uuid"] or baseline.next_row_id != 0 \
                     or latest is None or not latest.uuid or latest.id < baseline.id:
                 raise ValueError("Missing empty snapshot.")
             for snapshot_id in range(baseline.id + 1, latest.id + 1):
-                snapshot = manager.get_snapshot_by_id(snapshot_id)
-                if snapshot is None or (snapshot.properties or {}).get(_INITIAL_APPEND_PROPERTY) != marker \
+                snapshot = table.snapshot(snapshot_id)
+                if (snapshot.properties or {}).get(_INITIAL_APPEND_PROPERTY) != marker \
                         or (name == "datasets" and snapshot.next_row_id != 0):
                     raise ValueError("Independent or expired commit.")
             if name != "datasets" and latest.id != baseline.id:
@@ -396,16 +394,22 @@ def _check_widened_frame_indexes(table, changes):
                if isinstance(change, UpdateColumnType)}
     if not widened:
         return
-    fields = {field.id: field.name for field in table.fields if field.name in widened}
-    for entry in IndexFileHandler(table).scan(None):
-        index = entry.index_file
-        meta = index.global_index_meta
-        if index.index_type in (BTREE_IDENTIFIER, BITMAP_IDENTIFIER) and meta is not None:
-            indexed = {meta.index_field_id, *(meta.extra_field_ids or ())}
-            conflicts = sorted(fields[field_id] for field_id in indexed.intersection(fields))
-            if conflicts:
-                raise ValueError("Cannot widen LeRobot frame columns %s with an existing %s index."
-                                 % (conflicts, index.index_type))
+    from pypaimon.table.system.system_table_loader import load
+
+    _, view = table.snapshot_view(None)
+    builder = load("table_indexes", view).new_read_builder()
+    builder.with_filter(builder.new_predicate_builder().is_in("index_type", [BTREE_IDENTIFIER, BITMAP_IDENTIFIER]))
+    builder.with_projection(["index_type", "index_field_id", "index_field_name"])
+    fields = {field.id: field.name for field in table.fields}
+    for row in builder.new_read().to_iterator(builder.new_scan().plan().splits()):
+        # Only the first key has an ID in $table_indexes. Match the remaining names
+        # at comma boundaries so a field like "score,rank" is checked as a whole.
+        first = fields.get(row["index_field_id"], "")
+        remaining = (row["index_field_name"] or "")[len(first):] + ","
+        conflicts = sorted(name for name in widened if name == first or f",{name}," in remaining)
+        if conflicts:
+            raise ValueError("Cannot widen LeRobot frame columns %s with an existing %s index."
+                             % (conflicts, row["index_type"]))
 
 
 def _validate_import_episodes(plan, ordinal, mixed_fps):
@@ -631,9 +635,9 @@ def _resolve_import_target(connection, table_name, append):
         identifiers = _companion_table_identifiers(table.raw_table)
         components = {name: connection.catalog.get_table(value) for name, value in identifiers.items()}
         for component in [table.raw_table, *components.values()]:
-            if not component.options.row_tracking_enabled():
+            if not component.options.get(CoreOptions.ROW_TRACKING_ENABLED):
                 raise ValueError("LeRobot table %s requires row-tracking.enabled=true." % component.identifier)
-        snapshot = components["datasets"].snapshot_manager().get_latest_snapshot()
+        snapshot = components["datasets"].latest_snapshot()
         if snapshot is None or snapshot.next_row_id == 0:
             for name, suffix in _TABLE_SUFFIXES.items():
                 expected = _companion_identifier(prefix, suffix)
@@ -685,7 +689,7 @@ def _read_append_target(connection, table, options, tag_name):
                                  % (tag_name, component.identifier))
     if _DATASET_ID_COLUMN not in _target_schema(tables["episodes"]).names:
         raise ValueError("LeRobot append requires a source-local table group.")
-    dataset_snapshot = tables["datasets"].snapshot_manager().get_latest_snapshot()
+    dataset_snapshot = tables["datasets"].latest_snapshot()
     if dataset_snapshot is None or dataset_snapshot.next_row_id == 0:
         source_rows = []
     else:
@@ -697,7 +701,7 @@ def _read_append_target(connection, table, options, tag_name):
                        "episodes": ranges[-1][2] if ranges else 0,
                        "datasets": len(source_rows)}
     for name, component in components.items():
-        snapshot = component.snapshot_manager().get_latest_snapshot()
+        snapshot = component.latest_snapshot()
         if (snapshot.next_row_id if snapshot is not None else 0) != expected_counts[name]:
             instruction = "call recover_lerobot_append before appending."
             if not source_rows:
@@ -776,10 +780,10 @@ def _import_preview(connection, table_name, plans, tables, *, append):
     }
 
 
-def _load_source_plan(source, ordinal, name, resources, *, source_options, extra_dataset_fields):
+def _load_source_plan(source, ordinal, name, resources, *, open_source, extra_dataset_fields):
     from pypaimon.multimodal.lerobot.api import _validated_counts
 
-    resolved, info = resources.enter_context(_resolved_source(source, source_options))
+    resolved, info = resources.enter_context(_resolved_source(source, open_source))
     source_label = "LeRobot source %d (%s)" % (ordinal, name or resolved.path)
     try:
         hub_metadata = None
@@ -818,7 +822,8 @@ def _import_sources(connection, table_name, sources, batch_size, options,
     table = _resolve_import_target(connection, table_name, append)
     with ExitStack() as stack:
         resources = [stack.enter_context(ExitStack()) for _ in sources]
-        load = partial(_load_source_plan, source_options=source_options,
+        open_source = partial(connection.catalog._source_file_io, source_options)
+        load = partial(_load_source_plan, open_source=open_source,
                        extra_dataset_fields=extra_dataset_fields)
         names = dataset_name if dataset_name is not None else [None] * len(sources)
         workers = min(len(sources), _MAX_PREFLIGHT_WORKERS)
@@ -889,13 +894,21 @@ def _import_sources(connection, table_name, sources, batch_size, options,
             metadata["datasets_table"] = pa.Table.from_pylist(
                 metadata["datasets_table"].to_pylist(), schema=_target_schema(tables["datasets"]))
             stack.enter_context(_recover_failed_append(connection, table_name))
-        tables = _metadata_write_tables(tables)
         episode_schema = _target_schema(tables["episodes"])
-        commit = table.raw_table.new_batch_write_builder().new_commit()
+        frames, episodes = table.raw_table, tables["episodes"]
+        if not append:
+            frames = _initial_import_table(frames)
+            episodes = _initial_import_table(episodes)
+        commit = frames.new_batch_write_builder().new_commit()
         stack.callback(commit.close)
-        episode_builder = tables["episodes"].new_batch_write_builder()
+        episode_builder = episodes.new_batch_write_builder()
         episode_commit = episode_builder.new_commit()
         stack.callback(episode_commit.close)
+        # Initialize all three lazy committers before local or Ray writers stage files.
+        commit.publisher()
+        episode_commit.publisher()
+        with closing(tables["datasets"].new_batch_write_builder().new_commit()) as dataset_commit:
+            dataset_commit.publisher()
         episode_write = episode_builder.new_write()
         stack.callback(episode_write.close)
         episode_commit_started = False
@@ -907,7 +920,7 @@ def _import_sources(connection, table_name, sources, batch_size, options,
                 if use_ray:
                     from pypaimon.multimodal.lerobot.ray_loader import _prepare_sources_ray
                     messages = _prepare_sources_ray(
-                        table.raw_table, plans, source_options, batch_size, parallelism, max_parallelism)
+                        table.raw_table, plans, open_source, batch_size, parallelism, max_parallelism)
                 for plan in plans:
                     if not use_ray:
                         messages.extend(_prepare_dataset(
@@ -927,16 +940,16 @@ def _import_sources(connection, table_name, sources, batch_size, options,
                     snapshots = {}
                     for name, component in (("frames", table.raw_table), ("episodes", tables["episodes"]),
                                             ("datasets", tables["datasets"])):
-                        snapshot = component.snapshot_manager().get_latest_snapshot()
+                        snapshot = component.latest_snapshot()
                         if snapshot is None or not snapshot.uuid:
                             _append_arrow(component, pa.Table.from_batches(
                                 [], schema=_target_schema(component)), allow_empty=True)
-                            snapshot = component.snapshot_manager().get_latest_snapshot()
+                            snapshot = component.latest_snapshot()
                         if snapshot is None or not snapshot.uuid or snapshot.next_row_id != 0:
                             raise RuntimeError("LeRobot first import requires empty component snapshots.")
                         snapshots[name] = {"id": snapshot.id, "uuid": snapshot.uuid}
                     initial_properties = {_INITIAL_APPEND_PROPERTY: json.dumps({
-                        "group": table.raw_table.table_path, "id": str(uuid.uuid4()), "snapshots": snapshots})}
+                        "group": table.raw_table.location(), "id": str(uuid.uuid4()), "snapshots": snapshots})}
             except BaseException:
                 commit.abort(messages)
                 raise

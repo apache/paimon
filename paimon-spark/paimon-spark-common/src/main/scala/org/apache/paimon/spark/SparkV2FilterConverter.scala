@@ -40,6 +40,10 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
 
   def convert(sparkPredicate: SparkPredicate, ignoreFailure: Boolean = true): Option[Predicate] = {
     try {
+      // Spark compares these fields as strings, but Paimon compares them numerically.
+      if (sparkPredicate.references().exists(referencesWideDecimal)) {
+        throw new UnsupportedOperationException(s"Convert $sparkPredicate is unsupported.")
+      }
       Some(convert(sparkPredicate))
     } catch {
       case _ if ignoreFailure => None
@@ -254,6 +258,10 @@ case class SparkV2FilterConverter(rowType: RowType) extends Logging {
             s"Cannot align $transform with Spark's microsecond timestamps.")
       }
     }
+  }
+
+  private def referencesWideDecimal(ref: NamedReference): Boolean = {
+    toPaimonTransform(ref, rowType).exists(t => DataTypeChecks.containsDecimal256(t.outputType()))
   }
 
   private def comparesVariant(sparkPredicate: SparkPredicate): Boolean = {

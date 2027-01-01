@@ -26,6 +26,7 @@ import org.apache.paimon.spark.commands.BucketExpression.quote
 import org.apache.paimon.spark.read.{BinPackingSplits, VariantExtractionInfo}
 import org.apache.paimon.table.{BucketMode, FileStoreTable, InnerTable}
 import org.apache.paimon.table.source.{DataSplit, Split}
+import org.apache.paimon.types.DataTypeChecks
 
 import org.apache.spark.sql.PaimonUtils.fieldReference
 import org.apache.spark.sql.connector.expressions._
@@ -164,7 +165,9 @@ case class PaimonScan(
 
     // Multi-primary keys are fine:
     // `Array(a, b)` satisfies the required ordering `Array(a)`
+    // Physical decimal order does not satisfy Spark STRING order. Keep only the safe prefix.
     primaryKeys
+      .takeWhile(key => !DataTypeChecks.containsDecimal256(table.rowType().getField(key).`type`()))
       .map(quote)
       .map(Expressions.identity)
       .map {

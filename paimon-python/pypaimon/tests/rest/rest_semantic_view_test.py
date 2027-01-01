@@ -20,8 +20,8 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from pypaimon.api.api_response import GetSemanticViewResponse, SemanticViewDefinition
-from pypaimon.api.rest_exception import (
+from pypaimon.catalog.metadata import SemanticView, SemanticViewDefinition
+from pypaimon.execution.python.rest.rest_exception import (
     AlreadyExistsException, BadRequestException, ForbiddenException, NoSuchResourceException, NotAuthorizedException,
     NotImplementedException, RESTException, ServiceFailureException,
 )
@@ -85,7 +85,7 @@ def test_write_semantic_view(catalog, transport_server, identifier, path):
     ])
     transport_server.respond = lambda *_: next(replies)
 
-    assert catalog.upsert_semantic_view(identifier, definition) == GetSemanticViewResponse(
+    assert catalog.upsert_semantic_view(identifier, definition) == SemanticView(
         'returned-name', SemanticViewDefinition('stored-yaml', 'stored content'))
     assert catalog.delete_semantic_view(identifier) is None
 

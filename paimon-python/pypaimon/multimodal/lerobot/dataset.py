@@ -38,7 +38,14 @@ from types import SimpleNamespace
 import pyarrow as pa
 import pyarrow.compute as pc
 
+if sys.version_info >= (3, 7):
+    from contextvars import ContextVar
+
+    _TEMPORAL_READER = ContextVar("paimon_temporal_reader", default=(None, None))
+
+from pypaimon.multimodal import video_options
 from pypaimon.data.generic_variant import GenericVariant
+from pypaimon.multimodal._video_decoder import iter_indexed_frames
 from pypaimon.multimodal.lerobot.aggregate import (
     _CONTROLS, _READ_CONTROL_STATS_COLUMN, _READ_CONTROL_STATS_DESCRIPTION,
     _append_stats_arrays, _batch_stats, _merge_stats, _merge_stats_arrays,
@@ -117,6 +124,8 @@ class PaimonDatasetReader(ABC):
     ``torch.uint8`` representation instead of normalizing them to float32.
     Higher-bit-depth images retain the existing float32 behavior.
     """
+
+    _padding_key_format = "%s_is_pad"
 
     def __init__(
             self,
@@ -304,32 +313,17 @@ class PaimonDatasetReader(ABC):
             raise ValueError(
                 "A video-backed PaimonDatasetReader must expose file_io.")
         table_options = getattr(self._read_table, "options", None)
-        cache_size = (
-            table_options.read_video_max_open_decoders()
-            if isinstance(table_options, CoreOptions)
-            else CoreOptions.READ_VIDEO_MAX_OPEN_DECODERS.default_value()
-        )
-        self._video_decode_parallelism = (
-            table_options.read_video_decode_parallelism()
-            if isinstance(table_options, CoreOptions)
-            else CoreOptions.READ_VIDEO_DECODE_PARALLELISM.default_value()
-        )
-        self._video_decoders_per_payload = (
-            table_options.read_video_decoders_per_payload()
-            if isinstance(table_options, CoreOptions)
-            else CoreOptions.READ_VIDEO_DECODERS_PER_PAYLOAD.default_value()
-        )
-        codec_threads = (
-            table_options.read_video_codec_threads()
-            if isinstance(table_options, CoreOptions)
-            else CoreOptions.READ_VIDEO_CODEC_THREADS.default_value()
-        )
-        prefetch_max_bytes = (
-            table_options.read_video_prefetch_max_bytes()
-            if isinstance(table_options, CoreOptions)
-            else CoreOptions.READ_VIDEO_PREFETCH_MAX_BYTES.default_value()
-        )
-        video_source = SimpleNamespace(file_io=self._file_io, options=table_options)
+        self._descriptor_fields = (
+            table_options.blob_descriptor_fields() if isinstance(table_options, CoreOptions) else ())
+        cache_size = video_options.decoder_limit(table_options, video_options.READ_VIDEO_MAX_OPEN_DECODERS)
+        self._video_decode_parallelism = video_options.decoder_limit(
+            table_options, video_options.READ_VIDEO_DECODE_PARALLELISM)
+        self._video_decoders_per_payload = video_options.decoder_limit(
+            table_options, video_options.READ_VIDEO_DECODERS_PER_PAYLOAD)
+        codec_threads = video_options.decoder_limit(table_options, video_options.READ_VIDEO_CODEC_THREADS)
+        prefetch_max_bytes = video_options.decoder_limit(table_options, video_options.READ_VIDEO_PREFETCH_MAX_BYTES)
+        video_source = SimpleNamespace(
+            file_io=self._file_io, options=table_options)
         self._video_decode_pool = _VideoDecodePool()
         self._video_collators = [
             VideoFrameCollator(
@@ -440,19 +434,47 @@ class PaimonDatasetReader(ABC):
                 relative += 1
         return result
 
+    def get_raw_item(self, idx):
+        """Read the stored frame columns, using relative positions like get_item."""
+        if isinstance(idx, slice):
+            idx = range(*idx.indices(len(self)))
+        batch = isinstance(idx, (list, tuple, range))
+        positions = idx if batch else [idx]
+        indices = [self._global_index(_normalize_index(i, len(self))) for i in positions]
+        # LeRobot keeps videos outside the raw tabular data.
+        columns = [key for key in self._projection if key not in self._video_keys]
+        rows = self._read_rows(sorted(set(indices)), columns)
+        self._load_images([rows], return_uint8=False)
+        if not batch:
+            return _torch_row(rows[indices[0]], self._features)
+
+        duplicates = _duplicate_indices(indices)
+        result = {key: [] for key in columns}
+        for index in indices:
+            item = _torch_row(rows[index], self._features)
+            if index in duplicates:
+                item = _clone_tensors(item)
+            for key in columns:
+                result[key].append(item[key])
+        return result
+
     def get_item(self, index):
         """Return one fully assembled frame."""
         return self.get_items([index])[0]
 
     def get_items(self, indices):
         """Return fully assembled frames for one batch."""
-        return self._get_items(indices, return_batch=False, share_memory=False)
-
-    def _get_batch(self, indices, share_memory):
+        reader, padding_format = _TEMPORAL_READER.get()
         return self._get_items(
-            indices, return_batch=True, share_memory=share_memory)
+            indices, return_batch=False, share_memory=False,
+            padding_key_format=padding_format if reader is self else self._padding_key_format)
 
-    def _get_items(self, indices, return_batch, share_memory, *, excluded=()):
+    def _get_batch(self, indices, share_memory, *, padding_key_format=_padding_key_format):
+        return self._get_items(
+            indices, return_batch=True, share_memory=share_memory, padding_key_format=padding_key_format)
+
+    def _get_items(self, indices, return_batch, share_memory, *, excluded=(),
+                   padding_key_format=_padding_key_format):
         dataset_indices = [
             _normalize_index(index, len(self)) for index in indices
         ]
@@ -490,36 +512,7 @@ class PaimonDatasetReader(ABC):
         _attach_task_labels(
             base_rows, self._task_names, self._subtask_names)
         row_groups = [base_rows, delta_rows]
-        if self._file_io is not None:
-            image_sources = _image_blob_sources(
-                row_groups, self._image_keys)
-            for attempt in range(_IMAGE_READ_ATTEMPTS):
-                if attempt:
-                    _restore_image_blob_sources(image_sources)
-                try:
-                    _resolve_image_blobs(
-                        self._file_io,
-                        row_groups,
-                        self._image_keys,
-                        self.blob_parallelism,
-                    )
-                    _decode_image_rows(
-                        row_groups,
-                        self._image_keys,
-                        self._features,
-                        self.return_uint8,
-                    )
-                    break
-                except OSError:
-                    if attempt + 1 == _IMAGE_READ_ATTEMPTS:
-                        raise
-        else:
-            _decode_image_rows(
-                row_groups,
-                self._image_keys,
-                self._features,
-                self.return_uint8,
-            )
+        self._load_images(row_groups, self.return_uint8)
 
         # Transforms may shrink frames; assemble those windows one sample at a time.
         video_windows = {} if self.image_transforms is not None else _decode_video_windows(
@@ -528,11 +521,11 @@ class PaimonDatasetReader(ABC):
             return_batch=return_batch, share_memory=share_memory,
             decoders_per_payload=getattr(
                 self, "_video_decoders_per_payload",
-                CoreOptions.READ_VIDEO_DECODERS_PER_PAYLOAD.default_value()),
+                video_options.READ_VIDEO_DECODERS_PER_PAYLOAD.default_value()),
             decode_pool=getattr(self, "_video_decode_pool", None),
             decode_parallelism=getattr(
                 self, "_video_decode_parallelism",
-                CoreOptions.READ_VIDEO_DECODE_PARALLELISM.default_value()))
+                video_options.READ_VIDEO_DECODE_PARALLELISM.default_value()))
         for group in row_groups:
             for row in group.values():
                 for key in video_windows:
@@ -542,7 +535,7 @@ class PaimonDatasetReader(ABC):
             decode_pool=getattr(self, "_video_decode_pool", None),
             decode_parallelism=getattr(
                 self, "_video_decode_parallelism",
-                CoreOptions.READ_VIDEO_DECODE_PARALLELISM.default_value()))
+                video_options.READ_VIDEO_DECODE_PARALLELISM.default_value()))
         converted = {
             position: _torch_row(
                 row, self._features, self.return_uint8)
@@ -563,7 +556,7 @@ class PaimonDatasetReader(ABC):
                                if key not in video_windows]
         ) if self.image_transforms is None and plans[0]["windows"] else {}
         visual_windows.update(video_windows)
-        duplicates = _duplicate_indices(plans)
+        duplicates = _duplicate_indices(frame_indices)
         depth_units = getattr(self, "_image_depth_units", {})
         if depth_units:
             from lerobot.datasets.video_utils import convert_image_depth_units
@@ -571,10 +564,7 @@ class PaimonDatasetReader(ABC):
         for offset, plan in enumerate(plans):
             item = dict(converted[plan["index"]])
             if plan["index"] in duplicates:
-                item = {
-                    key: value.clone() if torch.is_tensor(value) else value
-                    for key, value in item.items()
-                }
+                item = _clone_tensors(item)
             for key, positions in plan["windows"].items():
                 if key in visual_windows:
                     item[key] = visual_windows[key][offset]
@@ -585,7 +575,8 @@ class PaimonDatasetReader(ABC):
                                      and all(value is None for value in values) else values)
                     else:
                         item[key] = torch.stack(values)
-            item.update(plan["padding"])
+            for key, mask in plan["padding"].items():
+                item[padding_key_format % key] = mask
             if self.image_transforms is not None:
                 for key in self._visual_keys:
                     if item.get(key) is not None and key not in getattr(self, "_depth_keys", ()):
@@ -659,6 +650,25 @@ class PaimonDatasetReader(ABC):
             self._features,
         )
 
+    def _load_images(self, row_groups, return_uint8):
+        if self._file_io is None:
+            _decode_image_rows(row_groups, self._image_keys, self._features, return_uint8)
+            return
+
+        image_sources = _image_blob_sources(row_groups, self._image_keys)
+        for attempt in range(_IMAGE_READ_ATTEMPTS):
+            if attempt:
+                _restore_image_blob_sources(image_sources)
+            try:
+                _resolve_image_blobs(
+                    self._file_io, row_groups, self._image_keys,
+                    self.blob_parallelism, self._descriptor_fields)
+                _decode_image_rows(row_groups, self._image_keys, self._features, return_uint8)
+                return
+            except OSError:
+                if attempt + 1 == _IMAGE_READ_ATTEMPTS:
+                    raise
+
     def set_image_transforms(self, image_transforms):
         if image_transforms is not None and not callable(image_transforms):
             raise TypeError("image_transforms must be callable or None.")
@@ -687,7 +697,7 @@ class PaimonDatasetReader(ABC):
                     min(max(index + delta, begin), end - 1)
                     for delta in deltas
                 ]
-                padding["%s_is_pad" % key] = torch.BoolTensor([
+                padding[key] = torch.BoolTensor([
                     not begin <= index + delta < end for delta in deltas
                 ])
         return {"index": index, "windows": windows, "padding": padding}
@@ -944,6 +954,8 @@ def _official_dataset_type(name):
 class _LeRobotDataset:
     """Map-style facade shared by the single-source and combined readers."""
 
+    _padding_key_format = PaimonDatasetReader._padding_key_format
+
     def __new__(cls, *args, **kwargs):
         _require_dataset_python()
         if cls is PaimonLeRobotDataset:
@@ -1126,7 +1138,11 @@ class _LeRobotDataLoaderAdapter:
         return self.dataset[index]
 
     def __getitems__(self, indices):
-        return self.dataset.reader._get_batch(indices, self.share_memory)
+        # The fused batch path would skip a custom reader's per-sample processing.
+        if type(self.dataset.reader).get_items is not PaimonDatasetReader.get_items:
+            return _collate_lerobot_batch(self.dataset.__getitems__(indices), video_windows={})
+        return self.dataset.reader._get_batch(
+            indices, self.share_memory, padding_key_format=self.dataset._padding_key_format)
 
     @property
     def return_uint8(self):
@@ -1315,7 +1331,7 @@ def _load_dataset(table, tag_name, dataset_index=None):
             row["stats"] is not None and not row.get(_READ_CONTROL_STATS_COLUMN)
             for row in source_rows):
         # Legacy control statistics are read from Episodes on demand.
-        snapshot = episodes_table.snapshot_manager().get_latest_snapshot()
+        snapshot = episodes_table.latest_snapshot()
         if snapshot is not None:
             episodes_table = _time_travel_table(episodes_table, snapshot_id=snapshot.id)
     episodes = _episode_dataset(episodes_table, datasets)
@@ -1364,7 +1380,6 @@ def _load_dataset(table, tag_name, dataset_index=None):
 
 def _resolve_group_tables(catalog, frames, tag_name, *, snapshot_ids=None, prefix=None):
     """Resolve managed links on the selected frame snapshot before opening companions."""
-    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
 
     if tag_name is not None:
         _validate_tag_name(tag_name)
@@ -1373,20 +1388,20 @@ def _resolve_group_tables(catalog, frames, tag_name, *, snapshot_ids=None, prefi
         if snapshot_ids is not None:
             table = _time_travel_table(table, snapshot_id=snapshot_ids[name])
         table = _component_table(catalog, table, tag_name)
-        return table._copy_with_snapshot(TimeTravelUtil.resolve_snapshot(table))
+        return table.pin_read_view()
 
     frames = pin(frames, "frames")
     if tag_name is not None or snapshot_ids is not None:
         # Time travel retains current runtime options. Resolve only the companion
         # links from the stored schema, including their absence in legacy groups.
-        snapshot = TimeTravelUtil.resolve_snapshot(frames)
+        snapshot = frames.resolve_snapshot()
         schema = frames.schema_manager.get_schema(snapshot.schema_id)
         if schema is None:
             raise ValueError(f"Missing schema {snapshot.schema_id} for LeRobot frames snapshot {snapshot.id}.")
         frames = frames.copy_without_time_travel({
             key: schema.options.get(key) for key in _COMPANION_OPTION_KEYS.values()
         })
-    if prefix is None or any(k in frames.table_schema.options for k in _COMPANION_OPTION_KEYS.values()):
+    if prefix is None or any(k in frames.options() for k in _COMPANION_OPTION_KEYS.values()):
         identifiers = _companion_table_identifiers(frames)
     else:
         identifiers = {key: _companion_identifier(prefix, "_" + key) for key in ("episodes", "datasets")}
@@ -1499,7 +1514,7 @@ def _local_frame_control_stats(table, dataset_id, columns):
     builder.with_projection(columns)
     plan = builder.new_scan().plan()
     stats = {}
-    with builder.new_read().to_arrow_batch_reader(plan.splits()) as batches:
+    with builder.new_read().to_arrow_batch_reader(plan) as batches:
         for batch in batches:
             for name in columns:
                 values = pc.drop_null(batch[name])
@@ -1729,7 +1744,7 @@ def _merged_source_stats(sources, episodes_table, *, dataset_index=None):
         if legacy_ids:
             builder = episodes_table.new_read_builder().with_projection(["dataset_id", "stats"])
             builder.with_filter(builder.new_predicate_builder().is_in("dataset_id", sorted(legacy_ids)))
-            legacy_rows = builder.new_read().to_arrow(builder.new_scan().plan().splits()).to_pylist()
+            legacy_rows = builder.new_read().to_arrow(builder.new_scan().plan()).to_pylist()
             for row in legacy_rows:
                 if row["dataset_id"] not in legacy_ids or not row["stats"]:
                     continue
@@ -1810,7 +1825,7 @@ def _read_arrow(table, projection=None, predicate=None):
     if predicate is not None:
         builder = builder.with_filter(predicate)
     plan = builder.new_scan().plan()
-    return builder.new_read().to_arrow(plan.splits())
+    return builder.new_read().to_arrow(plan)
 
 
 def _episode_dataset(table, datasets=None, dataset_id=None, _data=None):
@@ -2372,11 +2387,17 @@ def _control_index(row, name, index):
             % (name, index)) from error
 
 
-def _duplicate_indices(plans):
+def _clone_tensors(item):
+    import torch
+
+    return {key: value.clone() if torch.is_tensor(value) else value
+            for key, value in item.items()}
+
+
+def _duplicate_indices(indices):
     seen = set()
     duplicates = set()
-    for plan in plans:
-        index = plan["index"]
+    for index in indices:
         if index in seen:
             duplicates.add(index)
         seen.add(index)
@@ -2384,7 +2405,7 @@ def _duplicate_indices(plans):
 
 
 def _resolve_image_blobs(
-        file_io, row_groups, image_keys, parallelism):
+        source, row_groups, image_keys, parallelism, descriptor_cols=()):
     from pypaimon.multimodal.blob_read import fetch_blob_bodies
 
     values = {key: [] for key in image_keys}
@@ -2399,7 +2420,7 @@ def _resolve_image_blobs(
     if not used:
         return
     bodies = fetch_blob_bodies(
-        file_io, values, used, parallelism)
+        source, values, used, parallelism, descriptor_cols=descriptor_cols)
     for key in used:
         for row, body in zip(targets[key], bodies[key]):
             row[key] = body
@@ -3262,43 +3283,15 @@ class _PyAVVideoDecoder:
             anchor,
             targets,
             decoded):
-        anchor_ordinal, anchor_pts, unused_position = (
-            self._keyframe_index.keyframes[anchor])
-        if isinstance(self._keyframe_index, ContainerFrameIndex):
-            if self._keyframe_index.scale * stream.time_base != 1:
-                raise ValueError("MP4 time base differs from the decoder.")
-        container.seek(
-            int(anchor_pts), backward=True, any_frame=False, stream=stream)
-        ordinal = anchor_ordinal
-        found_anchor = False
-        remaining = set(targets)
+        wanted = set(targets)
         found = {}
-        for frame in container.decode(stream):
-            if not found_anchor:
-                if frame.pts != anchor_pts or not frame.key_frame:
-                    continue
-                found_anchor = True
-            if isinstance(self._keyframe_index, ContainerFrameIndex):
-                timeline = self._keyframe_index.pts
-                if (ordinal >= len(timeline) or frame.pts is None
-                        or frame.pts != timeline[int(ordinal)]):
-                    raise ValueError("Decoded PTS differs from the MP4 sample table.")
-            if ordinal in remaining:
+        for ordinal, frame in iter_indexed_frames(
+                container, stream, self._keyframe_index, anchor, targets[-1]):
+            if ordinal in wanted:
                 found[ordinal] = self._tensor(frame)
-                remaining.remove(ordinal)
-                if not remaining:
-                    decoded.update(found)
-                    for index, tensor in found.items():
-                        self._remember(index, tensor)
-                    return
-            ordinal += 1
-            if ordinal > targets[-1]:
-                break
-        missing = min(remaining) if remaining else targets[-1]
-        raise ValueError(
-            "Cannot decode indexed video frame %d from keyframe %d."
-            % (missing, anchor_ordinal)
-        )
+        decoded.update(found)
+        for index, tensor in found.items():
+            self._remember(index, tensor)
 
     def _video_length(self):
         length = getattr(self._source, "video_length", None)

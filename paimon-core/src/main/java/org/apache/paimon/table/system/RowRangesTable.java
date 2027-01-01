@@ -21,6 +21,7 @@ package org.apache.paimon.table.system;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.casting.CastExecutor;
 import org.apache.paimon.casting.CastExecutors;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
@@ -89,6 +90,11 @@ public class RowRangesTable implements ReadonlyTable {
     @Override
     public String name() {
         return table.name() + SYSTEM_TABLE_SPLITTER + ROW_RANGES;
+    }
+
+    @Override
+    public Identifier identifier() {
+        return SystemTableLoader.systemTableIdentifier(table, ROW_RANGES);
     }
 
     @Override

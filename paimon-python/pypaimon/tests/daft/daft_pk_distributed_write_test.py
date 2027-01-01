@@ -34,11 +34,12 @@ pypaimon = pytest.importorskip("pypaimon")
 daft = pytest.importorskip("daft")
 
 from daft.recordbatch.micropartition import MicroPartition
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
+from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon.daft import daft_datasink
 from pypaimon.daft.daft_paimon import _read_table, _write_table
 from pypaimon.daft.daft_datasink import PaimonDataSink
-from pypaimon.index.index_file_handler import IndexFileHandler
 
 
 @pytest.fixture
@@ -130,7 +131,7 @@ def test_bare_datasink_rejects_multiple_primary_key_write_tasks(catalog):
         str(data_file.external_path or data_file.file_path)
         for result in results
         for message in result.result
-        for data_file in message.new_files
+        for data_file in message_files(message)
     ]
     assert staged_paths
 
@@ -242,34 +243,17 @@ def test_postpone_mode_primary_key_write_preserves_existing_path(catalog):
     assert {entry.bucket for entry in entries} == {-2}
 
 
-def test_group_udfs_reuse_worker_table_metadata(catalog, monkeypatch):
-    table = _create_pk_table(
-        catalog,
-        "worker_table_cache_pk",
-        options={"bucket": "1"},
-    )
-    catalog_options = daft_datasink._extract_catalog_options(table)
-    identifier = daft_datasink._extract_identifier(table)
-    schema_token = (
-        table.table_schema.id,
-        table.table_schema.time_millis,
-    )
-    loader = Mock(wraps=daft_datasink._load_table)
-    monkeypatch.setattr(daft_datasink, "_load_table", loader)
-    daft_datasink._WORKER_TABLE_CACHE.clear()
+def test_worker_keeps_driver_table_and_commit_user(catalog, monkeypatch):
+    import pickle
 
-    first = daft_datasink._load_worker_table(
-        catalog_options, identifier, table.table_path, schema_token
-    )
-    second = daft_datasink._load_worker_table(
-        catalog_options, identifier, table.table_path, schema_token
-    )
-
-    assert first is second
-    loader.assert_called_once_with(
-        catalog_options, identifier, table.table_path
-    )
-    daft_datasink._WORKER_TABLE_CACHE.clear()
+    table = _create_pk_table(catalog, "worker_target_pk", options={"bucket": "1"})
+    sink = PaimonDataSink(table.copy({"read.batch-size": "13"}))
+    payload = pickle.dumps(sink)
+    monkeypatch.setattr(type(catalog), "get_table", Mock(side_effect=AssertionError("reopened table")))
+    worker = pickle.loads(payload)
+    assert worker._commit_user == sink._commit_user
+    assert worker._table.location() == table.location()
+    assert worker._table.options()["read.batch-size"] == "13"
 
 
 def test_hash_dynamic_pk_restores_bucket_mapping_across_commits(catalog):
@@ -304,7 +288,7 @@ def test_hash_dynamic_pk_restores_bucket_mapping_across_commits(catalog):
     snapshot = table.snapshot_manager().get_latest_snapshot()
     hash_indexes = [
         entry
-        for entry in IndexFileHandler(table).scan(snapshot)
+        for entry in IndexManifestFile(table).read_snapshot(snapshot)
         if entry.index_file.index_type == "HASH"
     ]
     assert hash_indexes
@@ -313,21 +297,19 @@ def test_hash_dynamic_pk_restores_bucket_mapping_across_commits(catalog):
     )
 
 
-@pytest.mark.native_plan
+@pytest.mark.execution_defaults
 @pytest.mark.parametrize('bucket', ['4', '-1'])
 @pytest.mark.parametrize('partitioned', [False, True])
 @pytest.mark.parametrize('overwrite', [False, True])
 def test_grouped_pk_writes_use_native_without_python_fallback(
         catalog, monkeypatch, bucket, partitioned, overwrite):
-    from pypaimon.write.write_dispatch import NativeTableWrite
 
-    def reject_fallback(self):
+    def reject_fallback(*args, **kwargs):
         raise AssertionError('Grouped Daft write fell back to Python')
 
-    monkeypatch.setattr(NativeTableWrite, '_switch_to_python', reject_fallback)
+    monkeypatch.setattr('pypaimon.execution.python.write.builder.new_writer', reject_fallback)
     table = _create_pk_table(catalog, 'native_grouped', partitioned=partitioned, options={
         'bucket': bucket, 'dynamic-bucket.target-row-num': '1',
-        'write.native.enabled': 'true', 'read.native.enabled': 'true',
     })
     initial = {'id': [1, 2], 'value': ['old', 'keep']}
     updated = {'id': [1, 3], 'value': ['new', 'added']}
@@ -344,19 +326,17 @@ def test_grouped_pk_writes_use_native_without_python_fallback(
         expected['dt'] = ['a', 'b', 'c']
     assert _read_table(table).sort('id').to_pydict() == expected
     if bucket == '-1':
-        indexes = [entry for entry in IndexFileHandler(table).scan(
-            table.snapshot_manager().get_latest_snapshot())
-            if entry.index_file.index_type == 'HASH']
+        entries = IndexManifestFile(table).read_snapshot(table.latest_snapshot())
+        indexes = [entry for entry in entries if entry.index_file.index_type == 'HASH']
         assert sum(entry.index_file.row_count for entry in indexes) == len(expected['id'])
         assert len({(tuple(entry.partition.values), entry.bucket) for entry in indexes}) == len(indexes)
 
 
-@pytest.mark.parametrize('native', [False, pytest.param(True, marks=pytest.mark.native_plan)])
 @pytest.mark.parametrize('ignore_option,kind', [
     ('ignore-delete', '-D'), ('ignore-update-before', '-U')])
-def test_grouped_dynamic_row_kind_filter_keeps_surviving_key_indexed(catalog, native, ignore_option, kind):
+def test_grouped_dynamic_row_kind_filter_keeps_surviving_key_indexed(catalog, ignore_option, kind):
     options = {'bucket': '-1', 'file.format': 'parquet', 'rowkind.field': 'op',
-               ignore_option: 'true', 'write.native.enabled': str(native).lower()}
+               ignore_option: 'true'}
     catalog.create_table('test_db.filtered_group', pypaimon.Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int64()), ('value', pa.string()), ('op', pa.string())]),
         primary_keys=['id'], options=options), False)
@@ -364,8 +344,8 @@ def test_grouped_dynamic_row_kind_filter_keeps_surviving_key_indexed(catalog, na
     _write_table(daft.from_pydict({'id': [1, 1], 'value': ['ignored', 'retained'],
                                   'op': [kind, '+I']}), table).to_pydict()
     assert _read_table(table).to_pydict() == {'id': [1], 'value': ['retained'], 'op': ['+I']}
-    indexes = [entry for entry in IndexFileHandler(table).scan(
-        table.snapshot_manager().get_latest_snapshot()) if entry.index_file.index_type == 'HASH']
+    entries = IndexManifestFile(table).read_snapshot(table.latest_snapshot())
+    indexes = [entry for entry in entries if entry.index_file.index_type == 'HASH']
     assert len(indexes) == 1
     assert indexes[0].index_file.row_count == 1
 
@@ -472,7 +452,7 @@ def test_hash_dynamic_pk_overwrite_replaces_hash_index(catalog):
     snapshot = table.snapshot_manager().get_latest_snapshot()
     hash_indexes = [
         entry
-        for entry in IndexFileHandler(table).scan(snapshot)
+        for entry in IndexManifestFile(table).read_snapshot(snapshot)
         if entry.index_file.index_type == "HASH"
     ]
     assert sum(entry.index_file.row_count for entry in hash_indexes) == 1
@@ -540,6 +520,7 @@ def test_pk_distributed_write_on_ray():
         from pypaimon import CatalogFactory, Schema
         from pypaimon.daft.daft_paimon import _read_table, _write_table
         from pypaimon.execution.python.write.row_key_extractor import DynamicBucketRowKeyExtractor
+        from pypaimon.tests.table_utils import python_schema
 
         root = tempfile.mkdtemp(prefix="paimon-daft-pk-ray-")
         try:
@@ -650,7 +631,7 @@ def test_pk_distributed_write_on_ray():
                 "value": [f"new-{i}" for i in range(1, 9)],
             })
             assigners = DynamicBucketRowKeyExtractor(
-                dynamic.table_schema
+                python_schema(dynamic)
             ).extract_assigners_batch(assigner_probe, 2, 2)
             assert set(assigners) == {0, 1}
             dynamic_summary = _write_table(

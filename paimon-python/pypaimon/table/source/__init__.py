@@ -14,3 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+
+from pypaimon.table.source.read_builder import ReadBuilder, TableRead, TableScan
+
+__all__ = ["ReadBuilder", "TableRead", "TableScan"]

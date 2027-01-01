@@ -21,11 +21,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from pypaimon.read.read_type import OutputProjection
+from pypaimon.common.options import CoreOptions
+from pypaimon.execution.python.file_store_table import PythonReadBuilder
+from pypaimon.common.read_projection import OutputProjection
 
 from pypaimon.read.stream_read_builder import StreamReadBuilder
 from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan as PythonStreamScan
-from pypaimon.read.streaming_table_scan import StreamTableScan
 from pypaimon.schema.data_types import AtomicType, DataField
 
 
@@ -41,9 +42,9 @@ def mock_table():
     """Create a mock table for unit tests."""
     table = MagicMock()
     table.fields = []
-    table.options.row_tracking_enabled.return_value = False
-    table.options.native_plan_enabled.return_value = False
-    table.options.native_read_enabled.return_value = False
+    table.options = CoreOptions.from_dict({})
+    table._read = PythonReadBuilder
+    table.new_read_builder.side_effect = lambda: table._read(table)
     return table
 
 
@@ -57,13 +58,12 @@ def builder(mock_table):
 def mock_scan_table():
     """Create mock table for AsyncStreamingTableScan."""
     table = MagicMock()
-    table.options.changelog_producer.return_value = MagicMock()
     table.file_io = MagicMock()
     table.table_path = "/tmp/test"
     table.fields = []
-    table.options.row_tracking_enabled.return_value = False
-    table.options.native_plan_enabled.return_value = False
-    table.options.native_read_enabled.return_value = False
+    table.options = CoreOptions.from_dict({})
+    table._read = PythonReadBuilder
+    table.new_read_builder.side_effect = lambda: table._read(table)
     table.catalog_environment.table_query_auth.return_value = None
     return table
 
@@ -119,7 +119,7 @@ class TestStreamReadBuilderValidation:
         })
         scan = builder.new_streaming_scan()
         assert [field.name for field in scan._read_type] == ['id', 'payload']
-        with patch('pypaimon.read.stream_read_builder.TableRead') as read:
+        with patch('pypaimon.read.read_builder.TableRead') as read:
             builder.new_read()
         assert read.call_args.kwargs['output_projection'] == OutputProjection([
             ('id_alias', ['id']), ('ratio', ['payload', '0'])], True)
@@ -159,7 +159,7 @@ class TestConsumerIdPassthrough:
         scan = builder.new_streaming_scan()
 
         assert scan._consumer_id == "test-consumer"
-        assert scan._execution._consumer_manager is not None
+        assert scan._consumer_manager is not None
 
     def test_new_streaming_scan_no_consumer_by_default(self, mock_scan_table):
         """Without with_consumer_id(), scan should have no consumer."""
@@ -168,31 +168,44 @@ class TestConsumerIdPassthrough:
         scan = builder.new_streaming_scan()
 
         assert scan._consumer_id is None
-        assert scan._execution._consumer_manager is None
+        assert scan._consumer_manager is None
 
 
 if __name__ == '__main__':
     pytest.main([__file__, '-v'])
 
 
-class TestNativeStreamFactory:
-    def test_optional_native_initialization_falls_back(self, mock_scan_table):
-        mock_scan_table.options.native_plan_enabled.return_value = True
+class TestStreamFactory:
+    def test_initialization_failure_is_propagated(self, mock_scan_table):
+        from pypaimon.execution.native import read as native_builder
+        mock_scan_table._read = native_builder
         builder = StreamReadBuilder(mock_scan_table)
-        with patch('pypaimon.execution.native.read.streaming_table_scan.StreamTableScan',
-                   side_effect=ImportError('optional native runtime unavailable')):
-            scan = builder.new_streaming_scan()
-            assert isinstance(scan, StreamTableScan)
-            assert isinstance(scan._execution, PythonStreamScan)
+        with patch.object(mock_scan_table, '_native_table', create=True,
+                          side_effect=ImportError('optional native runtime unavailable')):
+            with pytest.raises(ImportError, match='optional native runtime unavailable'):
+                builder.new_streaming_scan()
 
-    def test_native_planning_failure_is_not_retried_with_python(self, mock_scan_table):
-        from pypaimon.read.streaming_table_scan import StreamTableScan
+    def test_planning_failure_is_not_retried_with_python(self, mock_scan_table):
         failure = LookupError('native planning failed')
-        mock_scan_table.options.native_plan_enabled.return_value = True
+        from pypaimon.execution.native import read as native_builder
+        mock_scan_table._read = native_builder
         native = MagicMock()
         native.plan.side_effect = failure
-        with patch('pypaimon.execution.native.read.streaming_table_scan.native_stream_scan', return_value=native):
-            scan = StreamTableScan(mock_scan_table)
+        with patch.object(mock_scan_table, '_native_table', create=True) as native_table:
+            configured = native_table.return_value.new_read_builder.return_value.with_read_type.return_value
+            configured.new_stream_scan.return_value = native
+            bucket_filter = MagicMock(return_value=True)
+            scan = (StreamReadBuilder(mock_scan_table)
+                    .with_poll_interval_ms(250)
+                    .with_bucket_filter(bucket_filter)
+                    .with_consumer_id("reader")
+                    .new_streaming_scan())
+            assert scan is native
+            native_table.return_value.new_read_builder.return_value.with_read_type.assert_called_once_with(None)
+            configured.new_stream_scan.assert_called_once_with()
+            assert scan.poll_interval == 0.25
+            native.with_bucket_filter.assert_called_once_with(bucket_filter)
+            native.with_consumer_id.assert_called_once_with("reader")
         with patch('pypaimon.execution.python.read.streaming_table_scan.FileScanner') as python_planner:
             with pytest.raises(LookupError) as caught:
                 scan.plan()

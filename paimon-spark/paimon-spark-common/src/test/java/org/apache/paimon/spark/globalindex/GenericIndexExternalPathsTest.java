@@ -22,6 +22,7 @@ import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
 import org.apache.paimon.globalindex.IndexedSplit;
+import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.Schema;
@@ -36,12 +37,12 @@ import org.apache.paimon.table.sink.CommitMessageSerializer;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
-import org.apache.paimon.utils.Pair;
 
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 
@@ -57,6 +58,8 @@ class GenericIndexExternalPathsTest extends TableTestBase {
                 identifier(),
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
+                        .column("pt", DataTypes.INT())
+                        .partitionKeys("pt")
                         .option("bucket", "-1")
                         .option("file.format", "avro")
                         .option("row-tracking.enabled", "true")
@@ -69,7 +72,7 @@ class GenericIndexExternalPathsTest extends TableTestBase {
         try (BatchTableWrite write = writeBuilder.newWrite();
                 BatchTableCommit commit = writeBuilder.newCommit()) {
             for (int i = 0; i < 20; i++) {
-                write.write(GenericRow.of(i));
+                write.write(GenericRow.of(i, i % 2));
             }
             commit.commit(write.prepareCommit());
         }
@@ -78,37 +81,44 @@ class GenericIndexExternalPathsTest extends TableTestBase {
                         table, table.store().newScan().plan().files(), 1);
         assertThat(splits).hasSize(20);
         RowType readType = SpecialFields.rowTypeWithRowId(table.rowType());
-        List<Pair<byte[], byte[]>> tasks = new ArrayList<>();
+        byte[] sourceMeta =
+                new DataEvolutionIndexSourceMeta(
+                                table.snapshotManager().latestSnapshot().id(), table.schema().id())
+                        .serialize();
+        DefaultGlobalIndexTopoBuilder.BuildContext context =
+                new DefaultGlobalIndexTopoBuilder.BuildContext(
+                        table,
+                        readType,
+                        Collections.singletonList(table.rowType().getField("id")),
+                        "bitmap",
+                        new Options(),
+                        sourceMeta);
+        List<byte[]> serializedSplits = new ArrayList<>();
         for (IndexedSplit split : splits) {
-            DefaultGlobalIndexBuilder builder =
-                    new DefaultGlobalIndexBuilder(
-                            table,
-                            split.dataSplit().partition(),
-                            readType,
-                            table.rowType().getField("id"),
-                            "bitmap",
-                            split.rowRanges().get(0),
-                            new Options());
-            tasks.add(
-                    Pair.of(
-                            InstantiationUtil.serializeObject(builder),
-                            InstantiationUtil.serializeObject(split)));
+            serializedSplits.add(InstantiationUtil.serializeObject(split));
         }
-        Iterator<byte[]> messages = DefaultGlobalIndexTopoBuilder.buildIndexes(tasks.iterator());
+        Iterator<byte[]> messages =
+                DefaultGlobalIndexTopoBuilder.buildIndexes(
+                        InstantiationUtil.serializeObject(context), serializedSplits.iterator());
         CommitMessageSerializer serializer = new CommitMessageSerializer();
         List<Path> parents = new ArrayList<>();
-        while (messages.hasNext()) {
+        for (IndexedSplit split : splits) {
             CommitMessageImpl message =
                     (CommitMessageImpl)
                             serializer.deserialize(serializer.getVersion(), messages.next());
+            assertThat(message.partition()).isEqualTo(split.dataSplit().partition());
             List<IndexFileMeta> files = message.newFilesIncrement().newIndexFiles();
             assertThat(files).hasSize(1);
-            Path file = new Path(files.get(0).externalPath());
+            IndexFileMeta indexFile = files.get(0);
+            assertThat(indexFile.globalIndexMeta().rowRange()).isEqualTo(split.rowRanges().get(0));
+            assertThat(indexFile.globalIndexMeta().sourceMeta()).isEqualTo(sourceMeta);
+            Path file = new Path(indexFile.externalPath());
             assertThat(table.fileIO().exists(file)).isTrue();
-            assertThat(files.get(0).fileName()).isEqualTo(file.getName());
+            assertThat(indexFile.fileName()).isEqualTo(file.getName());
             parents.add(file.getParent());
         }
-        assertThat(parents).hasSize(20).containsOnlyElementsOf(roots);
+        assertThat(messages).isExhausted();
+        assertThat(parents).containsOnlyElementsOf(roots);
         for (int i = 1; i < parents.size(); i++) {
             assertThat(parents.get(i)).isNotEqualTo(parents.get(i - 1));
         }

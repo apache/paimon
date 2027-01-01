@@ -17,13 +17,17 @@
 
 import tempfile
 import unittest
+from unittest.mock import Mock
 
 import pyarrow as pa
+import pytest
 
 from pypaimon import CatalogFactory
+from pypaimon.execution.python.schema.data_file import data_file_fields, partial_file_write_cols
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.schema.schema import Schema
+from pypaimon.schema.schema_change import RenameColumn, SchemaChange
 from pypaimon.schema.table_schema import TableSchema
 
 
@@ -33,6 +37,29 @@ def _bigint_field(idx: int, name: str) -> DataField:
 
 def _string_field(idx: int, name: str) -> DataField:
     return DataField(idx, name, AtomicType('STRING'))
+
+
+def test_from_path_reports_missing_schema():
+    file_io = Mock()
+    file_io.read_file_utf8.side_effect = FileNotFoundError
+    with pytest.raises(RuntimeError, match='Schema file not found: schema/schema-1'):
+        TableSchema.from_path(file_io, 'schema/schema-1')
+
+
+def test_copy_preserves_dynamic_options():
+    schema = TableSchema(options={'scan.snapshot-id': '7'})
+    copied = schema.copy()
+    assert copied == schema
+    copied.options.clear()
+    assert schema.options == {'scan.snapshot-id': '7'}
+    assert schema.copy(new_options={}).options == {}
+
+
+def test_schema_change_field_paths_and_default_action():
+    assert SchemaChange.rename_column('x', 'y').field_names == ['x']
+    nested = SchemaChange.rename_column(['row', 'x'], 'y')
+    assert nested == RenameColumn(['row', 'x'], 'y', action=None)
+    assert nested.action == 'renameColumn'
 
 
 class TableSchemaBucketKeysTest(unittest.TestCase):
@@ -127,10 +154,6 @@ class SchemaPrimaryKeyNullabilityTest(unittest.TestCase):
             'bucket': '1',
             'file.format': 'parquet',
             'write-only': 'true',
-            'write.native.enabled': 'false',
-            'commit.native.enabled': 'false',
-            'read.native.enabled': 'false',
-            'scan.native-plan.enabled': 'false',
         }
         with tempfile.TemporaryDirectory() as warehouse:
             catalog = CatalogFactory.create({'warehouse': warehouse})
@@ -182,18 +205,18 @@ class DataFileFieldsTest(unittest.TestCase):
         schema = self._schema(False)
         self.assertEqual(
             ['id', 'blob', 'name'],
-            [field.name for field in schema.data_file_fields(None)],
+            [field.name for field in data_file_fields(schema)],
         )
-        self.assertIsNone(schema.partial_file_write_cols(None))
+        self.assertIsNone(partial_file_write_cols(schema, None))
 
     def test_null_write_cols_resolves_non_dedicated_fields_with_option(self):
         schema = self._schema(True)
         self.assertEqual(
             ['id', 'name'],
-            [field.name for field in schema.data_file_fields(None)],
+            [field.name for field in data_file_fields(schema)],
         )
         self.assertEqual(
-            ['id', 'name'], schema.partial_file_write_cols(None)
+            ['id', 'name'], partial_file_write_cols(schema, None)
         )
 
 

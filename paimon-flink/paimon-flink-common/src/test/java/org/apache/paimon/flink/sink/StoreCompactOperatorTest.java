@@ -244,7 +244,10 @@ public class StoreCompactOperatorTest extends TableTestBase {
                 .forEachRemaining(
                         row -> {
                             try {
-                                harness.processElement(new StreamRecord<>(new FlinkRowData(row)));
+                                harness.processElement(
+                                        new StreamRecord<>(
+                                                new FlinkRowData(
+                                                        row, compactBucketsTable.rowType())));
                             } catch (Exception e) {
                                 throw new RuntimeException(e);
                             }
@@ -269,7 +272,10 @@ public class StoreCompactOperatorTest extends TableTestBase {
                 .forEachRemaining(
                         row -> {
                             try {
-                                harness.processElement(new StreamRecord<>(new FlinkRowData(row)));
+                                harness.processElement(
+                                        new StreamRecord<>(
+                                                new FlinkRowData(
+                                                        row, compactBucketsTable.rowType())));
                             } catch (Exception e) {
                                 throw new RuntimeException(e);
                             }
@@ -287,7 +293,8 @@ public class StoreCompactOperatorTest extends TableTestBase {
                         SerializationUtils.serializeBinaryRow(BinaryRow.EMPTY_ROW),
                         bucket,
                         new byte[] {0x00, 0x00, 0x00, 0x00});
-        return new FlinkRowData(genericRow);
+        return new FlinkRowData(
+                genericRow, CompactBucketsTable.getRowType().project(new int[] {0, 1, 2, 3}));
     }
 
     private void batchWriteAndCommit(

@@ -30,10 +30,44 @@ env:
 
 
 jobs:
+  rust-backend:
+    name: Build pypaimon-rust with native bindings
+    runs-on: ubuntu-latest
+    container: rust:1.98.0-bookworm
+    timeout-minutes: 50
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '3'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: apache/paimon-rust
+          ref: fbd71b5ce99db06386261fec7e880060224e0e77  # paimon-rust #2120
+          persist-credentials: false
+      - name: Build an ABI3 wheel for the Python matrix
+        shell: bash
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends python3-venv python3-dev cmake clang pkg-config libssl-dev libclang-dev
+          python3 -m venv /tmp/packaging
+          source /tmp/packaging/bin/activate
+          python -m pip install 'maturin>=1.9.4,<2'
+          maturin build --locked --strip --compatibility linux -m bindings/python/Cargo.toml -i python --out wheels
+          sha256sum wheels/*.whl
+      - uses: actions/upload-artifact@v6
+        with:
+          name: rust-backend
+          path: wheels/*.whl
+          retention-days: 3
+          if-no-files-found: error
+
   interoperability:
+    needs: rust-backend
     name: ${{ (matrix.python-version == '3.6.15' || matrix.python-version == '3.7') && 'Legacy Python' || 'Java/Python interoperability' }} / Python ${{ matrix.python-version }}
     env:
       PYPAIMON_TEST_EXECUTION: ${{ (matrix.python-version == '3.6.15' || matrix.python-version == '3.7') && 'python' || 'native' }}
+      LEGACY_PYTHON: ${{ matrix.python-version == '3.6.15' || matrix.python-version == '3.7' }}
       PYTEST_ADDOPTS: '--durations=20'
       DAFT_RUNNER: 'native'
     timeout-minutes: 90
@@ -47,12 +81,29 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
+      - &download-backend
+        if: env.LEGACY_PYTHON != 'true'
+        uses: actions/download-artifact@v7
+        with:
+          name: rust-backend
+          path: ${{ runner.temp }}/rust-backend
+      - &select-backend
+        name: Select the native wheel for Python 3.10+
+        if: env.LEGACY_PYTHON != 'true'
+        shell: bash
+        run: |
+          wheel=( "$RUNNER_TEMP"/rust-backend/*.whl )
+          sha256sum "${wheel[0]}"
+          echo "pypaimon-rust @ file://${wheel[0]} ; python_version >= '3.10'" > "$RUNNER_TEMP/paimon-constraints.txt"
+          echo "PIP_CONSTRAINT=$RUNNER_TEMP/paimon-constraints.txt" >> "$GITHUB_ENV"
+          echo "UV_CONSTRAINT=$RUNNER_TEMP/paimon-constraints.txt" >> "$GITHUB_ENV"
+          echo "RUST_MIN_STACK=16777216" >> "$GITHUB_ENV"
 
       - name: Set up JDK ${{ env.JDK_VERSION }}
         uses: actions/setup-java@v5
         with:
           java-version: ${{ env.JDK_VERSION }}
-          distribution: 'temurin'
+          distribution: 'zulu'
 
       - name: Cache Maven dependencies
         uses: actions/cache@v5
@@ -163,7 +214,7 @@ jobs:
               from packaging.version import Version
               import pypaimon_rust.datafusion
 
-              assert Version(version('pypaimon-rust')) >= Version('0.5.0')
+              assert Version(version('pypaimon-rust')) == Version('0.7.0')
               print('pypaimon-rust', version('pypaimon-rust'))
           else:
               assert importlib.util.find_spec('pypaimon_rust') is None
@@ -191,7 +242,7 @@ jobs:
 
   pytest-shard:
     name: ${{ matrix.execution == 'native' && 'Native' || 'Python Execution' }} / Python ${{ matrix.python-version }} / shard ${{ matrix.shard }}
-    needs: pytest-matrix
+    needs: [pytest-matrix, rust-backend]
     runs-on: ubuntu-latest
     container:
       image: "python:${{ matrix.python-version }}-slim"
@@ -204,10 +255,12 @@ jobs:
         include: ${{ fromJSON(needs.pytest-matrix.outputs.matrix) }}
     env:
       PYPAIMON_TEST_EXECUTION: ${{ matrix.execution }}
-      PYTEST_ADDOPTS: ${{ matrix.execution == 'python' && '-m "not native_plan" --durations=20' || '--durations=20' }}
+      PYTEST_ADDOPTS: --durations=20
       DAFT_RUNNER: 'native'
     steps:
       - uses: actions/checkout@v6
+      - *download-backend
+      - *select-backend
       - name: Install system dependencies
         run: |
           apt-get update && apt-get install -y --no-install-recommends \
@@ -247,15 +300,18 @@ jobs:
           python3 paimon-python/dev/ci_shards.py pytest-shards
 
   s3-delete-compatibility:
+    needs: rust-backend
     name: Compatibility / PyArrow ${{ matrix.pyarrow }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        pyarrow: ['16.1.0', '20.0.0', '21.0.0', '22.0.0']
+        pyarrow: ['16.1.0', '20.0.0', '21.0.0', '22.0.0', '24.0.0', '25.0.0']
     steps:
       - uses: actions/checkout@v6
+      - *download-backend
+      - *select-backend
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -271,14 +327,24 @@ jobs:
           python -m pytest -q pypaimon/tests/s3_delete_compatibility_test.py \
             pypaimon/tests/s3_client_compatibility_test.py pypaimon/tests/oss_legacy_mode_test.py \
             pypaimon/tests/file_io_test.py pypaimon/tests/filesystem_catalog_test.py \
-            pypaimon/tests/table_update_arrow_compatibility_test.py
+            pypaimon/tests/table_update_arrow_compatibility_test.py \
+            pypaimon/tests/multimodal_table_test.py::MultimodalTableTest::test_map_with_blobs_accepts_encoded_binary \
+            pypaimon/tests/multimodal_table_test.py::MultimodalTableTest::test_fetch_bodies_keeps_inline_batch_without_gathering
+          PYPAIMON_TEST_EXECUTION=python python -m pytest -q \
+            pypaimon/tests/multimodal_temporal_test.py::MultimodalTemporalTest::test_row_id_fetch_keeps_exact_ranges \
+            pypaimon/tests/multimodal_temporal_test.py::MultimodalTemporalTest::test_python_alignment_does_not_invoke_native_kernel \
+            pypaimon/tests/format_write_execution_test.py::test_format_task_casts_map_after_take \
+            pypaimon/tests/write/upsert_layout_test.py::test_upsert_large_strings_in_keys_partitions_and_nested_values
 
   native-timezones:
+    needs: rust-backend
     name: Native temporal casts
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
+      - *download-backend
+      - *select-backend
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
@@ -289,21 +355,19 @@ jobs:
       - name: Verify native temporal casts in non-UTC system zones
         shell: bash
         env:
-          PYPAIMON_TEST_NATIVE_PLAN: '1'
-          PYPAIMON_TEST_NATIVE_READ: '1'
-          PYPAIMON_TEST_NATIVE_WRITE: '1'
-          PYPAIMON_TEST_NATIVE_COMMIT: '1'
+          PYPAIMON_TEST_EXECUTION: native
         run: |
           for zone in Asia/Shanghai America/New_York; do
             TZ="$zone" python -m pytest -q \
-              paimon-python/pypaimon/tests/native_cast_completion_test.py \
-              paimon-python/pypaimon/tests/native_temporal_zone_cast_test.py \
-              paimon-python/pypaimon/tests/native_schema_cast_test.py \
-              paimon-python/pypaimon/tests/native_partition_metadata_test.py \
+              paimon-python/pypaimon/tests/read/authorization_cast_test.py \
+              paimon-python/pypaimon/tests/read/temporal_zone_cast_test.py \
+              paimon-python/pypaimon/tests/read/schema_cast_test.py \
+              paimon-python/pypaimon/tests/catalog/partition_metadata_test.py \
               -k 'TIMESTAMP or temporal'
           done
 
   lerobot-compatibility:
+    needs: rust-backend
     name: LeRobot ${{ matrix.lerobot }} / Python ${{ matrix.python }} / TorchCodec ${{ matrix.torchcodec }}
     timeout-minutes: 40
     runs-on: ubuntu-24.04
@@ -333,6 +397,8 @@ jobs:
             torchcodec: "0.3.0"
     steps:
       - uses: actions/checkout@v6
+      - *download-backend
+      - *select-backend
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
@@ -411,6 +477,10 @@ jobs:
           git fetch --depth=1 origin "$previous_revision"
           mkdir -p "$previous_package"
           git archive "$previous_revision" pypaimon | tar -x -C "$previous_package"
+          # Roll back the archived client with its original Arrow read contract.
+          # Only the previous writer subprocess imports from this directory.
+          PIP_CONSTRAINT= "$RUNNER_TEMP/lerobot-061/bin/python" -m pip install \
+            --no-deps --target "$previous_package" 'pypaimon-rust==0.5.0'
           PYTHONPATH="$PWD" python pypaimon/tests/lerobot_writer_upgrade_test.py --check-previous-writer \
             "$RUNNER_TEMP/lerobot-07-tables" "$previous_package" "$RUNNER_TEMP/lerobot-061/bin/python"
       - name: Test LeRobot import, export, training reads and writer
@@ -426,7 +496,7 @@ jobs:
             pypaimon/tests/lerobot_merge_test.py \
             pypaimon/tests/lerobot_text_fields_test.py \
             pypaimon/tests/lerobot_video_timestamps_test.py \
-            pypaimon/tests/lerobot_native_reader_test.py \
+            pypaimon/tests/lerobot_frame_lookup_test.py \
             pypaimon/tests/lerobot_official_reader_test.py \
             pypaimon/tests/multimodal_lerobot_writer_test.py
 
@@ -451,11 +521,14 @@ jobs:
           PYTEST_REPORT
 
   video-minimum:
+    needs: rust-backend
     name: Video / PyAV 14.2
     timeout-minutes: 15
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
+      - *download-backend
+      - *select-backend
       - uses: actions/setup-python@v6
         with:
           python-version: "3.10"
@@ -467,9 +540,12 @@ jobs:
           python -c 'import av; assert av.__version__ == "14.2.0"'
       - name: Test Episode remux
         working-directory: paimon-python
-        run: python -m pytest -q pypaimon/tests/video_remux_test.py
+        run: |
+          python -m pytest -q pypaimon/tests/video_remux_test.py
+          python -m pytest -q pypaimon/tests/multimodal_table_test.py -k "test_auto_video_raw_h264_ or test_add_video_raw_"
 
   torch:
+    needs: rust-backend
     name: PyTorch / Python 3.10
     timeout-minutes: 60
     runs-on: ubuntu-latest
@@ -478,6 +554,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
+      - *download-backend
+      - *select-backend
 
       - name: Install system dependencies
         shell: bash
@@ -512,6 +590,7 @@ jobs:
 
   # Check core installation across Python versions, then basic Ray compatibility on 3.10.
   compatibility:
+    needs: rust-backend
     name: Package and Ray compatibility
     timeout-minutes: 60
     # setup-python provides Python 3.9 builds for Ubuntu 24.04, not 26.04.
@@ -519,6 +598,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
+      - *download-backend
+      - *select-backend
 
       - name: Install system dependencies
         run: |
@@ -528,12 +609,15 @@ jobs:
 
       # python:3.8-slim has no C or C++ compiler, so a dependency that has only an
       # sdist for 3.8 fails here instead of being built with build-essential.
-      - name: Verify core installation on Python 3.8 without a compiler
+      - name: Verify core installation and minimum Ray sink on Python 3.8
         run: |
           docker run --rm -v "$PWD/paimon-python:/src:ro" python:3.8-slim sh -ec '
             cp -r /src /tmp/paimon-python
             python -m pip install --upgrade pip
             python -m pip install /tmp/paimon-python
+            cd /tmp/paimon-python
+            python -m pip install "ray[data]==2.10.0" "pyarrow==16.0.0" "numpy<2" "pytest>=7,<8"
+            python -m pytest -q pypaimon/tests/ray_sink_test.py
           '
           echo "✓ Core package OK on Python 3.8"
 

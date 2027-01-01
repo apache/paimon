@@ -18,14 +18,19 @@
 
 package org.apache.paimon.format.parquet;
 
+import org.apache.paimon.data.variant.Variant;
+import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.EdgeAlgorithm;
 import org.apache.paimon.types.MapType;
+import org.apache.paimon.types.MultisetType;
 import org.apache.paimon.types.RowType;
 
 import org.apache.parquet.schema.ColumnOrder;
+import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.Type;
@@ -33,7 +38,9 @@ import org.apache.parquet.schema.Types;
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 
 import static org.apache.paimon.format.parquet.ParquetSchemaConverter.convertToPaimonRowType;
 import static org.apache.paimon.format.parquet.ParquetSchemaConverter.convertToParquetMessageType;
@@ -449,5 +456,230 @@ public class ParquetSchemaConverterTest {
                                                                         DataTypes.INT())
                                                                 .notNull())))))
                 .isEqualTo(convertToPaimonRowType(oldAvroListOfMaps));
+    }
+
+    private static final RowType PHYSICAL_VARIANT_ROW =
+            new RowType(
+                    Arrays.asList(
+                            new DataField(0, Variant.VALUE, DataTypes.BYTES().notNull()),
+                            new DataField(1, Variant.METADATA, DataTypes.BYTES().notNull())));
+
+    @Test
+    public void testVariantChildFieldsHaveNoFieldId() {
+        // Two-column zero-based layout: footer omits child IDs and reverse conversion succeeds.
+        RowType twoColumn =
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.VARIANT()},
+                        new String[] {"id", "payload"});
+        MessageType twoColumnParquet = convertToParquetMessageType(twoColumn);
+        List<Integer> twoColumnIds = new ArrayList<>();
+        collectParquetFieldIds(twoColumnParquet, twoColumnIds);
+        Assertions.assertThat(twoColumnIds).containsExactly(0, 1);
+        assertThat(
+                        new RowType(
+                                Arrays.asList(
+                                        new DataField(0, "id", DataTypes.INT()),
+                                        new DataField(1, "payload", PHYSICAL_VARIANT_ROW))))
+                .isEqualTo(convertToPaimonRowType(twoColumnParquet));
+
+        // Common zero-based layout with fields at IDs 0 and 1 before VARIANT (no duplicate IDs).
+        RowType zeroBased =
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.STRING(), DataTypes.VARIANT()},
+                        new String[] {"id", "name", "payload"});
+        MessageType zeroBasedParquet = convertToParquetMessageType(zeroBased);
+        List<Integer> zeroBasedIds = new ArrayList<>();
+        collectParquetFieldIds(zeroBasedParquet, zeroBasedIds);
+        Assertions.assertThat(zeroBasedIds).containsExactly(0, 1, 2);
+        GroupType zeroBasedVariant = zeroBasedParquet.getType("payload").asGroupType();
+        Assertions.assertThat(zeroBasedVariant.getType(Variant.VALUE).getId()).isNull();
+        Assertions.assertThat(zeroBasedVariant.getType(Variant.METADATA).getId()).isNull();
+        assertThat(
+                        new RowType(
+                                Arrays.asList(
+                                        new DataField(0, "id", DataTypes.INT()),
+                                        new DataField(1, "name", DataTypes.STRING()),
+                                        new DataField(2, "payload", PHYSICAL_VARIANT_ROW))))
+                .isEqualTo(convertToPaimonRowType(zeroBasedParquet));
+
+        // One-based layout with no field ID 0 anywhere in the Parquet footer.
+        RowType oneBased =
+                new RowType(
+                        Arrays.asList(
+                                new DataField(1, "id", DataTypes.INT()),
+                                new DataField(2, "payload", DataTypes.VARIANT())));
+        MessageType oneBasedParquet = convertToParquetMessageType(oneBased);
+        List<Integer> oneBasedIds = new ArrayList<>();
+        collectParquetFieldIds(oneBasedParquet, oneBasedIds);
+        Assertions.assertThat(oneBasedIds).containsExactly(1, 2);
+        GroupType oneBasedVariant = oneBasedParquet.getType("payload").asGroupType();
+        Assertions.assertThat(oneBasedVariant.getType(Variant.VALUE).getId()).isNull();
+        Assertions.assertThat(oneBasedVariant.getType(Variant.METADATA).getId()).isNull();
+        assertThat(
+                        new RowType(
+                                Arrays.asList(
+                                        new DataField(1, "id", DataTypes.INT()),
+                                        new DataField(2, "payload", PHYSICAL_VARIANT_ROW))))
+                .isEqualTo(convertToPaimonRowType(oneBasedParquet));
+    }
+
+    @Test
+    public void testVariantReverseConversionNestedAndEdgeCases() {
+        // NOT NULL VARIANT, nested VARIANT in ROW/ARRAY/MAP/MULTISET, plus an explicit user
+        // ROW<value BYTES NOT NULL, metadata BYTES NOT NULL> whose own field IDs must survive.
+        RowType explicitRowWithSameNames =
+                new RowType(
+                        Arrays.asList(
+                                new DataField(10, Variant.VALUE, DataTypes.BYTES().notNull()),
+                                new DataField(11, Variant.METADATA, DataTypes.BYTES().notNull())));
+        RowType schema =
+                new RowType(
+                        Arrays.asList(
+                                new DataField(1, "non_null_v", DataTypes.VARIANT().notNull()),
+                                new DataField(
+                                        2,
+                                        "struct_v",
+                                        new RowType(
+                                                Arrays.asList(
+                                                        new DataField(
+                                                                3, "inner", DataTypes.VARIANT())))),
+                                new DataField(4, "arr_v", new ArrayType(DataTypes.VARIANT())),
+                                new DataField(
+                                        5,
+                                        "map_v",
+                                        new MapType(DataTypes.STRING(), DataTypes.VARIANT())),
+                                new DataField(6, "ms_v", new MultisetType(DataTypes.VARIANT())),
+                                new DataField(7, "explicit_row", explicitRowWithSameNames)));
+
+        MessageType parquet = convertToParquetMessageType(schema);
+        List<Integer> parquetIds = new ArrayList<>();
+        collectParquetFieldIds(parquet, parquetIds);
+        Assertions.assertThat(parquetIds)
+                .doesNotHaveDuplicates()
+                .containsExactly(
+                        1,
+                        2,
+                        3,
+                        4,
+                        SpecialFields.getArrayElementFieldId(4, 1),
+                        5,
+                        SpecialFields.getMapKeyFieldId(5, 1),
+                        SpecialFields.getMapValueFieldId(5, 1),
+                        6,
+                        SpecialFields.getMapKeyFieldId(6, 1),
+                        SpecialFields.getMapValueFieldId(6, 1),
+                        7,
+                        10,
+                        11);
+
+        assertThat(
+                        new RowType(
+                                Arrays.asList(
+                                        new DataField(
+                                                1, "non_null_v", PHYSICAL_VARIANT_ROW.notNull()),
+                                        new DataField(
+                                                2,
+                                                "struct_v",
+                                                new RowType(
+                                                        Arrays.asList(
+                                                                new DataField(
+                                                                        3,
+                                                                        "inner",
+                                                                        PHYSICAL_VARIANT_ROW)))),
+                                        new DataField(
+                                                4, "arr_v", new ArrayType(PHYSICAL_VARIANT_ROW)),
+                                        new DataField(
+                                                5,
+                                                "map_v",
+                                                new MapType(
+                                                        DataTypes.STRING(), PHYSICAL_VARIANT_ROW)),
+                                        new DataField(
+                                                6,
+                                                "ms_v",
+                                                new MapType(
+                                                        PHYSICAL_VARIANT_ROW,
+                                                        DataTypes.INT().notNull())),
+                                        new DataField(
+                                                7, "explicit_row", explicitRowWithSameNames))))
+                .isEqualTo(convertToPaimonRowType(parquet));
+
+        // Variant-annotated group with [metadata, value] child order and OPTIONAL value.
+        MessageType specOrderedVariant =
+                new MessageType(
+                        "origin-parquet",
+                        Types.buildGroup(Type.Repetition.OPTIONAL)
+                                .as(LogicalTypeAnnotation.variantType((byte) 1))
+                                .addField(
+                                        Types.primitive(BINARY, Type.Repetition.REQUIRED)
+                                                .named(Variant.METADATA))
+                                .addField(
+                                        Types.primitive(BINARY, Type.Repetition.OPTIONAL)
+                                                .named(Variant.VALUE))
+                                .named("payload")
+                                .withId(1));
+        assertThat(
+                        new RowType(
+                                Arrays.asList(
+                                        new DataField(
+                                                1,
+                                                "payload",
+                                                new RowType(
+                                                        Arrays.asList(
+                                                                new DataField(
+                                                                        0,
+                                                                        Variant.METADATA,
+                                                                        DataTypes.BYTES()
+                                                                                .notNull()),
+                                                                new DataField(
+                                                                        1,
+                                                                        Variant.VALUE,
+                                                                        DataTypes.BYTES())))))))
+                .isEqualTo(convertToPaimonRowType(specOrderedVariant));
+
+        // Legacy Parquet VARIANT carrying hardcoded child IDs 0 and 1 keeps backward compatibility.
+        MessageType legacyVariant =
+                new MessageType(
+                        "origin-parquet",
+                        Types.buildGroup(Type.Repetition.OPTIONAL)
+                                .addField(
+                                        Types.primitive(BINARY, Type.Repetition.REQUIRED)
+                                                .named(Variant.VALUE)
+                                                .withId(0))
+                                .addField(
+                                        Types.primitive(BINARY, Type.Repetition.REQUIRED)
+                                                .named(Variant.METADATA)
+                                                .withId(1))
+                                .named("payload")
+                                .withId(2));
+        assertThat(new RowType(Arrays.asList(new DataField(2, "payload", PHYSICAL_VARIANT_ROW))))
+                .isEqualTo(convertToPaimonRowType(legacyVariant));
+
+        // Negative guard: ID-less {STRING value, BINARY metadata} must not be treated as VARIANT.
+        MessageType nonVariantIdlessGroup =
+                new MessageType(
+                        "origin-parquet",
+                        Types.buildGroup(Type.Repetition.OPTIONAL)
+                                .addField(
+                                        Types.primitive(BINARY, Type.Repetition.REQUIRED)
+                                                .as(LogicalTypeAnnotation.stringType())
+                                                .named(Variant.VALUE))
+                                .addField(
+                                        Types.primitive(BINARY, Type.Repetition.REQUIRED)
+                                                .named(Variant.METADATA))
+                                .named("not_variant")
+                                .withId(1));
+        Assertions.assertThatThrownBy(() -> convertToPaimonRowType(nonVariantIdlessGroup))
+                .isInstanceOf(NullPointerException.class);
+    }
+
+    private void collectParquetFieldIds(GroupType groupType, List<Integer> out) {
+        for (Type field : groupType.getFields()) {
+            if (field.getId() != null) {
+                out.add(field.getId().intValue());
+            }
+            if (!field.isPrimitive()) {
+                collectParquetFieldIds(field.asGroupType(), out);
+            }
+        }
     }
 }

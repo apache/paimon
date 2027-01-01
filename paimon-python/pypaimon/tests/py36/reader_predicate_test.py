@@ -24,8 +24,8 @@ import pyarrow as pa
 
 from pypaimon import CatalogFactory
 from pypaimon import Schema
-from pypaimon.read import push_down_utils
-from pypaimon.read.split import Split
+from pypaimon.execution.python.read.push_down import trim_predicate_by_fields
+from pypaimon.table.source.split import Split
 
 
 class ReaderPredicateTest(unittest.TestCase):
@@ -86,7 +86,7 @@ class ReaderPredicateTest(unittest.TestCase):
         p1 = predicate_builder.between('pt', 1002, 1003)
         p2 = predicate_builder.and_predicates([predicate_builder.equal('pt', 1003), predicate_builder.equal('a', 3)])
         predicate = predicate_builder.and_predicates([p1, p2])
-        pred = push_down_utils.trim_predicate_by_fields(predicate, self.table.partition_keys)
+        pred = trim_predicate_by_fields(predicate, self.table.partition_keys)
         self.assertEqual(len(pred.literals), 2)
         self.assertEqual(pred.literals[0].field, 'pt')
         self.assertEqual(pred.literals[1].field, 'pt')

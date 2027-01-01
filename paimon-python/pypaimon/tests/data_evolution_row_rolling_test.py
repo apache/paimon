@@ -26,6 +26,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import message_files
 from pypaimon.common.uri_reader import FileUriReader
 from pypaimon.table.row.blob import Blob, BlobDescriptor, VideoFrameDescriptor
 from pypaimon.execution.python.write.writer.dedicated_format_writer import DedicatedFormatWriter
@@ -73,6 +74,10 @@ class DataEvolutionRowRollingTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls.tempdir, ignore_errors=True)
+
+    def _python_catalog(self):
+        # These tests assert DedicatedFormatWriter's Python episode packing.
+        return CatalogFactory.create({'warehouse': os.path.join(self.tempdir, 'warehouse'), 'native.enabled': False})
 
     def _create(self, options):
         name = f'default.roll_{uuid.uuid4().hex[:8]}'
@@ -130,7 +135,7 @@ class DataEvolutionRowRollingTest(unittest.TestCase):
         tw = wb.new_write()
         tw.write_arrow(data)
         msgs = tw.prepare_commit()
-        files = [f for m in msgs for f in m.new_files]
+        files = [f for m in msgs for f in message_files(m)]
         wb.new_commit().commit(msgs)
         tw.close()
         return files
@@ -144,7 +149,7 @@ class DataEvolutionRowRollingTest(unittest.TestCase):
             writer.write_arrow(data.slice(offset, length))
             offset += length
         messages = writer.prepare_commit()
-        files = [file for message in messages for file in message.new_files]
+        files = [file for message in messages for file in message_files(message)]
         wb.new_commit().commit(messages)
         writer.close()
         return files
@@ -156,8 +161,8 @@ class DataEvolutionRowRollingTest(unittest.TestCase):
             ['id'].to_pylist())
 
     # Python splits individual rows; Rust/Java bundled writes roll at batch
-    # boundaries (covered by native_write_capabilities_test).
-    @pytest.mark.python_write
+    # boundaries (covered by write_capabilities_test).
+    @pytest.mark.usefixtures("python_catalog")
     def test_rolls_when_row_count_exceeds_limit(self):
         table = self._create({**self.de_options, 'target-file-row-num': '3'})
         files = self._write_files(table, self._rows(10))
@@ -165,7 +170,7 @@ class DataEvolutionRowRollingTest(unittest.TestCase):
         self.assertEqual([1, 3, 3, 3], sorted(f.row_count for f in files))
         self.assertEqual(list(range(10)), self._read_ids(table))
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_exact_multiple_rolls_evenly(self):
         table = self._create({**self.de_options, 'target-file-row-num': '3'})
         files = self._write_files(table, self._rows(6))
@@ -183,7 +188,7 @@ class DataEvolutionRowRollingTest(unittest.TestCase):
         # No row limit -> a small batch stays one file (size rolling only).
         self.assertEqual([50], [f.row_count for f in files])
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_oversized_row_rolls_by_itself(self):
         # Each row exceeds target-file-size: the size trigger rolls every row by
         # itself even though target-file-row-num is larger.
@@ -199,7 +204,7 @@ class DataEvolutionRowRollingTest(unittest.TestCase):
         self.assertEqual([1, 1, 1, 1], [f.row_count for f in files])
         self.assertEqual(list(range(4)), self._read_ids(table))
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_non_de_table_still_fails_fast(self):
         table = self._create({'target-file-row-num': '3'})
         wb = table.new_batch_write_builder()
@@ -208,7 +213,7 @@ class DataEvolutionRowRollingTest(unittest.TestCase):
                 NotImplementedError, 'row-count based file rolling'):
             tw.write_arrow(self._rows(4))
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_blob_writer_supports_target_file_row_num(self):
         table = self._create_with_schema(
             self.blob_schema,
@@ -246,7 +251,7 @@ class DataEvolutionRowRollingTest(unittest.TestCase):
         )
         data = pa.Table.from_pydict(
             {
-                'id': list(range(5)),
+                'id': list(range(7)),
                 'payload': [
                     VideoFrameDescriptor(
                         first_descriptor.uri,
@@ -263,7 +268,7 @@ class DataEvolutionRowRollingTest(unittest.TestCase):
                         frame,
                     ).serialize()
                     for frame in range(2)
-                ],
+                ] + [None, None],
             },
             schema=self.blob_schema,
         )
@@ -276,9 +281,9 @@ class DataEvolutionRowRollingTest(unittest.TestCase):
         normal_rows = sorted(
             f.row_count for f in files if not f.file_name.endswith('.video')
         )
-        self.assertEqual([2, 3], video_rows)
-        self.assertEqual([2, 3], normal_rows)
-        self.assertEqual(list(range(5)), self._read_ids(table))
+        self.assertEqual([1, 1, 2, 3], video_rows)
+        self.assertEqual([1, 1, 2, 3], normal_rows)
+        self.assertEqual(list(range(7)), self._read_ids(table))
 
     def test_video_batches_are_preserved_at_payload_boundaries(self):
         first = BlobDescriptor("file:/first.mp4", 0, 11)
@@ -442,6 +447,7 @@ class DataEvolutionRowRollingTest(unittest.TestCase):
         self.assertEqual(list(range(4)), self._read_ids(table))
 
     def test_video_episodes_roll_before_shared_payload_group(self):
+        self.catalog = self._python_catalog()
         path = os.path.join(self.tempdir, 'shared-episodes.mp4')
         payload = b'shared-video'
         with open(path, 'wb') as output:
@@ -487,6 +493,7 @@ class DataEvolutionRowRollingTest(unittest.TestCase):
         self.assertEqual(list(range(6)), self._read_ids(table))
 
     def test_shared_video_size_does_not_force_episode_rolling(self):
+        self.catalog = self._python_catalog()
         paths = [
             os.path.join(self.tempdir, name)
             for name in ('small-camera.mp4', 'large-camera.mp4')
@@ -554,6 +561,7 @@ class DataEvolutionRowRollingTest(unittest.TestCase):
         self.assertEqual(list(range(4)), self._read_ids(table))
 
     def test_vector_rolling_waits_for_video_episode_boundary(self):
+        self.catalog = self._python_catalog()
         path = os.path.join(self.tempdir, 'vector-episodes.mp4')
         payload = b'shared-video'
         with open(path, 'wb') as output:

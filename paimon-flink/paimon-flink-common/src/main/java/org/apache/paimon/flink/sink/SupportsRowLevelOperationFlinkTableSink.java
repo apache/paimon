@@ -21,7 +21,6 @@ package org.apache.paimon.flink.sink;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.CoreOptions.MergeEngine;
 import org.apache.paimon.flink.FlinkConnectorOptions;
-import org.apache.paimon.flink.LogicalTypeConversion;
 import org.apache.paimon.flink.PaimonDataStreamSinkProvider;
 import org.apache.paimon.flink.PredicateConverter;
 import org.apache.paimon.flink.dataevolution.DataEvolutionDeleteSink;
@@ -49,7 +48,6 @@ import org.apache.flink.table.connector.sink.abilities.SupportsRowLevelUpdate;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.expressions.ResolvedExpression;
 import org.apache.flink.table.factories.DynamicTableFactory;
-import org.apache.flink.table.types.logical.RowType;
 
 import javax.annotation.Nullable;
 
@@ -180,9 +178,8 @@ public abstract class SupportsRowLevelOperationFlinkTableSink extends FlinkTable
             validatePKUpsertDeletable(table);
         }
         List<Predicate> predicates = new ArrayList<>();
-        RowType rowType = LogicalTypeConversion.toLogicalType(table.rowType());
         for (ResolvedExpression filter : list) {
-            Optional<Predicate> predicate = PredicateConverter.convert(rowType, filter);
+            Optional<Predicate> predicate = PredicateConverter.convert(table.rowType(), filter);
             if (predicate.isPresent()) {
                 predicates.add(predicate.get());
             } else {

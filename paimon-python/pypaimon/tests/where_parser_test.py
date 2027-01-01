@@ -23,6 +23,7 @@ import tempfile
 import unittest
 
 import pyarrow as pa
+from parameterized import parameterized
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.predicate import Predicate
@@ -130,12 +131,38 @@ class WhereParserCastLiteralTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             _cast_literal('25:00:00', 'TIME(0)')
 
+    def test_cast_timestamp_fraction(self):
+        for width, micros in enumerate((100000, 120000, 123000, 123400, 123450, 123456), 1):
+            value = _cast_literal('2024-01-02 03:04:05.' + '123456'[:width], 'TIMESTAMP(6)')
+            self.assertEqual(value, datetime.datetime(2024, 1, 2, 3, 4, 5, micros))
+
+    def test_sub_microsecond_timestamp_literals(self):
+        for precision in (7, 8, 9):
+            literal = '2025-01-01 00:00:00.' + '123456789'[:precision]
+            self.assertEqual(_cast_literal(literal, 'TIMESTAMP({})'.format(precision)), literal)
+        for literal in ('2025-01-01 00:00:00.1234567890', '2025-01-01 25:00:00.123456789',
+                        '2025-01-01 00:00:00.12345678Z'):
+            with self.assertRaisesRegex(ValueError, 'Invalid TIMESTAMP literal'):
+                _cast_literal(literal, 'TIMESTAMP(9)')
+
     def test_cast_boolean(self):
-        self.assertTrue(_cast_literal('true', 'BOOLEAN'))
-        self.assertTrue(_cast_literal('True', 'BOOLEAN'))
-        self.assertTrue(_cast_literal('1', 'BOOLEAN'))
-        self.assertFalse(_cast_literal('false', 'BOOLEAN'))
-        self.assertFalse(_cast_literal('0', 'BOOLEAN'))
+        for literal in ('t', 'true', 'True', 'y', 'yes', '1'):
+            with self.subTest(literal=literal):
+                self.assertIs(_cast_literal(literal, 'BOOLEAN'), True)
+        for literal in ('f', 'false', 'False', 'n', 'no', '0'):
+            with self.subTest(literal=literal):
+                self.assertIs(_cast_literal(literal, 'BOOLEAN'), False)
+
+    def test_cast_boolean_rejects_malformed(self):
+        for literal in ('ture', 'on', '2', ''):
+            with self.subTest(literal=literal), self.assertRaises(ValueError):
+                _cast_literal(literal, 'BOOLEAN')
+
+    def test_cast_binary(self):
+        for type_name in ('BLOB', 'BINARY(3)', 'VARBINARY(32)', 'BYTES'):
+            self.assertEqual('汉'.encode('utf-8'), _cast_literal('汉', type_name))
+            self.assertEqual(b'', _cast_literal('', type_name))
+            self.assertIsNone(_cast_literal(None, type_name))
 
     def test_cast_string(self):
         self.assertEqual(_cast_literal('hello', 'STRING'), 'hello')
@@ -155,6 +182,14 @@ class WhereParserParseTest(unittest.TestCase):
             DataField(4, 'city', AtomicType('STRING')),
             DataField(5, 'active', AtomicType('BOOLEAN')),
         ]
+
+    def test_large_in_list_followed_by_negated_range(self):
+        values = list(range(4000))
+        clause = 'id IN (' + ','.join(map(str, values)) + ') AND age NOT BETWEEN NULL AND 20'
+        predicate = parse_where_clause(clause, self.fields)
+        self.assertEqual(predicate.method, 'and')
+        self.assertEqual(predicate.literals[0], Predicate('in', 0, 'id', values))
+        self.assertEqual(predicate.literals[1], Predicate('greaterThan', 2, 'age', [20]))
 
     def test_empty_string(self):
         result = parse_where_clause('', self.fields)
@@ -267,6 +302,35 @@ class WhereParserParseTest(unittest.TestCase):
         ]:
             with self.subTest(clause=clause):
                 self.assertEqual(parse_where_clause(clause, self.fields).literals, expected)
+
+    @parameterized.expand([
+        ('malformed', '2024-01-02 03:04:05 UTC'),
+        ('invalid_date', '2024-02-30 03:04:05'),
+        ('positive_offset', '2024-01-02T03:04:05+01:00'),
+        ('utc_suffix', '2024-01-02T03:04:05Z'),
+        ('seven_fractional_digits', '2024-01-02 03:04:05.1234567'),
+    ])
+    def test_invalid_timestamp_literal(self, name, literal):
+        field = DataField(0, 'ts', AtomicType('TIMESTAMP(6)'))
+        with self.assertRaisesRegex(ValueError, 'Invalid TIMESTAMP literal') as context:
+            parse_where_clause("ts = '{}'".format(literal), [field])
+        self.assertIn(repr(literal), str(context.exception))
+
+    def test_timestamp_without_time_zone(self):
+        for name in ('timestamp', 'TIMESTAMP WITHOUT TIME ZONE', 'timestamp( 6 )  without time zone not null'):
+            field = DataField.from_dict({'id': 0, 'name': 'ts', 'type': name})
+            predicate = parse_where_clause("ts = '2024-01-02T03:04'", [field])
+            self.assertEqual(predicate.literals, [datetime.datetime(2024, 1, 2, 3, 4)])
+
+    def test_timestamp_ltz_literal_stays_string(self):
+        schema = Schema.from_pyarrow_schema(pa.schema([('ts', pa.timestamp('us', tz='UTC'))]))
+        self.assertEqual(schema.fields[0].type.type, 'TIMESTAMP_LTZ(6)')
+        literal = '2024-01-02 03:04:05+01:00'
+        for name in (schema.fields[0].type.type, 'TIMESTAMP(6) WITH LOCAL TIME ZONE', 'TIMESTAMP WITH LOCAL TIME ZONE'):
+            with self.subTest(type_name=name):
+                field = DataField.from_dict({'id': 0, 'name': 'ts', 'type': name})
+                predicate = parse_where_clause("ts = '{}'".format(literal), [field])
+                self.assertEqual(predicate.literals, [literal])
 
     def test_not_in(self):
         predicate = parse_where_clause("id NOT IN (4, 5)", self.fields)
@@ -456,6 +520,18 @@ class WhereParserParseTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_where_clause("id IN 1, 2, 3", self.fields)
 
+    def test_invalid_in_list_separators(self):
+        for operator in ("IN", "NOT IN"):
+            clauses = [f"id {operator} {items}" for items in ("(1,)", "(,1)", "(1,,2)", "(,)", "(1 2)")]
+            clauses.append(f"name {operator} ('a' 'b')")
+            for clause in clauses:
+                with self.subTest(clause=clause), self.assertRaisesRegex(ValueError, "IN list"):
+                    parse_where_clause(clause, self.fields)
+
+    def test_in_list_quoted_separators(self):
+        predicate = parse_where_clause("name IN ('a,b', ',', ')', 'it''s', NULL)", self.fields)
+        self.assertEqual(predicate.literals, ['a,b', ',', ')', "it's", None])
+
     def test_error_between_missing_and(self):
         with self.assertRaises(ValueError):
             parse_where_clause("age BETWEEN 20 30", self.fields)
@@ -499,6 +575,7 @@ class WhereParserScanTest(unittest.TestCase):
             ('big', pa.decimal128(38, 2)),
             ('d', pa.date32()),
             ('t', pa.time32('ms')),
+            ('payload', pa.binary()),
         ])
         cls.catalog.create_table(
             'default.where_literal_types', Schema.from_pyarrow_schema(pa_schema), False)
@@ -514,6 +591,7 @@ class WhereParserScanTest(unittest.TestCase):
                 [datetime.date(2024, 1, 1), datetime.date(2020, 1, 1)], pa.date32()),
             't': pa.array(
                 [datetime.time(12, 30, 0), datetime.time(1, 0, 0)], pa.time32('ms')),
+            'payload': pa.array([b'abc', '汉'.encode('utf-8')], pa.binary()),
         })
         wb = cls.table.new_batch_write_builder()
         writer = wb.new_write()
@@ -566,6 +644,10 @@ class WhereParserScanTest(unittest.TestCase):
     def test_date_equality_returns_matching_row(self):
         # DATE literal left as str raised in the arrow comparison kernel.
         self.assertEqual(self._scan_ids("d = '2024-01-01'"), [1])
+
+    def test_bytes_filter(self):
+        self.assertEqual(self._scan_ids("payload = '汉'"), [2])
+        self.assertEqual(self._scan_ids("payload IN ('abc', 'missing')"), [1])
 
     def test_time_equality_returns_matching_row(self):
         self.assertEqual(self._scan_ids("t = '12:30:00'"), [1])
@@ -681,6 +763,81 @@ class ReadBuilderStringFilterTest(unittest.TestCase):
             .with_filter("age > 18").new_read()
         self.assertIsInstance(table_read.predicate, Predicate)
 
+
+class ReadBuilderTimestampFilterTest(unittest.TestCase):
+    """Timestamp WHERE filters on primary-key and append tables."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tempdir = tempfile.mkdtemp()
+        catalog = CatalogFactory.create({'warehouse': cls.tempdir})
+        catalog.create_database('default', False)
+        cls.target = datetime.datetime(2020, 1, 1, microsecond=123456)
+        later = datetime.datetime(2021, 1, 1)
+        latest = datetime.datetime(2022, 1, 1)
+
+        pk_schema = pa.schema([pa.field('id', pa.int32(), nullable=False), ('ts', pa.timestamp('us'))])
+        catalog.create_table(
+            'default.where_timestamp_pk',
+            Schema.from_pyarrow_schema(pk_schema, primary_keys=['id'], options={'bucket': '1'}), False)
+        cls.pk_table = catalog.get_table('default.where_timestamp_pk')
+        cls._write(cls.pk_table, pk_schema, {
+            'id': [1, 2, 3, 4],
+            'ts': [datetime.datetime(2019, 1, 1), later, latest, None],
+        })
+        # Update id 1 and insert id 5, leaving overlapping key ranges.
+        cls._write(cls.pk_table, pk_schema, {'id': [1, 5], 'ts': [cls.target, cls.target]})
+
+        append_schema = pa.schema([('id', pa.int32()), ('name', pa.string()), ('ts', pa.timestamp('us'))])
+        catalog.create_table('default.where_timestamp_append', Schema.from_pyarrow_schema(append_schema), False)
+        cls.append_table = catalog.get_table('default.where_timestamp_append')
+        cls._write(cls.append_table, append_schema, {
+            'id': [1, 2, 3, 4],
+            'name': ['abc', 'abd', 'xyz', 'xyw'],
+            'ts': [cls.target, later, latest, None],
+        })
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tempdir, ignore_errors=True)
+
+    @staticmethod
+    def _write(table, schema, data):
+        builder = table.new_batch_write_builder()
+        writer = builder.new_write()
+        commit = builder.new_commit()
+        try:
+            writer.write_arrow(pa.Table.from_pydict(data, schema=schema))
+            commit.commit(writer.prepare_commit())
+        finally:
+            writer.close()
+            commit.close()
+
+    def _scan_ids(self, table, where):
+        builder = table.new_read_builder().with_filter(where)
+        splits = builder.new_scan().plan().splits()
+        return sorted(builder.new_read().to_arrow(splits).column('id').to_pylist())
+
+    @parameterized.expand([
+        ('equal', "ts = '2020-01-01 00:00:00.123456'", [1, 5]),
+        ('not_equal', "ts != '2020-01-01 00:00:00.123456'", [2, 3]),
+        ('less_than', "ts < '2021-01-01'", [1, 5]),
+        ('greater_than', "ts > '2020-01-01T00:00:00.123456'", [2, 3]),
+        ('in', "ts IN ('2020-01-01 00:00:00.123456', '2021-01-01 00:00:00')", [1, 2, 5]),
+        ('not_in', "ts NOT IN ('2020-01-01 00:00:00.123456', '2021-01-01 00:00:00')", [3]),
+        ('between', "ts BETWEEN '2020-01-01T00:00:00.123456' AND '2021-01-01 00:00:00'", [1, 2, 5]),
+        ('date_only', "ts = '2021-01-01'", [2]),
+    ])
+    def test_timestamp_where_after_primary_key_merge(self, name, where, expected):
+        self.assertEqual(self._scan_ids(self.pk_table, where), expected)
+
+    def test_typed_timestamp_after_primary_key_merge(self):
+        predicate = self.pk_table.new_read_builder().new_predicate_builder().equal('ts', self.target)
+        self.assertEqual(self._scan_ids(self.pk_table, predicate), [1, 5])
+
+    def test_timestamp_where_with_like_residual(self):
+        where = "name LIKE 'zz%' OR ts NOT IN ('2020-01-01 00:00:00.123456', '2021-01-01 00:00:00')"
+        self.assertEqual(self._scan_ids(self.append_table, where), [3])
 
 if __name__ == '__main__':
     unittest.main()

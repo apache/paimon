@@ -25,9 +25,10 @@ from unittest.mock import Mock, patch
 import pytest
 
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.common.predicate import Predicate
 from pypaimon.common.options.options import Options
-from pypaimon.manifest import manifest_sidecar
-from pypaimon.manifest.manifest_sidecar import Builder, Settings, select
+from pypaimon.execution.python.manifest import manifest_sidecar
+from pypaimon.execution.python.manifest.manifest_sidecar import Builder, Settings, select
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.generic_row import GenericRow, GenericRowSerializer
 from pypaimon.tests.manifest.manifest_sidecar_test import avro_header, golden, golden_meta, make_sidecar
@@ -41,7 +42,7 @@ def partition(p, q):
 
 
 def part(p):
-    return SimpleNamespace(test=lambda row: row.values[0] == p)
+    return Predicate('equal', 0, 'p', [p])
 
 
 def fixture(key):
@@ -118,7 +119,7 @@ def test_settings_derive_payload_generation_from_table_metadata(partition_enable
         assert data[position[3]] == int(bucket_enabled)
     metadata = meta('m', len(header) + 200, 2)
     assert len(select(data, metadata, [Range(999, 999)]).blocks) == (0 if row_id_enabled else 2)
-    assert not select(data, metadata, None, SimpleNamespace(test=lambda row: False), fields).blocks
+    assert not select(data, metadata, None, Predicate('alwaysFalse', None, None), fields).blocks
     assert len(select(data, metadata, None, bucket_filter=lambda b, t: b == 99).blocks) == (0 if bucket_enabled else 2)
 
 
@@ -138,11 +139,11 @@ def test_partition_dictionary_golden_tuples_nulls_and_derived_ordinals():
     data = builder.serialize(len(header) + 400, 7)
     assert data == fixture('indexWithPartitions')
     predicate = part(7)
-    with patch.object(predicate, 'test', wraps=predicate.test) as evaluated:
+    with patch.object(manifest_sidecar, 'evaluate', wraps=manifest_sidecar.evaluate) as evaluated:
         selected = select(data, golden_meta(), [Range(20, 20)], predicate, FIELDS)
     assert evaluated.call_count == 2
     assert [b.first_record for b in selected.blocks] == [0, 5]
-    nulls = SimpleNamespace(test=lambda row: row.values[1] is None)
+    nulls = Predicate('isNull', 1, 'q')
     assert len(select(data, golden_meta(), None, nulls, FIELDS).blocks) == 3
     assert not select(data, golden_meta(), None, part(99), FIELDS).blocks
     assert len(select(golden(), golden_meta(), None, part(99), FIELDS).blocks) == 3
@@ -248,7 +249,7 @@ def test_partition_miss_skips_bucket_matching(row_ranges):
 
 def test_absent_partition_filter_keeps_row_and_bucket_matching():
     data = replace_payload(fixture('indexWithBuckets'), 0, 1, b'\2' + vint(999) + b'\1')
-    with patch('pypaimon.manifest.manifest_sidecar.GenericRowDeserializer.from_bytes') as decode:
+    with patch('pypaimon.execution.python.manifest.manifest_sidecar.GenericRowDeserializer.from_bytes') as decode:
         selected = select(data, golden_meta(), [Range(0, 0)], None, FIELDS, lambda b, t: b == 1)
     assert [b.first_record for b in selected.blocks] == [0]
     decode.assert_not_called()

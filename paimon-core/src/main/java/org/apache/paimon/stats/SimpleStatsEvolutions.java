@@ -28,8 +28,10 @@ import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicReference;
@@ -45,11 +47,20 @@ public class SimpleStatsEvolutions {
 
     private final Function<Long, List<DataField>> schemaFields;
     private final long tableSchemaId;
+    private final Set<Integer> mergeFieldIds;
     private final List<DataField> tableDataFields;
     private final AtomicReference<List<DataField>> tableFields;
     private final ConcurrentMap<EvolutionKey, SimpleStatsEvolution> evolutions;
 
     public SimpleStatsEvolutions(Function<Long, List<DataField>> schemaFields, long tableSchemaId) {
+        this(schemaFields, tableSchemaId, Collections.emptySet());
+    }
+
+    public SimpleStatsEvolutions(
+            Function<Long, List<DataField>> schemaFields,
+            long tableSchemaId,
+            Set<Integer> mergeFieldIds) {
+        this.mergeFieldIds = new HashSet<>(mergeFieldIds);
         this.schemaFields = schemaFields;
         this.tableSchemaId = tableSchemaId;
         this.tableDataFields = schemaFields.apply(tableSchemaId);
@@ -88,7 +99,7 @@ public class SimpleStatsEvolutions {
                                         .getFields();
                     }
                     IndexCastMapping indexCastMapping =
-                            createIndexCastMapping(schemaTableFields, dataFields);
+                            createIndexCastMapping(schemaTableFields, dataFields, mergeFieldIds);
                     @Nullable int[] indexMapping = indexCastMapping.getIndexMapping();
                     // Create col stats array serializer with schema evolution
                     return new SimpleStatsEvolution(

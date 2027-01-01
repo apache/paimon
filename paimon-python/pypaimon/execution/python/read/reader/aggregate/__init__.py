@@ -28,7 +28,11 @@ regardless of which call site triggers the first lookup.
 
 from typing import Callable, Dict, TYPE_CHECKING
 
-from pypaimon.execution.python.read.reader.aggregate.field_aggregator import FieldAggregator
+from pypaimon.execution.python.common.options import field_option
+from pypaimon.execution.python.read.reader.aggregate.field_aggregator import (
+    FieldAggregator,
+    FieldIgnoreRetractAgg,
+)
 from pypaimon.schema.data_types import DataType
 
 if TYPE_CHECKING:
@@ -73,7 +77,10 @@ def create_field_aggregator(
                 agg_func_name, sorted(_FACTORIES.keys())
             )
         )
-    return factory(field_type, field_name, options)
+    aggregator = factory(field_type, field_name, options)
+    if options is not None and field_option(options, field_name, 'ignore-retract', bool, False):
+        return FieldIgnoreRetractAgg(aggregator)
+    return aggregator
 
 
 # Eager-import the built-in aggregator module so its top-level

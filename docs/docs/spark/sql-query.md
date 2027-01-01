@@ -134,6 +134,8 @@ AQE and non-AQE queries use the same scan policy.
 ### Batch Time Travel
 
 Paimon batch reads with time travel can specify a snapshot or a tag and read the corresponding data.
+Time travel options such as `scan.snapshot-id` and `scan.version` apply to a query only.
+Paimon rejects them in `TBLPROPERTIES`.
 
 Requires Spark 3.3+.
 
@@ -199,6 +201,26 @@ To inspect row kinds, including deletes, query the [`audit_log` system table](..
 
 ## Query Optimization
 
+### Share a scan across global aggregates
+
+Spark can read the same append table once for several aggregates with different
+filters. Both options are disabled by default and can be enabled independently.
+
+* `spark.paimon.aggregate.merge-ranges.enabled` combines repeated scalar subqueries
+  such as `COUNT(*)` and `AVG(price)` over the same ranges of an integer column.
+* `spark.paimon.aggregate.merge-filtered.enabled` combines cross joins of single-row
+  aggregates. Common predicates stay below the aggregate. Each aggregate applies
+  its own filter to the remaining rows.
+
+Each aggregate must read a single table. Both rules require a batch query, subquery
+reuse and non-ANSI mode. Use them on ordinary append tables containing only Parquet
+or ORC files. Changing `file.format` does not convert existing files.
+
+The rules preserve partition and bucket pruning and skip partitioned tables when
+full scans are forbidden. With file-index reads enabled, widening a scan also
+requires the original schema and no configured file indexes. Dropping an index
+option does not remove indexes from existing files.
+
 ### Repartition Oversized Scan Output
 
 This optimization is disabled by default. Enable it for the Spark session with:
@@ -248,7 +270,7 @@ task-local file context, which is not carried through a shuffle.
 
 ### Reducing join and rank inputs
 
-The standard `PaimonSparkSessionExtensions` registers four independent optimizations
+The standard `PaimonSparkSessionExtensions` registers five independent optimizations
 in Spark 3 and Spark 4. All are disabled by default. Enable only the ones that help
 your workload. For example, to filter rank candidates for subsequent queries, run
 
@@ -256,7 +278,7 @@ your workload. For example, to filter rank candidates for subsequent queries, ru
 SET `spark.paimon.rank.filter-candidates.enabled`=true;
 ```
 
-The three join optimizations preserve join order. They skip hinted joins and
+The four join optimizations preserve join order. They skip hinted joins and
 respect CBO join reordering.
 
 * `spark.paimon.join.in-subquery.enabled` can use a semi join inside a positive
@@ -272,6 +294,14 @@ respect CBO join reordering.
   when a filtered, unpartitioned input has an empty split plan. This requires
   full scans to be allowed. A row count estimate of zero is insufficient. Planning
   the filtered input can require additional metadata reads.
+* `spark.paimon.aggregate.before-lookup.enabled` groups fact rows by key before
+  an inner equality join. It supports a single `COUNT(*)` in a three-table join
+  or a compact decimal `SUM` grouped by the lookup key. When a second, filtered
+  lookup joins on a fact partition key, the rule can group by both fact keys
+  before either join. This also supports sums grouped by multiple labels from
+  the first lookup and a column from the second. The final aggregation accounts
+  for duplicate matches, missing keys and labels shared by multiple keys.
+  Nearly unique fact keys can make the extra aggregation more expensive.
 
 `spark.paimon.rank.filter-candidates.enabled` handles `RANK() <= K` with
 one string, integer, long or date partition column, one numeric sort column and K
@@ -287,6 +317,27 @@ mode off. With ANSI mode enabled (the Spark 4 default), Spark retains its normal
 The rules exclude query authorization, row tracking, data evolution, deletion vectors,
 explicit scan buckets and automatic scan protection tags. Logical rewrites also skip
 per-read overrides.
+
+### Compact decimal arithmetic
+
+For batch queries on ordinary append tables, Spark 3 and Spark 4 can evaluate
+exact decimal expressions using unscaled longs. This optimization is disabled
+by default. To enable it for subsequent queries in the session, run
+
+```sql
+SET `spark.paimon.decimal.compact-arithmetic.enabled`=true;
+```
+
+For example, multiplying an `INT` quantity by a `DECIMAL(7, 2)` price fits in
+18 digits at scale 2. The rule restores Spark's decimal type before aggregation.
+It also supports addition and subtraction at the same scale and division by
+a constant when the unscaled result is an exact integer multiple of the input.
+Dividing by 2 from scale 2 to scale 6 multiplies the unscaled value by 5000.
+Dividing by 3 keeps Spark's rounding behavior.
+
+The rule checks each projection and aggregate separately, including all branches
+of a union below it. In both ANSI and non-ANSI modes, it preserves the original
+expression if any input could cause rounding, overflow or a change in nullability.
 
 ### TopN with NaN File Statistics
 

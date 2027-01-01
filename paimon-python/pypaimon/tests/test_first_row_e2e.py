@@ -55,7 +55,7 @@ class FirstRowMergeEngineE2ETest(unittest.TestCase):
 
     def _create_pk_table(self, table_name, extra_options=None):
         options = {
-            'bucket': '1',
+            'write-only': 'true', 'bucket': '1',
             'merge-engine': 'first-row',
         }
         if extra_options:
@@ -84,7 +84,7 @@ class FirstRowMergeEngineE2ETest(unittest.TestCase):
         rb = table.new_read_builder()
         scan = rb.new_scan()
         self.assertEqual(scan.plan().splits(), [])
-        splits = scan.plan_all().splits()
+        splits = scan.plan(all_files=True).splits()
         if not splits:
             return []
         return sorted(

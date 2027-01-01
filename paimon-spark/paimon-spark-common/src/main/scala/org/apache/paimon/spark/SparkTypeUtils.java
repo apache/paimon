@@ -18,6 +18,8 @@
 
 package org.apache.paimon.spark;
 
+import org.apache.paimon.schema.ColumnDirectiveUtils;
+import org.apache.paimon.spark.util.DefaultValueConverter;
 import org.apache.paimon.spark.util.shim.TypeUtils;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.types.ArrayType;
@@ -27,6 +29,7 @@ import org.apache.paimon.types.BlobType;
 import org.apache.paimon.types.BooleanType;
 import org.apache.paimon.types.CharType;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataTypeChecks;
 import org.apache.paimon.types.DataTypeDefaultVisitor;
 import org.apache.paimon.types.DateType;
 import org.apache.paimon.types.DecimalType;
@@ -142,6 +145,9 @@ public class SparkTypeUtils {
             }
             return p.copy(newFields);
         } else if (sparkDataType instanceof org.apache.spark.sql.types.MapType) {
+            if (paimonDataType instanceof MultisetType) {
+                return paimonDataType;
+            }
             org.apache.spark.sql.types.MapType s =
                     (org.apache.spark.sql.types.MapType) sparkDataType;
             MapType p = (MapType) paimonDataType;
@@ -217,6 +223,9 @@ public class SparkTypeUtils {
 
         @Override
         public DataType visit(DecimalType decimalType) {
+            if (DataTypeChecks.isDecimal256(decimalType)) {
+                return DataTypes.StringType;
+            }
             return DataTypes.createDecimalType(decimalType.getPrecision(), decimalType.getScale());
         }
 
@@ -330,10 +339,10 @@ public class SparkTypeUtils {
                             GENERATION_EXPRESSION_METADATA_KEY, field.generationExpression());
                 }
                 if (field.defaultValue() != null) {
-                    metadataBuilder.putString(
-                            CURRENT_DEFAULT_COLUMN_METADATA_KEY, field.defaultValue());
-                    metadataBuilder.putString(
-                            SQL_FUNCTION_DEFAULT_METADATA_KEY, field.defaultValue());
+                    String defaultValue =
+                            DefaultValueConverter.toSparkDefaultValue(field.defaultValue());
+                    metadataBuilder.putString(CURRENT_DEFAULT_COLUMN_METADATA_KEY, defaultValue);
+                    metadataBuilder.putString(SQL_FUNCTION_DEFAULT_METADATA_KEY, defaultValue);
                 }
                 StructField structField =
                         DataTypes.createStructField(
@@ -342,7 +351,7 @@ public class SparkTypeUtils {
                                 field.type().isNullable(),
                                 metadataBuilder.build());
                 structField =
-                        Optional.ofNullable(field.description())
+                        Optional.ofNullable(ColumnDirectiveUtils.columnCommentForSql(field))
                                 .map(structField::withComment)
                                 .orElse(structField);
                 fields.add(structField);

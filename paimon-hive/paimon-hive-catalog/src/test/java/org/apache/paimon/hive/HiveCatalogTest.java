@@ -28,6 +28,8 @@ import org.apache.paimon.client.ClientPool;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.fs.local.LocalFileIOLoader;
 import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.Partition;
@@ -103,6 +105,10 @@ import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 /** Tests for {@link HiveCatalog}. */
 public class HiveCatalogTest extends CatalogTestBase {
@@ -772,6 +778,38 @@ public class HiveCatalogTest extends CatalogTestBase {
 
         // Clean up
         catalog.dropTable(identifier, false);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"managed,true", "managed,false", "external,true", "external,false"})
+    public void testTableLocalCache(String tableType, boolean enabled) throws Exception {
+        Options options = new Options();
+        options.set(CatalogOptions.WAREHOUSE, warehouse);
+        options.set(CatalogOptions.URI, "");
+        options.set(
+                METASTORECONNECTURLKEY.varname,
+                "jdbc:derby:memory:" + UUID.randomUUID() + ";create=true");
+        options.set(CatalogOptions.TABLE_TYPE.key(), tableType);
+        options.set(CatalogOptions.LOCAL_CACHE_ENABLED, enabled);
+
+        LocalFileIOLoader loader = spy(new LocalFileIOLoader());
+        CatalogContext context = CatalogContext.create(options, loader, null);
+        try (HiveCatalog hive = (HiveCatalog) HiveCatalog.createHiveCatalog(context)) {
+            Identifier identifier = Identifier.create("db", "cache_test");
+            hive.createDatabase("db", false);
+            hive.createTable(identifier, DEFAULT_TABLE_SCHEMA, false);
+            hive.alterTable(identifier, SchemaChange.addColumn("col3", DataTypes.INT()), false);
+
+            LocalFileIO io = spy(LocalFileIO.create());
+            doReturn(io).when(loader).load(hive.getTableLocation(identifier));
+            FileStoreTable table = (FileStoreTable) hive.getTable(identifier);
+            for (int i = 0; i < 3; i++) {
+                assertThat(table.schemaManager().schema(0).fieldNames())
+                        .containsExactly("pk", "col1", "col2");
+            }
+            verify(io, times(enabled ? 1 : 3))
+                    .newInputStream(table.schemaManager().toSchemaPath(0));
+        }
     }
 
     @Test
@@ -1495,16 +1533,13 @@ public class HiveCatalogTest extends CatalogTestBase {
             writeAppendPartition(owner, "keep");
         }
         writeAppendPartition(owner, "20230101.done");
-        setHistoricalReadSelector(owner, selector);
-        assertPhysicalDts(owner, "keep");
+        FileStoreTable historicalView = historicalReadView(owner, selector);
+        assertPhysicalDts(historicalView, "keep");
         long snapshotId = table.snapshotManager().latestSnapshotId();
 
-        catalog.dropPartitions(identifier, partitionSpecs("20230101"));
+        dropPartitionsWithHistoricalView(identifier, owner, historicalView);
 
-        // Ownership checks must neither follow nor remove the persisted query selector.
-        assertPhysicalDts(owner, "keep");
-        catalog.alterTable(
-                owner, Collections.singletonList(SchemaChange.removeOption(selector)), false);
+        assertPhysicalDts(historicalView, "keep");
         assertPhysicalDts(owner, "keep", "20230101.done");
         if (otherBranch) {
             assertPhysicalDts(identifier, "keep");
@@ -1540,30 +1575,37 @@ public class HiveCatalogTest extends CatalogTestBase {
         AddDonePartitionAction action =
                 new AddDonePartitionAction(table.catalogEnvironment().partitionModification());
         action.markDone("dt=20230101");
-        setHistoricalReadSelector(other, selector);
-        assertPhysicalDts(other, "keep");
+        FileStoreTable historicalView = historicalReadView(other, selector);
+        assertPhysicalDts(historicalView, "keep");
 
-        catalog.dropPartitions(identifier, partitionSpecs("20230101"));
+        dropPartitionsWithHistoricalView(identifier, other, historicalView);
 
-        assertPhysicalDts(other, "keep");
-        catalog.alterTable(
-                other, Collections.singletonList(SchemaChange.removeOption(selector)), false);
+        assertPhysicalDts(historicalView, "keep");
         assertPhysicalDts(identifier, "keep");
         assertPhysicalDts(other, "keep", "20230101");
         assertHmsDts(databaseName, tableName, "keep", "20230101", "20230101.done");
     }
 
-    private void setHistoricalReadSelector(Identifier identifier, String selector)
+    private FileStoreTable historicalReadView(Identifier identifier, String selector)
             throws Exception {
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
         String value = "1";
         if (selector.equals("scan.tag-name")) {
-            catalog.getTable(identifier).createTag("before", 1L);
+            table.createTag("before", 1L);
             value = "before";
         }
-        catalog.alterTable(
-                identifier,
-                Collections.singletonList(SchemaChange.setOption(selector, value)),
-                false);
+        return table.copy(Collections.singletonMap(selector, value));
+    }
+
+    private void dropPartitionsWithHistoricalView(
+            Identifier identifier, Identifier owner, FileStoreTable historicalView)
+            throws Exception {
+        HiveCatalog testCatalog = spy((HiveCatalog) catalog);
+        FileStoreTable mainTable = spy((FileStoreTable) catalog.getTable(identifier));
+        // Pass the historical view to the ownership check while dropping from the branch head.
+        doReturn(historicalView).when(mainTable).switchToBranch(owner.getBranchNameOrDefault());
+        doReturn(mainTable).when(testCatalog).getTable(identifier);
+        testCatalog.dropPartitions(identifier, partitionSpecs("20230101"));
     }
 
     private void writeIntegerChainPartitions(Identifier identifier, int... partitions)
@@ -1629,7 +1671,10 @@ public class HiveCatalogTest extends CatalogTestBase {
     }
 
     private void assertPhysicalDts(Identifier identifier, String... dts) throws Exception {
-        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+        assertPhysicalDts((FileStoreTable) catalog.getTable(identifier), dts);
+    }
+
+    private void assertPhysicalDts(FileStoreTable table, String... dts) {
         if (table instanceof FallbackReadFileStoreTable) {
             table = ((FallbackReadFileStoreTable) table).wrapped();
         }

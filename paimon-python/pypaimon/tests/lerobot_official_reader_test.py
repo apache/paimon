@@ -32,11 +32,13 @@ if sys.version_info < (3, 12):
     pytest.skip("Official Dataset reader integration requires LeRobot 0.7.", allow_module_level=True)
 
 pytest.importorskip("lerobot.datasets.dataset_reader")
+import torch
 from lerobot.datasets.dataset_reader import BaseDatasetReader
 from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.multi_dataset import MultiLeRobotDataset
 from lerobot.datasets.compute_stats import aggregate_stats
+from lerobot.utils import constants
 from torch.utils.data import DataLoader
 
 import pypaimon.multimodal as pm
@@ -361,6 +363,167 @@ def test_official_multi_common_features_and_metadata_reads(tmp_path):
         dataset.close()
 
 
+@pytest.fixture(params=["{}_is_pad", "pad.time.{}"])
+def padding_format(request, monkeypatch):
+    if request.param == "pad.time.{}":
+        monkeypatch.setattr(constants, "PAD_TIME", "pad.time", raising=False)
+    else:
+        monkeypatch.delattr(constants, "PAD_TIME", raising=False)
+    return request.param
+
+
+@pytest.mark.parametrize("combined", [False, True])
+def test_temporal_padding_keys(tmp_path, combined, padding_format):
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", [source(tmp_path / "a", frames=8), source(tmp_path / "b", frames=8)])
+    dataset_type = pm.PaimonMultiLeRobotDataset if combined else pm.PaimonLeRobotDataset
+    selection = {} if combined else {"dataset_index": 0}
+    windows = {"action": [0, .1, .2], "observation.state": [-.1, 0, .1]}
+    with closing(dataset_type(conn.get_table("robot_frames"), delta_timestamps=windows, **selection)) as dataset:
+        last, first = (7, 8) if combined else (3, 4)
+        samples = dataset.__getitems__([last, first, last])
+        action = padding_format.format("action")
+        state = padding_format.format("observation.state")
+        for sample in (dataset[last], samples[0], samples[2]):
+            assert sample[action].dtype == sample[state].dtype == torch.bool
+            assert sample[action].tolist() == [False, True, True]
+            assert sample[state].tolist() == [False, False, True]
+            assert {k for k in sample if k.endswith("_is_pad") or k.startswith("pad.time.")} == {action, state}
+        assert samples[1][state].tolist() == [True, False, False]
+
+
+def test_adapter_keeps_supplied_reader_padding_keys(tmp_path, padding_format):
+    from pypaimon.multimodal.lerobot.dataset import _PaimonTableDatasetReader
+
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", source(tmp_path / "input", frames=8))
+    reader = _PaimonTableDatasetReader(
+        conn.get_table("robot_frames"), delta_timestamps={"action": [0, .1, .2]})
+    legacy = "action_is_pad"
+    key = padding_format.format("action")
+    expected = [False, True, True]
+    assert reader.get_item(3)[legacy].tolist() == expected
+    with closing(pm.PaimonLeRobotDataset(reader)) as dataset:
+        assert reader.get_item(3)[legacy].tolist() == expected
+        for sample in (dataset[3], dataset[3:4][0], *dataset.__getitems__([3, 3]),
+                       dataset.get_item(3), *dataset.get_items([3, 3])):
+            assert sample[key].tolist() == expected
+            assert {k for k in sample if k in {legacy, "pad.time.action"}} == {key}
+        batch = next(iter(dataset.to_dataloader(batch_size=4, num_workers=0)))
+        assert batch[key][3].tolist() == expected
+        with pytest.raises(IndexError):
+            dataset.get_item(len(dataset))
+        for sample in reader.get_items([3, 3]):
+            assert sample[legacy].tolist() == expected
+            assert "pad.time.action" not in sample
+
+
+def test_temporal_padding_preserves_custom_reader_methods(tmp_path, padding_format):
+    from pypaimon.multimodal.lerobot.dataset import _PaimonTableDatasetReader
+
+    class MeterReader(_PaimonTableDatasetReader):
+        def get_item(self, index):
+            sample = super().get_item(index)
+            sample["single"] = True
+            return sample
+
+        def get_items(self, indices):
+            samples = super().get_items(indices)
+            for sample in samples:
+                sample["action"] = sample["action"] / 1000
+            return samples
+
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", source(tmp_path / "input", frames=8))
+    reader = MeterReader(conn.get_table("robot_frames"), delta_timestamps={"action": [0, .1]})
+    key = padding_format.format("action")
+    expected = torch.tensor([.001, .002])
+    with closing(pm.PaimonLeRobotDataset(reader)) as dataset:
+        assert dataset.get_raw_item(1)["action"].tolist() == [1., -1.]
+        for sample in (dataset[1], dataset.get_item(1), dataset[1:2][0]):
+            assert sample["single"]
+            torch.testing.assert_close(sample["action"][:, 0], expected)
+            assert sample[key].tolist() == [False, False]
+        for samples in (dataset.__getitems__([1, 3, 1]), dataset.get_items([1, 3, 1])):
+            for sample in (samples[0], samples[2]):
+                torch.testing.assert_close(sample["action"][:, 0], expected)
+            assert samples[1][key].tolist() == [False, True]
+        for loader in (DataLoader(dataset, batch_size=4), dataset.to_dataloader(batch_size=4)):
+            batch = next(iter(loader))
+            torch.testing.assert_close(batch["action"][1, :, 0], expected)
+            assert batch[key][3].tolist() == [False, True]
+        assert reader.get_item(3)["action_is_pad"].tolist() == [False, True]
+
+
+def test_temporal_padding_key_conflict(tmp_path, padding_format):
+    from pypaimon.tests.lerobot_aggregate_test import add_frame_feature
+
+    mask = padding_format.format("action")
+    uri = source(tmp_path / "input")
+    add_frame_feature(uri, mask, "int64", [99] * 5)
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", uri)
+    table = conn.get_table("robot_frames")
+    with closing(pm.PaimonLeRobotDataset(table)) as dataset:
+        assert dataset[0][mask].item() == 99
+    with pytest.raises(ValueError, match=mask):
+        pm.PaimonLeRobotDataset(table, delta_timestamps={"action": [0]})
+
+
+@pytest.mark.parametrize("video", [False, True])
+def test_official_raw_item_reads_selected_frames_without_windows(tmp_path, video):
+    from lerobot.scripts.lerobot_train_tokenizer import process_episode
+
+    uri = source(tmp_path / "input", frames=8, video=video)
+    window = {"action": [0., .1]}
+    reference = LeRobotDataset("local/input", root=tmp_path / "input", episodes=[1],
+                               delta_timestamps=window, video_backend="pyav")
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", uri, tag_name="s1")
+    with closing(pm.PaimonLeRobotDataset(
+            conn.get_table("robot_frames"), tag_name="s1", episodes=[1],
+            delta_timestamps=window, video_backend="pyav")) as dataset:
+        assert dataset[0]["action"].shape == (2, 2)
+        frames = dataset.reader._frame_rows
+        with patch.object(frames, "read_indices", wraps=frames.read_indices) as read:
+            batch = dataset.get_raw_item([3, 0, 3])
+            torch.testing.assert_close(batch, reference.get_raw_item([3, 0, 3]))
+            batch["action"][0].zero_()
+            assert batch["action"][2].tolist() == [7., -7.]
+            read.assert_called_once()
+            indices, columns = read.call_args.args
+            assert indices == (4, 7)
+            assert "camera" not in columns
+        for index in (0, -1, slice(1, 3)):
+            torch.testing.assert_close(dataset.get_raw_item(index), reference.get_raw_item(index))
+        for index in (4, -5):
+            with pytest.raises(IndexError):
+                dataset.get_raw_item(index)
+
+        def chunks(ds):
+            return process_episode((ds, 1, 2, None, 1., "observation.state", False))
+
+        result = chunks(dataset)
+        assert result.shape == (3, 2, 2)
+        np.testing.assert_array_equal(result, chunks(reference))
+
+    with closing(pm.PaimonLeRobotDataset(conn.get_table("robot_frames"), episodes=[])) as empty:
+        with pytest.raises(IndexError):
+            empty.get_raw_item(0)
+
+
+@pytest.mark.parametrize("depth", [False, True])
+def test_official_raw_item_skips_transforms_and_depth_conversion(tmp_path, depth):
+    uri = _depth_source(tmp_path / "input", "m", depth=depth)
+    reference = LeRobotDataset("local/input", root=tmp_path / "input", video_backend="pyav")
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", uri)
+    with closing(pm.PaimonLeRobotDataset(conn.get_table("robot_frames"),
+                                         image_transforms=torch.zeros_like)) as dataset:
+        assert dataset[0]["depth"][0, 0, 0].item() == (1000. if depth else 0.)
+        torch.testing.assert_close(dataset.get_raw_item(0), reference.get_raw_item(0))
+
+
 def test_official_multi_selects_local_episodes_and_uses_source_fps(tmp_path):
     inputs = [source(tmp_path / "a", frames=8, fps=10), source(tmp_path / "b", frames=8, fps=20)]
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
@@ -397,6 +560,150 @@ def test_official_multi_reads_without_statistics(tmp_path, missing):
         else:
             with pytest.raises(ValueError, match="no statistics"):
                 _ = dataset.stats
+
+
+def test_normalization_from_training_episodes(tmp_path):
+    from pypaimon.data.generic_variant import GenericVariant
+
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    train_ids = [2, 0]
+    keys = ("observation.state", "action")
+    for group, offset in (("original", 0), ("shifted", 1000)):
+        # Change only the held-out Episode. Unequal lengths make weighting by frame count observable.
+        root = tmp_path / group
+        features = {key: {"dtype": "float32", "shape": (2,), "names": ["x", "y"]} for key in keys}
+        writer = LeRobotDataset.create("local/" + group, root=root, fps=10, features=features, use_videos=False)
+        for start, length in [(0, 2), (10 + offset, 3), (20, 4)]:
+            for x in range(start, start + length):
+                state = torch.tensor([x, -x], dtype=torch.float32)
+                writer.add_frame({"observation.state": state, "action": state * 2, "task": "pick"})
+            writer.save_episode()
+        writer.finalize()
+        conn.load_from_lerobot(group, root.as_uri(), tag_name="s1")
+        table = conn.get_table(group + "_frames")
+        with closing(pm.PaimonLeRobotDataset(table, tag_name="s1", episodes=train_ids)) as train:
+            assert train.episodes == train_ids
+            # Like LeRobot's Parquet filter, the reader returns frames in storage order.
+            batch = next(iter(DataLoader(train, batch_size=len(train))))
+            assert batch["index"].tolist() == [0, 1, 5, 6, 7, 8]
+            # Selecting Episodes still exposes the full source statistics.
+            assert train.meta.stats["observation.state"]["mean"][0] == pytest.approx((120 + 3 * offset) / 9)
+
+        scan = conn.scan_lerobot_episodes(group, tag_name="s1", episodes=train_ids)
+        summaries = []
+        for row in scan.select(["length", "stats"]).to_arrow().to_pylist():
+            raw = GenericVariant.from_arrow_struct(row["stats"]).to_python()
+            summary = {}
+            for key in keys:
+                summary[key] = {k: np.atleast_1d(raw[key][k]) for k in ("min", "max", "mean", "std", "count")}
+                assert summary[key]["count"].item() == row["length"]
+            summaries.append(summary)
+        stats = aggregate_stats(summaries)
+
+        for key in keys:
+            frames = batch[key].numpy()
+            np.testing.assert_array_equal(stats[key]["count"], [6])
+            np.testing.assert_allclose(stats[key]["mean"], frames.mean(axis=0))
+            np.testing.assert_allclose(stats[key]["std"], frames.std(axis=0), rtol=1e-6)
+
+
+def test_merged_quantiles_for_act_training(tmp_path):
+    from dataclasses import replace
+
+    from lerobot.configs import NormalizationMode
+    from lerobot.datasets.aggregate import aggregate_datasets
+    from lerobot.policies.act import ACTConfig, ACTPolicy, make_act_pre_post_processors
+    from lerobot.utils.feature_utils import dataset_to_policy_features
+    from pypaimon.tests.lerobot_export_test import _export_to_disk
+
+    # Two training episodes and one held-out episode with disjoint state ranges.
+    roots = [tmp_path / name for name in ("a", "b", "c")]
+    repo_ids = ["local/" + root.name for root in roots]
+    keys = ("observation.state", "action")
+    source_quantiles = []
+    for i, root in enumerate(roots):
+        features = {k: {"dtype": "float32", "shape": (2,), "names": ["x", "y"]}
+                    for k in (*keys, "observation.environment_state")}
+        writer = LeRobotDataset.create(repo_ids[i], root=root, fps=10, features=features, use_videos=False)
+        for j in range(4):
+            x = 10 * i + j
+            state = torch.tensor([x, -x], dtype=torch.float32)
+            writer.add_frame({"observation.state": state, "observation.environment_state": state.clone(),
+                              "action": state / 10, "task": root.name})
+        writer.save_episode()
+        writer.finalize()
+        source_quantiles.append([writer.meta.stats["observation.state"][q] for q in ("q01", "q99")])
+
+    aggregate_datasets(repo_ids, "local/reference", roots=roots, aggr_root=tmp_path / "reference")
+    window = {"action": [0., .1, .2]}
+    reference = LeRobotDataset("local/reference", root=tmp_path / "reference", delta_timestamps=window)
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("raw", [root.as_uri() for root in roots], tag_name="original")
+    conn.merge_lerobot_datasets("merged", "raw", source_tag="original", tag_name="s1")
+    output = _export_to_disk(conn, "merged", tmp_path / "export", tag_name="s1", version="v3.0")
+    exported = LeRobotDataset("local/export", root=output, delta_timestamps=window)
+    with closing(pm.PaimonMultiLeRobotDataset(conn.get_table("raw_frames"), tag_name="original")) as sources:
+        source_stats = {key: sources.stats[key] for key in keys}
+
+    features = dataset_to_policy_features(reference.meta.features)
+    cfg = ACTConfig(
+        input_features={k: v for k, v in features.items() if k.startswith("observation.")},
+        output_features={"action": features["action"]}, chunk_size=3, n_action_steps=3,
+        device="cpu", pretrained_backbone_weights=None, dim_model=32, n_heads=4,
+        dim_feedforward=64, n_encoder_layers=1, n_decoder_layers=1, n_vae_encoder_layers=1, dropout=0.)
+
+    quantiles = replace(cfg, normalization_mapping={
+        "STATE": NormalizationMode.QUANTILES, "ACTION": NormalizationMode.QUANTILES})
+
+    def train_step(config, stats, train, held_out, first_state=None):
+        preprocess, _ = make_act_pre_post_processors(config, stats)
+        batch = preprocess(train)
+        if first_state is not None:
+            assert batch["observation.state"][0, 0].item() == pytest.approx(first_state)
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(42)
+            model = ACTPolicy(config)
+            optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+            loss, _ = model(batch)
+            loss.backward()
+            optimizer.step()
+            model.eval()
+            with torch.no_grad():
+                evaluation, _ = model(preprocess(held_out))
+        return model.state_dict(), loss.detach(), evaluation
+
+    def train_by_mode(dataset, replay_stats):
+        train, held_out = DataLoader(dataset, batch_size=8)
+        mask = "pad.time.action" if hasattr(constants, "PAD_TIME") else "action_is_pad"
+        episode_mask = [[False] * 3, [False] * 3, [False, False, True], [False, True, True]]
+        assert train[mask].tolist() == episode_mask * 2
+        assert held_out[mask].tolist() == episode_mask
+        assert train["index"].tolist() == list(range(8))
+        assert held_out["index"].tolist() == [8, 9, 10, 11]
+
+        # Count each training frame once, excluding future actions and padding.
+        train_stats = {}
+        for key in keys:
+            frames = train[key][:, 0] if key == "action" else train[key]
+            low, high = np.quantile(frames.numpy(), [.01, .99], axis=0).astype(np.float32)
+            train_stats[key] = {"q01": low, "q99": high}
+        # The first state coordinate runs from 0 to 3 and 10 to 13. Actions are one tenth of it.
+        assert train_stats["action"]["q01"][0] == pytest.approx(.007)
+        assert train_stats["action"]["q99"][0] == pytest.approx(1.293)
+        return {
+            "default": train_step(cfg, dataset.meta.stats, train, held_out),
+            "replay": train_step(quantiles, replay_stats, train, held_out, -1.),
+            "train_only": train_step(quantiles, train_stats, train, held_out, -1. - 2 * .07 / (12.93 - .07)),
+        }
+
+    expected = train_by_mode(reference, reference.meta.stats)
+    with closing(pm.PaimonLeRobotDataset(conn.get_table("merged_frames"), tag_name="s1",
+                                         delta_timestamps=window)) as direct:
+        for dataset in (direct, exported):
+            # All sources have the same frame count, so their weights are equal.
+            state_stats = dataset.meta.stats["observation.state"]
+            np.testing.assert_allclose([state_stats["q01"], state_stats["q99"]], np.mean(source_quantiles, axis=0))
+            torch.testing.assert_close(train_by_mode(dataset, source_stats), expected)
 
 
 def test_official_multi_preserves_unresolved_subtasks_and_collates(tmp_path):

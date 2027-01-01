@@ -21,11 +21,12 @@ import math
 import struct
 
 from pypaimon.data.timestamp import Timestamp
+from pypaimon.execution.python.globalindex.index_file_utils import write_var_len_int
 from pypaimon.execution.python.globalindex.key_serializer import (
-    KeySerializer, create_serializer, _read_var_len_int, _write_var_len_int,
+    KeySerializer, create_serializer, _read_var_len_int,
     _parse_precision,
 )
-from pypaimon.utils.numeric_utils import java_float_compare
+from pypaimon.execution.python.utils.numeric_utils import java_float_compare
 
 
 class CompositeKeySerializer(KeySerializer):
@@ -56,7 +57,7 @@ class CompositeKeySerializer(KeySerializer):
             else:
                 encoded = serializer.serialize(value)
             if _variable_length(type_name):
-                values.extend(_write_var_len_int(len(encoded)))
+                values.extend(write_var_len_int(len(encoded)))
             values.extend(encoded)
         return bytes(header + values)
 

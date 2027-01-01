@@ -15,6 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from pypaimon.tests.commit_utils import message_files, python_messages
+from pypaimon.common.options import CoreOptions
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 import os
 import random
@@ -27,7 +29,9 @@ import pyarrow as pa
 import pytest
 
 from pypaimon.common.predicate import Predicate
-from pypaimon.execution.python.write.table_update import PythonTableUpdate
+from pypaimon.execution.python.write import builder as python_write
+from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
+from pypaimon.execution.python.write.table_update import PythonBatchTableUpdate, PythonTableUpdate
 from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.tests.data_evolution_test_helpers import (
@@ -35,9 +39,8 @@ from pypaimon.tests.data_evolution_test_helpers import (
     DataEvolutionTestBase,
     StreamModeMixin,
 )
-from pypaimon.write.table_update import BatchTableUpdate
-from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
-from pypaimon.write.write_builder import BatchWriteBuilder, StreamWriteBuilder
+from pypaimon.execution.python.write.builder import (
+    PythonBatchWriteBuilder as BatchWriteBuilder, PythonStreamWriteBuilder as StreamWriteBuilder)
 
 
 # ======================================================================
@@ -52,68 +55,54 @@ from pypaimon.write.write_builder import BatchWriteBuilder, StreamWriteBuilder
 def test_write_builder_creates_row_id_updater_with_commit_identity(
         stream, commit_identifier):
     table = mock.Mock()
-    table.options.commit_user_prefix.return_value = None
+    table._write = python_write
+    table.options.get.return_value = None
     table.catalog_environment.table_query_auth.return_value = None
-    files_info = mock.Mock(
-        snapshot_id=42,
-        first_row_ids=[0],
-        first_row_id_index={},
-        valid_row_id_ranges=[],
-    )
+    files_info = RowIdFileIndex(snapshot_id=42, first_row_ids=[0])
 
     builder = StreamWriteBuilder(table) if stream else BatchWriteBuilder(table)
     update = builder.new_update()
-    if stream:
-        updater = update.new_update_by_row_id(
-            commit_identifier, _precomputed_files_info=files_info)
-    else:
-        updater = update.new_update_by_row_id(
-            _precomputed_files_info=files_info)
+    with mock.patch.object(PythonTableUpdateByRowId, '_load_existing_files_info', return_value=files_info):
+        updater = update.new_update_by_row_id(commit_identifier) if stream else update.new_update_by_row_id()
 
     assert updater.table is table
     assert updater.commit_user == update.commit_user == builder.commit_user
     assert updater.commit_identifier == commit_identifier
-    assert updater._snapshot_files_info().snapshot_id == 42
+    assert updater.snapshot_id == files_info.snapshot_id
     table.new_read_builder.assert_not_called()
 
 
-@pytest.mark.parametrize('missing_method,option', [
-    ('data_evolution_enabled', 'data-evolution.enabled'),
-    ('row_tracking_enabled', 'row-tracking.enabled'),
-    ('deletion_vectors_enabled', 'deletion-vectors.enabled'),
-])
-def test_python_row_id_delete_reports_unsupported_table_capabilities(missing_method, option):
-    from pypaimon.write.table_delete import TableDeleteByRowId
+@pytest.mark.parametrize('option', ['data-evolution.enabled', 'row-tracking.enabled', 'deletion-vectors.enabled'])
+def test_python_row_id_delete_reports_unsupported_table_capabilities(option):
 
     table = mock.Mock()
-    table.options.native_write_enabled.return_value = False
+    table._write = python_write
     table.catalog_environment.table_query_auth.return_value = None
-    table.options.data_evolution_enabled.return_value = True
-    table.options.row_tracking_enabled.return_value = True
-    table.options.deletion_vectors_enabled.return_value = True
-    getattr(table.options, missing_method).return_value = False
+    table.options = CoreOptions.from_dict({
+        'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'deletion-vectors.enabled': 'true'})
+    table.options.to_map()[option] = 'false'
     with pytest.raises(NotImplementedError, match=option):
-        TableDeleteByRowId(table).delete([])
+        BatchWriteBuilder(table).with_commit_user('user').new_update().delete_by_row_id([])
     table.snapshot_manager.assert_not_called()
 
 
 def test_python_row_id_delete_keeps_invalid_input_as_value_error():
-    from pypaimon.write.table_delete import TableDeleteByRowId
 
     table = mock.Mock()
-    table.options.native_write_enabled.return_value = False
+    table._write = python_write
     table.catalog_environment.table_query_auth.return_value = None
-    table.options.data_evolution_enabled.return_value = True
-    table.options.row_tracking_enabled.return_value = True
-    table.options.deletion_vectors_enabled.return_value = True
+    table.options = CoreOptions.from_dict({
+        'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'deletion-vectors.enabled': 'true'})
     with pytest.raises(ValueError, match='_ROW_ID value must not be null'):
-        TableDeleteByRowId(table).delete([None])
+        BatchWriteBuilder(table).with_commit_user('user').new_update().delete_by_row_id([None])
     table.snapshot_manager.assert_not_called()
 
 
 def test_batch_row_id_update_batches_reuse_file_index():
     table = mock.MagicMock()
-    table.field_names = ["value"]
+    table._write = python_write
+    table.field_dict = {"value": mock.Mock()}
+    table.field_names = list(table.field_dict)
     batches = [
         pa.table({"_ROW_ID": [0], "value": [10]}),
         pa.table({"_ROW_ID": [1], "value": [20]}),
@@ -130,7 +119,7 @@ def test_batch_row_id_update_batches_reuse_file_index():
 
         updater.update_columns.side_effect = update_columns
         messages = (
-            BatchTableUpdate(table, "user")
+            PythonBatchTableUpdate(table, "user")
             .with_update_type(["value"])
             .update_by_arrow_batches_with_row_id(iter(batches))
         )
@@ -144,14 +133,13 @@ def test_batch_row_id_update_batches_reuse_file_index():
 
 
 def test_batch_row_id_update_detects_overlap_before_write():
-    updater = PythonTableUpdateByRowId.__new__(PythonTableUpdateByRowId)
-    updater.table = mock.Mock(field_names=['age'])
-    updater.commit_messages = []
-    updater._updated_first_row_ids_by_column = {}
+    updater = PythonTableUpdateByRowId(
+        mock.Mock(field_names=['age']), 'writer', BATCH_COMMIT_IDENTIFIER,
+        RowIdFileIndex(snapshot_id=1, first_row_ids=[0]))
 
     def route(data):
         return data.append_column(
-            TableUpdateByRowId.FIRST_ROW_ID_COLUMN,
+            PythonTableUpdateByRowId.FIRST_ROW_ID_COLUMN,
             pa.array([0], type=pa.int64()),
         )
 
@@ -340,7 +328,7 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
             self._read_all(table)['age'].to_pylist(),
         )
 
-    @pytest.mark.python_plan
+    @pytest.mark.usefixtures("python_catalog")
     def test_update_by_predicate(self):
         table = self._create_seeded_table()
         wb = self._make_write_builder(table)
@@ -374,28 +362,25 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
             result['name'].to_pylist(),
         )
 
-    @pytest.mark.python_plan
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_update_by_predicate_processes_one_file_group_at_a_time(self):
-        from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
-
         table = self._create_seeded_table()
         self._do_update(
             table,
             pa.Table.from_pydict({'_ROW_ID': [0], 'age': [26]}),
             ['age'],
         )
-        splits = table.new_read_builder().new_scan().plan_all().splits()
+        splits = table.new_read_builder().new_scan().plan(all_files=True).splits()
         self.assertEqual(1, len(splits))
 
         group_sizes = []
-        original = TableUpdateByRowId.update_columns
+        original = PythonTableUpdateByRowId.update_columns
 
         def capture(updater, data, columns):
             group_sizes.append(data.num_rows)
             return original(updater, data, columns)
 
-        with mock.patch.object(TableUpdateByRowId, 'update_columns', capture):
+        with mock.patch.object(PythonTableUpdateByRowId, 'update_columns', capture):
             self._do_update_by_predicate(table, None, {'city': 'Updated'})
 
         self.assertEqual([2, 3], group_sizes)
@@ -408,10 +393,8 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
             self._read_all(table)['city'].to_pylist(),
         )
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_predicate_update_preserves_groups_after_later_failure(self):
-        from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
-
         table = self._create_seeded_table()
         self._do_update(
             table,
@@ -420,7 +403,7 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
         )
         before_files = self._list_table_files(table)
         calls = 0
-        original = TableUpdateByRowId.update_columns
+        original = PythonTableUpdateByRowId.update_columns
 
         def fail_second_group(updater, data, columns):
             nonlocal calls
@@ -431,7 +414,7 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
             return messages
 
         with mock.patch.object(
-                TableUpdateByRowId, 'update_columns', fail_second_group):
+                PythonTableUpdateByRowId, 'update_columns', fail_second_group):
             with self.assertRaisesRegex(RuntimeError, "second group failed"):
                 self._do_update_by_predicate(
                     table,
@@ -442,7 +425,7 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
         self.assertEqual(2, calls)
         self.assertLess(before_files, self._list_table_files(table))
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_callable_update_preserves_groups_after_later_failure(self):
         table = self._create_seeded_table()
         before_files = self._list_table_files(table)
@@ -517,7 +500,7 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
             self._read_all(table)['age'].to_pylist(),
         )
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_literal_predicate_update_projects_only_row_id(self):
         table = self._create_seeded_table()
         pb = table.new_read_builder().new_predicate_builder()
@@ -990,7 +973,7 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
             pb.greater_or_equal('age', 35),
         )
 
-        self.assertEqual(1, sum(len(m.index_adds) for m in msgs))
+        self.assertEqual(1, sum(m.added_index_count() for m in msgs))
         result = self._read_all(table).sort_by('id')
         self.assertEqual([1, 2], result['id'].to_pylist())
         self.assertEqual(['Alice', 'Bob'], result['name'].to_pylist())
@@ -1009,7 +992,7 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
 
         msgs = self._do_delete_by_row_id(table, [0, 2, 4])
 
-        self.assertEqual(1, sum(len(m.index_adds) for m in msgs))
+        self.assertEqual(1, sum(m.added_index_count() for m in msgs))
         result = self._read_all(table).sort_by('id')
         self.assertEqual([2, 4], result['id'].to_pylist())
         self.assertEqual(['Bob', 'David'], result['name'].to_pylist())
@@ -1096,7 +1079,7 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
         self.assertEqual([1, 3, 4, 5], self._read_all(table).sort_by('id')['id'].to_pylist())
 
         msgs = self._do_delete_by_predicate(table, pb.always_true())
-        self.assertGreater(sum(len(m.deleted_files) for m in msgs), 0)
+        self.assertGreater(sum(len(m.deleted_files) for m in python_messages(msgs)), 0)
         self.assertEqual(0, self._read_all(table).num_rows)
 
     def test_delete_by_partition_predicate_drops_partition_without_dv(self):
@@ -1105,8 +1088,8 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
 
         msgs = self._do_delete_by_predicate(table, pb.equal('city', 'LA'))
 
-        self.assertGreater(sum(len(m.deleted_files) for m in msgs), 0)
-        self.assertEqual(0, sum(len(m.index_adds) for m in msgs))
+        self.assertGreater(sum(len(m.deleted_files) for m in python_messages(msgs)), 0)
+        self.assertEqual(0, sum(m.added_index_count() for m in msgs))
         result = self._read_all(table).sort_by('id')
         self.assertEqual([1, 3, 4, 5], result['id'].to_pylist())
         self.assertEqual(
@@ -1121,8 +1104,8 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
         self._do_delete_by_predicate(table, pb.equal('id', 2))
         msgs = self._do_delete_by_predicate(table, pb.equal('city', 'LA'))
 
-        self.assertGreater(sum(len(m.deleted_files) for m in msgs), 0)
-        self.assertGreater(sum(len(m.index_deletes) for m in msgs), 0)
+        self.assertGreater(sum(len(m.deleted_files) for m in python_messages(msgs)), 0)
+        self.assertGreater(sum(m.deleted_index_count() for m in msgs), 0)
         result = self._read_all(table).sort_by('id')
         self.assertEqual([1, 3, 4, 5], result['id'].to_pylist())
         self.assertEqual(
@@ -1219,7 +1202,7 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
                 '_ROW_ID': [0, 1],
             }), cid)
 
-    @pytest.mark.python_plan
+    @pytest.mark.usefixtures("python_catalog")
     def test_partitioned_table_update(self):
         """Updates work on a partitioned table the same as a flat one."""
         table = self._create_table(partition_keys=['city'])
@@ -1455,7 +1438,7 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
                      for _ in range(N)],
         }), ['name'])
 
-        all_files = [f for m in msgs for f in m.new_files]
+        all_files = [f for m in msgs for f in message_files(m)]
         self.assertEqual(1, len(all_files),
                          "Update should produce exactly one file per group")
         self.assertEqual(0, all_files[0].first_row_id)
@@ -1574,7 +1557,8 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
         def worker(idx, spec):
             # Tag each thread's commits so the durable winner can be read back from the
             # latest snapshot's commit_user (the order threads return in is not the commit order).
-            worker_table = table.copy({'commit.user-prefix': 'w%d' % idx})
+            # Keep automatic compaction from publishing a separate snapshot during the race.
+            worker_table = table.copy({'commit.user-prefix': 'w%d' % idx, 'write-only': 'true'})
             for _ in range(max_retries):
                 try:
                     self._do_update(worker_table, pa.Table.from_pydict({
@@ -1711,7 +1695,7 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
             [[('a', None)], [('k2', 'dict_val')], [('b', '2')]],
             result4['meta'].to_pylist())
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_update_by_row_id_preserves_files_after_prepare_commit_failure(self):
         table_schema = pa.schema([
             ('id', pa.int32()),
@@ -1816,7 +1800,7 @@ class _StreamModeMixin(StreamModeMixin):
 class TableUpdateBatchTest(_BatchModeMixin, _TableUpdateTestBase, unittest.TestCase):
     """All shared update tests under batch (``BatchWriteBuilder``) semantics."""
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_update_batches_reject_same_file_and_preserve_staged_files(self):
         table = self._create_seeded_table()
         before_files = self._list_table_files(table)
@@ -1862,7 +1846,7 @@ class TableUpdateBatchTest(_BatchModeMixin, _TableUpdateTestBase, unittest.TestC
         )
 
     def test_callable_output_preserves_large_offset_chunks(self):
-        from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+        from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 
         chunks = [
             pa.ListArray.from_arrays(
@@ -1880,10 +1864,9 @@ class TableUpdateBatchTest(_BatchModeMixin, _TableUpdateTestBase, unittest.TestC
             len(chunk.values) for chunk in result.chunks
         ))
 
-        updater = PythonTableUpdateByRowId.__new__(PythonTableUpdateByRowId)
-        updater.table = mock.Mock(field_names=['payload'])
-        updater.commit_messages = []
-        updater._updated_first_row_ids_by_column = {}
+        updater = PythonTableUpdateByRowId(
+            mock.Mock(field_names=['payload']), 'writer', BATCH_COMMIT_IDENTIFIER,
+            RowIdFileIndex(snapshot_id=1, first_row_ids=[0]))
         updates = pa.Table.from_arrays(
             [pa.array([1, 0], type=pa.int64()), result],
             names=['_ROW_ID', 'payload'],
@@ -1891,7 +1874,7 @@ class TableUpdateBatchTest(_BatchModeMixin, _TableUpdateTestBase, unittest.TestC
         with mock.patch.object(
                 updater, '_calculate_first_row_id',
                 side_effect=lambda data: data.append_column(
-                    TableUpdateByRowId.FIRST_ROW_ID_COLUMN,
+                    PythonTableUpdateByRowId.FIRST_ROW_ID_COLUMN,
                     pa.array([0, 0], type=pa.int64()),
                 )) as calculate:
             with mock.patch.object(updater, '_write_by_first_row_id'):
@@ -2025,7 +2008,7 @@ class TableUpdateStreamTest(_StreamModeMixin, _TableUpdateTestBase, unittest.Tes
 
     def test_stream_commit_instance_accepts_messages_from_different_updates(self):
         """``StreamTableCommit`` may be committed many times, and each
-        commit may carry messages from a *different* ``StreamTableUpdate``
+        commit may carry messages from a *different* ``PythonStreamTableUpdate``
         instance (different ``update_cols``). The one-shot restriction
         that applies to :class:`BatchTableCommit` does not apply here.
         """

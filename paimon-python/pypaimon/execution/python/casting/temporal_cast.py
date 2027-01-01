@@ -19,10 +19,9 @@
 
 import pyarrow as pa
 
-from pypaimon.utils.temporal_utils import (
-    _epoch_day_to_java_date, _java_date_to_epoch_day,
-    _local_offset, _local_to_utc_seconds, _signed,
-)
+from pypaimon.common.time_utils import local_offset, local_to_epoch_millis
+from pypaimon.execution.python.utils.temporal_utils import (
+    _epoch_day_to_java_date, _java_date_to_epoch_day, _signed, metadata_local_millis)
 from pypaimon.table.row.generic_row import _parse_type_precision_scale
 
 
@@ -62,14 +61,14 @@ def cast_temporal(array, target, source_type=None, target_type=None):
         if cross and not ltz:
             millis = _signed(millis // 86400000, 32) * 86400000 + millis % 86400000
         if date or cross and not ltz:
-            millis = _local_to_utc_seconds(millis // 1000) * 1000 + millis % 1000
+            millis = local_to_epoch_millis(millis)
         elif ltz or numeric:
-            millis = _signed(millis + _local_offset(millis // 1000) * 1000, 64)
+            millis = metadata_local_millis(millis)
         if pa.types.is_date32(target):
-            value = (_epoch_day_to_java_date((original + _local_offset(original // 1000) * 1000) // 86400000)
+            value = (_epoch_day_to_java_date((original + local_offset(original // 1000) * 1000) // 86400000)
                      if ltz else _signed(millis // 86400000, 32))
         elif pa.types.is_time(target):
-            value = ((original + _local_offset(original // 1000) * 1000) % 86400000
+            value = ((original + local_offset(original // 1000) * 1000) % 86400000
                      if ltz else millis % 86400000)
         else:
             if source_precision > target_precision:

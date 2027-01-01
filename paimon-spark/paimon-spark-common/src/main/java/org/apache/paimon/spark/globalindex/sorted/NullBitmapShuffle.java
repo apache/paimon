@@ -58,6 +58,8 @@ import scala.Tuple2;
 import scala.math.Ordering;
 import scala.reflect.ClassTag$;
 
+import static org.apache.paimon.spark.globalindex.sorted.SortedIndexTopoBuilder.quotedColumn;
+
 /** Reader-local scalar null aggregation; the fourth field exists only during the shuffle. */
 final class NullBitmapShuffle {
 
@@ -237,9 +239,9 @@ final class NullBitmapShuffle {
                                 .mapPartitions(NullBitmapShuffle::expandRows),
                         input.schema())
                 .sortWithinPartitions(
-                        org.apache.spark.sql.functions.col(input.schema().fields()[0].name()),
-                        org.apache.spark.sql.functions.col(input.schema().fields()[1].name()),
-                        org.apache.spark.sql.functions.col(input.schema().fields()[2].name()));
+                        quotedColumn(input.schema().fields()[0].name()),
+                        quotedColumn(input.schema().fields()[1].name()),
+                        quotedColumn(input.schema().fields()[2].name()));
     }
 
     /** Keep SQL's compact wire format when bitmap aggregation is not worthwhile. */
@@ -310,9 +312,9 @@ final class NullBitmapShuffle {
                                             boolean.class)
                                     .invoke(input.sparkSession(), output, schema, false);
             return frame.sortWithinPartitions(
-                    org.apache.spark.sql.functions.col(schema.fields()[0].name()),
-                    org.apache.spark.sql.functions.col(schema.fields()[1].name()),
-                    org.apache.spark.sql.functions.col(schema.fields()[2].name()));
+                    quotedColumn(schema.fields()[0].name()),
+                    quotedColumn(schema.fields()[1].name()),
+                    quotedColumn(schema.fields()[2].name()));
         } catch (ReflectiveOperationException e) {
             throw new IllegalStateException(
                     "Cannot create a DataFrame from index shuffle rows.", e);

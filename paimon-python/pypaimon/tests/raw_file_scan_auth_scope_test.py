@@ -26,12 +26,11 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-from pypaimon.execution.native.read.plan import NativeTableScan
 
 
 @pytest.fixture
 def table(tmp_path):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'native.enabled': False, 'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     arrow_schema = pa.schema([('id', pa.int32()), ('pt', pa.string())])
     catalog.create_table('default.files', Schema.from_pyarrow_schema(
@@ -58,9 +57,8 @@ def _partition_filter():
     })
 
 
-@pytest.mark.parametrize('native_fallback', [False, True])
 @pytest.mark.parametrize('restriction', ['row-filter', 'mask'])
-def test_raw_scope_clears_cached_query_rules(table, restriction, native_fallback):
+def test_raw_scope_clears_cached_query_rules(table, restriction):
     builder = table.new_read_builder()
     if restriction == 'mask':
         predicate = builder.new_predicate_builder().equal('pt', 'a')
@@ -76,18 +74,17 @@ def test_raw_scope_clears_cached_query_rules(table, restriction, native_fallback
         selects.append(select)
         return state['rules']
 
-    scan._query_auth_fn = authorize
+    scan._execution._query_auth_fn = authorize
     scan.plan()
     source = scan._execution._file_scanner()
     state['rules'] = None
-    with patch('pypaimon.read.read_dispatch.native_plan_requested', return_value=native_fallback), \
-            patch.object(NativeTableScan, 'plan_files', return_value=None) as native:
-        entries = scan.file_scanner.plan_files()
+    with patch('pypaimon.execution.native.read.create_scan', return_value=None) as native:
+        entries = scan._execution.plan_files()
     assert {tuple(entry.partition.values) for entry in entries} == (
         {('a',)} if restriction == 'mask' else {('a',), ('b',)})
     assert scan._execution._file_scanner() is source
     assert source.auth_partition_predicate is None
-    assert source.predicate == scan.predicate
+    assert source.predicate == scan._request.read_predicate
     assert selects[-1] is None, 'Raw files require whole-table authorization'
     native.assert_not_called()
 
@@ -95,19 +92,18 @@ def test_raw_scope_clears_cached_query_rules(table, restriction, native_fallback
 @pytest.mark.parametrize('operation', ['raw-files', 'all-files'])
 def test_restricted_raw_scope_does_not_clear_cached_rules(table, operation):
     scan = table.new_read_builder().new_scan()
-    scan._query_auth_fn = lambda select: TableQueryAuthResult([_partition_filter()], None)
+    scan._execution._query_auth_fn = lambda select: TableQueryAuthResult([_partition_filter()], None)
     scan.plan()
     source = scan._execution._file_scanner()
     prior_partition_filter = source.auth_partition_predicate
     assert prior_partition_filter is not None
-    plan = scan.file_scanner.plan_files if operation == 'raw-files' else scan.plan_all
     with patch.object(source, 'plan_files', side_effect=AssertionError('Unauthorized file access')), \
-            patch.object(NativeTableScan, 'plan_files',
-                         side_effect=AssertionError('Unauthorized Native file access')) as native, \
-            patch.object(NativeTableScan, 'plan_all',
-                         side_effect=AssertionError('Unauthorized Native planning')) as native_plan:
+            patch('pypaimon.execution.native.read.create_scan',
+                  side_effect=AssertionError('Unauthorized Native file access')) as native:
         with pytest.raises(TableNoPermissionException):
-            plan()
+            if operation == 'raw-files':
+                scan._execution.plan_files()
+            else:
+                scan.plan(all_files=True)
     native.assert_not_called()
-    native_plan.assert_not_called()
     assert source.auth_partition_predicate is prior_partition_filter

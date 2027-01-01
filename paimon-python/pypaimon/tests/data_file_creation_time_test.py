@@ -27,7 +27,7 @@ from datetime import datetime
 import pytest
 
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 _CASES = {
     'UTC': [('2024-01-02T12:34:56.789', '2024-01-02T12:34:56.789'),
             ('1970-01-01T00:00:00.000', '1970-01-01T00:00:00.000'),
@@ -85,9 +85,10 @@ from datetime import datetime
 from unittest.mock import Mock, patch
 import pyarrow as pa
 from pypaimon import CatalogFactory, Schema
-from pypaimon.api.api_response import ConfigResponse
-from pypaimon.api.auth import BearTokenAuthProvider
+from pypaimon.execution.python.rest.api_response import ConfigResponse
+from pypaimon.execution.python.rest.auth import BearTokenAuthProvider
 from pypaimon.data.timestamp import Timestamp
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.tests.rest.rest_server import RESTCatalogServer
 if hasattr(time, 'tzset'):
     time.tzset()
@@ -96,12 +97,12 @@ server = RESTCatalogServer(sys.argv[1], BearTokenAuthProvider('test-token'),
 server.start()
 try:
     catalog = CatalogFactory.create({'metastore': 'rest', 'uri': server.get_url(), 'warehouse': 'warehouse',
+                                     'native.enabled': sys.argv[2],
                                       'token.provider': 'bear', 'token': 'test-token', 'data-token.enabled': 'false'})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('pt', pa.string())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, partition_keys=['pt'], options={
-        'write.native.enabled': 'false', 'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-        'commit.native.enabled': sys.argv[2], 'write-only': 'true'}), False)
+        'write-only': 'true'}), False)
     table = catalog.get_table('default.t')
     captured = []
     original = server._table_commit_handle
@@ -116,12 +117,12 @@ try:
         timestamp = Timestamp.from_local_date_time(datetime.strptime(wall, '%Y-%m-%dT%H:%M:%S.%f'))
         try:
             writer.write_arrow(pa.Table.from_pylist([{'id': 1, 'pt': 'p'}], schema=schema))
-            messages = writer.prepare_commit()
+            messages = python_messages(writer.prepare_commit())
             for message in messages:
                 for file in message.new_files:
                     file.creation_time = timestamp
             earlier_writer.write_arrow(pa.Table.from_pylist([{'id': 2, 'pt': 'p'}], schema=schema))
-            earlier_messages = earlier_writer.prepare_commit()
+            earlier_messages = python_messages(earlier_writer.prepare_commit())
             earlier = Timestamp(timestamp.get_millisecond() - 1)
             for message in earlier_messages:
                 for file in message.new_files:
@@ -138,7 +139,11 @@ try:
                 commit.commit(messages)
             callback.call.assert_called_once()
             entries = callback.call.call_args[0][0].commit_entries
-            assert sorted(entry.file.creation_time.get_millisecond() for entry in entries) == [
+            if sys.argv[2] == 'true':
+                times = [round(entry.file.creation_time.timestamp() * 1000) for entry in entries]
+            else:
+                times = [entry.file.creation_time.get_millisecond() for entry in entries]
+            assert sorted(times) == [
                 earlier.get_millisecond(), timestamp.get_millisecond()]
             assert captured[-1][0]['recordCount'] == 2
             assert captured[-1][0]['fileCount'] == 2

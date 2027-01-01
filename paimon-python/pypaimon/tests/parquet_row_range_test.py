@@ -55,7 +55,8 @@ class _LocalFileIO:
 
 def _commit_with_row_groups(table, data):
     # This fixture injects row groups through the Python FileIO writer below.
-    table = table.copy({"write.native.enabled": "false"})
+    from pypaimon.execution.python.file_store_table import FileStoreTable
+    table = FileStoreTable.from_path(table.location())
     original = table.file_io.write_parquet
 
     def patched(path, arrow_table, **kwargs):
@@ -132,6 +133,23 @@ class RowIdRangeCursorTest(unittest.TestCase):
         self.assertEqual(cursor.take(3), [12, 100, 101])
         self.assertEqual(cursor.take(1), [102])
 
+    def test_fallback_consumes_ranges_across_batches(self):
+        from pypaimon.execution.python.read.reader.row_range_filter_record_reader import RowIdFilterRecordBatchReader
+        from pypaimon.utils.range import Range
+
+        source = mock.Mock()
+        source.read_arrow_batch.side_effect = [
+            pa.record_batch([list(range(start, start + 4))], names=['v']) for start in range(0, 20, 4)
+        ]
+        reader = RowIdFilterRecordBatchReader(
+            source, 10, [Range(26, 26), Range(12, 15), Range(14, 16), Range(5, 7), Range(28, 28)])
+        with mock.patch.object(Range, 'contains', side_effect=AssertionError('per-row range lookup')):
+            batches = list(iter(reader.read_arrow_batch, None))
+        self.assertEqual([[2, 3], [4, 5, 6], [16, 18]], [b.column(0).to_pylist() for b in batches])
+        self.assertEqual(source.read_arrow_batch.call_count, 5)
+        reader.close()
+        source.close.assert_called_once_with()
+
 
 class ParquetRowRangeTest(unittest.TestCase):
 
@@ -206,6 +224,17 @@ class ParquetRowRangeTest(unittest.TestCase):
             [1, 2],
         )
 
+    def test_sparse_ranges_do_not_fragment_a_row_group_into_single_row_batches(self):
+        reader = FormatPyArrowReader(
+            _LocalFileIO(), "parquet", self.data_file, [DataField(0, "value", AtomicType("INT"))],
+            None, batch_size=64, row_ranges=[(i, i) for i in range(0, 64, 4)])
+        try:
+            batch = reader.read_arrow_batch()
+            self.assertEqual(batch.column(0).to_pylist(), list(range(0, 64, 4)))
+            self.assertIsNone(reader.read_arrow_batch())
+        finally:
+            reader.close()
+
     def test_direct_row_indices_are_sorted_and_deduplicated(self):
         reader = FormatPyArrowReader(
             _LocalFileIO(),
@@ -252,14 +281,8 @@ class ParquetRowRangeTest(unittest.TestCase):
             values.extend(batch.column(0).to_pylist())
         self.assertEqual(values, [None] * 6)
 
-    def test_skips_per_row_python_range_filter(self):
-        from pypaimon.execution.python.read.reader.row_range_filter_record_reader import (RowIdFilterRecordBatchReader)
-
-        with mock.patch.object(
-                RowIdFilterRecordBatchReader,
-                "_is_row_in_range",
-                wraps=RowIdFilterRecordBatchReader._is_row_in_range,
-        ) as range_spy:
+    def test_skips_python_range_filter(self):
+        with mock.patch('pypaimon.execution.python.read.split_read.RowIdFilterRecordBatchReader') as range_spy:
             result = self._read(
                 lambda builder: builder.between("_ROW_ID", 100, 163))
         self.assertEqual(result.num_rows, 64)

@@ -20,6 +20,7 @@ package org.apache.paimon.table.system;
 
 import org.apache.paimon.casting.CastExecutor;
 import org.apache.paimon.casting.CastExecutors;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.LazyGenericRow;
@@ -67,7 +68,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
 import java.util.function.Supplier;
-import java.util.stream.Collectors;
 
 import static org.apache.paimon.catalog.Identifier.SYSTEM_TABLE_SPLITTER;
 
@@ -106,6 +106,11 @@ public class FileKeyRangesTable implements ReadonlyTable {
     @Override
     public String name() {
         return storeTable.name() + SYSTEM_TABLE_SPLITTER + FILE_KEY_RANGES;
+    }
+
+    @Override
+    public Identifier identifier() {
+        return SystemTableLoader.systemTableIdentifier(storeTable, FILE_KEY_RANGES);
     }
 
     @Override
@@ -176,10 +181,10 @@ public class FileKeyRangesTable implements ReadonlyTable {
                 return Collections::emptyList;
             }
 
-            return () ->
-                    snapshotReader.partitions().stream()
-                            .map(p -> new FilesTable.FilesSplit(p, bucketPredicate, levelPredicate))
-                            .collect(Collectors.toList());
+            List<Split> splits =
+                    FilesTable.planFileMetadata(
+                            fileStoreTable, snapshotReader, bucketPredicate, levelPredicate);
+            return () -> splits;
         }
     }
 

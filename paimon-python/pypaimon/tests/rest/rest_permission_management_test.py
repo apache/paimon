@@ -21,10 +21,10 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qsl, urlsplit
 
-from pypaimon.api.resource_paths import ResourcePaths
-from pypaimon.api.rest_api import RESTApi
-from pypaimon.api.rest_exception import ForbiddenException
-from pypaimon.api.rest_permission_management import RESTPermissionManagement
+from pypaimon.execution.python.rest.resource_paths import ResourcePaths
+from pypaimon.execution.python.rest.rest_api import RESTApi
+from pypaimon.execution.python.rest.rest_exception import ForbiddenException
+from pypaimon.execution.python.rest.rest_permission_management import RESTPermissionManagement
 from pypaimon.management.list_permissions_request import \
     ListPermissionsRequest
 from pypaimon.management.permission_assignment import PermissionAssignment
@@ -155,6 +155,33 @@ class RESTPermissionManagementTest(unittest.TestCase):
              "table": "orders", "maxResults": "25", "pageToken": "start"},
             self.recorded["list_query"])
         self.assertEqual("Bearer secret", self.recorded["authorization"])
+
+    def test_list_uses_the_resource_and_keeps_legacy_accessors(self):
+        class Request(ListPermissionsRequest):
+            def get_resource_type(self):
+                raise AssertionError("REST should read the complete resource")
+
+        request = Request(ResourceType.VIEW, "sales", view="recent", max_results=10)
+        self.management.list_permissions(request.with_page_token("start"))
+        self.assertEqual({"resourceType": "VIEW", "database": "sales", "view": "recent",
+                          "maxResults": "10", "pageToken": "start"}, self.recorded["list_query"])
+        original = ListPermissionsRequest(ResourceType.FUNCTION, "sales", function="abc")
+        self.assertEqual((ResourceType.FUNCTION, "sales", None, "abc", None),
+                         (original.get_resource_type(), original.get_database(), original.get_table(),
+                          original.get_function(), original.get_view()))
+
+    def test_list_uses_validated_fields_on_every_page(self):
+        class Request(ListPermissionsRequest):
+            def resource(self):
+                raise AssertionError("The request target was already validated")
+
+            def get_access(self):
+                raise AssertionError("Access was already canonicalized")
+
+        request = Request(ResourceType.TABLE, "sales", table="orders", access="select")
+        self.management.list_permissions(request.with_page_token("next"))
+        self.assertEqual({"resourceType": "TABLE", "database": "sales", "table": "orders",
+                          "access": "SELECT", "pageToken": "next"}, self.recorded["list_query"])
 
     def test_list_sends_a_whitespace_page_token_verbatim(self):
         request = ListPermissionsRequest(ResourceType.CATALOG, page_token=" \t")

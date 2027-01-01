@@ -23,8 +23,8 @@ import unittest
 
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
-from pypaimon.read.query_auth_split import QueryAuthSplit
-from pypaimon.read.split import DataSplit
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
+from pypaimon.table.source.split import DataSplit
 from pypaimon.table.row.generic_row import GenericRow
 
 
@@ -67,7 +67,7 @@ errors = []
 modules = [
     "pypaimon.manifest.schema.data_file_meta",
     "pypaimon.manifest.schema.simple_stats",
-    "pypaimon.read.query_auth_split",
+    "pypaimon.table.source.query_auth_split",
 ]
 
 
@@ -173,8 +173,8 @@ statements = [
     "from pypaimon import Schema",
     "from pypaimon import CatalogFactory",
     "import pypaimon.multimodal.connection",
-    "import pypaimon.read.query_auth_split",
-    "import pypaimon.write.table_delete",
+    "import pypaimon.table.source.query_auth_split",
+    "import pypaimon.table.data_evolution_merge_into",
     "import pypaimon.index.index_file_meta",
 ]
 barrier = threading.Barrier(len(statements))
@@ -220,10 +220,10 @@ if errors:
         # import, without a package init pulling a circular chain.
         for module in [
             "pypaimon.index.index_file_meta",
-            "pypaimon.manifest.index_manifest_entry",
+            "pypaimon.execution.python.manifest.index_manifest_entry",
             "pypaimon.execution.python.read.scanner.bucket_select_converter",
+            "pypaimon.write.commit_callback",
             "pypaimon.table.data_evolution_merge_into",
-            "pypaimon.write.table_delete",
             "pypaimon.tag.tag_manager",
         ]:
             result = subprocess.run(

@@ -18,7 +18,17 @@
 import unittest
 
 from pypaimon.common.options.options import Options
-from pypaimon.snapshot.time_travel_util import SCAN_KEYS, TimeTravelUtil
+from pypaimon.snapshot.time_travel_util import SCAN_KEYS, full_snapshot_options
+from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
+
+
+def test_full_snapshot_options_clear_windows_without_changing_the_source():
+    options = {'scan.tag-name': 'saved', 'incremental-between': '1,3', 'read.batch-size': '64'}
+    assert full_snapshot_options(options) == {
+        'scan.tag-name': None, 'incremental-between': None, 'scan.mode': 'default'}
+    assert full_snapshot_options(options, 2) == {
+        'scan.tag-name': None, 'incremental-between': None, 'scan.mode': 'from-snapshot', 'scan.snapshot-id': '2'}
+    assert options == {'scan.tag-name': 'saved', 'incremental-between': '1,3', 'read.batch-size': '64'}
 
 
 class _StubSnapshot:
@@ -221,6 +231,14 @@ class TimeTravelUtilTest(unittest.TestCase):
             mgr,
         )
         self.assertIs(result, snap2)
+
+    def test_scan_version_replaces_watermark_without_mutating_options(self):
+        options = Options({'scan.version': 'watermark-150', 'scan.watermark': '100'})
+        snapshots = [_StubSnapshot(1, watermark=100), _StubSnapshot(2, watermark=200)]
+        result = TimeTravelUtil.try_travel_to_snapshot(
+            options, _StubTagManager({}), _StubSnapshotManager(snapshots))
+        self.assertIs(result, snapshots[1])
+        self.assertEqual(options.to_map(), {'scan.version': 'watermark-150', 'scan.watermark': '100'})
 
     def test_watermark_no_match_raises(self):
         snap1 = _StubSnapshot(1, watermark=100)

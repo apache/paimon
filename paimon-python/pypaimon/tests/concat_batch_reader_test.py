@@ -24,7 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 
 from pypaimon.execution.python.read.reader.concat_batch_reader import (DataEvolutionMergeReader, MergeAllBatchReader)
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 
 
 class _BatchReader(RecordBatchReader):
@@ -44,7 +44,7 @@ class ConcatBatchReaderTest(unittest.TestCase):
     def test_merge_all_resolves_blob_refs_and_keeps_row_payloads(self):
         from pypaimon.common.options import Options
         from pypaimon.common.options.core_options import CoreOptions
-        from pypaimon.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
         from pypaimon.execution.python.read.reader.blob_descriptor_convert_reader import (
             BlobDataBatchReader,
             BlobInlineConvertReader,

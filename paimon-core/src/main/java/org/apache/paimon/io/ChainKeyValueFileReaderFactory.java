@@ -40,7 +40,6 @@ import java.io.IOException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 
 /** A specific implementation about {@link KeyValueFileReaderFactory} for chain read. */
 public class ChainKeyValueFileReaderFactory extends KeyValueFileReaderFactory {
@@ -116,9 +115,9 @@ public class ChainKeyValueFileReaderFactory extends KeyValueFileReaderFactory {
     protected FileRecordReader<KeyValue> createRecordReader(
             DataFileMeta file,
             FileRecordReader<InternalRow> fileRecordReader,
-            boolean overrideSequenceWithSnapshotId)
+            boolean overrideSequenceWithSnapshotId,
+            @Nullable DeletionVector deletionVector)
             throws IOException {
-        Optional<DeletionVector> deletionVector = dvFactory.create(file.fileName());
         KeyValueDataFileRecordReader reader =
                 new KeyValueDataFileRecordReader(
                         fileRecordReader,
@@ -128,11 +127,17 @@ public class ChainKeyValueFileReaderFactory extends KeyValueFileReaderFactory {
                         overrideSequenceWithSnapshotId,
                         file.minSequenceNumber());
 
-        if (deletionVector.isPresent() && !deletionVector.get().isEmpty()) {
-            return new ExposeDeletionKeyValueReader(reader, deletionVector.get());
+        if (deletionVector != null && !deletionVector.isEmpty()) {
+            return new ExposeDeletionKeyValueReader(reader, deletionVector);
         }
 
         return reader;
+    }
+
+    @Override
+    protected boolean skipFullyDeletedFile(DataFileMeta file, DeletionVector deletionVector) {
+        // deleted rows are exposed as deletes, so the file is still read
+        return false;
     }
 
     public static Builder newBuilder(KeyValueFileReaderFactory.Builder wrapped) {

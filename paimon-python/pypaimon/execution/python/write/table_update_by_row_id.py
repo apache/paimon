@@ -17,17 +17,22 @@
 
 import bisect
 import uuid
+from itertools import zip_longest
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pypaimon.common.options.core_options import ChangelogProducer, CoreOptions
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common.table_options import ChangelogProducer
+from pypaimon.execution.python.common.options import map_storage_layout
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
-from pypaimon.read.split import DataSplit
+from pypaimon.table.source.split import DataSplit
 from pypaimon.read.table_read import TableRead
+from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.schema.arrow_schema import normalize_arrow_write_nullability
 from pypaimon.schema.data_types import (
     DataField,
@@ -39,8 +44,10 @@ from pypaimon.schema.data_types import (
 from pypaimon.table.row.blob import Blob
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.row_input import RowIdUpdateInputMixin
+from pypaimon.execution.common.commit_message import CommitMessage
+from pypaimon.execution.python.write.row_utils import (
+    inline_blob_value, require_columns, row_to_named_values, value_for_arrow,
+)
 from pypaimon.execution.python.write.file_store_write import FileStoreWrite
 from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
 from pypaimon.execution.python.write.writer.blob_writer import BlobWriter
@@ -53,16 +60,36 @@ _ARROW_MAJOR = int(pa.__version__.split('.')[0])
 _DEFAULT_PARQUET_BLOCK_SIZE = 128 * 1024 * 1024
 
 
+def _row_update_values(table, rows, row_ids_by_row, column_names):
+    """Keep one named value map per source row, independent of its target count."""
+    if not column_names:
+        raise ValueError("column_names cannot be empty")
+    selected = set(column_names)
+    missing = object()
+    values = []
+    for row, targets in zip_longest(rows, row_ids_by_row, fillvalue=missing):
+        if row is missing or targets is missing:
+            raise ValueError("rows and row_ids_by_row must have the same length")
+        if not targets:
+            values.append({})
+            continue
+        current = ({name: row[name] for name in selected if name in row} if isinstance(row, dict)
+                   else row_to_named_values(row, table.fields, selected))
+        require_columns(current, column_names, "update_rows_columns")
+        values.append(current)
+    return values
+
+
 def _supports_parquet_row_id_update(table):
     """Shared format constraints for ordinary row-ID updates."""
     options = table.options
     return (not table.is_primary_key_table
-            and options.file_format(CoreOptions.FILE_FORMAT_PARQUET)
-            == CoreOptions.FILE_FORMAT_PARQUET
-            and not options.variant_shredding_schema()
-            and not options.data_evolution_row_sidecar_enabled(False)
-            and not options.with_vector_format()
-            and options.changelog_producer() == ChangelogProducer.NONE
+            and options.file_format(py_options.FILE_FORMAT_PARQUET)
+            == py_options.FILE_FORMAT_PARQUET
+            and not py_options.variant_shredding_schema(options)
+            and not options.get(py_options.DATA_EVOLUTION_ROW_SIDECAR_ENABLED, False)
+            and not options.contains(CoreOptions.VECTOR_FILE_FORMAT)
+            and options.get(py_options.CHANGELOG_PRODUCER) == ChangelogProducer.NONE
             and not any(is_blob_file_field(f) for f in table.fields))
 
 
@@ -74,13 +101,13 @@ class _RowIdUpdateFileWriter:
     @staticmethod
     def supports_table(table):
         return (_supports_parquet_row_id_update(table)
-                and not any(table.options.map_storage_layout(f.name) == 'shared-shredding'
+                and not any(map_storage_layout(table.options, f.name) == 'shared-shredding'
                             for f in table.fields))
 
     def __init__(self, table, partition, column_names):
         if not self.supports_table(table):
             raise ValueError('Row-id update file writer requires plain Parquet without sidecars')
-        configured = table.options.file_block_size()
+        configured = table.options.get(py_options.FILE_BLOCK_SIZE)
         self._target_bytes = (configured.get_bytes() if configured is not None
                               else _DEFAULT_PARQUET_BLOCK_SIZE)
         if self._target_bytes <= 0:
@@ -138,7 +165,7 @@ class _RowIdUpdateFileWriter:
         """Write one file while keeping input and output row groups bounded."""
         writer = self._data_writer
         file_name = '{}{}-0.parquet'.format(
-            writer.options.data_file_prefix(), uuid.uuid4())
+            writer.options.get(py_options.DATA_FILE_PREFIX), uuid.uuid4())
         file_path = writer._generate_file_path(file_name)
         groups = self._row_groups(batches)
         file_writer = None
@@ -184,37 +211,31 @@ class _RowIdUpdateFileWriter:
         self._data_writer.close()
 
 
-class PythonTableUpdateByRowId(RowIdUpdateInputMixin):
+class PythonTableUpdateByRowId:
     FIRST_ROW_ID_COLUMN = '_FIRST_ROW_ID'
 
-    def initialize(
+    @property
+    def commit_messages(self):
+        return self._messages
+
+    def __init__(
             self, table, commit_user: str, commit_identifier: int,
-            _precomputed_files_info: Optional[RowIdFileIndex] = None,
+            files_info: Optional[RowIdFileIndex] = None,
     ):
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.execution.python.file_store_table import FileStoreTable
 
         self.table: FileStoreTable = table
         self.commit_user = commit_user
         self.commit_identifier = commit_identifier
 
-        info = _precomputed_files_info or self._load_existing_files_info()
+        info = files_info or self._load_existing_files_info()
         self.snapshot_id = info.snapshot_id
         self.first_row_ids = info.first_row_ids
         self._first_row_id_index = info.first_row_id_index
         self.valid_row_id_ranges = info.valid_row_id_ranges
 
-        self.commit_messages: List[CommitMessage] = []
+        self._messages: List[CommitMessage] = []
         self._updated_first_row_ids_by_column: Dict[str, Set[int]] = {}
-        return self
-
-    def _snapshot_files_info(self) -> RowIdFileIndex:
-        """Return the already loaded snapshot file index for broadcast."""
-        return RowIdFileIndex(
-            snapshot_id=self.snapshot_id,
-            first_row_ids=self.first_row_ids,
-            first_row_id_index=self._first_row_id_index,
-            valid_row_id_ranges=self.valid_row_id_ranges,
-        )
 
     def _load_existing_files_info(self) -> RowIdFileIndex:
         """Scan the latest snapshot once and index files by ``first_row_id``.
@@ -249,6 +270,48 @@ class PythonTableUpdateByRowId(RowIdUpdateInputMixin):
             if col_name not in self.table.field_names:
                 raise ValueError(f"Column {col_name} not found in table schema")
 
+        return self._stage_columns(data, column_names)
+
+    def update_row_columns(self, row, row_ids, column_names):
+        return self.update_rows_columns([row], [row_ids], column_names)
+
+    def update_rows_columns(self, rows, row_ids_by_row, column_names):
+        values = _row_update_values(self.table, rows, row_ids_by_row, column_names)
+        return self.update_named_rows(values, row_ids_by_row, column_names)
+
+    def update_named_rows(self, values, row_ids_by_row, column_names):
+        entries = [(row_id, row) for row, ids in zip(values, row_ids_by_row) for row_id in ids]
+        if not entries:
+            return []
+        entries.sort(key=lambda item: item[0])
+        column_names = list(dict.fromkeys(column_names))
+        arrays = [pa.array([row_id for row_id, _ in entries], type=pa.int64())]
+        fields = [pa.field(SpecialFields.ROW_ID.name, pa.int64())]
+        # Keep dedicated BLOB inputs live until their file group is written.
+        blobs = {}
+        descriptors = self.table.options.blob_descriptor_fields()
+        views = self.table.options.blob_view_fields()
+        for name in column_names:
+            if name not in self.table.field_dict:
+                raise ValueError(f"Column {name} not found in table schema")
+            if self._is_blob_column(name):
+                blobs[name] = [row[name] for _, row in entries]
+                continue
+            field = self.table.field_dict[name]
+            arrow_field = PyarrowFieldParser.from_paimon_field(field)
+            fields.append(arrow_field)
+            arrays.append(pa.array([
+                value_for_arrow(inline_blob_value(row[name], name in descriptors, name in views), field)
+                for _, row in entries
+            ], type=arrow_field.type))
+        return self._stage_columns(pa.Table.from_arrays(arrays, schema=pa.schema(fields)), column_names, blobs)
+
+    def _is_blob_column(self, name):
+        return (name not in self.table.options.blob_descriptor_fields()
+                and name not in self.table.options.blob_view_fields()
+                and is_blob_file_field(self.table.field_dict[name]))
+
+    def _stage_columns(self, data, column_names, blob_object_columns=None):
         data_with_first_row_id = self._calculate_first_row_id(data)
         first_row_ids = set(
             data_with_first_row_id[self.FIRST_ROW_ID_COLUMN].to_pylist()
@@ -264,17 +327,10 @@ class PythonTableUpdateByRowId(RowIdUpdateInputMixin):
                 "Input batches contain overlapping first_row_ids by column: "
                 f"{overlapping}"
             )
-        self._write_by_first_row_id(data_with_first_row_id, column_names)
+        self._write_by_first_row_id(data_with_first_row_id, column_names, blob_object_columns)
         for col_name in column_names:
             self._updated_first_row_ids_by_column.setdefault(
                 col_name, set()).update(first_row_ids)
-
-        return self.commit_messages
-
-    def _write_row_columns(self, update_data, column_names, blob_object_columns):
-        data_with_first_row_id = self._calculate_first_row_id(update_data)
-        self._write_by_first_row_id(
-            data_with_first_row_id, column_names, blob_object_columns)
 
         return self.commit_messages
 
@@ -330,9 +386,12 @@ class PythonTableUpdateByRowId(RowIdUpdateInputMixin):
             entry = self._first_row_id_index.get(first_row_id)
             if entry is None:
                 raise ValueError(f"No existing file found for first_row_id {first_row_id}")
-            split, _files = entry
+            split, files = entry
 
             group_data = data.filter(pc.equal(first_row_id_array, first_row_id))
+            if split.data_deletion_files is not None:
+                from pypaimon.execution.python.write.row_id_plan import validate_live_row_ids
+                validate_live_row_ids(self.table, split, files, group_data[SpecialFields.ROW_ID.name])
             group_blob_object_columns = None
             if blob_object_columns:
                 group_indices = [
@@ -770,7 +829,7 @@ class PythonTableUpdateByRowId(RowIdUpdateInputMixin):
     @staticmethod
     def _coerce_column(col: pa.Array, target_type: pa.DataType) -> pa.Array:
         try:
-            return col.cast(target_type)
+            return cast_arrow(col, target_type)
         except pa.lib.ArrowInvalid as error:
             if PythonTableUpdateByRowId._is_offset_overflow(error):
                 raise

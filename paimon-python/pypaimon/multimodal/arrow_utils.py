@@ -19,6 +19,8 @@
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pypaimon.utils.arrow_utils import cast_arrow
+
 
 def strict_arrow_table(
         data,
@@ -64,7 +66,7 @@ def strict_arrow_table(
         _validate_nested_nullability(table, target_schema)
         if table.schema.equals(target_schema, check_metadata=False):
             return table
-        casted = table.cast(target_schema, safe=True)
+        casted = cast_arrow(table, target_schema)
         _validate_nested_nullability(casted, target_schema)
         return casted
     except (ValueError, TypeError, NotImplementedError) as error:
@@ -142,3 +144,14 @@ def _validate_array_nullability(array, field, path):
                 child_field,
                 "%s.%s" % (path, child_field.name),
             )
+
+
+def reader_from_generator(schema, batches):
+    """Own a Python generator so that closing a multimodal reader releases its input."""
+    if not hasattr(pa.RecordBatchReader, 'from_stream'):
+        # Older PyArrow releases on Python 3.6 and 3.7 cannot import C streams.
+        from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
+        return _ClosableArrowBatchReader.from_batches(schema, batches)
+    # from_batches alone retains the generator after close(). Importing its
+    # C stream makes close() release the generator even if the reader is kept.
+    return pa.RecordBatchReader.from_stream(pa.RecordBatchReader.from_batches(schema, batches))

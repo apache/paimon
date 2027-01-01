@@ -20,6 +20,7 @@ package org.apache.paimon.table.system;
 
 import org.apache.paimon.casting.CastExecutor;
 import org.apache.paimon.casting.CastExecutors;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
@@ -42,6 +43,7 @@ import org.apache.paimon.table.source.SingletonSplit;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableRead;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
+import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
 import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
@@ -95,6 +97,11 @@ public class BucketsTable implements ReadonlyTable {
     @Override
     public String name() {
         return storeTable.name() + SYSTEM_TABLE_SPLITTER + BUCKETS;
+    }
+
+    @Override
+    public Identifier identifier() {
+        return SystemTableLoader.systemTableIdentifier(storeTable, BUCKETS);
     }
 
     @Override
@@ -234,6 +241,8 @@ public class BucketsTable implements ReadonlyTable {
 
             BucketsSplit bucketsSplit = (BucketsSplit) split;
             SnapshotReader snapshotReader = fileStoreTable.newSnapshotReader();
+            TimeTravelUtil.tryTravelToSnapshot(fileStoreTable)
+                    .ifPresent(snapshotReader::withSnapshot);
 
             // Apply partition filter to SnapshotReader
             List<String> partitionKeys = fileStoreTable.partitionKeys();

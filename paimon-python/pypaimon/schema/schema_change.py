@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import List, Optional, Union
 
-from pypaimon.common.json_util import json_field
+from pypaimon.common.json_util import JSON, json_field
 from pypaimon.schema.data_types import DataType
 
 
@@ -39,7 +39,18 @@ class Actions:
     UPDATE_COLUMN_POSITION_ACTION = "updateColumnPosition"
 
 
+def _field_names(field_name: Union[str, List[str]]) -> List[str]:
+    return [field_name] if isinstance(field_name, str) else field_name
+
+
 class SchemaChange(ABC):
+    def to_dict(self):
+        return JSON.dataclass_to_dict(self)
+
+    def __post_init__(self):
+        if self.action is None:
+            self.action = type(self).action
+
     @staticmethod
     def set_option(key: str, value: str) -> "SetOption":
         return SetOption(key=key, value=value)
@@ -59,24 +70,15 @@ class SchemaChange(ABC):
             comment: Optional[str] = None,
             move: Optional["Move"] = None
     ) -> "AddColumn":
-        if isinstance(field_name, str):
-            return AddColumn(field_names=[field_name], data_type=data_type, comment=comment, move=move)
-        else:
-            return AddColumn(field_names=field_name, data_type=data_type, comment=comment, move=move)
+        return AddColumn(_field_names(field_name), data_type, comment, move)
 
     @staticmethod
     def rename_column(field_name: Union[str, List[str]], new_name: str) -> "RenameColumn":
-        if isinstance(field_name, str):
-            return RenameColumn([field_name], new_name)
-        else:
-            return RenameColumn(field_name, new_name)
+        return RenameColumn(_field_names(field_name), new_name)
 
     @staticmethod
     def drop_column(field_name: Union[str, List[str]]) -> "DropColumn":
-        if isinstance(field_name, str):
-            return DropColumn([field_name])
-        else:
-            return DropColumn(field_name)
+        return DropColumn(_field_names(field_name))
 
     @staticmethod
     def update_column_type(
@@ -84,27 +86,18 @@ class SchemaChange(ABC):
             new_data_type: DataType,
             keep_nullability: bool = False
     ) -> "UpdateColumnType":
-        if isinstance(field_name, str):
-            return UpdateColumnType([field_name], new_data_type, keep_nullability)
-        else:
-            return UpdateColumnType(field_name, new_data_type, keep_nullability)
+        return UpdateColumnType(_field_names(field_name), new_data_type, keep_nullability)
 
     @staticmethod
     def update_column_nullability(
             field_name: Union[str, List[str]],
             new_nullability: bool
     ) -> "UpdateColumnNullability":
-        if isinstance(field_name, str):
-            return UpdateColumnNullability([field_name], new_nullability)
-        else:
-            return UpdateColumnNullability(field_name, new_nullability)
+        return UpdateColumnNullability(_field_names(field_name), new_nullability)
 
     @staticmethod
-    def update_column_comment(field_name: Union[str, List[str]], comment: str) -> "UpdateColumnComment":
-        if isinstance(field_name, str):
-            return UpdateColumnComment([field_name], comment)
-        else:
-            return UpdateColumnComment(field_name, comment)
+    def update_column_comment(field_name: Union[str, List[str]], comment: Optional[str]) -> "UpdateColumnComment":
+        return UpdateColumnComment(_field_names(field_name), comment)
 
     @staticmethod
     def update_column_default_value(field_names: List[str],
@@ -125,10 +118,6 @@ class SetOption(SchemaChange):
     value: str = json_field(FIELD_VALUE)
     action: str = json_field(Actions.FIELD_ACTION, default=Actions.SET_OPTION_ACTION)
 
-    def __post_init__(self):
-        if not hasattr(self, 'action') or self.action is None:
-            self.action = Actions.SET_OPTION_ACTION
-
 
 @dataclass
 class RemoveOption(SchemaChange):
@@ -136,20 +125,12 @@ class RemoveOption(SchemaChange):
     key: str = json_field(FIELD_KEY)
     action: str = json_field(Actions.FIELD_ACTION, default=Actions.REMOVE_OPTION_ACTION)
 
-    def __post_init__(self):
-        if not hasattr(self, 'action') or self.action is None:
-            self.action = Actions.REMOVE_OPTION_ACTION
-
 
 @dataclass
 class UpdateComment(SchemaChange):
     FIELD_COMMENT = "comment"
     comment: Optional[str] = json_field(FIELD_COMMENT)
     action: str = json_field(Actions.FIELD_ACTION, default=Actions.UPDATE_COMMENT_ACTION)
-
-    def __post_init__(self):
-        if not hasattr(self, 'action') or self.action is None:
-            self.action = Actions.UPDATE_COMMENT_ACTION
 
 
 @dataclass
@@ -164,10 +145,6 @@ class AddColumn(SchemaChange):
     move: Optional["Move"] = json_field(FIELD_MOVE)
     action: str = json_field(Actions.FIELD_ACTION, default=Actions.ADD_COLUMN_ACTION)
 
-    def __post_init__(self):
-        if not hasattr(self, 'action') or self.action is None:
-            self.action = Actions.ADD_COLUMN_ACTION
-
 
 @dataclass
 class RenameColumn(SchemaChange):
@@ -177,20 +154,12 @@ class RenameColumn(SchemaChange):
     new_name: str = json_field(FIELD_NEW_NAME)
     action: str = json_field(Actions.FIELD_ACTION, default=Actions.RENAME_COLUMN_ACTION)
 
-    def __post_init__(self):
-        if not hasattr(self, 'action') or self.action is None:
-            self.action = Actions.RENAME_COLUMN_ACTION
-
 
 @dataclass
 class DropColumn(SchemaChange):
     FIELD_FIELD_NAMES = "fieldNames"
     field_names: List[str] = json_field(FIELD_FIELD_NAMES)
     action: str = json_field(Actions.FIELD_ACTION, default=Actions.DROP_COLUMN_ACTION)
-
-    def __post_init__(self):
-        if not hasattr(self, 'action') or self.action is None:
-            self.action = Actions.DROP_COLUMN_ACTION
 
 
 @dataclass
@@ -203,10 +172,6 @@ class UpdateColumnType(SchemaChange):
     keep_nullability: bool = json_field(FIELD_KEEP_NULLABILITY)
     action: str = json_field(Actions.FIELD_ACTION, default=Actions.UPDATE_COLUMN_TYPE_ACTION)
 
-    def __post_init__(self):
-        if not hasattr(self, 'action') or self.action is None:
-            self.action = Actions.UPDATE_COLUMN_TYPE_ACTION
-
 
 @dataclass
 class UpdateColumnNullability(SchemaChange):
@@ -216,22 +181,14 @@ class UpdateColumnNullability(SchemaChange):
     new_nullability: bool = json_field(FIELD_NEW_NULLABILITY)
     action: str = json_field(Actions.FIELD_ACTION, default=Actions.UPDATE_COLUMN_NULLABILITY_ACTION)
 
-    def __post_init__(self):
-        if not hasattr(self, 'action') or self.action is None:
-            self.action = Actions.UPDATE_COLUMN_NULLABILITY_ACTION
-
 
 @dataclass
 class UpdateColumnComment(SchemaChange):
     FIELD_FIELD_NAMES = "fieldNames"
     FIELD_NEW_COMMENT = "newComment"
     field_names: List[str] = json_field(FIELD_FIELD_NAMES)
-    new_comment: str = json_field(FIELD_NEW_COMMENT)
+    new_comment: Optional[str] = json_field(FIELD_NEW_COMMENT)
     action: str = json_field(Actions.FIELD_ACTION, default=Actions.UPDATE_COLUMN_COMMENT_ACTION)
-
-    def __post_init__(self):
-        if not hasattr(self, 'action') or self.action is None:
-            self.action = Actions.UPDATE_COLUMN_COMMENT_ACTION
 
 
 @dataclass
@@ -242,10 +199,6 @@ class UpdateColumnDefaultValue(SchemaChange):
     new_default_value: Optional[str] = json_field(FIELD_NEW_DEFAULT_VALUE)
     action: str = json_field(Actions.FIELD_ACTION, default=Actions.UPDATE_COLUMN_DEFAULT_VALUE_ACTION)
 
-    def __post_init__(self):
-        if not hasattr(self, 'action') or self.action is None:
-            self.action = Actions.UPDATE_COLUMN_DEFAULT_VALUE_ACTION
-
 
 @dataclass
 class UpdateColumnPosition(SchemaChange):
@@ -253,12 +206,8 @@ class UpdateColumnPosition(SchemaChange):
     move: "Move" = json_field(FIELD_MOVE)
     action: str = json_field(Actions.FIELD_ACTION, default=Actions.UPDATE_COLUMN_POSITION_ACTION)
 
-    def __post_init__(self):
-        if not hasattr(self, 'action') or self.action is None:
-            self.action = Actions.UPDATE_COLUMN_POSITION_ACTION
 
-
-class MoveType(Enum):
+class MoveType(str, Enum):
     FIRST = "FIRST"
     AFTER = "AFTER"
     BEFORE = "BEFORE"

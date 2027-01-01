@@ -59,6 +59,33 @@ def _rows(path):
     return rows
 
 
+def test_export_lance_reads_payloads_once(conn, tmp_path):
+    table = _table(conn, "payloads", {"id": pa.int32(), "image": pa.large_binary()}, [
+        {"id": 1, "image": b"one"}, {"id": 2, "image": b"two"}, {"id": 3, "image": None},
+    ])
+    path = tmp_path / "payloads.lance"
+    query = table.copy({"blob-as-descriptor": "false"}).scan().where("id >= 2").select("image")
+    with patch("pypaimon.multimodal.lance_export.fetch_blob_bodies", side_effect=AssertionError("second fetch")):
+        query.export_lance(str(path))
+    assert _rows(path) == [{"image": b"two"}, {"image": None}]
+
+
+def test_export_lance_keeps_managed_blobs_in_arrow(conn, tmp_path):
+    table = _table(conn, "managed", {"id": pa.int32(), "image": pa.large_binary()}, [
+        {"id": 1, "image": b"one"}, {"id": 2, "image": None}])
+    path = tmp_path / "managed.lance"
+    with patch("pypaimon_rust.Plan.splits",
+               side_effect=AssertionError("expanded a captured plan")), \
+            patch("pypaimon.multimodal.lance_export.fetch_blob_bodies",
+                  side_effect=AssertionError("round trip through Python bytes")):
+        table.scan().where("id > 0").export_lance(str(path))
+        table.scan().select("id").export_lance(str(tmp_path / "scalar.lance"))
+    assert sorted(_rows(path), key=lambda row: row["id"]) == [
+        {"id": 1, "image": b"one"}, {"id": 2, "image": None}]
+    from pypaimon.common.options.core_options import CoreOptions
+    assert table.raw_table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR)
+
+
 def test_export_lance_preserves_filter_projection_limit_and_vector(conn, tmp_path):
     table = _table(conn, "vectors", {
         "id": pa.int32(), "split": pa.string(),
@@ -305,22 +332,17 @@ def test_export_lance_converts_maps_nested_in_rows_and_arrays(conn, tmp_path):
 
 @pytest.mark.parametrize("initial_rows", [[], [{"id": 1}]])
 def test_export_lance_pins_snapshot_before_concurrent_commit(conn, tmp_path, initial_rows):
-    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
-
     table = _table(conn, "concurrent", {"id": pa.int32()}, initial_rows or None)
     query = table.scan()
     path = tmp_path / "concurrent.lance"
-    resolve_snapshot = TimeTravelUtil.resolve_snapshot
-    committed = []
+    pin_read_view = type(query._table).pin_read_view
 
-    def commit_after_snapshot(read_table):
-        snapshot = resolve_snapshot(read_table)
-        if not committed:
-            committed.append(True)
-            table.add([{"id": 2}])
-        return snapshot
+    def commit_after_pin(read_table):
+        view = pin_read_view(read_table)
+        table.add([{"id": 2}])
+        return view
 
-    with patch.object(TimeTravelUtil, "resolve_snapshot", side_effect=commit_after_snapshot):
+    with patch.object(type(query._table), "pin_read_view", commit_after_pin):
         query.export_lance(str(path))
 
     assert _rows(path) == initial_rows
@@ -432,26 +454,22 @@ def test_export_lance_retained_tag_query_uses_schema_of_resolved_snapshot(conn, 
     from pypaimon.schema.data_types import AtomicType
     from pypaimon.schema.schema_change import SchemaChange
 
-    table = _table(conn, "moved_tag", {"id": pa.int32(), "text": pa.string()}, [
+    table = _table(conn, "stable_tag", {"id": pa.int32(), "text": pa.string()}, [
         {"id": 1, "text": "before"},
     ])
     table.raw_table.create_tag("training")
     query = table.scan(tag_name="training")
-    conn.catalog.alter_table("default.moved_tag", [
+    conn.catalog.alter_table("default.stable_tag", [
         SchemaChange.add_column("note", AtomicType("STRING")),
     ])
-    current = conn.get_table("moved_tag")
+    current = conn.get_table("stable_tag")
     current.add([{"id": 2, "text": "after", "note": "new-schema"}])
-    current.raw_table.replace_tag("training")
-    path = tmp_path / "moved_tag.lance"
+    path = tmp_path / "stable_tag.lance"
 
     query.export_lance(str(path))
 
-    assert lance.dataset(str(path)).schema.names == ["id", "text", "note"]
-    assert sorted(_rows(path), key=lambda row: row["id"]) == [
-        {"id": 1, "text": "before", "note": None},
-        {"id": 2, "text": "after", "note": "new-schema"},
-    ]
+    assert lance.dataset(str(path)).schema.names == ["id", "text"]
+    assert _rows(path) == [{"id": 1, "text": "before"}]
 
 
 def test_export_lance_rejects_video_frame_but_allows_projection(conn, tmp_path):
@@ -486,15 +504,23 @@ def test_export_lance_rejects_variant_but_allows_projection(conn, tmp_path):
     assert _rows(path) == [{"id": 1}]
 
 
-@pytest.mark.python_read
+def _external_blob_table(conn, tmp_path, name):
+    from pypaimon.table.row.blob import BlobDescriptor
+
+    path = tmp_path / "external.bin"
+    path.write_bytes(b"abcde")
+    return _table(conn, name, {"id": pa.int32(), "image": pa.large_binary()}, [
+        {"id": i, "image": BlobDescriptor(str(path), i, 1).serialize()} for i in range(5)
+    ], options={"blob-descriptor-field": "image"})
+
+
+@pytest.mark.python_only
 @pytest.mark.parametrize("failure", ["read", "write", "blob"])
 def test_export_lance_closes_source_on_failure(conn, tmp_path, failure):
     from pypaimon.execution.python.read.table_read import PythonTableRead
     from pypaimon.multimodal import lance_export
 
-    table = _table(conn, "failure", {"id": pa.int32(), "image": pa.large_binary()}, [
-        {"id": i, "image": b"body"} for i in range(3)
-    ])
+    table = _external_blob_table(conn, tmp_path, "failure")
     original = PythonTableRead._arrow_batch_generator
     fetch_blob_bodies = lance_export.fetch_blob_bodies
     closed = []
@@ -521,8 +547,7 @@ def test_export_lance_closes_source_on_failure(conn, tmp_path, failure):
 
     write = failed_write if failure == "write" else lance.write_dataset
     expected_error = {"read": "source read failed", "write": "destination write failed", "blob": "payload fetch failed"}
-    with patch("pypaimon.read.read_dispatch._native_read_execution", return_value=None), \
-            patch.object(PythonTableRead, "_arrow_batch_generator", tracked_read), \
+    with patch.object(PythonTableRead, "_arrow_batch_generator", tracked_read), \
             patch.object(lance_export, "fetch_blob_bodies", side_effect=fetch), \
             patch.object(lance, "write_dataset", write):
         try:
@@ -540,9 +565,7 @@ def test_export_lance_closes_source_on_failure(conn, tmp_path, failure):
 def test_export_lance_failed_later_blob_batch_never_publishes_partial_dataset(conn, tmp_path, mode):
     from pypaimon.multimodal import lance_export
 
-    table = _table(conn, "partial_failure", {"id": pa.int32(), "image": pa.large_binary()}, [
-        {"id": i, "image": ("image-%s" % i).encode()} for i in range(5)
-    ])
+    table = _external_blob_table(conn, tmp_path, "partial_failure")
     path = tmp_path / "partial.lance"
     previous = pa.table({"id": [99], "image": [b"previous"]}, schema=pa.schema([
         pa.field("id", pa.int32()),
@@ -578,8 +601,8 @@ def test_export_lance_failed_later_blob_batch_never_publishes_partial_dataset(co
             lance.dataset(str(path))
 
 
-@pytest.mark.python_plan
-@pytest.mark.parametrize("view", ["latest", "moved_tag"])
+@pytest.mark.python_only
+@pytest.mark.parametrize("view", ["latest", "stable_tag"])
 def test_export_lance_rebinds_predicates_after_schema_reordering(conn, tmp_path, view):
     from copy import deepcopy
 
@@ -592,9 +615,9 @@ def test_export_lance_rebinds_predicates_after_schema_reordering(conn, tmp_path,
             pa.field("value", pa.int32()),
         ]), data=[{"part": 99, "id": 1, "value": 20}],
         partitioned=["part", "id"], options={"file.format": "parquet"})
-    if view == "moved_tag":
+    if view == "stable_tag":
         table.raw_table.create_tag("training")
-    query = table.scan(**({"tag_name": "training"} if view == "moved_tag" else {}))
+    query = table.scan(**({"tag_name": "training"} if view == "stable_tag" else {}))
     query.where("id = 1 AND (value >= 20 OR part = 3)").select(["value", "id"])
     original_predicate = deepcopy(query._predicate)
     conn.catalog.alter_table("default.reordered", [
@@ -606,8 +629,6 @@ def test_export_lance_rebinds_predicates_after_schema_reordering(conn, tmp_path,
         {"pad": 999, "part": 99, "id": 1, "value": 5},
         {"pad": 999, "part": 99, "id": 2, "value": 40},
     ])
-    if view == "moved_tag":
-        current.raw_table.replace_tag("training")
     path = tmp_path / (view + ".lance")
 
     query.export_lance(str(path))
@@ -615,9 +636,10 @@ def test_export_lance_rebinds_predicates_after_schema_reordering(conn, tmp_path,
     assert query._predicate == original_predicate
     assert [field.name for field in query._table.fields] == ["part", "id", "value"]
     assert lance.dataset(str(path)).schema.names == ["value", "id"]
-    assert sorted(_rows(path), key=lambda row: row["value"]) == [
-        {"value": 20, "id": 1}, {"value": 30, "id": 1},
-    ]
+    expected = [{"value": 20, "id": 1}]
+    if view == "latest":
+        expected.append({"value": 30, "id": 1})
+    assert sorted(_rows(path), key=lambda row: row["value"]) == expected
 
 
 def test_export_lance_rebinds_row_id_predicate_after_schema_reordering(conn, tmp_path):

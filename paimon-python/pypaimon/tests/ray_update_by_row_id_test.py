@@ -30,6 +30,8 @@ import pytest
 pypaimon = pytest.importorskip("pypaimon")
 ray = pytest.importorskip("ray")
 
+from pypaimon.common.options import CoreOptions
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.ray import read_paimon, update_by_row_id
 
@@ -75,7 +77,7 @@ class RayUpdateByRowIdTest(unittest.TestCase):
         wb = t.new_batch_write_builder()
         w = wb.new_write()
         # These fixtures use the file count to derive Ray shuffle parallelism.
-        chunk_size = min(max(1, data.num_rows), t.options.target_file_row_num())
+        chunk_size = min(max(1, data.num_rows), t.options.get(py_options.TARGET_FILE_ROW_NUM))
         for batch in data.to_batches(max_chunksize=chunk_size):
             w.write_arrow_batch(batch)
         wb.new_commit().commit(w.prepare_commit())
@@ -91,6 +93,15 @@ class RayUpdateByRowIdTest(unittest.TestCase):
     def _rowid_by_id(self, target):
         tab = self._read(target, ["_ROW_ID", "id"])
         return dict(zip(tab.column("id").to_pylist(), tab.column("_ROW_ID").to_pylist()))
+
+    def test_row_id_identity_is_checked_before_casting(self):
+        target = self._create()
+        self._write(target, pa.table({"id": [1], "name": ["one"], "age": [37]}, schema=self.pa_schema))
+        for value in ["0", False, 0.0]:
+            source = pa.table({"_ROW_ID": [value], "age": [99]})
+            with self.subTest(value=value), self.assertRaisesRegex(Exception, "integer Arrow array"):
+                update_by_row_id(target, source, self.catalog_options, update_cols=["age"], num_partitions=1)
+            self.assertEqual(self._read(target).column("age").to_pylist(), [37])
 
     def test_update_by_row_id_basic(self):
         target = self._create()
@@ -313,6 +324,7 @@ class RayUpdateByRowIdTest(unittest.TestCase):
         ])
         options = dict(self.de_options)
         options["target-file-row-num"] = "1"
+        options["write-only"] = "true"
         self.catalog.create_table(
             target,
             Schema.from_pyarrow_schema(schema, options=options),
@@ -610,22 +622,6 @@ class RayUpdateByRowIdTest(unittest.TestCase):
             "close_calls": 0,
         })
 
-        class FakeOptions:
-            def data_evolution_enabled(self):
-                return True
-
-            def row_tracking_enabled(self):
-                return True
-
-            def deletion_vectors_enabled(self):
-                return False
-
-            def data_evolution_row_id_conflict_rewrite_max_size(self):
-                return 256 * 1024 * 1024
-
-            def commit_timeout(self):
-                return 60_000
-
         class FakeCommit:
             def commit(self, msgs):
                 recorder["commit_calls"] += 1
@@ -652,7 +648,8 @@ class RayUpdateByRowIdTest(unittest.TestCase):
         class FakeTable:
             field_names = ["age"]
             partition_keys = []
-            options = FakeOptions()
+            options = CoreOptions.from_dict({
+                'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'commit.timeout': '60 s'})
             table_schema = types.SimpleNamespace(id=0, fields=[
                 types.SimpleNamespace(
                     id=0,
@@ -661,15 +658,20 @@ class RayUpdateByRowIdTest(unittest.TestCase):
                 )
             ])
 
+            fields = table_schema.fields
+
+            def schema(self):
+                return self.table_schema
+
             @property
             def schema_manager(self):
-                return types.SimpleNamespace(latest=lambda: self.table_schema)
+                return types.SimpleNamespace(get_schema=lambda schema_id: self.table_schema)
 
-            def snapshot_manager(self):
-                return types.SimpleNamespace(get_latest_snapshot=lambda: types.SimpleNamespace(
-                    id=1,
-                    total_record_count=1,
-                ))
+            def copy_with_latest_schema(self):
+                return self
+
+            def latest_snapshot(self):
+                return types.SimpleNamespace(id=1, total_record_count=1)
 
             def new_batch_write_builder(self):
                 return FakeWriteBuilder()
@@ -694,8 +696,7 @@ class RayUpdateByRowIdTest(unittest.TestCase):
         with mock.patch(
                 "pypaimon.catalog.catalog_factory.CatalogFactory.create",
                 return_value=FakeCatalog()), \
-                mock.patch.object(m, "_normalize_source",
-                                  side_effect=lambda source, catalog_options: source), \
+                mock.patch.object(m, "_normalize_source", side_effect=lambda source: source), \
                 mock.patch.object(m, "build_update_schema",
                                   return_value=pa.schema([
                                       ("_ROW_ID", pa.int64()),

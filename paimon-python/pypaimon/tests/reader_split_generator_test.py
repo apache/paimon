@@ -28,8 +28,12 @@ import unittest
 
 import pyarrow as pa
 
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon import CatalogFactory, Schema
-from pypaimon.common.options.core_options import CoreOptions, MergeEngine
+from pypaimon.execution.python.common.table_options import MergeEngine
+from pypaimon.table.source.split import split_files
+from pypaimon.tests.split_utils import split_raw, split_rows
 
 
 class SplitGeneratorTest(unittest.TestCase):
@@ -54,14 +58,14 @@ class SplitGeneratorTest(unittest.TestCase):
             ('value', pa.string())
         ])
         options = {
-            'bucket': '1',  # Single bucket for testing
+            'write-only': 'true', 'bucket': '1',  # Single bucket for testing
             'merge-engine': merge_engine,
             'deletion-vectors.enabled': str(deletion_vectors_enabled).lower()
         }
         if split_target_size is not None:
-            options[CoreOptions.SOURCE_SPLIT_TARGET_SIZE.key()] = split_target_size
+            options[py_options.SOURCE_SPLIT_TARGET_SIZE.key()] = split_target_size
         if split_open_file_cost is not None:
-            options[CoreOptions.SOURCE_SPLIT_OPEN_FILE_COST.key()] = split_open_file_cost
+            options[py_options.SOURCE_SPLIT_OPEN_FILE_COST.key()] = split_open_file_cost
         
         schema = Schema.from_pyarrow_schema(
             pa_schema,
@@ -102,8 +106,8 @@ class SplitGeneratorTest(unittest.TestCase):
         
         result = []
         for split in splits:
-            file_names = sorted([f.file_name for f in split.files])
-            result.append((file_names, split.raw_convertible))
+            file_names = sorted(f.file_name for f in split_files(split))
+            result.append((file_names, split_raw(split)))
         return result
 
     def test_merge_tree(self):
@@ -131,42 +135,29 @@ class SplitGeneratorTest(unittest.TestCase):
             self.assertGreater(len(file_names), 0)
 
     def test_split_raw_convertible(self):
+        def check_splits(splits):
+            for split in splits:
+                files = split_files(split)
+                if len(files) == 1 and not files[0].delete_row_count:
+                    self.assertTrue(split_raw(split))
+
         table = self._create_table('test_raw_convertible')
         self._write_data(table, [{'id': [1, 2], 'value': ['a', 'b']}])
-        splits = table.new_read_builder().new_scan().plan().splits()
-        for split in splits:
-            if len(split.files) == 1:
-                has_delete_rows = any(f.delete_row_count and f.delete_row_count > 0 for f in split.files)
-                if not has_delete_rows:
-                    self.assertTrue(split.raw_convertible)
+        check_splits(table.new_read_builder().new_scan().plan().splits())
         
         table_dv = self._create_table('test_dv', deletion_vectors_enabled=True)
         self._write_data(table_dv, [
             {'id': [1, 2], 'value': ['a', 'b']},
             {'id': [3, 4], 'value': ['c', 'd']},
         ])
-        splits_dv = table_dv.new_read_builder().new_scan().plan().splits()
-        
-        if len(splits_dv) == 0:
-            pass
-        else:
-            for split in splits_dv:
-                if len(split.files) == 1:
-                    has_delete_rows = any(f.delete_row_count and f.delete_row_count > 0 for f in split.files)
-                    if not has_delete_rows:
-                        self.assertTrue(split.raw_convertible)
+        check_splits(table_dv.new_read_builder().new_scan().plan().splits())
         
         table_first_row = self._create_table('test_first_row', merge_engine='first-row')
         self._write_data(table_first_row, [
             {'id': [1, 2], 'value': ['a', 'b']},
             {'id': [3, 4], 'value': ['c', 'd']},
         ])
-        splits_first_row = table_first_row.new_read_builder().new_scan().plan().splits()
-        for split in splits_first_row:
-            if len(split.files) == 1:
-                has_delete_rows = any(f.delete_row_count and f.delete_row_count > 0 for f in split.files)
-                if not has_delete_rows:
-                    self.assertTrue(split.raw_convertible)
+        check_splits(table_first_row.new_read_builder().new_scan().plan().splits())
 
     def test_merge_tree_split_raw_convertible(self):
         table = self._create_table('test_mixed_levels')
@@ -176,25 +167,26 @@ class SplitGeneratorTest(unittest.TestCase):
         splits = table.new_read_builder().new_scan().plan().splits()
         self.assertGreater(len(splits), 0)
         
-        deletion_vectors_enabled = table.options.deletion_vectors_enabled()
-        merge_engine = table.options.merge_engine()
+        deletion_vectors_enabled = table.options.get(CoreOptions.DELETION_VECTORS_ENABLED)
+        merge_engine = table.options.get(py_options.MERGE_ENGINE)
         merge_engine_first_row = merge_engine == MergeEngine.FIRST_ROW
         
         for split in splits:
-            has_level_0 = any(f.level == 0 for f in split.files)
-            has_delete_rows = any(f.delete_row_count and f.delete_row_count > 0 for f in split.files)
+            files = split_files(split)
+            has_level_0 = any(f.level == 0 for f in files)
+            has_delete_rows = any(f.delete_row_count and f.delete_row_count > 0 for f in files)
             
-            if len(split.files) == 1:
+            if len(files) == 1:
                 if not has_level_0 and not has_delete_rows:
                     self.assertTrue(
-                        split.raw_convertible,
+                        split_raw(split),
                         "Single file split should be raw_convertible")
             else:
                 all_non_level0_no_delete = all(
                     f.level != 0 and (not f.delete_row_count or f.delete_row_count == 0)
-                    for f in split.files
+                    for f in files
                 )
-                levels = {f.level for f in split.files}
+                levels = {f.level for f in files}
                 one_level = len(levels) == 1
                 
                 use_optimized_path = all_non_level0_no_delete and (
@@ -203,18 +195,18 @@ class SplitGeneratorTest(unittest.TestCase):
                 
                 if use_optimized_path:
                     self.assertTrue(
-                        split.raw_convertible,
+                        split_raw(split),
                         "Multi-file split should be raw_convertible when optimized path is used")
                 else:
                     self.assertFalse(
-                        split.raw_convertible,
+                        split_raw(split),
                         "Multi-file split should not be raw_convertible when optimized path is not used")
             
             merged_count = split.merged_row_count()
             if merged_count is not None:
                 self.assertGreaterEqual(merged_count, 0, "merged_row_count should be non-negative")
                 self.assertLessEqual(
-                    merged_count, split.row_count,
+                    merged_count, split_rows(split),
                     "merged_row_count should be <= row_count")
 
     def test_shard_with_empty_partition(self):
@@ -248,16 +240,16 @@ class SplitGeneratorTest(unittest.TestCase):
             "Should return splits even if some partitions are empty after shard filtering")
         
         for split in splits_shard_0:
-            self.assertGreater(len(split.files), 0, "Each split should have at least one file")
+            self.assertGreater(len(split_files(split)), 0, "Each split should have at least one file")
             
             merged_count = split.merged_row_count()
             if merged_count is not None:
                 self.assertGreaterEqual(merged_count, 0, "merged_row_count should be non-negative")
                 self.assertLessEqual(
-                    merged_count, split.row_count,
+                    merged_count, split_rows(split),
                     "merged_row_count should be <= row_count")
             
-            from pypaimon.read.sliced_split import SlicedSplit
+            from pypaimon.table.source.sliced_split import SlicedSplit
             if isinstance(split, SlicedSplit):
                 sliced_merged = split.merged_row_count()
                 if split.shard_file_idx_map():
@@ -296,7 +288,7 @@ class SplitGeneratorTest(unittest.TestCase):
         
         # Use with_shard to potentially create SlicedSplit
         # Using multiple shards increases chance of creating SlicedSplit
-        from pypaimon.read.sliced_split import SlicedSplit
+        from pypaimon.table.source.sliced_split import SlicedSplit
         
         for shard_idx in range(3):
             splits_shard = read_builder.new_scan().with_shard(shard_idx, 3).plan().splits()
@@ -306,7 +298,7 @@ class SplitGeneratorTest(unittest.TestCase):
                 if merged_count is not None:
                     self.assertGreaterEqual(merged_count, 0, "merged_row_count should be non-negative")
                     self.assertLessEqual(
-                        merged_count, split.row_count,
+                        merged_count, split_rows(split),
                         "merged_row_count should be <= row_count")
                 
                 # Explicitly test SlicedSplit if present

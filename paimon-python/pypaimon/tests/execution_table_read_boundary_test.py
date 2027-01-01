@@ -20,18 +20,16 @@
 import subprocess
 import sys
 import textwrap
-from types import SimpleNamespace
-from unittest.mock import Mock, patch
-
-import pyarrow as pa
 
 
 def test_importing_and_configuring_special_table_readers_is_lazy():
     result = subprocess.run(
         [sys.executable, "-c", textwrap.dedent("""
             import sys
-            from pypaimon.table.format import FormatTableRead, FormatTableScan
-            from pypaimon.table.object import ObjectTableRead, ObjectTableScan
+            from pypaimon.execution.python.table.format.format_table_read import FormatTableRead
+            from pypaimon.execution.python.table.format.format_table_scan import FormatTableScan
+            from pypaimon.execution.python.table.object.object_table_read import ObjectTableRead
+            from pypaimon.execution.python.table.object.object_table_scan import ObjectTableScan
             from pypaimon.table.system.system_table_read import SystemTableRead
             from pypaimon.table.system.system_table_scan import SystemTableScan
 
@@ -41,7 +39,7 @@ def test_importing_and_configuring_special_table_readers_is_lazy():
             ObjectTableRead(table, projection=['name'], limit=1)
             ObjectTableScan(table)
             SystemTableRead(table, [], predicate=None, limit=1)
-            SystemTableScan(table)
+            SystemTableScan()
             for module in (
                 'format_table_read', 'format_table_scan',
                 'object_table_read', 'object_table_scan',
@@ -54,30 +52,11 @@ def test_importing_and_configuring_special_table_readers_is_lazy():
     assert result.returncode == 0, result.stderr
 
 
-def test_native_system_scan_never_materializes_the_python_provider():
+def test_system_scan_returns_a_single_task_without_rows():
     from pypaimon.table.system.system_table_scan import SystemSplit, SystemTableScan
 
-    rows = pa.table({'id': [7, 11]})
-    provider = SimpleNamespace(
-        _build_arrow_table=Mock(side_effect=AssertionError('Python provider')),
-        base_table=SimpleNamespace(options=SimpleNamespace(native_read_enabled=lambda: True)),
-    )
-    with patch('pypaimon.execution.native.read.system_table.try_read_native_system_table', return_value=rows):
-        plan = SystemTableScan(provider).plan()
-    provider._build_arrow_table.assert_not_called()
-    split, = plan.splits()
+    split, = SystemTableScan().plan().splits()
     assert isinstance(split, SystemSplit)
-    assert split.arrow_table().equals(rows)
-
-
-def test_python_system_scan_materializes_once_and_keeps_the_public_split():
-    from pypaimon.table.system.system_table_scan import SystemSplit, SystemTableScan
-
-    rows = pa.table({'id': [3]})
-    provider = SimpleNamespace(_build_arrow_table=Mock(return_value=rows))
-    with patch('pypaimon.execution.native.read.system_table.try_read_native_system_table', return_value=None):
-        plan = SystemTableScan(provider).plan()
-    provider._build_arrow_table.assert_called_once_with()
-    split, = plan.splits()
-    assert isinstance(split, SystemSplit)
-    assert split.arrow_table().equals(rows)
+    assert split.row_count == 1
+    assert split.snapshot is None
+    assert split.files == []

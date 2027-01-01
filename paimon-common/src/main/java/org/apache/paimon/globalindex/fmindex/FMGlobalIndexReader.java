@@ -28,6 +28,7 @@ import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.utils.Preconditions;
+import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import javax.annotation.Nullable;
@@ -547,6 +548,12 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
             return vector.block(end).prefixOnes;
         }
         FMIndexFile.BitBlockMeta meta = vector.block(end - 1);
+        if (meta.onesCount == 0) {
+            return meta.prefixOnes;
+        }
+        if (meta.onesCount == meta.bitCount) {
+            return meta.prefixOnes + (end - meta.firstBit);
+        }
         return meta.prefixOnes + bitBlock(input, vector, meta).rankOnes(end - meta.firstBit);
     }
 
@@ -585,11 +592,33 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
             SeekableInputStream input, Metadata metadata, boolean selectNulls) throws IOException {
         RoaringNavigableMap64 result = new RoaringNavigableMap64();
         FMIndexFile.BitVectorMeta nullRows = metadata.directory.nullRows;
+        int bitLength = nullRows.bitLength;
+        if (bitLength == 0) {
+            return result;
+        }
+        long firstRowId = metadata.footer.firstRowId;
+        int matchingCount = selectNulls ? nullRows.totalOnes : bitLength - nullRows.totalOnes;
+        if (matchingCount == 0) {
+            return result;
+        }
+        if (matchingCount == bitLength) {
+            result.addRange(new Range(firstRowId, firstRowId + bitLength - 1));
+            return result;
+        }
         for (FMIndexFile.BitBlockMeta meta : nullRows.blocks) {
+            int blockMatches = selectNulls ? meta.onesCount : meta.bitCount - meta.onesCount;
+            if (blockMatches == 0) {
+                continue;
+            }
+            long blockStart = firstRowId + meta.firstBit;
+            if (blockMatches == meta.bitCount) {
+                result.addRange(new Range(blockStart, blockStart + meta.bitCount - 1));
+                continue;
+            }
             FMIndexFile.BitBlock block = bitBlock(input, nullRows, meta);
             for (int local = 0; local < meta.bitCount; local++) {
                 if (block.get(local) == selectNulls) {
-                    result.add(metadata.footer.firstRowId + meta.firstBit + local);
+                    result.add(blockStart + local);
                 }
             }
         }

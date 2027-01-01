@@ -28,8 +28,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.read.datasource.ray_datasource import RayDatasource
-from pypaimon.read.datasource.split_provider import CatalogSplitProvider, PreResolvedSplitProvider
+from pypaimon.ray.datasource import RayDatasource
+from pypaimon.ray.split_provider import CatalogSplitProvider, PreResolvedSplitProvider
 
 
 def _provider():
@@ -134,24 +134,23 @@ def test_catalog_provider_plan_cache_preserves_overridden_table_hook():
 
     provider = HookedProvider('default.data', {}, predicate=object(), projection=['id'], limit=4)
     provider.table_calls = 0
-    provider.overridden_table = object()
-    builder = Mock()
+    provider.overridden_table = Mock()
+    builder = provider.overridden_table.new_read_builder.return_value
     builder.with_filter.return_value = builder
     builder.with_projection.return_value = builder
     builder.with_limit.return_value = builder
-    builder._output_projection = object()
+    builder.output_projection.return_value = object()
     fields, splits = [object()], [object()]
     builder.read_type.return_value = fields
     builder.new_scan.return_value.plan.return_value.splits.return_value = splits
 
-    with patch('pypaimon.read.read_builder.ReadBuilder', return_value=builder) as construct:
-        assert provider.splits() is splits
-        assert provider.read_type() is fields
-        assert provider.output_projection() is builder._output_projection
-        assert provider.splits() is splits
+    assert provider.splits() is splits
+    assert provider.read_type() is fields
+    assert provider.output_projection() is builder.output_projection.return_value
+    assert provider.splits() is splits
 
     assert provider.table_calls == 1
-    construct.assert_called_once_with(provider.overridden_table)
+    provider.overridden_table.new_read_builder.assert_called_once_with()
     builder.with_filter.assert_called_once_with(provider._predicate)
     builder.with_projection.assert_called_once_with(['id'])
     builder.with_limit.assert_called_once_with(4)
@@ -174,7 +173,7 @@ def test_ray_read_tasks_preserve_overridden_split_grouping_and_metadata():
     assert list(tasks[0].metadata.input_files) == ['file.parquet']
 
 
-def test_public_datasource_configuration_is_lazy_and_pickles_at_original_paths():
+def test_public_datasource_configuration_is_lazy_and_pickles_at_package_paths():
     source = r'''
 import importlib.abc
 import pickle
@@ -189,8 +188,8 @@ class BlockExecution(importlib.abc.MetaPathFinder):
 
 guard = BlockExecution()
 sys.meta_path.insert(0, guard)
-from pypaimon.read.datasource.ray_datasource import RayDatasource
-from pypaimon.read.datasource.split_provider import CatalogSplitProvider, PreResolvedSplitProvider
+from pypaimon.ray.datasource import RayDatasource
+from pypaimon.ray.split_provider import CatalogSplitProvider, PreResolvedSplitProvider
 
 provider = CatalogSplitProvider('default.data', {}, projection=['id'], limit=7)
 datasource = RayDatasource(provider)
@@ -212,8 +211,8 @@ else:
     raise AssertionError('Invalid parallelism was accepted')
 resolved = PreResolvedSplitProvider(SimpleNamespace(identifier='default.data'), [], [])
 assert type(pickle.loads(pickle.dumps(resolved))) is PreResolvedSplitProvider
-assert RayDatasource.__module__ == 'pypaimon.read.datasource.ray_datasource'
-assert CatalogSplitProvider.__module__ == 'pypaimon.read.datasource.split_provider'
+assert RayDatasource.__module__ == 'pypaimon.ray.datasource'
+assert CatalogSplitProvider.__module__ == 'pypaimon.ray.split_provider'
 
 import pyarrow as pa
 from unittest.mock import Mock, patch

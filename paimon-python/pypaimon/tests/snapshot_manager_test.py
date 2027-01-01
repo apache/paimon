@@ -25,9 +25,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from pypaimon.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
-from pypaimon.filesystem.local_file_io import LocalFileIO
-from pypaimon.snapshot.snapshot_manager import SnapshotManager
+from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.snapshot_manager import SnapshotManager
 
 
 def _create_mock_snapshot(snapshot_id: int, commit_kind: str = "APPEND"):
@@ -46,8 +46,14 @@ def _create_mock_snapshot_with_time(snapshot_id: int, time_millis: int):
     return snapshot
 
 
+def _create_mock_snapshot_with_watermark(snapshot_id: int, watermark):
+    snapshot = _create_mock_snapshot(snapshot_id)
+    snapshot.watermark = watermark
+    return snapshot
+
+
 def _build_manager(file_io):
-    from pypaimon.snapshot.snapshot_manager import SnapshotManager
+    from pypaimon.execution.python.snapshot_manager import SnapshotManager
     return SnapshotManager(file_io, "/tmp/test_table")
 
 
@@ -55,15 +61,15 @@ class SnapshotManagerTest(unittest.TestCase):
     """Tests for SnapshotManager batch lookahead methods."""
 
     def test_rest_snapshot_response_can_be_empty(self):
-        from pypaimon.api.api_response import GetTableSnapshotResponse
+        from pypaimon.execution.python.rest.api_response import GetTableSnapshotResponse
         from pypaimon.common.json_util import JSON
         for payload in ('{}', '{"snapshot": null}'):
             self.assertIsNone(JSON.from_json(payload, GetTableSnapshotResponse).get_snapshot())
 
     def test_only_unsupported_rest_snapshot_loader_falls_back(self):
-        from pypaimon.api.rest_exception import NotImplementedException, RESTException
-        from pypaimon.snapshot.snapshot_loader import SnapshotLoader
-        from pypaimon.snapshot.snapshot_manager import SnapshotManager
+        from pypaimon.execution.python.rest.rest_exception import NotImplementedException, RESTException
+        from pypaimon.execution.python.snapshot.snapshot_loader import SnapshotLoader
+        from pypaimon.execution.python.snapshot_manager import SnapshotManager
         catalog_loader = Mock()
         catalog_loader.load.return_value.load_snapshot.side_effect = NotImplementedError('unsupported')
         manager = SnapshotManager(Mock(), '/table', snapshot_loader=SnapshotLoader(catalog_loader, Mock()))
@@ -235,6 +241,117 @@ class SnapshotManagerEarlierThanTest(unittest.TestCase):
         self.assertIsNone(manager.earlier_than_time_mills(0))
 
 
+class SnapshotManagerWatermarkTest(unittest.TestCase):
+    """Java SnapshotManager.laterOrEqualWatermark semantics."""
+
+    def _manager(self, snapshots):
+        manager = _build_manager(Mock())
+        manager.list_snapshot_ids = Mock(return_value=sorted(snapshots))
+        manager.get_snapshot_by_id = lambda snapshot_id: snapshots.get(snapshot_id)
+        manager.get_latest_snapshot = lambda: snapshots[max(snapshots)]
+        manager.try_get_earliest_snapshot = lambda *args: snapshots[min(snapshots)]
+        return manager
+
+    def test_missing_watermarks_inherit_nearest_earlier_value(self):
+        manager = self._manager({
+            1: _create_mock_snapshot_with_watermark(1, 10),
+            2: _create_mock_snapshot_with_watermark(2, 20),
+            3: _create_mock_snapshot_with_watermark(3, None),
+            4: _create_mock_snapshot_with_watermark(4, None),
+            5: _create_mock_snapshot_with_watermark(5, None),
+        })
+
+        self.assertEqual(manager.later_or_equal_watermark(15).id, 2)
+        self.assertEqual(manager.later_or_equal_watermark(20).id, 2)
+        self.assertEqual(manager.later_or_equal_watermark(10).id, 1)
+        self.assertIsNone(manager.later_or_equal_watermark(25))
+
+    def test_no_snapshot_returns_none(self):
+        manager = _build_manager(Mock())
+        manager.get_latest_snapshot = lambda: None
+
+        self.assertIsNone(manager.later_or_equal_watermark(0))
+
+    def test_catalog_latest_snapshot_bounds_the_search(self):
+        snap1 = _create_mock_snapshot_with_watermark(1, 10)
+        snap2 = _create_mock_snapshot_with_watermark(2, 20)
+        manager = self._manager({1: snap1, 2: snap2})
+        # The loader has published only snapshot 1; snapshot 2 is already
+        # visible in storage but must not be selected.
+        manager.get_latest_snapshot = lambda: snap1
+        manager.try_get_earliest_snapshot = lambda *args: snap1
+
+        self.assertIsNone(manager.later_or_equal_watermark(15))
+        self.assertEqual(manager.later_or_equal_watermark(5).id, 1)
+        manager.list_snapshot_ids.assert_not_called()
+
+    def test_min_value_is_a_missing_watermark(self):
+        manager = self._manager({
+            1: _create_mock_snapshot_with_watermark(1, -(1 << 63)),
+            2: _create_mock_snapshot_with_watermark(2, 20),
+            3: _create_mock_snapshot_with_watermark(3, None),
+        })
+
+        self.assertEqual(manager.later_or_equal_watermark(15).id, 2)
+        self.assertIsNone(manager.later_or_equal_watermark(25))
+
+    def test_repeated_watermarks_return_the_earliest(self):
+        manager = self._manager({
+            1: _create_mock_snapshot_with_watermark(1, 10),
+            2: _create_mock_snapshot_with_watermark(2, 20),
+            3: _create_mock_snapshot_with_watermark(3, 20),
+            4: _create_mock_snapshot_with_watermark(4, None),
+        })
+
+        self.assertEqual(manager.later_or_equal_watermark(20).id, 2)
+
+    def test_snapshot_id_gaps_are_skipped(self):
+        manager = self._manager({
+            1: _create_mock_snapshot_with_watermark(1, 10),
+            4: _create_mock_snapshot_with_watermark(4, 20),
+            8: _create_mock_snapshot_with_watermark(8, None),
+        })
+
+        # The contiguous fast path hits the missing IDs 2/3 and must fall
+        # back to the retained ID list.
+        self.assertEqual(manager.later_or_equal_watermark(15).id, 4)
+        self.assertEqual(manager.later_or_equal_watermark(0).id, 1)
+        self.assertIsNone(manager.later_or_equal_watermark(25))
+        manager.list_snapshot_ids.assert_called()
+
+    def test_gap_fallback_respects_the_earliest_bound(self):
+        snap1 = _create_mock_snapshot_with_watermark(1, 10)
+        snap3 = _create_mock_snapshot_with_watermark(3, None)
+        snap5 = _create_mock_snapshot_with_watermark(5, 20)
+        manager = self._manager({1: snap1, 3: snap3, 5: snap5})
+        # EARLIEST points at snapshot 3; snapshot 1 is a stale file below it.
+        # The fast path hits the missing ID 4 and must not fall back to 1.
+        manager.try_get_earliest_snapshot = lambda *args: snap3
+        manager.get_latest_snapshot = lambda: snap5
+
+        self.assertEqual(manager.later_or_equal_watermark(10).id, 5)
+        self.assertIsNone(manager.later_or_equal_watermark(25))
+        manager.list_snapshot_ids.assert_called()
+
+    def test_leading_missing_watermarks_are_skipped(self):
+        manager = self._manager({
+            1: _create_mock_snapshot_with_watermark(1, None),
+            2: _create_mock_snapshot_with_watermark(2, None),
+            3: _create_mock_snapshot_with_watermark(3, 30),
+        })
+
+        self.assertEqual(manager.later_or_equal_watermark(15).id, 3)
+        self.assertIsNone(manager.later_or_equal_watermark(40))
+
+    def test_all_missing_watermarks_return_none(self):
+        manager = self._manager({
+            1: _create_mock_snapshot_with_watermark(1, None),
+            2: _create_mock_snapshot_with_watermark(2, None),
+        })
+
+        self.assertIsNone(manager.later_or_equal_watermark(0))
+
+
 def _file_info(path):
     info = Mock()
     info.path = path
@@ -262,7 +379,7 @@ class SnapshotManagerFilesystemHintTest(unittest.TestCase):
             _file_info(self._snap(1)), _file_info(self._snap(2))]
         manager = _build_manager(file_io)
         with patch(
-                'pypaimon.snapshot.snapshot_manager.JSON.from_json',
+                'pypaimon.execution.python.snapshot_manager.JSON.from_json',
                 side_effect=lambda content, cls: content):
             result = manager._get_latest_snapshot_from_filesystem()
         self.assertEqual(result, "content-2")
@@ -297,7 +414,7 @@ class SnapshotManagerFilesystemHintTest(unittest.TestCase):
         self.assertIsNone(manager._get_latest_snapshot_from_filesystem())
 
     def test_missing_directory_does_not_require_legacy_oss_listing(self):
-        from pypaimon.filesystem.pyarrow_file_io import LegacyOssDirectoryListingError
+        from pypaimon.execution.python.filesystem.pyarrow_file_io import LegacyOssDirectoryListingError
 
         file_io = Mock()
         file_io.read_file_utf8.side_effect = FileNotFoundError(self.LATEST)
@@ -344,6 +461,36 @@ class SnapshotManagerLatestReadTest(unittest.TestCase):
             'commitKind': 'APPEND', 'timeMillis': snapshot_id * 1000,
         }), encoding='utf-8')
         return path
+
+    def test_direct_oss_snapshot_reads_without_preflight(self):
+        from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
+
+        io = object.__new__(OssFileIO)
+        manager = SnapshotManager(io, 'oss://bucket/table')
+        io.exists = Mock()
+        io.read_file_utf8 = Mock(return_value=self._write_snapshot(1).read_text())
+        self.assertEqual(1, manager.get_snapshot_by_id(1).id)
+        io.read_file_utf8.assert_called_once_with(manager.get_snapshot_path(1))
+
+        cached = CachingFileIO(io, LocalMemoryCacheManager(1024 * 1024))
+        io.exists.return_value = False
+        self.assertIsNone(SnapshotManager(cached, 'oss://bucket/table').get_snapshot_by_id(1))
+        io.exists.assert_called_once_with(manager.get_snapshot_path(1))
+        io.exists.reset_mock()
+
+        io.read_file_utf8.side_effect = FileNotFoundError()
+        self.assertIsNone(manager.get_snapshot_by_id(1))
+        io.read_file_utf8.side_effect = PermissionError()
+        with self.assertRaises(PermissionError):
+            manager.get_snapshot_by_id(1)
+        io.exists.assert_not_called()
+
+        # Some providers report a missing object as an untyped I/O error.
+        io.read_file_utf8.side_effect = OSError('read failed')
+        io.exists.side_effect = [False, True]
+        self.assertIsNone(manager.get_snapshot_by_id(1))
+        with self.assertRaisesRegex(OSError, 'read failed'):
+            manager.get_snapshot_by_id(1)
 
     def test_valid_hint_reads_without_directory_or_hint_preflight(self):
         self._write_snapshot(1)

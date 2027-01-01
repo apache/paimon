@@ -38,7 +38,7 @@ import pandas as pd
 import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.write.backend_dispatch import python_commit
+from pypaimon.tests.commit_utils import python_commit
 from pypaimon.execution.python.write.commit.overwrite_changes_provider import OverwriteChangesProvider
 
 
@@ -47,7 +47,7 @@ class OverwriteChangesCacheTest(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.mkdtemp(prefix="ow_cache_")
         self.warehouse = os.path.join(self.temp_dir, 'wh')
-        self.catalog = CatalogFactory.create({"warehouse": self.warehouse})
+        self.catalog = CatalogFactory.create({"native.enabled": False, "warehouse": self.warehouse})
         self.catalog.create_database("test_db", True)
 
         pa_schema = pa.schema([('f0', pa.int32()), ('f1', pa.string())])
@@ -83,7 +83,7 @@ class OverwriteChangesCacheTest(unittest.TestCase):
         w.write_pandas(pd.DataFrame({'f0': [1], 'f1': ['new']}))
         messages = w.prepare_commit()
 
-        fsc = python_commit(c).file_store_commit
+        fsc = python_commit(c)
 
         # --- count provider full scans and delta probes (class-level spies) ---
         counts = {'full_scan': 0, 'probe': 0}
@@ -158,7 +158,7 @@ class OverwriteChangesCacheTest(unittest.TestCase):
         w.write_pandas(pd.DataFrame({'f0': [1], 'f1': ['new']}))
         messages = w.prepare_commit()
 
-        fsc = python_commit(c).file_store_commit
+        fsc = python_commit(c)
 
         counts = {'full_scan': 0, 'probe': 0}
         orig_full = OverwriteChangesProvider._full_scan_manifest_entries
@@ -222,7 +222,7 @@ class OverwriteChangesCacheTest(unittest.TestCase):
         # concurrent_fn(i) to advance the latest snapshot). Returns this commit's
         # own OverwriteChangesProvider so the caller can read its counters
         # (only this provider, not any concurrent writer's).
-        fsc = python_commit(c).file_store_commit
+        fsc = python_commit(c)
         captured = {}
         orig_factory = fsc._overwrite_changes_provider
 

@@ -28,8 +28,8 @@ Match input rows to existing data-evolution rows using business keys. Choose ups
 
 | Operation | Matching behavior | Duplicate source keys |
 | --- | --- | --- |
-| `upsert_by_arrow_with_key` | Update matches; append new keys | Last input occurrence wins |
-| `merge_into` | Evaluate matched and unmatched clauses | Multiple source rows matching one target row raise an error |
+| `upsert_by_key` | Update matches; append new keys | Last input occurrence wins |
+| `merge_into` | Evaluate matched and unmatched clauses | Multiple matches per target row fail unless the only matched clause is an unconditional delete |
 
 The complete examples below use separate tables. Run each example with a fresh
 warehouse, or reuse the database with `ignore_if_exists=True` and choose a new
@@ -39,10 +39,14 @@ and [Ray joins and merge](./ray-joins#merge-into) for distributed execution.
 ## Upsert By Key
 
 If you want to **upsert** (update-or-insert) rows by one or more business key columns — without manually providing
-`_ROW_ID` — use `upsert_by_arrow_with_key`. For each input row:
+`_ROW_ID` — use `upsert_by_key`. For each input row:
 
 - **Key matches** an existing row → update that row in place.
 - **No match** → append as a new row.
+
+`upsert_by_key(rows, upsert_keys)` accepts a PyArrow table or row objects.
+PyPaimon still supports `upsert_by_arrow_with_key(table, upsert_keys)` for
+backward compatibility.
 
 **Requirements**
 
@@ -94,7 +98,7 @@ upsert_data = pa.Table.from_pydict(
     {'id': [1, 3], 'name': ['Alice_v2', 'Charlie'], 'age': [31, 28]},
     schema=pa_schema,
 )
-cmts = table_update.upsert_by_arrow_with_key(upsert_data, upsert_keys=['id'])
+cmts = table_update.upsert_by_key(upsert_data, upsert_keys=['id'])
 table_commit.commit(cmts)
 table_commit.close()
 
@@ -106,7 +110,7 @@ table_commit.close()
 
 **Example: partial-column upsert with `update_cols`**
 
-Combine `with_update_type` with `upsert_by_arrow_with_key` to update only specific columns for
+Combine `with_update_type` with `upsert_by_key` to update only specific columns for
 matched rows while still appending full rows for new keys:
 
 ```python
@@ -118,7 +122,7 @@ upsert_data = pa.Table.from_pydict(
     {'id': [1, 4], 'name': ['ignored', 'David'], 'age': [99, 22]},
     schema=pa_schema,
 )
-cmts = table_update.upsert_by_arrow_with_key(upsert_data, upsert_keys=['id'])
+cmts = table_update.upsert_by_key(upsert_data, upsert_keys=['id'])
 table_commit.commit(cmts)
 table_commit.close()
 
@@ -153,30 +157,21 @@ upsert_data = pa.Table.from_pydict(
     schema=partitioned_schema,
 )
 # upsert_keys=['id'] only; partition key 'region' is auto-stripped
-cmts = table_update.upsert_by_arrow_with_key(upsert_data, upsert_keys=['id'])
+cmts = table_update.upsert_by_key(upsert_data, upsert_keys=['id'])
 table_commit.commit(cmts)
 table_commit.close()
 ```
 
 **Notes**
 
-- Execution is driven **partition-by-partition**: only one partition's key set is loaded into memory at a time.
 - Duplicate keys in the input data are automatically deduplicated — the **last occurrence** is kept.
 - The upsert is atomic per commit — all matched updates and new appends are included in the same commit.
 
 ## Merge Into
 
-Use `merge_into` when your source data should update or delete matched target
-rows and optionally insert rows that do not match, similar to SQL `MERGE INTO`.
-`merge_into` is exposed from `TableUpdate`, so it follows the same
-commit-message lifecycle as other PyPaimon update APIs. The PyPaimon
-implementation runs in a single process and materializes the rows it needs
-locally.
-
-Matched rows are updated by `_ROW_ID` internally, or deleted through deletion
-vectors for delete clauses. Only the columns touched by update clauses are
-rewritten. `merge_into` derives the update columns from the `WhenMatched`
-clauses; `with_update_type` is not needed.
+Use `merge_into` to update or delete matching rows and optionally insert new
+rows. It runs in a single process and returns messages for an explicit commit.
+Specify the update columns in `WhenMatched` clauses. You can omit `with_update_type`.
 
 **Requirements**
 
@@ -184,11 +179,14 @@ clauses; `with_update_type` is not needed.
   `row-tracking.enabled = true`.
 - Matched delete clauses require `deletion-vectors.enabled = true`.
 - `source` must be a `pyarrow.Table`, `pandas.DataFrame`, or another PyPaimon
-  table object.
+  table object. Open a table source with the same backend as the target.
+  The source can be an ordinary append or primary-key table. Its snapshot
+  and scan options apply to the merge.
 - `on` can be a list of same-named key columns, or `{target_col: source_col}`
   for renamed source keys.
-- If multiple source rows match the same target `_ROW_ID`, `merge_into` raises
-  an error. Deduplicate the source before merging.
+- NULL join keys do not match. If multiple source rows match one target row,
+  the merge fails before evaluating conditions, unless the only matched
+  clause is an unconditional `WhenMatched.delete()`.
 
 ```python
 import pyarrow as pa
@@ -278,9 +276,7 @@ messages = table_update.merge_into(
 
 Conditions use SQL-style expressions with `s.` (source) and `t.` (target)
 column prefixes. `WhenNotMatched` conditions may only reference source columns
-(`s.*`). Condition evaluation uses the PyPaimon DataFusion extra.
-Python 3.10 or newer is required. Install it with
-`pip install 'pypaimon[datafusion]'`.
+(`s.*`). Conditional merges require no additional packages.
 
 ```python
 messages = table_update.merge_into(
@@ -306,11 +302,7 @@ messages = table_update.merge_into(
 
 **Notes**
 
-- Multiple clauses are evaluated in order; the first matching condition wins.
-- Matched clauses cannot update partition key columns, because cross-partition
-  row movement is not implemented.
-- Matched delete clauses use deletion vectors, so the target table must enable
-  `deletion-vectors.enabled`.
+- Matched clauses cannot update partition key columns.
 - Blob columns can be updated and inserted by `merge_into`. With `update="*"`
   or `insert="*"`, the source must include the corresponding blob columns.
   If an insert mapping omits a blob column, that column is written as `NULL`.

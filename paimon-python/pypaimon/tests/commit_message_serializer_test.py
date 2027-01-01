@@ -22,14 +22,14 @@ from pypaimon.data.timestamp import Timestamp
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
-from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+from pypaimon.execution.python.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.commit_message_serializer import (
-    deserialize_commit_message, serialize_commit_message)
+from pypaimon.execution.common.commit_message import CommitMessage
+from pypaimon.execution.common.commit_rows import serialize_commit_message
+from pypaimon.execution.python.write.commit_message_serializer import deserialize_commit_message
 
 
 # Captured from Java CommitMessageSerializer v14 with an empty partition,
@@ -76,7 +76,7 @@ class CommitMessageSerializerTest(unittest.TestCase):
         file = DataFileMeta(
             'data.parquet', 100, 4, GenericRow([], []), GenericRow([], []),
             stats, stats, 1, 4, 2, 0, [], Timestamp(0), first_row_id=10,
-            write_cols_sequences=[4])
+            write_cols_sequences=[4], file_path='/local/data.parquet')
         index = IndexManifestEntry(
             0, GenericRow([], []), 3, IndexFileMeta('I', 'index', 9, 2))
         message = CommitMessage(
@@ -85,6 +85,8 @@ class CommitMessageSerializerTest(unittest.TestCase):
             compact_index_adds=[index])
         decoded = deserialize_commit_message(serialize_commit_message(message, []), [])
         self.assertEqual(decoded.new_files[0].file_name, 'data.parquet')
+        self.assertIsNone(decoded.new_files[0].file_path)
+        self.assertIsNone(decoded.new_files[0].external_path)
         self.assertEqual(decoded.new_files[0].first_row_id, 10)
         self.assertEqual(decoded.new_files[0].write_cols_sequences, [4])
         self.assertEqual(len(decoded.compact_before), 1)

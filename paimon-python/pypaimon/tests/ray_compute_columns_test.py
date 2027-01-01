@@ -23,12 +23,13 @@ import pyarrow as pa
 import pytest
 
 import pypaimon.multimodal as pmm
-from pypaimon.execution.python.write.table_update import ShardTableUpdator
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.ray import compute_columns as ray_compute
 from pypaimon.read.table_scan import TableScan
 from pypaimon.tests.multimodal_columns_test import _blobs, _files, _rows, _snapshot
-from pypaimon.write.table_commit import BatchTableCommit
+from pypaimon.execution.common.commit import BatchCommit as BatchTableCommit
 
 ray = pytest.importorskip("ray")
 
@@ -49,7 +50,8 @@ def ray_cluster():
 @pytest.fixture
 def frames(tmp_path, request):
     connection = pmm.connect(options={"warehouse": str(tmp_path / "warehouse")})
-    options = {"file.format": "parquet", "deletion-vectors.enabled": "true"}
+    # Snapshot counts here cover user commits only.
+    options = {"file.format": "parquet", "deletion-vectors.enabled": "true", "write-only": "true"}
     dedicated_vector = getattr(request, "param", False)
     if dedicated_vector:
         options["vector.file.format"] = "parquet"
@@ -69,11 +71,20 @@ def frames(tmp_path, request):
     return table
 
 
-def _prepare_without_replanning(context, splits):
+def _prepare_without_replanning(context, plan):
     from pypaimon.ray.compute_columns import _prepare_shard
 
-    with patch.object(TableScan, "plan_all", side_effect=AssertionError("worker replanned the table")):
-        return _prepare_shard(context, splits)
+    other = ("pypaimon.execution.python.write.table_update.ShardTableUpdator"
+             if is_rust_table(context[0])
+             else "pypaimon.execution.native.write.native_update.shard_updator")
+    if is_rust_table(context[0]):
+        from pypaimon_rust.datafusion import RowIdPlan
+        assert isinstance(plan, RowIdPlan)
+    with patch.object(TableScan, "plan", side_effect=AssertionError("worker replanned the table")), \
+            patch("pypaimon.ray.compute_columns.capture_row_id_plan",
+                  side_effect=AssertionError("worker recaptured a plan")), \
+            patch(other, side_effect=AssertionError("worker switched backends")):
+        return _prepare_shard(context, plan)
 
 
 def _wait_for_workers(directory, count):
@@ -96,11 +107,11 @@ def test_column_computation_uses_disjoint_groups_and_one_commit(frames, tmp_path
     vector_type = pa.list_(pa.float32(), 2)
     driver = os.getpid()
     planned = []
-    plan_all = TableScan.plan_all
+    capture = ray_compute.capture_row_id_plan
 
-    def track_plan(scan):
-        plan = plan_all(scan)
-        planned.append(plan.snapshot_id)
+    def track_plan(table):
+        plan = capture(table)
+        planned.append(plan.snapshot_id())
         return plan
 
     def embed(batch):
@@ -115,7 +126,7 @@ def test_column_computation_uses_disjoint_groups_and_one_commit(frames, tmp_path
             [[float(image[0]), float(len(image))] for image in images], type=vector_type)})
 
     with monkeypatch.context() as patches:
-        patches.setattr(TableScan, "plan_all", track_plan)
+        patches.setattr(ray_compute, "capture_row_id_plan", track_plan)
         patches.setattr(ray_compute, "_prepare_shard", _prepare_without_replanning)
         options = dict(inputs=["image"], fn=embed, batch_size=2, execution="ray",
                        concurrency=2, ray_remote_args={"num_cpus": 1})
@@ -135,8 +146,8 @@ def test_column_computation_uses_disjoint_groups_and_one_commit(frames, tmp_path
     new_files = [file for name, file in _files(frames).items() if name not in files]
     assert len(new_files) == 4
     assert all(file.write_cols == [column] for file in new_files)
-    assert all(DataFileMeta.is_vector_file(file.file_name) == frames.raw_table.options.with_vector_format()
-               for file in new_files)
+    vector_format = frames.raw_table.options.contains(CoreOptions.VECTOR_FILE_FORMAT)
+    assert all(DataFileMeta.is_vector_file(file.file_name) == vector_format for file in new_files)
 
 
 def test_gpu_resource_is_passed_at_task_registration(frames, ray_cluster, monkeypatch):
@@ -191,7 +202,7 @@ def vector_frames(tmp_path, request):
     return table
 
 
-@pytest.mark.python_write
+@pytest.mark.python_only
 @pytest.mark.parametrize("vector_frames", [False], indirect=True)
 def test_vector_update_keeps_one_file_per_group(vector_frames, ray_cluster):
     table = vector_frames
@@ -215,7 +226,7 @@ def test_vector_update_keeps_one_file_per_group(vector_frames, ray_cluster):
     assert sorted((file.first_row_id, file.row_count) for file in new_files) == [(0, 6), (6, 6)]
 
 
-@pytest.mark.python_write
+@pytest.mark.python_only
 @pytest.mark.parametrize("vector_frames", [True], indirect=True)
 @pytest.mark.parametrize("columns", [["id"], ["embedding"], ["id", "embedding"]])
 def test_recompute_with_vector_files_inside_normal_ranges(vector_frames, ray_cluster, columns):
@@ -260,12 +271,16 @@ def test_interrupt_cancels_running_and_queued_shards(frames, tmp_path, ray_clust
     drained = []
     ray_get = ray.get
 
-    def pause_before_writing(context, splits):
-        from pypaimon.ray.compute_columns import _prepare_shard
-
-        (tmp_path / ("worker-%s" % splits[0].files[0].first_row_id)).touch()
-        time.sleep(3)
-        return _prepare_shard(context, splits)
+    def pause_before_writing(context, plan):
+        worker = ray.get_runtime_context()
+        (tmp_path / ("worker-%s" % worker.get_task_id())).touch()
+        # A reused worker can observe the cancellation before receiving SIGINT.
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if worker.is_canceled():
+                return "observed cancellation"
+            time.sleep(0.02)
+        raise AssertionError("running shard was not cancelled")
 
     def interrupt_after_worker_starts(refs):
         if isinstance(refs, list):
@@ -284,8 +299,10 @@ def test_interrupt_cancels_running_and_queued_shards(frames, tmp_path, ray_clust
     assert len(submitted) == 2
     assert not drained
     for ref in submitted:
-        with pytest.raises(ray.exceptions.TaskCancelledError):
-            ray_get(ref, timeout=15)
+        try:
+            assert ray_get(ref, timeout=15) == "observed cancellation"
+        except ray.exceptions.TaskCancelledError:
+            pass
     assert len(list(tmp_path.glob("worker-*"))) == 1
     assert _snapshot(frames) == source
 
@@ -299,10 +316,10 @@ def test_invalid_worker_output_after_another_shard_prepares(frames, tmp_path, ra
     vector_type = pa.list_(pa.float32(), 2)
     prepared = tmp_path / "prepared"
 
-    def prepare_and_signal(context, splits):
+    def prepare_and_signal(context, plan):
         from pypaimon.ray.compute_columns import _prepare_shard
 
-        messages, rows = _prepare_shard(context, splits)
+        messages, rows = _prepare_shard(context, plan)
         assert messages and rows
         prepared.touch()
         return messages, rows
@@ -346,11 +363,15 @@ def test_invalid_worker_output_after_another_shard_prepares(frames, tmp_path, ra
 def test_worker_write_failure_preserves_phase_and_cause(frames, ray_cluster, monkeypatch):
     source = _snapshot(frames)
 
-    def prepare_with_failing_writer(context, splits):
+    def prepare_with_failing_writer(context, plan):
         from pypaimon.ray.compute_columns import _prepare_shard
 
-        with patch.object(ShardTableUpdator, "_flush_group", side_effect=OSError("shard write failed")):
-            return _prepare_shard(context, splits)
+        if is_rust_table(context[0]):
+            from pypaimon_rust import ShardTableUpdator as Updater
+        else:
+            from pypaimon.execution.python.write.table_update import ShardTableUpdator as Updater
+        with patch.object(Updater, "update_by_arrow_batch", side_effect=OSError("shard write failed")):
+            return _prepare_shard(context, plan)
 
     monkeypatch.setattr(ray_compute, "_prepare_shard", prepare_with_failing_writer)
     with pytest.raises(pmm.ColumnUpdateError) as failure:
@@ -426,7 +447,7 @@ def test_invalid_ray_options_are_rejected_before_mutation(frames, options, match
     source = _snapshot(frames)
     schema_id = frames.raw_table.table_schema.id
     field_names = frames.raw_table.field_names
-    with patch.object(TableScan, "plan_all", side_effect=AssertionError("must not plan the table")):
+    with patch.object(TableScan, "plan", side_effect=AssertionError("must not plan the table")):
         with pytest.raises(ValueError, match=match):
             if add:
                 frames.add_columns(pa.schema([("feature", pa.int64())]),

@@ -49,7 +49,7 @@ public class IcebergManifestList extends ObjectsFile<IcebergManifestFileMeta> {
                 fileIO,
                 new IcebergManifestFileMetaSerializer(manifestType),
                 manifestType,
-                fileFormat.createReaderFactory(manifestType, manifestType, new ArrayList<>()),
+                fileFormat.createReaderFactory(() -> manifestType, manifestType, new ArrayList<>()),
                 fileFormat.createWriterFactory(manifestType),
                 compression,
                 pathFactory,

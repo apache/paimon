@@ -24,14 +24,13 @@ import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import is_native_writer, python_messages
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.row_kind import RowKind
-from pypaimon.write.write_dispatch import NativeTableWrite
 
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
-_NATIVE = [False, pytest.param(True, marks=[pytest.mark.native_plan, pytest.mark.skipif(
+_NATIVE = [False, pytest.param(True, marks=[pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed')])]
 
 
@@ -41,12 +40,10 @@ def _table(tmp_path, native=False, **options):
                         pa.field('value', pa.string(), nullable=False),
                         pa.field('op', pa.string())])
     config = {'bucket': '1', 'sequence.field': 'seq', 'ignore-delete': 'false',
-              'rowkind.field': 'op',
-              'write.native.enabled': str(native).lower(), 'commit.native.enabled': 'false',
-              'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'}
+              'rowkind.field': 'op'}
     config.update(options)
     config = {key: value for key, value in config.items() if value is not None}
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         schema, primary_keys=['id'], options=config), False)
@@ -89,7 +86,7 @@ def test_retained_delete_persists_only_required_values(tmp_path, native, input_,
         builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
         writer, commit = builder.new_write(), builder.new_commit()
         try:
-            assert isinstance(writer, NativeTableWrite) == native
+            assert is_native_writer(writer) == native
             _write(writer, table, schema, [dict(id=1, seq=seq, value=value, op=kind)], input_)
             messages = writer.prepare_commit(identifier) if stream else writer.prepare_commit()
             # Data and INPUT changelog writers share the relaxed value type.
@@ -104,7 +101,7 @@ def test_retained_delete_persists_only_required_values(tmp_path, native, input_,
             assert _read(table, predicate) == expected
             assert not table.table_schema.fields[2].type.nullable
             if native:
-                assert writer._python_writer is None
+                assert is_native_writer(writer)
         finally:
             writer.close()
             commit.close()
@@ -136,7 +133,7 @@ def test_internal_row_delete_preserves_input_changelog_nulls(tmp_path, native):
         try:
             _write(writer, table, schema, [dict(id=1, seq=seq, value=value, op=kind)], 'row')
             messages = writer.prepare_commit()
-            files = [file for message in messages for file in message.changelog_files]
+            files = [file for message in python_messages(messages) for file in message.changelog_files]
             assert len(files) == 1
             path = next(Path(tmp_path).rglob(files[0].file_name))
             assert pq.read_table(path, columns=['_VALUE_KIND', 'value']).to_pydict() == {

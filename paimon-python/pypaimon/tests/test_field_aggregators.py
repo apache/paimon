@@ -61,7 +61,7 @@ from pypaimon.execution.python.read.reader.aggregate.aggregators import (
 from pypaimon.schema.data_types import AtomicType, DataField, RowType, ArrayType, MapType
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.internal_row import InternalRow
-from pypaimon.utils.roaring_bitmap import RoaringBitmap
+from pypaimon.execution.python.utils.roaring_bitmap import RoaringBitmap
 
 
 def _make(identifier, sql_type, options: CoreOptions = None):
@@ -1497,6 +1497,19 @@ class FieldNestedUpdateAggTest(unittest.TestCase):
         accumulator = agg.retract(accumulator, [self.row(0, 1, "b")])
         self.assertCountEqual(accumulator, [self.row(0, 1, "B")])
 
+    def test_field_nested_append_retract_removes_one_copy(self):
+        agg = self._make(self._make_data_type())
+
+        accumulator = agg.agg(None, [self.row(0, 1, "B")])
+        accumulator = agg.agg(accumulator, [self.row(0, 1, "B")])
+        accumulator = agg.agg(accumulator, [self.row(0, 2, "C")])
+
+        accumulator = agg.retract(accumulator, [self.row(0, 1, "B")])
+        self.assertCountEqual(accumulator, [self.row(0, 1, "B"), self.row(0, 2, "C")])
+
+        accumulator = agg.retract(accumulator, [self.row(0, 1, "B")])
+        self.assertCountEqual(accumulator, [self.row(0, 2, "C")])
+
     def test_field_nested_update_with_sequence_field_prerequisite(self):
         # nested-sequence-field without nested-key should fail
         with self.assertRaisesRegex(
@@ -2653,7 +2666,7 @@ class FieldMergeMapWithKeyTimeAggTest(unittest.TestCase):
         for setting in (None, "false", "true"):
             with self.subTest(setting=setting):
                 settings = {} if setting is None else {
-                    "fields.field0." + CoreOptions.MERGE_MAP_OVERWRITE_ON_EQUAL_TS: setting}
+                    "fields.field0.overwrite-on-equal-ts": setting}
                 agg = self._make(options=CoreOptions(Options(settings)))
                 old = {"k": self.row("old", "100")}
                 new = {"k": self.row("new", "100")}

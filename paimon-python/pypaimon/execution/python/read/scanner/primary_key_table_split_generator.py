@@ -18,13 +18,15 @@
 from collections import defaultdict
 from typing import List
 
-from pypaimon.common.options.core_options import MergeEngine
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common.table_options import MergeEngine
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
 from pypaimon.execution.python.read.interval_partition import IntervalPartition
 from pypaimon.execution.python.read.scan_distribution import java_file_name_shard
 from pypaimon.execution.python.read.scanner.split_generator import AbstractSplitGenerator
-from pypaimon.read.split import Split
+from pypaimon.table.source.split import Split
 
 
 class PrimaryKeyTableSplitGenerator(AbstractSplitGenerator):
@@ -43,8 +45,8 @@ class PrimaryKeyTableSplitGenerator(AbstractSplitGenerator):
         super().__init__(
             table, target_split_size, open_file_cost, deletion_files_map,
             snapshot_id)
-        self.deletion_vectors_enabled = table.options.deletion_vectors_enabled()
-        self.merge_engine = table.options.merge_engine()
+        self.deletion_vectors_enabled = table.options.get(CoreOptions.DELETION_VECTORS_ENABLED)
+        self.merge_engine = table.options.get(py_options.MERGE_ENGINE)
 
     def with_slice(self, start_pos: int, end_pos: int):
         """Primary key tables do not support slice-based sharding."""

@@ -1018,7 +1018,7 @@ public class KafkaSyncTableActionITCase extends KafkaActionITCaseBase {
         // topic has four records we read two
         List<String> expected =
                 Arrays.asList(
-                        "+I[103, 12-pack drill bits, 12-pack of drill bits with sizes ranging from #40 to #3, null]",
+                        "+I[103, 12-pack drill bits, 12-pack of drill bits with sizes ranging from #40 to #3, NULL]",
                         "+I[104, hammer, 12oz carpenter's hammer, 0.75]");
         waitForResult(expected, table, rowType, primaryKeys);
     }

@@ -44,7 +44,8 @@ Use these mappings when defining a `pyarrow.Schema` for a Paimon table. See [Cat
 | `bytes`             | `pyarrow.binary()`                     | `BYTES`, `VARBINARY(n)`           |
 | `bytes`             | `pyarrow.binary(length)`               | `BINARY(length)`                  |
 | `bytes`             | `pyarrow.large_binary()`               | `BLOB`                            |
-| `decimal.Decimal`   | `pyarrow.decimal128(precision, scale)` | `DECIMAL(precision, scale)`       |
+| `decimal.Decimal`   | `pyarrow.decimal128(p, s)`             | `DECIMAL(p, s)` for `1 <= p <= 38` |
+| `decimal.Decimal`   | `pyarrow.decimal256(p, s)`             | `DECIMAL(p, s)` for `39 <= p <= 76` |
 | `datetime.datetime` | `pyarrow.timestamp(unit, tz=None)`     | `TIMESTAMP(p)` — unit: `'s'` p=0, `'ms'` p=1–3, `'us'` p=4–6, `'ns'` p=7–9 |
 | `datetime.datetime` | `pyarrow.timestamp(unit, tz='UTC')`    | `TIMESTAMP_LTZ(p)` — same unit/p mapping as above                             |
 | `datetime.date`     | `pyarrow.date32()`                     | `DATE`                            |
@@ -165,12 +166,6 @@ for record in result.to_pylist():
         print(gv.to_python())
 ```
 
-Reassembly (reconstructing the variant binary from `typed_value` sub-columns and overflow bytes)
-happens inside `FormatPyArrowReader.read_arrow_batch()` — that is, **at batch read time**, before
-the Arrow data is returned to the caller. Note: When sub-field projection is active
-(`with_variant_sub_fields`), reassembly is skipped entirely and only the requested typed
-sub-columns are decoded.
-
 **Write — shredding mode**
 
 Set the `variant.shreddingSchema` table option to a JSON-encoded `ROW` type that describes which
@@ -246,10 +241,9 @@ read_builder = table.new_read_builder().with_projection({
 })
 ```
 
-This requires `read.native.enabled=true` and a compatible `pypaimon-rust`; it
-does not fall back to Python. `try_variant_get` returns NULL on cast errors,
-while `variant_get` raises. Row iterators, Torch row format, and paths containing
-`;` are unsupported.
+`try_variant_get` returns NULL on cast errors, while `variant_get` raises
+an error. You can use the same named projections in
+[map-style PyTorch datasets](./pytorch#named-nested-projections).
 
 ### Read and update typed paths
 

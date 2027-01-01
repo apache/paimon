@@ -19,37 +19,35 @@ import importlib.util
 import unittest
 from unittest.mock import Mock, patch
 
+from pypaimon.common.options import CoreOptions
 from pypaimon.ray.data_evolution_merge_into import _reraise_inner
-from pypaimon.ray.row_id_conflict_rewriter import (
+from pypaimon.execution.python.write.row_id_rewrite import (
     _partial_file_write_cols,
     _validate_no_logical_conflict,
-    commit_updates_with_compaction_retry,
 )
+from pypaimon.ray.row_id_conflict_rewriter import commit_updates_with_compaction_retry
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.schema.table_schema import TableSchema
-from pypaimon.write.row_id_conflict import RowIdExistenceConflict
+from pypaimon.execution.common.row_id import RowIdExistenceConflict
 
 
 class RayRowIdConflictRewriterTest(unittest.TestCase):
 
-    def test_cross_schema_check_selects_python_before_dispatch(self):
+    def test_cross_schema_check_preserves_table_backend(self):
         table = Mock()
-        table.options.native_commit_enabled.return_value = True
         base = Mock(id=1, schema_id=0)
         latest = Mock(id=2, schema_id=1)
         messages = [self._message(1, 'staged')]
-        with patch('pypaimon.ray.row_id_conflict_rewriter.check_row_id_conflicts') as check:
+        with patch('pypaimon.execution.python.write.row_id_rewrite.check_row_id_conflicts') as check:
             _validate_no_logical_conflict(table, messages, latest, base)
-        table.copy.assert_called_once_with({'commit.native.enabled': 'false'})
-        check.assert_called_once_with(table.copy.return_value, messages, 2, 1)
+        check.assert_called_once_with(table, messages, 2, 1)
 
     def test_same_schema_native_check_failure_is_not_replayed(self):
         table = Mock()
-        table.options.native_commit_enabled.return_value = True
         base = Mock(id=1, schema_id=0)
         latest = Mock(id=2, schema_id=0)
         failure = PermissionError('native authorization failed')
-        with patch('pypaimon.ray.row_id_conflict_rewriter.check_row_id_conflicts',
+        with patch('pypaimon.execution.python.write.row_id_rewrite.check_row_id_conflicts',
                    side_effect=failure) as check:
             with self.assertRaises(PermissionError) as raised:
                 _validate_no_logical_conflict(table, [], latest, base)
@@ -70,7 +68,7 @@ class RayRowIdConflictRewriterTest(unittest.TestCase):
                 'data-evolution.write-cols-optimization.enabled': 'true',
             },
         )
-        table = Mock(table_schema=schema)
+        table = Mock(fields=schema.fields, schema=Mock(return_value=schema))
         file = Mock(schema_id=1, write_cols=None)
 
         self.assertEqual(
@@ -92,7 +90,7 @@ class RayRowIdConflictRewriterTest(unittest.TestCase):
                         current_type = RowType(True, [DataField(5, 'inner', current_type)])
                     historical = TableSchema(id=0, fields=[DataField(1, 'nest', old_type)])
                     current = TableSchema(id=1, fields=[DataField(1, 'renamed_nest', current_type)])
-                    table = Mock(table_schema=current)
+                    table = Mock(fields=current.fields, schema=Mock(return_value=current))
                     table.schema_manager.get_schema.return_value = historical
                     file = Mock(schema_id=0, write_cols=['nest'], first_row_id=0)
                     if added_child:
@@ -113,7 +111,8 @@ class RayRowIdConflictRewriterTest(unittest.TestCase):
             first_row_id=0,
             row_count=1,
         )
-        return RowIdExistenceConflict(entry)
+        return RowIdExistenceConflict(
+            entry.file.file_name, entry.file.first_row_id, entry.file.row_count, entry.bucket, entry=entry)
 
     @staticmethod
     def _table(commits, snapshots, max_retries=3):
@@ -121,18 +120,14 @@ class RayRowIdConflictRewriterTest(unittest.TestCase):
         builder.new_commit.side_effect = commits
         commit_table = Mock()
         schema = TableSchema(id=0, fields=[])
-        commit_table.table_schema = schema
-        commit_table.schema_manager.latest.return_value = schema
+        commit_table.schema.return_value = schema
+        commit_table.copy_with_latest_schema.return_value = commit_table
         commit_table.copy_without_time_travel.return_value = commit_table
         commit_table.new_batch_write_builder.return_value = builder
         table = Mock()
         table.copy_without_time_travel.return_value = commit_table
-        table.snapshot_manager.return_value.get_latest_snapshot.side_effect = (
-            snapshots
-        )
-        table.options.commit_timeout.return_value = 60_000
-        table.options.commit_max_retries.return_value = max_retries
-        table.options.data_evolution_row_id_conflict_rewrite_max_size.return_value = 256 * 1024 * 1024
+        table.latest_snapshot.side_effect = snapshots
+        table.options = CoreOptions.from_dict({'commit.timeout': '60 s', 'commit.max-retries': str(max_retries)})
         return table
 
     def test_nested_row_id_conflict_is_rebased(self):
@@ -142,7 +137,8 @@ class RayRowIdConflictRewriterTest(unittest.TestCase):
             first_row_id=0,
             row_count=1,
         )
-        conflict = RowIdExistenceConflict(entry)
+        conflict = RowIdExistenceConflict(
+            entry.file.file_name, entry.file.first_row_id, entry.file.row_count, entry.bucket, entry=entry)
         commit_error = RuntimeError('commit failed')
         commit_error.__cause__ = conflict
 
@@ -205,7 +201,7 @@ class RayRowIdConflictRewriterTest(unittest.TestCase):
                 commit = Mock()
                 commit.commit.side_effect = self._conflict('compact')
                 table = self._table([commit, Mock()], [Mock(id=2)] if eager else [Mock(id=1), Mock(id=2)])
-                table.options.commit_timeout.return_value = 100
+                table.options = CoreOptions.from_dict({'commit.timeout': '100 ms'})
                 clock = Mock()
                 clock.monotonic.return_value = 0.0
                 clock.time.side_effect = clock.monotonic
@@ -233,7 +229,7 @@ class RayRowIdConflictRewriterTest(unittest.TestCase):
     def test_successful_publication_past_deadline_is_not_replayed(self):
         commit = Mock()
         table = self._table([commit], [Mock(id=2)])
-        table.options.commit_timeout.return_value = 100
+        table.options = CoreOptions.from_dict({'commit.timeout': '100 ms'})
         clock = Mock()
         clock.monotonic.return_value = 0.0
         clock.time.side_effect = clock.monotonic
@@ -254,7 +250,7 @@ class RayRowIdConflictRewriterTest(unittest.TestCase):
     def test_publisher_preparation_consumes_remaining_timeout(self):
         commit = Mock()
         table = self._table([commit], [Mock(id=2)])
-        table.options.commit_timeout.return_value = 100
+        table.options = CoreOptions.from_dict({'commit.timeout': '100 ms'})
         commit_table = table.copy_without_time_travel.return_value
         builder = commit_table.new_batch_write_builder.return_value
         clock = Mock()

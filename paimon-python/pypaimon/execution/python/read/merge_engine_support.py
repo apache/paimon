@@ -32,22 +32,17 @@ results when the table configures, e.g., ``ignore-delete=true``.
 
 from typing import Set
 
-from pypaimon.common.options.core_options import MergeEngine
-from pypaimon.read.merge_engine_support import (
-    check_sequence_field_valid, check_sequence_field_supported)
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.execution.python.common.table_options import IGNORE_DELETE_KEYS, MergeEngine
 
 # Boolean-valued options that, when truthy, opt the table into behaviour
 # the Python ``PartialUpdateMergeFunction`` does not implement.
-_PARTIAL_UPDATE_UNSUPPORTED_BOOLEAN_OPTIONS = (
-    "ignore-delete",
-    "partial-update.ignore-delete",
-    "first-row.ignore-delete",
-    "deduplicate.ignore-delete",
+_PARTIAL_UPDATE_UNSUPPORTED_BOOLEAN_OPTIONS = IGNORE_DELETE_KEYS + (
     "partial-update.remove-record-on-sequence-group",
 )
 # Boolean-valued options that, when truthy, opt the table into the
-# retract / delete-removal behaviour the Python
-# ``AggregateMergeFunction`` does not implement.
+# delete-removal behaviour the Python ``AggregateMergeFunction`` does
+# not implement.
 _AGGREGATION_UNSUPPORTED_BOOLEAN_OPTIONS = (
     "aggregation.remove-record-on-delete",
 )
@@ -75,16 +70,110 @@ _AGGREGATION_SUPPORTED_AGG_FUNCS = frozenset([
 _FIELDS_PREFIX = "fields."
 _FIELD_SEQUENCE_GROUP_SUFFIX = ".sequence-group"
 _FIELD_AGGREGATE_FUNCTION_SUFFIX = ".aggregate-function"
-_FIELD_IGNORE_RETRACT_SUFFIX = ".ignore-retract"
 _DEFAULT_AGGREGATE_FUNCTION_KEY = "fields.default-aggregate-function"
 
 
-def validate_read(read) -> None:
-    """Check Python merge capabilities once, after this backend is selected."""
-    if getattr(read, '_python_merge_validated', False):
+def _unsupported_sequence_fields(table) -> Set[str]:
+    """Configured ``sequence.field`` names whose type pypaimon cannot order.
+    Java's ``UserDefinedSeqComparator`` delegates to ``RecordComparator``
+    and supports ARRAY / VECTOR / MAP / MULTISET / ROW, but pypaimon's
+    ``builtin_seq_comparator`` only compares orderable atomic types. This
+    flags both complex (non-atomic) types and the atomic-but-unorderable
+    VARIANT, so a raw-convertible split (which skips the merge reader) can't
+    silently bypass the limitation.
+    """
+    from pypaimon.execution.python.read.sequence_fields import is_comparable_seq_field
+    flagged: Set[str] = set()
+    for field in py_options.sequence_field(table.options):
+        data_field = table.field_dict.get(field)
+        if data_field is not None and not is_comparable_seq_field(data_field):
+            flagged.add(field)
+    return flagged
+
+
+def check_sequence_field_valid(table) -> None:
+    """Reject ``sequence.field`` configurations Java forbids at schema
+    validation (``SchemaValidation.validateSequenceField``), raising
+    ``ValueError`` to mirror Java's ``IllegalArgumentException``.
+
+    These are invalid configurations, not deferred features, so they are
+    rejected on every merge engine regardless of pypaimon's read-path
+    coverage. Mirrors all of Java's checks:
+
+    1. Every sequence field must exist in the table schema.
+    2. No sequence field may be declared more than once.
+    3. ``fields.<seq>.aggregate-function`` on a sequence column: Java
+       forbids aggregating the sequence column outright. pypaimon's
+       aggregation engine otherwise silently overrides it with
+       ``last_value``, hiding the misconfiguration.
+    4. ``sequence.field`` together with ``merge-engine=first-row``:
+       first-row keeps the earliest-written row and never honors a
+       sequence ordering.
+    5. ``sequence.field`` together with cross-partition update (the PK
+       does not include all partition fields).
+    """
+    sequence_fields = py_options.sequence_field(table.options)
+    if not sequence_fields:
         return
-    check_supported(read.table)
-    read._python_merge_validated = True
+
+    field_names = set(table.field_names)
+    seen: Set[str] = set()
+    options_map = table.options.to_map()
+    for field in sequence_fields:
+        if field not in field_names:
+            raise ValueError(
+                "Sequence field: '{}' can not be found in table "
+                "schema.".format(field)
+            )
+        if field in seen:
+            raise ValueError(
+                "Sequence field '{}' is defined repeatedly.".format(field)
+            )
+        seen.add(field)
+        agg_key = "fields.{}.aggregate-function".format(field)
+        if options_map.get(agg_key) is not None:
+            raise ValueError(
+                "Should not define aggregation on sequence field: '{}' "
+                "({}).".format(field, agg_key)
+            )
+
+    if table.options.get(py_options.MERGE_ENGINE) == MergeEngine.FIRST_ROW:
+        raise ValueError(
+            "Do not support use sequence.field on FIRST_ROW merge engine."
+        )
+
+    if table.cross_partition_update:
+        raise ValueError(
+            "You can not use sequence.field in cross partition update case "
+            "(primary keys {} do not include all partition fields "
+            "{}).".format(table.primary_keys, table.partition_keys)
+        )
+
+
+def check_sequence_field_supported(table) -> None:
+    """Validate sequence configuration and types before reading or writing."""
+    if not table.is_primary_key_table:
+        return
+    # ``sequence.field`` validity is engine-independent in Java
+    # (SchemaValidation.validateSequenceField). pypaimon has no
+    # schema-creation validation, so enforce the same invariants here on
+    # both paths, before per-engine dispatch.
+    check_sequence_field_valid(table)
+    # ``sequence.field`` validity (above) is Java-aligned and engine
+    # independent. Some field *types* are valid in Java but unimplemented in
+    # pypaimon's orderable-atomic-only comparator (complex types, plus the
+    # atomic-but-unorderable VARIANT), so reject them as NotImplementedError
+    # here -- before per-engine dispatch, so a raw-convertible split can't
+    # bypass the merge reader and skip the check.
+    unsupported_seq = _unsupported_sequence_fields(table)
+    if unsupported_seq:
+        raise NotImplementedError(
+            "sequence.field with unsupported type is not implemented in "
+            "pypaimon yet: {}. pypaimon only supports orderable atomic "
+            "sequence-field types; complex types (ARRAY / MAP / ROW etc., "
+            "handled by Java via RecordComparator) and VARIANT are not "
+            "supported. Open an issue to track support.".format(
+                ", ".join(sorted(unsupported_seq))))
 
 
 def check_supported(table) -> None:
@@ -98,7 +187,7 @@ def check_supported(table) -> None:
     if not table.is_primary_key_table:
         return
     check_sequence_field_supported(table)
-    engine = table.options.merge_engine()
+    engine = table.options.get(py_options.MERGE_ENGINE)
     if engine in (MergeEngine.DEDUPLICATE, MergeEngine.SPARSE_UPDATE):
         return
     if engine == MergeEngine.FIRST_ROW:
@@ -125,9 +214,8 @@ def check_supported(table) -> None:
                 "merge-engine 'aggregation' is enabled together with "
                 "options that pypaimon does not yet implement: {}. The "
                 "supported subset is per-key field aggregation with the "
-                "built-in aggregators ({}); retract opt-ins "
-                "(aggregation.remove-record-on-delete, "
-                "fields.<f>.ignore-retract) "
+                "built-in aggregators ({}); "
+                "aggregation.remove-record-on-delete "
                 "and other aggregators (rbm64) "
                 "are not yet supported. "
                 "Open an issue to track support.".format(
@@ -155,7 +243,7 @@ def partial_update_unsupported_options(table) -> Set[str]:
     means the simple last-non-null merge is safe to run.
     """
     flagged: Set[str] = set()
-    raw = table.options.options.to_map()
+    raw = table.options.to_map()
     for key, value in raw.items():
         if (key in _PARTIAL_UPDATE_UNSUPPORTED_BOOLEAN_OPTIONS
                 and _option_is_truthy(value)):
@@ -176,10 +264,8 @@ def aggregation_unsupported_options(table) -> Set[str]:
 
     Three families of options are rejected:
 
-    1. Retract opt-ins: ``aggregation.remove-record-on-delete`` and
-       ``fields.<f>.ignore-retract`` only make sense in conjunction
-       with DELETE / UPDATE_BEFORE handling, which the engine does not
-       implement.
+    1. ``aggregation.remove-record-on-delete``: removing the whole
+       record on DELETE is not implemented.
     2. Sequence-group configuration: ``fields.<f>.sequence-group`` is not
        supported (top-level ``sequence.field`` is honored, see
        ``builtin_seq_comparator``).
@@ -188,7 +274,7 @@ def aggregation_unsupported_options(table) -> Set[str]:
        identifier this engine doesn't support yet (e.g. ``rbm64``).
     """
     flagged: Set[str] = set()
-    raw = table.options.options.to_map()
+    raw = table.options.to_map()
     for key, value in raw.items():
         if (key in _AGGREGATION_UNSUPPORTED_BOOLEAN_OPTIONS
                 and _option_is_truthy(value)):
@@ -197,10 +283,7 @@ def aggregation_unsupported_options(table) -> Set[str]:
             if value not in _AGGREGATION_SUPPORTED_AGG_FUNCS:
                 flagged.add(key)
         elif key.startswith(_FIELDS_PREFIX):
-            if key.endswith(_FIELD_IGNORE_RETRACT_SUFFIX):
-                if _option_is_truthy(value):
-                    flagged.add(key)
-            elif key.endswith(_FIELD_SEQUENCE_GROUP_SUFFIX):
+            if key.endswith(_FIELD_SEQUENCE_GROUP_SUFFIX):
                 flagged.add(key)
             elif key.endswith(_FIELD_AGGREGATE_FUNCTION_SUFFIX):
                 if value not in _AGGREGATION_SUPPORTED_AGG_FUNCS:
@@ -218,6 +301,6 @@ def _option_is_truthy(raw) -> bool:
     return bool(raw)
 
 __all__ = [
-    "validate_read", "check_supported", "check_sequence_field_valid", "check_sequence_field_supported",
+    "check_supported", "check_sequence_field_valid", "check_sequence_field_supported",
     "partial_update_unsupported_options", "aggregation_unsupported_options",
 ]

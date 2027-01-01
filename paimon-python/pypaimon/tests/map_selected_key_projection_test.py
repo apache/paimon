@@ -21,6 +21,7 @@ import tempfile
 import unittest
 
 import pyarrow as pa
+import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
@@ -313,6 +314,7 @@ class MapSelectedKeyProjectionTest(unittest.TestCase):
                 NotImplementedError, 'Filtering projected MAP keys'):
             builder.new_predicate_builder().equal('attributes_first__0', 10)
 
+    @pytest.mark.python_only
     def test_rejects_query_auth_for_projected_map_key(self):
         table = self._write_table('map_key_auth', {})
         seen = []

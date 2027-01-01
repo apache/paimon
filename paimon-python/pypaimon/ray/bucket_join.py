@@ -23,12 +23,12 @@ Ray task with no global shuffle -- the no-shuffle alternative to ``ray.data.join
 
 from typing import Any, Dict, List, Optional
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.ray.join_common import (
     OnSpec,
     get_table as _shared_get_table,
     key_type as _key_type,
     norm_on as _norm,
-    pin_latest_snapshot,
     read_splits,
 )
 # The table cache now lives in join_common; keep the old name for callers/tests.
@@ -40,43 +40,26 @@ __all__ = ["bucket_join"]
 def _bucketing(table):
     # Resolved bucket keys (a PK table without an explicit bucket-key buckets by its
     # trimmed primary key) plus the bucket function: same key co-locates only under both.
-    return (table.options.bucket(),
-            list(table.table_schema.bucket_keys),
-            table.table_schema.options.get("bucket-function.type", "default"))
+    return (table.options.get(CoreOptions.BUCKET),
+            list(table.schema().bucket_keys),
+            table.options().get("bucket-function.type", "default"))
 
 
 def _get_table(table_id, catalog_options, schema_id=None):
     return _shared_get_table(table_id, catalog_options, schema_id, "bucket_join")
 
 
-def _plan_splits_by_bucket(table_id, catalog_options, projection, expected_total_buckets):
-    """Plan the manifest and group splits by bucket (driver-side).
-
-    Returns ``(by_bucket, schema_id)``: the schema id of the table instance that
-    built this plan, so workers validate against the schema the plan was made with
-    (not a possibly-newer one loaded earlier by the caller).
-    """
-    table = _get_table(table_id, catalog_options)  # fresh, latest schema
-    schema_id = table.table_schema.id
-    # Pin the guard and the split plan to one snapshot, else a commit between the two
-    # manifest reads could slip stale-bucket files past the guard.
-    if pin_latest_snapshot(table) is None:
+def _plan_splits_by_bucket(table, projection, expected_total_buckets):
+    """Validate and plan from the same table loaded by the driver."""
+    schema_id = table.schema().id
+    if table.options.get(CoreOptions.BUCKET) != expected_total_buckets:
+        raise ValueError("Bucket count changed before planning (rescale in progress)")
+    table = table._pin_latest_snapshot()
+    if table is None:
         return {}, schema_id
     rb = table.new_read_builder()
     scan = (rb.with_projection(projection) if projection is not None else rb).new_scan()
-    # Guard against a rescaled table (old files under a different total_buckets, which
-    # splits -- bucket only -- can't tell apart); read the entries once for it.
-    fs = scan.file_scanner
-    entries = fs.plan_files()
-    stale = {e.total_buckets for e in entries if e.total_buckets != expected_total_buckets}
-    if stale:
-        raise ValueError(
-            f"bucket_join needs {table_id} fully in bucket count {expected_total_buckets}, "
-            f"but files exist under {sorted(stale)} (rescale in progress); rewrite first.")
-    by_bucket = {}
-    for s in scan.plan().splits():
-        by_bucket.setdefault(s.bucket, []).append(s)
-    return by_bucket, schema_id
+    return scan.group_by_bucket(), schema_id
 
 
 def _read_splits(table_id, catalog_options, projection, splits, schema_id):
@@ -174,9 +157,9 @@ def bucket_join(
     # Plan each side's manifest once (driver-side, split metadata only -- the join
     # results stay distributed below), then dispatch per-bucket splits to the tasks.
     left_by_bucket, l_schema_id = _plan_splits_by_bucket(
-        left, catalog_options, left_projection, lcount)
+        ltable, left_projection, lcount)
     right_by_bucket, r_schema_id = _plan_splits_by_bucket(
-        right, catalog_options, right_projection, rcount)
+        rtable, right_projection, rcount)
 
     def _join_bucket(left_splits, right_splits):
         left_t = _read_splits(left, catalog_options, left_projection, left_splits, l_schema_id)

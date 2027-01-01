@@ -26,7 +26,6 @@ import org.apache.paimon.flink.util.AbstractTestBase;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
-import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
 import org.apache.paimon.utils.BlockingIterator;
 import org.apache.paimon.utils.DateTimeUtils;
 
@@ -252,6 +251,9 @@ public class BatchFileStoreITCase extends CatalogITCaseBase {
 
         paimonTable("T").createTag("tag2", 2);
 
+        assertThat(batchSql("SELECT * FROM T /*+ OPTIONS('scan.version'='1') */"))
+                .containsExactlyInAnyOrder(Row.of(1, 11, 111), Row.of(2, 22, 222));
+
         assertThat(batchSql("SELECT * FROM T /*+ OPTIONS('scan.snapshot-id'='1') */"))
                 .containsExactlyInAnyOrder(Row.of(1, 11, 111), Row.of(2, 22, 222));
 
@@ -375,7 +377,7 @@ public class BatchFileStoreITCase extends CatalogITCaseBase {
                 .hasRootCauseInstanceOf(IllegalArgumentException.class)
                 .hasRootCauseMessage(
                         "Only one of the following parameters may be set : "
-                                + "[scan.snapshot-id, scan.tag-name, scan.watermark, scan.timestamp, scan.timestamp-millis]");
+                                + "[scan.snapshot-id, scan.tag-name, scan.watermark, scan.timestamp, scan.timestamp-millis, scan.version]");
 
         assertThatThrownBy(
                         () ->
@@ -987,6 +989,99 @@ public class BatchFileStoreITCase extends CatalogITCaseBase {
     }
 
     @Test
+    public void testMinMaxOfTwoColumnsAppend() {
+        sql("CREATE TABLE min_max_two_columns (f0 INT, f1 INT)");
+        sql("INSERT INTO min_max_two_columns VALUES (1, 20), (2, 10)");
+
+        String sql = "SELECT MIN(f0), MIN(f1), MAX(f0), MAX(f1) FROM min_max_two_columns";
+        assertThat(sql(sql)).containsOnly(Row.of(1, 10, 2, 20));
+        validateAggregatePushDown(sql, "MinAggFunction", "MaxAggFunction");
+    }
+
+    @Test
+    public void testCountColumnAppend() {
+        sql("CREATE TABLE count_column_append (f0 INT, f1 STRING, dt STRING) PARTITIONED BY (dt)");
+        sql("INSERT INTO count_column_append VALUES (1, 'a', '1'), (CAST(NULL AS INT), 'b', '1')");
+        sql(
+                "INSERT INTO count_column_append VALUES "
+                        + "(CAST(NULL AS INT), CAST(NULL AS STRING), '2')");
+        sql("INSERT INTO count_column_append VALUES (3, CAST(NULL AS STRING), '1')");
+
+        String sql = "SELECT COUNT(f0), COUNT(f1), COUNT(*) FROM count_column_append";
+        assertThat(sql(sql)).containsOnly(Row.of(2L, 2L, 4L));
+        validateAggregatePushDown(sql, "CountAggFunction", "Count1AggFunction");
+
+        sql = "SELECT dt, COUNT(f0), MIN(f0) FROM count_column_append GROUP BY dt";
+        assertThat(sql(sql)).containsExactlyInAnyOrder(Row.of("1", 2L, 1), Row.of("2", 0L, null));
+        validateAggregatePushDown(sql, "CountAggFunction", "MinAggFunction");
+
+        // only the plain count of a column is answered from null counts
+        sql = "SELECT COUNT(DISTINCT f0) FROM count_column_append";
+        assertThat(sql(sql)).containsOnly(Row.of(2L));
+        validateAggregateNotPushDown(sql, "CountAggFunction");
+    }
+
+    @Test
+    public void testCountColumnNotPushDownWithoutNullCount() {
+        sql(
+                "CREATE TABLE count_column_none (f0 INT, f1 INT) "
+                        + "WITH ('fields.f0.stats-mode' = 'none')");
+        sql(
+                "INSERT INTO count_column_none VALUES "
+                        + "(1, 10), (CAST(NULL AS INT), 20), (3, CAST(NULL AS INT))");
+
+        String sql = "SELECT COUNT(f0) FROM count_column_none";
+        assertThat(sql(sql)).containsOnly(Row.of(2L));
+        validateAggregateNotPushDown(sql, "CountAggFunction");
+
+        sql = "SELECT COUNT(f1) FROM count_column_none";
+        assertThat(sql(sql)).containsOnly(Row.of(2L));
+        validateAggregatePushDown(sql, "CountAggFunction");
+    }
+
+    @Test
+    public void testCountColumnWithSchemaEvolution() {
+        sql("CREATE TABLE count_column_evolution (f0 INT, f1 INT)");
+        sql("INSERT INTO count_column_evolution VALUES (1, 10), (2, CAST(NULL AS INT))");
+
+        // a column added after the data was written is null in every existing file
+        sql("ALTER TABLE count_column_evolution ADD f2 INT");
+        sql("INSERT INTO count_column_evolution VALUES (3, 30, 300), (4, 40, CAST(NULL AS INT))");
+        String sql = "SELECT COUNT(f2), COUNT(f1) FROM count_column_evolution";
+        assertThat(sql(sql)).containsOnly(Row.of(1L, 3L));
+        validateAggregatePushDown(sql, "CountAggFunction");
+
+        // files written with another type of the column are read instead
+        sql("ALTER TABLE count_column_evolution MODIFY f1 BIGINT");
+        sql = "SELECT COUNT(f1) FROM count_column_evolution";
+        assertThat(sql(sql)).containsOnly(Row.of(3L));
+        validateAggregateNotPushDown(sql, "CountAggFunction");
+    }
+
+    @Test
+    public void testCountColumnPKNotPushDown() {
+        sql("CREATE TABLE count_column_pk (f0 INT PRIMARY KEY NOT ENFORCED, f1 INT)");
+        sql("INSERT INTO count_column_pk VALUES (1, 3), (2, CAST(NULL AS INT))");
+        sql("INSERT INTO count_column_pk VALUES (1, CAST(NULL AS INT))");
+
+        String sql = "SELECT COUNT(f1) FROM count_column_pk";
+        assertThat(sql(sql)).containsOnly(Row.of(0L));
+        validateAggregateNotPushDown(sql, "CountAggFunction");
+    }
+
+    @Test
+    public void testCountColumnAppendWithDvNotPushDown() {
+        sql(
+                "CREATE TABLE count_column_dv (f0 INT, f1 STRING) "
+                        + "WITH ('deletion-vectors.enabled' = 'true')");
+        sql("INSERT INTO count_column_dv VALUES (1, 'a'), (CAST(NULL AS INT), 'b')");
+
+        String sql = "SELECT COUNT(f0) FROM count_column_dv";
+        assertThat(sql(sql)).containsOnly(Row.of(1L));
+        validateAggregateNotPushDown(sql, "CountAggFunction");
+    }
+
+    @Test
     public void testCountStarAppendWithDv() {
         sql(
                 String.format(
@@ -1108,11 +1203,8 @@ public class BatchFileStoreITCase extends CatalogITCaseBase {
                         "'incremental-to-auto-tag'='2024-01-02'");
 
         for (String option : incrementalOptions) {
-            assertThatThrownBy(() -> sql("SELECT * FROM test /*+ OPTIONS (%s) */", option))
-                    .satisfies(
-                            anyCauseMatches(
-                                    TimeTravelUtil.InconsistentTagBucketException.class,
-                                    "The bucket number of two snapshots are different (1, 2), which is not supported in incremental diff query."));
+            assertThat(sql("SELECT * FROM test /*+ OPTIONS (%s) */", option))
+                    .containsExactly(Row.of(3, 33));
         }
     }
 

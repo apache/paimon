@@ -18,7 +18,7 @@
 import pyarrow as pa
 
 from pypaimon import Schema
-from pypaimon.table.iceberg import IcebergTable
+from pypaimon.execution.python.table.iceberg.iceberg_table import IcebergTable
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 
@@ -35,7 +35,7 @@ class RESTIcebergTableTest(RESTBaseTest):
         self.rest_catalog.create_table(table_name, schema, False)
 
         table = self.rest_catalog.get_table(table_name)
-        self.assertIsInstance(table, IcebergTable)
+        self.assertTableType(table, IcebergTable)
         self.assertEqual(table.name(), "iceberg_table_basic")
         self.assertEqual(table.full_name(), table_name)
         self.assertEqual(table.partition_keys, ["dt"])
@@ -71,7 +71,7 @@ class RESTIcebergTableTest(RESTBaseTest):
         self.rest_catalog.create_table(table_name, schema, False)
 
         with self.assertRaisesRegex(
-                ValueError,
+                (ValueError, NotImplementedError),
                 "drop_partitions is not supported for table type 'IcebergTable'",
         ):
             self.rest_catalog.drop_partitions(

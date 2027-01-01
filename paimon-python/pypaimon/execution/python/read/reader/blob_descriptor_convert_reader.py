@@ -21,9 +21,9 @@ import pyarrow
 from pyarrow import RecordBatch
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.table.row.blob import Blob, BlobViewStruct
-from pypaimon.utils.arrow_utils import as_blob_data, clear_blob_data, is_blob_data
+from pypaimon.execution.python.utils.arrow_utils import as_blob_data, clear_blob_data, is_blob_data
 
 
 class BlobDataBatchReader(RecordBatchReader):
@@ -68,7 +68,7 @@ class BlobInlineConvertReader(RecordBatchReader):
 
     def __init__(self, inner: RecordBatchReader, table,
                  prescan_reader_factory: Optional[Callable[[Set[str]], RecordBatchReader]] = None,
-                 blob_parallelism: int = 1):
+                 blob_parallelism: int = 1, *, validate_descriptors=None):
         """
         Args:
             inner: The main data reader (reads all columns).
@@ -78,22 +78,24 @@ class BlobInlineConvertReader(RecordBatchReader):
                 prescan to collect BlobViewStructs without reading all columns.
                 Signature: (field_names: Set[str]) -> RecordBatchReader
             blob_parallelism: number of threads for concurrent blob reads.
+            validate_descriptors: optional check on a stored column before resolving its payloads.
         """
         self._inner = inner
         self._table = table
         self._prescan_reader_factory = prescan_reader_factory
         self._blob_parallelism = blob_parallelism
+        self._validate_descriptors = validate_descriptors
         self._adopt_metadata(inner)
         # Preserve original BlobViewStruct bytes when resolve disabled: skip both
         # view resolution (Stage 1) and descriptor-to-data resolution (Stage 2).
         view_fields = CoreOptions.blob_view_fields(table.options)
         resolve_enabled = (
-            CoreOptions.blob_view_resolve_enabled(table.options)
+            table.options.get(CoreOptions.BLOB_VIEW_RESOLVE_ENABLED)
             and (not view_fields
                  or self._table.catalog_environment.catalog_context() is not None))
         self._view_fields = view_fields if resolve_enabled else set()
         self._descriptor_fields = CoreOptions.blob_descriptor_fields(table.options)
-        self._blob_as_descriptor = CoreOptions.blob_as_descriptor(table.options)
+        self._blob_as_descriptor = table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR)
         if not self._blob_as_descriptor:
             # Stage 2 materializes descriptor/view fields to payload bytes.
             # Row-level descriptor routing must not re-parse that content.
@@ -214,7 +216,10 @@ class BlobInlineConvertReader(RecordBatchReader):
             if (field_name not in batch.schema.names
                     or is_blob_data(batch.schema.field(field_name))):
                 continue
-            values = [self._normalize_blob_to_bytes(v) for v in batch.column(field_name).to_pylist()]
+            column = batch.column(field_name)
+            if self._validate_descriptors is not None:
+                self._validate_descriptors(field_name, column)
+            values = [self._normalize_blob_to_bytes(v) for v in column.to_pylist()]
             blobs = [
                 self._descriptor_field_to_blob(value, self._table.file_io)
                 for value in values

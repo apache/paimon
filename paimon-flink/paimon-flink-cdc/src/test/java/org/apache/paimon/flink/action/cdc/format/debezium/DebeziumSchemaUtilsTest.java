@@ -54,6 +54,22 @@ public class DebeziumSchemaUtilsTest {
     }
 
     @Test
+    public void testDecimalExceedingFlinkPrecision() {
+        Schema schema = Schema.create(Schema.Type.BYTES);
+        LogicalTypes.decimal(76, 38).addToSchema(schema);
+        Assertions.assertEquals(
+                DataTypes.STRING(), DebeziumSchemaUtils.avroToPaimonDataType(schema));
+
+        Map<String, String> parameters = new HashMap<>();
+        parameters.put("connect.decimal.precision", "76");
+        parameters.put("scale", "38");
+        Assertions.assertEquals(
+                DataTypes.STRING(),
+                DebeziumSchemaUtils.toDataType(
+                        "bytes", DebeziumSchemaUtils.decimalLogicalName(), parameters));
+    }
+
+    @Test
     public void testFromDebeziumAvroTypeWithLogicalTypes() {
         // Test date logical type
         Schema dateSchema = Schema.create(Schema.Type.INT);

@@ -21,6 +21,7 @@ import hashlib
 import io
 import json
 import math
+import os
 import re
 import shutil
 import tempfile
@@ -33,12 +34,9 @@ import pyarrow.parquet as pq
 import pyarrow.fs as pafs
 import numpy as np
 
-from pypaimon.catalog.catalog_exception import TableNotExistException
-from pypaimon.common.file_io import create_temp_path
+from pypaimon.catalog.catalog_utils import get_table_if_exists
+from pypaimon.common.file_io import LegacyOssDirectoryListingError, create_temp_path
 from pypaimon.data.generic_variant import GenericVariant
-from pypaimon.filesystem.caching_file_io import CachingFileIO
-from pypaimon.filesystem.local_file_io import FuseLocalFileIO
-from pypaimon.filesystem.pyarrow_file_io import LegacyOssDirectoryListingError
 from pypaimon.multimodal.lerobot.aggregate import _merge_stats
 from pypaimon.multimodal.lerobot.dataset import _component_table, _read_arrow
 from pypaimon.multimodal.lerobot.loader import _VIDEO_TIMESTAMP_TOLERANCE
@@ -46,10 +44,10 @@ from pypaimon.multimodal.lerobot.metadata import (
     _companion_identifier, _companion_table_identifiers, _dataset_fps,
     _validate_tag_name,
 )
+from pypaimon.multimodal.blob_read import fetch_blob_bodies, open_blob
 from pypaimon.multimodal.lerobot.reader import _PaimonTableFrameReader
 from pypaimon.multimodal.table import _target_schema
-from pypaimon.table.row.blob import Blob, VideoFrameDescriptor
-from pypaimon.table.object.object_table import ObjectTable
+from pypaimon.table.row.blob import VideoFrameDescriptor
 
 
 _V2_DATA_PATH = "data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet"
@@ -81,19 +79,17 @@ def export_to_lerobot(connection, table_name, *, output_table,
     if not isinstance(output_table, str) or not output_table:
         raise ValueError("output_table must name an Object Table.")
     table = connection.catalog.get_table(connection._identifier(output_table))
-    if not isinstance(table, ObjectTable):
+    from pypaimon.table.table import Table
+    if table._table_type_name != Table.OBJECT_TABLE:
         raise ValueError("output_table must name an Object Table.")
     object_location = table.location()
     parsed = urlparse(object_location)
     if parsed.scheme != "oss" or not parsed.netloc:
         raise ValueError("Object Table output must use OSS storage.")
     catalog = connection.catalog
-    try:
-        candidate = catalog.get_table(connection._identifier(table_name))
-    except TableNotExistException:
-        candidate = None
+    candidate = get_table_if_exists(catalog, connection._identifier(table_name))
     if candidate is not None and all(
-            candidate.table_schema.options.get(
+            candidate.options().get(
                 "pypaimon.lerobot.%s-table" % name)
             for name in ("datasets", "episodes")):
         raw_frames = connection.get_table(table_name).raw_table
@@ -175,10 +171,8 @@ def export_to_lerobot(connection, table_name, *, output_table,
 
 
 def _upload_to_object_table(stage, prefix, file_io):
-    backend = file_io
-    while isinstance(backend, CachingFileIO):
-        backend = backend._delegate
-    is_fuse = isinstance(backend, FuseLocalFileIO)
+    # CachingFileIO forwards the mount path from its delegate.
+    is_fuse = isinstance(getattr(file_io, 'fuse_path', None), (str, os.PathLike))
     if _prefix_has_files(file_io, prefix):
         raise FileExistsError(prefix)
     info = stage / "meta/info.json"
@@ -337,7 +331,7 @@ def _read_source_episodes(table, dataset_id):
     predicate = builder.new_predicate_builder().equal("dataset_id", dataset_id)
     builder.with_filter(predicate)
     plan = builder.new_scan().plan()
-    rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
+    rows = builder.new_read().to_arrow(plan).to_pylist()
     schema = _target_schema(table)
     variant_groups = {
         field.name for field in schema
@@ -527,7 +521,7 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                 if table.num_rows != len(indices):
                     raise ValueError("LeRobot source Frame range is incomplete.")
                 table = table.sort_by("index")
-                rows = table.to_pylist()
+                rows = table.drop_columns(image_keys).to_pylist()
                 if [row["index"] for row in rows] != indices \
                         or any(row["dataset_id"] != source["id"]
                                or row["episode_index"] != episode_index
@@ -535,14 +529,18 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                     raise ValueError("LeRobot source Frame keys are inconsistent.")
                 for name, stats in missing_stats.items():
                     stats.update([row[name] for row in rows])
-                for row in rows:
+                if image_keys:
+                    images = fetch_blob_bodies(
+                        reader._table.file_io, table, image_keys, 4,
+                        descriptor_cols=reader._table.options.blob_descriptor_fields())
+                for position, row in enumerate(rows):
                     frame_timestamps.append(row["timestamp"])
                     del row["dataset_id"]
                     for key in video_keys:
                         video_frames[key].append(
                             VideoFrameDescriptor.deserialize(row.pop(key)))
                     for key in image_keys:
-                        row[key] = {"bytes": _blob_bytes(reader.file_io, row[key]),
+                        row[key] = {"bytes": images[key][position],
                                     "path": None}
                         if key in missing_image_stats \
                                 and row["index"] - begin in media_samples:
@@ -567,7 +565,7 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                         (payload.uri + "\0" + str(payload.offset) + "\0" +
                          str(payload.length)).encode("utf-8")).hexdigest()
                     if not cached.exists():
-                        _copy_video(reader.file_io, payload, cached)
+                        _copy_video(reader._table, payload, cached)
                     pixel_format = _encode_episode_video(
                         cached, video_path, descriptors, info["fps"],
                         (video_stats.get(key) if version == "v2.1"
@@ -591,7 +589,7 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                         video_path = _safe_path(stage, output_info["video_path"].format(
                             video_key=key, chunk_index=chunk_index,
                             file_index=file_index))
-                        _copy_video(reader.file_io, payload, video_path)
+                        _copy_video(reader._table, payload, video_path)
                         key_files[identity] = (chunk_index, file_index, video_path)
                     chunk_index, file_index, video_path = key_files[identity]
                     prefix = "videos/%s/" % key
@@ -897,17 +895,10 @@ def _write_jsonl(path, rows):
             stream.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
-def _copy_video(file_io, descriptor, path):
+def _copy_video(table, descriptor, path):
     path.parent.mkdir(parents=True, exist_ok=True)
-    reader = file_io.uri_reader_factory.create(descriptor.uri)
-    with Blob.from_descriptor(reader, descriptor).new_input_stream() as source, \
-            path.open("wb") as target:
+    with open_blob(table, descriptor) as source, path.open("wb") as target:
         shutil.copyfileobj(source, target, length=1024 * 1024)
-
-
-def _blob_bytes(file_io, value):
-    with Blob.from_bytes(value, file_io=file_io).new_input_stream() as source:
-        return source.read()
 
 
 def _video_frame_times(path):

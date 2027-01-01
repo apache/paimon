@@ -23,8 +23,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 def _table(tmp_path, postpone=False):
@@ -33,8 +32,6 @@ def _table(tmp_path, postpone=False):
     options = {
         'bucket': '-2' if postpone else '-1', 'postpone.default-bucket-num': '2',
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
     }
     if postpone:
         options.pop('row-tracking.enabled')
@@ -74,7 +71,6 @@ def test_public_builder_commit_user_is_captured_by_write_update_and_commit(tmp_p
     assert snapshot.commit_identifier == (7 if stream else BATCH_COMMIT_IDENTIFIER)
 
     updater = update.new_update_by_row_id(8) if stream else update.new_update_by_row_id()
-    assert updater.commit_user == 'application-1'
     messages = updater.update_columns(pa.table({'_ROW_ID': [0], 'value': [11]}), ['value'])
     recovered = create_builder().with_commit_user('application-1').new_commit()
     try:

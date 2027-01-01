@@ -21,6 +21,7 @@ import shutil
 import sqlite3
 import tempfile
 import unittest
+from contextlib import contextmanager
 
 import pyarrow as pa
 
@@ -31,8 +32,9 @@ from pypaimon.catalog.catalog_exception import (
     TableAlreadyExistException,
     TableNotExistException
 )
-from pypaimon.catalog.jdbc_catalog import JdbcCatalog, _convert_qmark_placeholders
-from pypaimon.catalog.rest.property_change import PropertyChange
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
+from pypaimon.execution.python.catalog.jdbc_catalog import JdbcCatalog, _convert_qmark_placeholders
+from pypaimon.catalog.property_change import PropertyChange
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.schema.schema_change import SchemaChange
 
@@ -53,9 +55,20 @@ class JdbcCatalogTest(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
+    @contextmanager
+    def catalog_error(self, catalog, python_error, code, resource):
+        if isinstance(catalog, JdbcCatalog):
+            with self.assertRaises(python_error):
+                yield
+        else:
+            from pypaimon_rust import CatalogError
+            with self.assertRaises(CatalogError) as caught:
+                yield
+            self.assertEqual((caught.exception.code, caught.exception.resource_type), (code, resource))
+
     def test_create_jdbc_catalog(self):
         catalog = CatalogFactory.create(self.options)
-        self.assertTrue(isinstance(catalog, JdbcCatalog))
+        self.assertIsInstance(catalog, (JdbcCatalog, RustCatalog))
 
         with sqlite3.connect(self.jdbc_path) as conn:
             tables = {
@@ -69,7 +82,7 @@ class JdbcCatalogTest(unittest.TestCase):
         self.assertIn("paimon_table_properties", tables)
 
     def test_jdbc_catalog_context_manager_closes_connection(self):
-        with CatalogFactory.create(self.options) as catalog:
+        with CatalogFactory.create({**self.options, "native.enabled": False}) as catalog:
             self.assertTrue(isinstance(catalog, JdbcCatalog))
 
         with self.assertRaises(sqlite3.ProgrammingError):
@@ -86,7 +99,7 @@ class JdbcCatalogTest(unittest.TestCase):
         catalog = CatalogFactory.create(self.options)
         catalog.create_database("test_db", False, {"owner": "owner1"})
 
-        with self.assertRaises(DatabaseAlreadyExistException):
+        with self.catalog_error(catalog, DatabaseAlreadyExistException, 409, "DATABASE"):
             catalog.create_database("test_db", False)
 
         self.assertEqual(catalog.list_databases(), ["test_db"])
@@ -112,7 +125,7 @@ class JdbcCatalogTest(unittest.TestCase):
         self.assertNotIn("owner", updated.options)
 
         reloaded.drop_database("test_db")
-        with self.assertRaises(DatabaseNotExistException):
+        with self.catalog_error(reloaded, DatabaseNotExistException, 404, "DATABASE"):
             reloaded.get_database("test_db")
 
     def test_table(self):
@@ -128,7 +141,7 @@ class JdbcCatalogTest(unittest.TestCase):
             False
         )
 
-        with self.assertRaises(TableAlreadyExistException):
+        with self.catalog_error(catalog, TableAlreadyExistException, 409, "TABLE"):
             catalog.create_table("test_db.test_table", Schema(fields=fields), False)
 
         self.assertEqual(catalog.list_tables("test_db"), ["test_table"])
@@ -140,6 +153,12 @@ class JdbcCatalogTest(unittest.TestCase):
 
         reloaded = CatalogFactory.create(self.options)
         table = reloaded.get_table("test_db.test_table")
+        if isinstance(reloaded, JdbcCatalog):
+            cache = table.catalog_environment.blob_index_cache()
+            self.assertIs(cache, reloaded.context.blob_index_cache)
+            self.assertIsNot(cache, catalog.context.blob_index_cache)
+            with table.catalog_environment.catalog_loader.load() as loaded:
+                self.assertIs(loaded.context.blob_index_cache, cache)
         self.assertEqual(table.fields[0].name, "f0")
         self.assertTrue(isinstance(table.fields[0].type, AtomicType))
         self.assertEqual(table.fields[0].type.type, "INT")
@@ -163,17 +182,17 @@ class JdbcCatalogTest(unittest.TestCase):
 
         reloaded.rename_table("test_db.test_table", "test_db.renamed_table")
         self.assertEqual(reloaded.list_tables("test_db"), ["renamed_table"])
-        with self.assertRaises(TableNotExistException):
+        with self.catalog_error(reloaded, TableNotExistException, 404, "TABLE"):
             reloaded.get_table("test_db.test_table")
 
         reloaded.drop_table("test_db.renamed_table")
         self.assertEqual(reloaded.list_tables("test_db"), [])
-        with self.assertRaises(TableNotExistException):
+        with self.catalog_error(reloaded, TableNotExistException, 404, "TABLE"):
             reloaded.get_table("test_db.renamed_table")
 
     def test_create_table_rolls_back_metadata_on_failure(self):
         fields = [DataField.from_dict({"id": 1, "name": "f0", "type": "INT"})]
-        catalog = CatalogFactory.create(self.options)
+        catalog = CatalogFactory.create({**self.options, "native.enabled": False})
         catalog.create_database("test_db", False)
 
         def fail_insert_table_properties(identifier, properties):
@@ -193,32 +212,32 @@ class JdbcCatalogTest(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.warehouse, "test_db.db", "test_table")))
 
     def test_drop_main_branch_preserves_table(self):
-        with CatalogFactory.create(self.options) as catalog:
-            catalog.create_database("test_db", False)
-            data = pa.table({"id": [1]})
-            catalog.create_table("test_db.test_table", Schema.from_pyarrow_schema(data.schema), False)
-            table = catalog.get_table("test_db.test_table")
-            builder = table.new_batch_write_builder()
-            writer = builder.new_write()
-            try:
-                writer.write_arrow(data)
-                builder.new_commit().commit(writer.prepare_commit())
-            finally:
-                writer.close()
+        catalog = CatalogFactory.create(self.options)
+        catalog.create_database("test_db", False)
+        data = pa.table({"id": [1]})
+        catalog.create_table("test_db.test_table", Schema.from_pyarrow_schema(data.schema), False)
+        table = catalog.get_table("test_db.test_table")
+        builder = table.new_batch_write_builder()
+        writer = builder.new_write()
+        try:
+            writer.write_arrow(data)
+            builder.new_commit().commit(writer.prepare_commit())
+        finally:
+            writer.close()
 
-            with self.assertRaisesRegex(ValueError, r"^The main branch cannot be deleted\.$"):
-                table.branch_manager().drop_branch("main")
-            self.assertTrue(os.path.isdir(table.table_path))
-            table = catalog.get_table("test_db.test_table")
-            reader = table.new_read_builder()
-            self.assertEqual(
-                reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pydict(),
-                {"id": [1]},
-            )
+        with self.assertRaisesRegex(ValueError, r"main.*(cannot be deleted|default branch)"):
+            table.branch_manager().drop_branch("main")
+        self.assertTrue(os.path.isdir(table.table_path))
+        table = catalog.get_table("test_db.test_table")
+        reader = table.new_read_builder()
+        self.assertEqual(
+            reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pydict(),
+            {"id": [1]},
+        )
 
     def test_rename_table_keeps_metadata_when_file_move_fails(self):
         fields = [DataField.from_dict({"id": 1, "name": "f0", "type": "INT"})]
-        catalog = CatalogFactory.create(self.options)
+        catalog = CatalogFactory.create({**self.options, "native.enabled": False})
         catalog.create_database("test_db", False)
         catalog.create_table("test_db.test_table", Schema(fields=fields), False)
 

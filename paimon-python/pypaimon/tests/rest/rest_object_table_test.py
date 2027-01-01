@@ -18,7 +18,9 @@
 import pyarrow as pa
 
 from pypaimon import PaimonVirtualFileSystem, Schema
-from pypaimon.table.object import ObjectTable
+from pypaimon.execution.python.table.object.object_table import ObjectTable
+from pypaimon.execution.python.table.object.object_split import ObjectSplit
+from pypaimon.table.source.split import is_native_split
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 
@@ -73,7 +75,7 @@ class RESTObjectTableTest(RESTBaseTest):
         table_name = "default.object_table_basic"
         table = self._create_object_table(table_name)
 
-        self.assertIsInstance(table, ObjectTable)
+        self.assertTableType(table, ObjectTable)
         self.assertEqual(table.name(), "object_table_basic")
         self.assertEqual(table.full_name(), table_name)
         self.assertEqual(table.partition_keys, [])
@@ -99,6 +101,11 @@ class RESTObjectTableTest(RESTBaseTest):
         splits = plan.splits()
 
         self.assertEqual(len(splits), 1)
+        if isinstance(table, ObjectTable):
+            self.assertIsInstance(splits[0], ObjectSplit)
+            self.assertEqual(scan.plan(all_files=True).splits(), splits)
+        else:
+            self.assertTrue(is_native_split(splits[0]))
 
         table_read = read_builder.new_read()
         result = table_read.to_arrow(splits)
@@ -201,7 +208,7 @@ class RESTObjectTableTest(RESTBaseTest):
 
         # Test copy with dynamic options
         copied = table.copy({"new.key": "new_value"})
-        self.assertIsInstance(copied, ObjectTable)
+        self.assertTableType(copied, ObjectTable)
         self.assertEqual(copied.options().get("custom.key"), "custom_value")
         self.assertEqual(copied.options().get("new.key"), "new_value")
 
@@ -227,7 +234,7 @@ class RESTObjectTableTest(RESTBaseTest):
         self._create_object_table(table_name)
 
         with self.assertRaisesRegex(
-            ValueError,
+            (ValueError, NotImplementedError),
             "drop_partitions is not supported for table type 'ObjectTable'",
         ):
             self.rest_catalog.drop_partitions(

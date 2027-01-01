@@ -116,6 +116,26 @@ public class DecimalUtils {
         return fromBigDecimal(new BigDecimal(string), precision, scale);
     }
 
+    /**
+     * Parses a non-null string for a decimal field. Row adapters report nulls separately via
+     * isNullAt, so an overflowing value must fail the write instead of returning null.
+     */
+    public static Decimal parseDecimal(String value, int precision, int scale) {
+        Decimal decimal;
+        try {
+            decimal = castFrom(value, precision, scale);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(
+                    String.format("Invalid value for DECIMAL(%d, %d): %s", precision, scale, value),
+                    e);
+        }
+        if (decimal == null) {
+            throw new IllegalArgumentException(
+                    String.format("Value %s overflows DECIMAL(%d, %d)", value, precision, scale));
+        }
+        return decimal;
+    }
+
     public static Decimal castFrom(BinaryString string, int precision, int scale) {
         return castFrom(string.toString(), precision, scale);
     }

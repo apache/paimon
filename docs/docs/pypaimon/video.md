@@ -51,8 +51,9 @@ frames = conn.create_table(
 )
 frames.add_video("/data/example.mp4")
 frames.add_video("oss://source-bucket/episode-42.mp4", metadata={"episode_id": 42})
-# Raw HEVC: explicitly supply a fixed frame rate.
+# Raw H.264 / H.265: explicitly supply a fixed frame rate.
 frames.add_video("oss://source-bucket/episode-42.h265", source_fps=30)
+frames.add_video("oss://source-bucket/episode-43.h264", source_fps=30)
 ```
 
 Generates zero-based `frame_index` and `timestamp` in seconds from the first
@@ -60,9 +61,10 @@ frame. `metadata` supplies per-video constants. Containerized videos retain
 original bytes and variable frame timing; require one decodable video stream
 with strictly increasing PTS.
 
-Set `source_fps` only for raw HEVC to generate fixed-rate timestamps.
-PyPaimon remuxes the stream to a temporary MP4 without re-encoding.
-Some frame rates also require a temporary local copy of the input.
+Set `source_fps` only for raw H.264/H.265 to generate fixed-rate timestamps.
+PyPaimon remuxes raw H.264/H.265 streams to a temporary MP4 without re-encoding
+to build `moov`. Some frame rates also require a temporary local copy of the
+input.
 
 Automatic raw HEVC import infers display order from packets by default and
 assumes one frame per packet. Invalid timing can trigger a second read to
@@ -218,10 +220,44 @@ The generic `update()` API rejects assignments to the configured
 `video-frame-field`; use `replace_video()` so Paimon can preserve the complete
 video payload and its embedded row-to-frame mapping.
 
+### Decode frames from a video clip
+
+Install `pypaimon[video]` to read MP4 frames through the table's FileIO.
+`VideoClip.iter_frames()` yields PyAV `VideoFrame` objects in presentation
+order. Frames retain their source timestamps and time base. No temporary
+object, signed URL, or PyTorch installation is required.
+
+```python
+store = table.videos(column="content", key_column="id")
+with store.get_object(key="video_001", range="frames=49-58") as clip:
+    for frame in clip.iter_frames():
+        print(frame.pts, frame.time_base)
+
+    # Clip-relative indices 0, 5 and 9 select source frames 49, 54 and 58.
+    for frame in clip.iter_frames(indices=[0, 5, 9]):
+        rgb = frame.to_ndarray(format="rgb24")
+```
+
+Indices start at zero within the clip. The iterator preserves request order
+and repetitions. Negative or out-of-range indices raise `IndexError` when
+consumed. For efficient sequential access, use ascending indices. Each call
+creates a new iterator. Use the clip context manager to close any active
+readers when stopping early.
+
+The reader uses the sample table of a non-fragmented MP4 and seeks to a
+preceding keyframe. It can decode a clip starting between keyframes, even
+when the clip cannot be copied as a standalone MP4. The decoder may read
+additional bytes for dependencies, but yields only the requested frames.
+If it cannot verify the frame positions, iteration fails. For MPEG-4 Part 2,
+a sample can produce no frame. The iterator checks presentation timestamps
+from the beginning of the payload up to the requested position, so a late
+selection may require decoding most of the payload.
+
 ### Create a temporary URL for a video clip
 
-With `pypaimon[oss]`, use `table.videos()` when each key identifies one
-complete MP4 BLOB. It uses the same key lookup as `table.blobs()`.
+Use `table.videos()` when each key identifies one complete MP4 BLOB.
+It uses the same key lookup as `table.blobs()`. The Rust backend signs
+OSS URLs with the table's storage credentials.
 
 ```python
 from datetime import timedelta
@@ -292,21 +328,19 @@ header, which must come first. The planner initially requests up to 64 bytes
 per inspected sample. It parses the available bytes before requesting any
 missing header fields and skips intervening metadata payloads.
 
-Both codecs group nearby headers in batches of 128. The planner honors the
-FileIO gap, block size and concurrency limits. To limit extra reads, it spends
-at most 2 KiB per header on average and one coalescing block in total on gaps.
-Large or sparse samples can still require separate range reads. Local cache
-reads run serially within a plan to avoid fetching the same cold block
-concurrently. Direct OSS reads can run in parallel.
-
 A cut that would add or omit frames raises `VideoClipError`. No re-encoding
 or automatic resizing occurs.
 
-The default placement is a unique `_videourl_*.mp4` object beside the source.
+Each URL points to a private `_tmp_bloburl_*` object with content type
+`video/mp4`. By default, FileIO places it beside the source.
 Use `staging_prefix="oss://my-bucket/tmp/video/"` to choose another private
 same-region prefix. Credentials must allow source reads, target writes, reads
-and deletion. The signed HTTPS endpoint is public by default. Set
-`internal=True` when the consumer has OSS intranet access.
+and deletion. The signed URL uses `fs.oss.endpoint` by default. If the
+consumer needs a different address, pass a same-region OSS hostname or
+HTTPS endpoint, for example
+`clip.to_presigned_url(endpoint="https://oss-cn-hangzhou.aliyuncs.com")`.
+This overrides only the download URL for that call. FileIO continues to
+use its configured endpoint for copying, verification and cleanup.
 
 Context exit or `clip.close()` attempts to delete each temporary copy using
 current credentials. If multipart completion times out, the reader checks
@@ -351,8 +385,6 @@ physical video range, so different frame descriptors reuse one decoder session
 in each DataLoader worker. `decoder_factory(stream)` opens any codec library;
 `decode_fn(decoder, frame_index, row)` receives the embedded frame ordinal.
 
-Set `read.video.max-cached-files` on the table to reuse Arrow S3/OSS input
-handles across MP4 payloads in a `.video` file (per collator, default: 0).
 Collators in one process can share parsed MP4 indexes when they use the same
 FileIO and `metadata_cache` instance with a cache-aware decoder. The sequential
 decoder below opens its own MP4 container.

@@ -29,6 +29,7 @@ import tempfile
 import unittest
 
 import pyarrow as pa
+import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.read.table_read import PythonTableRead
@@ -210,11 +211,12 @@ class LimitPushdownTest(unittest.TestCase):
 
     # ---- SplitRead-level limit pushdown verification ---------------------
 
+    @pytest.mark.usefixtures("python_catalog")
     def test_append_only_split_read_creates_limited_batch_reader(self):
         """Verify that RawFileSplitRead.create_reader() returns a
         LimitedRecordBatchReader (inherits RecordBatchReader) when limit
         is set, so the arrow-batch read path is taken."""
-        from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+        from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
         from pypaimon.execution.python.read.reader.limited_record_reader import (LimitedRecordBatchReader)
 
         table = self._create_ao_table('limit_ao_split_read')
@@ -233,6 +235,7 @@ class LimitPushdownTest(unittest.TestCase):
                                   "LimitedRecordBatchReader should be a RecordBatchReader")
             reader.close()
 
+    @pytest.mark.usefixtures("python_catalog")
     def test_append_only_split_read_limit_truncates_within_split(self):
         """Directly read from a single split's reader with limit and verify
         the reader itself stops at the limit boundary, not relying on

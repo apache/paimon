@@ -70,13 +70,13 @@ parameters are interpreted in Rust.
 
 ## Verification
 
-`native_index_options_test.py` checks lossless schema transport for reads and
+`index/index_options_test.py` checks lossless schema transport for reads and
 writes, legacy PK/DLF declarations, per-field options, and generic encoding.
 `lazy_search_execution_test.py` checks single, batch, hybrid, captured, and
 serialized requests using standard builders and unmodified query options.
 `global_index_build_test.py` checks that builds retain table and user options.
 
-Real native integration in `native_search_plan_test.py` requires the corresponding
+Real native integration in `index/search_plan_test.py` requires the corresponding
 Rust shared configuration resolver. Cover raw queries without index files,
 metadata precedence, independent hybrid columns/analyzers, and PK/DE maintenance
 semantics. The Rust implementation is maintained separately.

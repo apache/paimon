@@ -134,12 +134,31 @@ The `lookup` and `full-compaction` producers support:
 | Option | Effect |
 | --- | --- |
 | `changelog-producer.row-deduplicate` | Avoid an update pair when the old and new rows are equal |
+| `changelog-producer.row-deduplicate-ignore-fields` | Exclude a comma-separated list of fields from the comparison when `changelog-producer.row-deduplicate` is `true` |
 | `changelog-producer.ignore-update-before` | Omit `UPDATE_BEFORE` (`-U`) records |
 | `changelog-producer.ignore-delete` | Omit `DELETE` (`-D`) records |
 
 Dropping before images or deletes changes the consumer contract. Enable these filters only when
 the consumer can handle the resulting stream; downstream retracting aggregations need those
 records to remain correct.
+
+### Ignore audit fields
+
+For example, use these table options to suppress updates when only `update_time` changes:
+
+```sql
+'changelog-producer' = 'lookup',
+'changelog-producer.row-deduplicate' = 'true',
+'changelog-producer.row-deduplicate-ignore-fields' = 'update_time'
+```
+
+Paimon stores the new timestamp in the table but emits no `-U`/`+U` pair. If another field
+changes, Paimon emits the update pair with the timestamps included in both rows.
+
+If you rename the top-level column `update_time` to `modified_time`, Paimon updates the ignore
+list automatically. If an earlier rename left `update_time` in the list, upgrading Paimon
+does not repair it. Set `changelog-producer.row-deduplicate-ignore-fields` again with the
+current column names.
 
 ## Changelog Merging
 

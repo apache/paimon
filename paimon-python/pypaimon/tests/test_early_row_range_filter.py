@@ -24,10 +24,13 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.source.split import split_files
+from pypaimon.tests.commit_utils import python_messages
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.predicate import Predicate
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 
 
@@ -42,7 +45,7 @@ class TestManifestReadRowRangePerformance(unittest.TestCase):
     def setUpClass(cls):
         cls.tempdir = tempfile.mkdtemp()
         cls.warehouse = os.path.join(cls.tempdir, 'warehouse')
-        cls.catalog = CatalogFactory.create({'warehouse': cls.warehouse})
+        cls.catalog = CatalogFactory.create({'warehouse': cls.warehouse, 'native.enabled': False})
         cls.catalog.create_database('default', True)
 
         pa_schema = pa.schema([
@@ -50,7 +53,7 @@ class TestManifestReadRowRangePerformance(unittest.TestCase):
             ('value', pa.string()),
         ])
         schema = Schema.from_pyarrow_schema(pa_schema, options={
-            'row-tracking.enabled': 'true',
+            'write-only': 'true', 'row-tracking.enabled': 'true',
             'data-evolution.enabled': 'true',
         })
         cls.catalog.create_table('default.test_row_range_perf', schema, False)
@@ -67,7 +70,7 @@ class TestManifestReadRowRangePerformance(unittest.TestCase):
                 'value': [f'v{j}' for j in range(cls.ROWS_PER_COMMIT)],
             }, schema=pa_schema)
             tw.write_arrow(data)
-            cmts = tw.prepare_commit()
+            cmts = python_messages(tw.prepare_commit())
             for msg in cmts:
                 for nf in msg.new_files:
                     nf.first_row_id = start_id
@@ -84,7 +87,8 @@ class TestManifestReadRowRangePerformance(unittest.TestCase):
         for meta in manifest_lists.read_base(snapshot):
             entries.extend(manifest_files.read(meta.file_name, drop_stats=False))
         compacted = manifest_files.rolling_write(
-            entries, cls.table.options.manifest_target_size(), 'manifest-compacted-fixture')
+            entries, cls.table.options.get(py_options.MANIFEST_TARGET_FILE_SIZE).get_bytes(),
+            'manifest-compacted-fixture')
         assert len(compacted) == 1
         manifest_lists.write(snapshot.base_manifest_list, compacted)
 
@@ -92,7 +96,7 @@ class TestManifestReadRowRangePerformance(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tempdir, ignore_errors=True)
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_scan_constructs_only_matching_entries_in_compacted_manifest(self):
         """Querying _ROW_ID BETWEEN 5 AND 14 should construct only the two
         matching files from the externally compacted base manifest."""
@@ -110,7 +114,7 @@ class TestManifestReadRowRangePerformance(unittest.TestCase):
             rb = self.table.new_read_builder().with_filter(predicate)
             splits = rb.new_scan().plan().splits()
 
-        total_files = sum(len(s.files) for s in splits)
+        total_files = sum(len(split_files(s)) for s in splits)
         self.assertEqual(total_files, 2)
 
         actual = self.table.new_read_builder().with_filter(predicate) \
@@ -142,7 +146,7 @@ class TestManifestReadRowRangePerformance(unittest.TestCase):
         tw, tc = wb.new_write(), wb.new_commit()
         tw.write_arrow(pa.Table.from_pydict(
             {'id': list(range(10)), 'value': ['old'] * 10}, schema=pa_schema))
-        cmts = tw.prepare_commit()
+        cmts = python_messages(tw.prepare_commit())
         for m in cmts:
             for nf in m.new_files:
                 nf.first_row_id = 0
@@ -156,7 +160,7 @@ class TestManifestReadRowRangePerformance(unittest.TestCase):
         tc = wb.new_commit()
         tw.write_arrow(pa.Table.from_pydict(
             {'id': list(range(10)), 'value': ['new'] * 10}, schema=pa_schema))
-        cmts = tw.prepare_commit()
+        cmts = python_messages(tw.prepare_commit())
         for m in cmts:
             for nf in m.new_files:
                 nf.first_row_id = 0
@@ -168,7 +172,7 @@ class TestManifestReadRowRangePerformance(unittest.TestCase):
         tw, tc = wb.new_write(), wb.new_commit()
         tw.write_arrow(pa.Table.from_pydict(
             {'id': list(range(100, 110)), 'value': ['other'] * 10}, schema=pa_schema))
-        cmts = tw.prepare_commit()
+        cmts = python_messages(tw.prepare_commit())
         for m in cmts:
             for nf in m.new_files:
                 nf.first_row_id = 100

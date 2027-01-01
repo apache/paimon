@@ -14,16 +14,11 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-from typing import Any, Dict
-
-from pypaimon.management.java_string import is_blank, utf8_length
+from pypaimon.common.java_string import is_blank, utf8_length
 
 
 class ColumnMask:
     MAX_TRANSFORM_BYTES = 60 * 1024
-
-    FIELD_ON_COLUMN = "onColumn"
-    FIELD_TRANSFORM = "transform"
 
     def __init__(self, on_column: str, transform: str):
         if is_blank(on_column):
@@ -40,10 +35,3 @@ class ColumnMask:
 
     def get_transform(self) -> str:
         return self._transform
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {self.FIELD_ON_COLUMN: self._on_column, self.FIELD_TRANSFORM: self._transform}
-
-    @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "ColumnMask":
-        return cls(data.get(cls.FIELD_ON_COLUMN), data.get(cls.FIELD_TRANSFORM))
