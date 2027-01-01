@@ -17,6 +17,7 @@
 
 """Exact row filtering for data-evolution search candidates."""
 
+from pypaimon.common.read_support import managed_arrow_reader
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.predicate_builder import try_optimize_like
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
@@ -92,7 +93,7 @@ def matching_rows(table, predicate, candidates, partition_filter=None, snapshot=
     if partition_filter is not None:
         builder = builder.with_partition_filter(partition_filter)
     splits = builder.new_scan().with_row_ranges(candidates.to_range_list()).plan().splits()
-    with builder.new_read()._to_managed_arrow_batch_reader(splits) as batch_reader:
+    with managed_arrow_reader(builder.new_read(), splits) as batch_reader:
         for batch in batch_reader:
             for row_id in batch.column(SpecialFields.ROW_ID.name).to_pylist():
                 matched.add(row_id)

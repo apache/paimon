@@ -682,9 +682,8 @@ def _query_schema_and_paths(query):
     })
     builder = query._configured_read_builder(table)
     schema = table_arrow_schema(table, builder._output_fields())
-    paths = builder._output_name_paths()
-    if paths is None:
-        paths = [[field.name] for field in schema]
+    projection = builder.output_projection()
+    paths = [path for _, path in projection.columns] if projection else [[field.name] for field in schema]
     return schema, paths
 
 
@@ -785,14 +784,7 @@ class _RowIdFetcher:
         })
         plan_builder = table.new_read_builder()
         if visible_projection is not None:
-            plan_projection = visible_projection
-            projected = table.new_read_builder().with_projection(
-                visible_projection)
-            projected_paths = projected._output_name_paths()
-            if projected_paths is not None:
-                plan_projection = list(dict.fromkeys(
-                    path[0] for path in projected_paths))
-            plan_builder = plan_builder.with_projection(plan_projection)
+            plan_builder.with_projection(list(dict.fromkeys(path[0] for path in visible_paths)))
         query._apply_filters(plan_builder)
         projection = visible_projection or [field.name for field in table.fields]
         self._read, splits, self._schema, self.metadata_plan = table._temporal.payload_read(

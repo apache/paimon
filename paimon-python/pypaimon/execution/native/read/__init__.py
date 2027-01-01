@@ -37,13 +37,11 @@ blob_as_descriptor = False
 
 
 class NativeReadBuilder(ReadBuilder):
-    schema_for_fields = staticmethod(schema_for_fields)
-
     def new_scan(self):
         builder = new_read_builder(
             self.table, predicate=self._validated_filter(), limit=self._limit, update_read=self._update_read)
         if self._read_type is not None:
-            builder.with_projection([field.name for field in self._read_type])
+            builder.with_read_type(self._read_type)
         if isinstance(self._partition_filter, dict):
             builder.with_partition_filter(spec=self._partition_filter)
         elif self._partition_filter is not None:

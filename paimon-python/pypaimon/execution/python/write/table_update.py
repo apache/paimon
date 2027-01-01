@@ -647,7 +647,7 @@ class ShardTableUpdator:
         read_builder = self.table.new_read_builder()
         read_builder.with_projection(self.projection)
         requested_read = read_builder.new_read()
-        output_schema = requested_read._output_arrow_schema()
+        output_schema = requested_read._read_options.output_schema()
         read_type = list(read_builder.read_type())
         if not any(field.name == SpecialFields.ROW_ID.name for field in read_type):
             read_type.append(SpecialFields.ROW_ID)

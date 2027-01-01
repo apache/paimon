@@ -64,7 +64,7 @@ def test_native_multiset_schema_and_round_trip(tmp_path):
     result = read.to_arrow(builder.new_scan().plan())
     assert result.to_pylist() == [{'id': 1, 'bag': [('orange', 2)]}]
     assert result.schema.field('bag').nullable
-    assert result.schema.equals(read._output_arrow_schema(), check_metadata=True)
+    assert result.schema.equals(read._read_options.output_schema(), check_metadata=True)
 
     audit = catalog.get_table('default.t$audit_log').new_read_builder().with_projection(['bag'])
     assert audit.new_read().to_arrow([]).schema.equals(audit.arrow_schema(), check_metadata=True)

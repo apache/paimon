@@ -560,7 +560,7 @@ def test_preplanned_ray_worker_keeps_update_mode_and_task_limit(tmp_path, native
         provider = driver.to_ray(plan)
     factory = cloudpickle.loads(cloudpickle.dumps(provider.reader_factory(1)))
     worker = factory()
-    assert worker.update_read
+    assert worker._read_options.update_read
     assert worker.to_arrow(plan).to_pydict() == {'id': [10], '_ROW_ID': [0]}
     assert driver.limit is None
     assert driver.to_arrow(plan).to_pydict() == {'id': [10, 20], '_ROW_ID': [0, 1]}

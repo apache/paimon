@@ -1222,7 +1222,7 @@ class PythonReader(ReadOptions, TorchReadMixin, source.TableRead):
         """
         return self._execution._materialize(splits, parallelism, blob_parallelism)
 
-    def _output_arrow_schema(self):
+    def output_schema(self):
         """Describe the logical projection without opening a reader."""
         return output_schema(read_arrow_schema(self.read_type), self.output_projection)
 

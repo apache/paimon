@@ -22,6 +22,7 @@ and order never change the reader type.
 """
 
 from copy import copy
+from dataclasses import replace
 from typing import Iterable, List, NamedTuple, Set
 
 import pyarrow as pa
@@ -69,6 +70,26 @@ class OutputProjection(NamedTuple):
     def predicate_paths(self):
         # Named aliases only describe results. List projections also name predicate leaves.
         return None if self.named else self.nested_name_paths()
+
+
+def bind_read_type(table, fields, projection):
+    """Keep physical names for planning and express explicit field renames as output aliases."""
+    if fields is None:
+        return None, projection
+    fields = tuple(fields)
+    if projection is not None or not fields:
+        return fields, projection
+    names = {f.id: f.name for f in table.fields}
+    sources = {}
+    columns = []
+    for field in fields:
+        name = names.get(field.id, field.name)
+        source = field if name == field.name else replace(field, name=name)
+        if sources.setdefault(field.id, source) != source:
+            raise ValueError("Conflicting read types for field %r" % name)
+        columns.append((field.name, [name]))
+    sources = tuple(sources.values())
+    return sources, None if sources == fields else OutputProjection(columns, named=True)
 
 
 def project_columns(fields, columns):

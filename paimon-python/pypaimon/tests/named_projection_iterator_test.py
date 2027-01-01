@@ -191,7 +191,7 @@ def test_named_iterator_adapts_native_batches(projected_table, stop):
     read, splits = builder.new_read(), builder.new_scan().plan().splits()
     # The SDK has already resolved aliases and repeated columns. The user
     # column named rowkind shares a name with the transport column.
-    schema = _add_row_kind_to_schema(read._output_arrow_schema(), 'rowkind')
+    schema = _add_row_kind_to_schema(read._read_options.output_schema(), 'rowkind')
     cities = ['Hangzhou', None, None, 'Beijing']
     ids = [1, 2, 3, 4]
     batch = pa.record_batch([['+I', '-U', '+U', '-D'], cities, ids, ['web', None, None, 'api'],
@@ -227,7 +227,7 @@ def test_named_iterator_adapts_native_batches(projected_table, stop):
     ]
     assert actual == ([] if stop == 'zero_limit' else expected if stop == 'exhaust' else expected[:1])
     assert closed == ([] if stop == 'zero_limit' else [True])
-    assert read.include_row_kind is False
+    assert read._read_options.include_row_kind is False
 
 
 def test_named_iterator_keeps_map_key_authorization_boundary(projected_table):

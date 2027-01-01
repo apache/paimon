@@ -94,7 +94,7 @@ def _read(table, projection=None, predicate=None, limit=None):
             stack.enter_context(patch.object(
                 type(plan), 'splits', side_effect=AssertionError('Materialized authorized plan')))
             stack.enter_context(patch(
-                'pypaimon.execution.python.read.table_read.PythonReader._output_arrow_schema',
+                'pypaimon.execution.native.read.table_read._ReadContext.output_schema',
                 side_effect=AssertionError('Python recomputed an authorized native schema')))
         return builder.new_read().to_arrow(plan)
 

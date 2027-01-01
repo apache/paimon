@@ -262,13 +262,13 @@ class PlanTest(unittest.TestCase):
         sdk = table._native_table.return_value.new_read_builder.return_value
         table.is_snapshot_pinned.return_value = True
         table.resolve_snapshot.return_value = snapshot = Mock()
-        fields = [DataField(0, 'k', AtomicType('INT'))]
+        fields = table.fields = [DataField(0, 'k', AtomicType('INT'))]
         spec = {'dt': '2026-08-02'}
         builder = NativeReadBuilder(table).with_limit(5).with_read_type(fields)
         builder.with_partition_filter(spec).new_scan()
         sdk.with_snapshot.assert_called_once_with(snapshot)
         sdk.with_limit.assert_called_once_with(5)
-        sdk.with_projection.assert_called_once_with(['k'])
+        sdk.with_read_type.assert_called_once_with(tuple(fields))
         sdk.with_partition_filter.assert_called_once_with(spec=spec)
 
     def test_plan_rejects_unknown_index_result_at_conversion(self):

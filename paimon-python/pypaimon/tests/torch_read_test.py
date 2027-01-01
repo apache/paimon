@@ -85,7 +85,7 @@ class _EmptyTableRead:
     def __init__(self, limit=None):
         self.limit = limit
 
-    def _output_arrow_schema(self):
+    def output_schema(self):
         return pa.schema([])
 
 

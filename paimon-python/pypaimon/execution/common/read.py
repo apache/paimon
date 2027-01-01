@@ -23,7 +23,7 @@ from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.common.predicate_utils import (
     ReadPredicateBuilder, normalize_filter, partition_selector, validate_map_key_filter, validate_predicate_paths)
 from pypaimon.diagnostics.explain import ExplainResult
-from pypaimon.common.read_projection import OutputProjection, output_fields, table_arrow_schema
+from pypaimon.common.read_projection import OutputProjection, bind_read_type, output_fields, table_arrow_schema
 from pypaimon.common.projection_parser import parse_projection
 from pypaimon.schema.data_types import DataField
 from pypaimon.table import source
@@ -71,8 +71,7 @@ class _ReadOptions:
     def with_read_type(self: _Builder, read_type: List[DataField],
                        output_projection: Optional[OutputProjection] = None) -> _Builder:
         """Replace the complete reader request, including any output mapping."""
-        self._read_type = tuple(read_type) if read_type is not None else None
-        self._output_projection = output_projection
+        self._read_type, self._output_projection = bind_read_type(self.table, read_type, output_projection)
         return self
 
     def read_type(self) -> List[DataField]:
@@ -109,7 +108,7 @@ class ReadBuilder(_ReadOptions, source.ReadBuilder):
     _row_ranges = None
 
     def arrow_schema(self):
-        return table_arrow_schema(self.table, None if self._read_type is None else self.read_type())
+        return table_arrow_schema(self.table, self._read_type)
 
     def with_partition_filter(self, partition_filter: Optional[Union[Predicate, dict]]) -> 'ReadBuilder':
         """Restrict scan partitions independently of the row filter.
@@ -132,16 +131,13 @@ class ReadBuilder(_ReadOptions, source.ReadBuilder):
         self._row_ranges = ids
         return self
 
-    def _output_name_paths(self):
-        return self._output_projection.nested_name_paths() if self._output_projection else None
-
     def _output_fields(self):
         return output_fields(self.read_type(), self._output_projection)
 
     def explain(self, verbose: bool = False) -> ExplainResult:
         """Plan once and report pruning, the selected snapshot and optional split details."""
-        from pypaimon.diagnostics.read_explain import explain
-        return explain(self, verbose)
+        from pypaimon.diagnostics.read_explain import explain_with_splits
+        return explain_with_splits(self, verbose)[0]
 
 
 class StreamReadBuilder(_ReadOptions, ABC):

@@ -182,7 +182,7 @@ class _Batches:
 
 def _batch(read, ids, kinds=None):
     # The SDK stream has already applied the output projection and aliases.
-    schema = _add_row_kind_to_schema(read._output_arrow_schema(), 'rowkind')
+    schema = _add_row_kind_to_schema(read._read_options.output_schema(), 'rowkind')
     return pa.record_batch([
         pa.array(kinds or ['+I'] * len(ids)), pa.array(ids, type=pa.int32())], schema=schema)
 
@@ -215,7 +215,7 @@ def test_iterator_is_lazy_and_close_stops_native_input(tmp_path, consume, projec
         iterator.close()
         assert batches.closed == consume
         assert prepare.call_count == int(consume)
-    assert read.include_row_kind is False
+    assert read._read_options.include_row_kind is False
 
 
 @pytest.mark.parametrize('failure', ['read', 'schema', 'kind'])
@@ -256,7 +256,7 @@ def test_iterator_delegates_ordered_global_limit_in_one_native_read(tmp_path, pr
     assert result == [((value,), RowKind.INSERT) for value in [1, 2, 3]]
     native.assert_called_once()
     native.assert_called_once_with(splits + splits, 1)
-    assert not read.include_row_kind
+    assert not read._read_options.include_row_kind
     assert batches.closed
     assert read.limit == 3
 

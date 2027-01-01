@@ -87,7 +87,8 @@ def test_worker_shares_stream_and_keeps_per_query_membership(table, fail_read):
 
     source = batches()
     arrow = _ClosableArrowBatchReader.from_batches(schema, source)
-    read = SimpleNamespace(table=reader._table, _to_managed_arrow_batch_reader=Mock(return_value=arrow))
+    read = SimpleNamespace(_read_options=SimpleNamespace(table=reader._table),
+                           _to_managed_arrow_batch_reader=Mock(return_value=arrow))
     # The closest row for query 1 belongs only to queries 0/2, and vice versa.
     context = (read, reader._vector_column, queries, 1, "l2", {0: [1], 1: [0, 2], 2: [0, 1, 2]})
     if fail_read:

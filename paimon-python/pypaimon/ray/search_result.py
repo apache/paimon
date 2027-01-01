@@ -61,7 +61,7 @@ def read_search_result(query, result, concurrency, remote_args, override_num_blo
         if query._metadata_only_result():
             dataset = ray.data.from_arrow(query._read_global_index_result(selection))
         elif empty_result:
-            empty = reader._output_arrow_schema().empty_table()
+            empty = reader._read_options.output_schema().empty_table()
             dataset = ray.data.from_arrow(query._finish_search_result(empty, selection, added_row_id))
         else:
             plan = builder.new_scan().with_global_index_result(selection).plan()
@@ -79,7 +79,7 @@ def read_search_result(query, result, concurrency, remote_args, override_num_blo
                 return finish._finish_search_result(batch, selection, False)
 
             dataset = dataset.map_batches(finish_batch, batch_format="pyarrow")
-            empty = finish_batch(reader._output_arrow_schema().empty_table())
+            empty = finish_batch(reader._read_options.output_schema().empty_table())
             if query._sort_by_score:
                 dataset = dataset.sort([finish._score_column, row_id], descending=[True, False])
                 if not query._score_column:

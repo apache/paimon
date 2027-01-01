@@ -26,8 +26,7 @@ def restore_scan(builder, ranges, result, shuffle, shard, row_slice):
     if result is not None:
         scan.with_global_index_result(result)
     if shuffle is not None:
-        from decimal import Decimal
-        scan.with_chunk_shuffle(int(Decimal(shuffle[0])), shuffle[1])
+        scan.with_chunk_shuffle(*shuffle)
     if shard is not None:
         scan.with_shard(*shard[:2], balanced=shard[2])
     if row_slice is not None:

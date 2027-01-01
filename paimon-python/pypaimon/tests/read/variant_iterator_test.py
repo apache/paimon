@@ -126,7 +126,7 @@ def test_variant_iterator_matches_arrow(variant_builder, limit):
     with read.to_arrow_batch_reader(splits, parallelism=1) as batches:
         assert [tuple(row.values()) for batch in batches for row in batch.to_pylist()] == expected
     assert _rows(read.to_iterator([])) == []
-    assert read.include_row_kind is False
+    assert read._read_options.include_row_kind is False
 
 
 def test_variant_iterator_propagates_strict_cast_errors(variant_builder):
@@ -215,7 +215,7 @@ def test_variant_iterator_preserves_row_kinds(variant_builder):
     builder, _ = variant_builder
     read = builder.new_read()
     kinds = ['+I', '-U', '+U', '-D']
-    schema = _add_row_kind_to_schema(read._output_arrow_schema(), 'rowkind')
+    schema = _add_row_kind_to_schema(read._read_options.output_schema(), 'rowkind')
     batch = pa.RecordBatch.from_pylist([
         {'rowkind': kind, 'score': 1.25, 'identifier': index + 1,
          'score_copy': 1.25, 'good': 2.5, 'identifier_copy': index + 1}

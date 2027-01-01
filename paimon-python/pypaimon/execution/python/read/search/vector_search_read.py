@@ -29,6 +29,7 @@ from typing import (
     TYPE_CHECKING, Callable, Container, Dict, Generator, Iterable, Iterator, List, Optional, Sequence, Tuple,
 )
 
+from pypaimon.common.read_support import managed_arrow_reader
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
@@ -60,7 +61,7 @@ if TYPE_CHECKING:
 
     from pypaimon.execution.python.read.search.vector_scoring import Vector
     from pypaimon.table.source.split import Split
-    from pypaimon.execution.python.read.table_read import PythonReader
+    from pypaimon.table.source import TableRead
 
     _BatchStream = Generator[pa.RecordBatch, None, None]
 
@@ -385,13 +386,13 @@ class AbstractVectorSearchReadImpl:
         if not raw_row_ranges:
             return DictBasedScoredIndexResult({})
 
-        table_read: "PythonReader"
+        table_read: "TableRead"
         splits: "List[Split]"
         table_read, splits = self._plan_raw_read(raw_row_ranges, include_filter, snapshot)
         metric = self._search_metric(index_type)
-        workers = _raw_read_workers(table_read, len(splits))
+        workers = self._raw_read_workers(len(splits))
         if workers <= 1:
-            source = table_read._to_managed_arrow_batch_reader(splits)
+            source = managed_arrow_reader(table_read, splits)
         else:
             source = closing(_parallel_raw_batches(table_read, splits, workers))
 
@@ -431,6 +432,10 @@ class AbstractVectorSearchReadImpl:
                     raise ValueError("Ray vector search cannot rank NaN scores.")
                 yield row_id, score
             del block, row_ids, vectors
+
+    def _raw_read_workers(self, num_splits: int) -> int:
+        parallelism = self._table.options.get(py_options.READ_PARALLELISM)
+        return min(num_splits, py_options.read_parallelism(parallelism, None, num_splits))
 
     def _plan_raw_read(self, raw_row_ranges, include_filter, snapshot=None):
         read_table = global_index_live_row_filter.table_at_snapshot(
@@ -615,7 +620,7 @@ class AbstractVectorSearchReadImpl:
             union_candidates.to_range_list(), include_filter=False, snapshot=snapshot)
         metric = self._search_metric(index_type)
         query_vectors = [self._scoring_query(q, metric) for q in query_vectors]
-        workers = _raw_read_workers(table_read, len(splits))
+        workers = self._raw_read_workers(len(splits))
         if workers <= 1:
             return self._score_refine_splits(
                 table_read, splits, queries_by_row, query_vectors)
@@ -636,7 +641,7 @@ class AbstractVectorSearchReadImpl:
 
     def _score_refine_splits(self, table_read, splits, queries_by_row, query_vectors):
         heaps = [[] for _ in query_vectors]
-        with table_read._to_managed_arrow_batch_reader(splits) as batch_reader:
+        with managed_arrow_reader(table_read, splits) as batch_reader:
             for batch in batch_reader:
                 row_ids = batch.column(SpecialFields.ROW_ID.name).to_pylist()
                 vectors = batch.column(self._vector_column.name)
@@ -816,7 +821,7 @@ class BatchVectorSearchReadImpl(AbstractVectorSearchReadImpl,
         table_read, splits = self._plan_raw_read(raw_row_ranges, True, snapshot)
         metric = self._search_metric(index_type)
         queries = [self._scoring_query(q, metric) for q in self._query_vectors]
-        workers = _raw_read_workers(table_read, len(splits))
+        workers = self._raw_read_workers(len(splits))
         if workers <= 1:
             return self._score_raw_splits(table_read, splits, queries)
 
@@ -834,7 +839,7 @@ class BatchVectorSearchReadImpl(AbstractVectorSearchReadImpl,
         return [_scored_result(heap) for heap in heaps]
 
     def _score_raw_splits(self, table_read, splits, queries):
-        with table_read._to_managed_arrow_batch_reader(splits) as batch_reader:
+        with managed_arrow_reader(table_read, splits) as batch_reader:
             return self._score_raw_batch_queries(batch_reader, queries)
 
     def _score_raw_batch_queries(self, batches, queries):
@@ -854,13 +859,8 @@ class BatchVectorSearchReadImpl(AbstractVectorSearchReadImpl,
         return [_scored_result(heap) for heap in heaps]
 
 
-def _raw_read_workers(table_read: "PythonReader", num_splits: int) -> int:
-    parallelism = table_read.table.options.get(py_options.READ_PARALLELISM)
-    return min(num_splits, py_options.read_parallelism(parallelism, None, num_splits))
-
-
 def _parallel_raw_batches(
-    table_read: "PythonReader", splits: "List[Split]", workers: int,
+    table_read: "TableRead", splits: "List[Split]", workers: int,
 ) -> "_BatchStream":
     """Yield ready batches, with at most one outstanding read per split group."""
     # Readers may be suspended after yielding. Join all in-flight reads
@@ -891,11 +891,11 @@ def _parallel_raw_batches(
 
 
 def _open_prefetched_batches(
-    table_read: "PythonReader", splits: "List[Split]", streams: ExitStack,
+    table_read: "TableRead", splits: "List[Split]", streams: ExitStack,
 ) -> "_BatchStream":
     """Open on the caller thread and register cleanup before submitting the first read."""
     reader_scope = streams.enter_context(ExitStack())
-    reader = reader_scope.enter_context(table_read._to_managed_arrow_batch_reader(splits))
+    reader = reader_scope.enter_context(managed_arrow_reader(table_read, splits))
     batches = _read_one_batch_ahead(reader, reader_scope.close)
     return streams.enter_context(closing(batches))
 

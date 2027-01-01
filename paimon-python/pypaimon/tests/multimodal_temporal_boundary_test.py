@@ -107,7 +107,7 @@ def test_temporal_cache_is_shared_only_within_one_python_join():
     from types import SimpleNamespace
     from pypaimon.execution.python.read.temporal import _payload_reader, payload_cache
 
-    builder = SimpleNamespace(_output_name_paths=lambda: None,
+    builder = SimpleNamespace(output_projection=lambda: None,
                               new_read=lambda: SimpleNamespace(_execution=SimpleNamespace()))
     cache = payload_cache()
     first = _payload_reader(builder, cache)

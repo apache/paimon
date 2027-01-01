@@ -22,6 +22,7 @@ from collections import Counter
 from dataclasses import replace
 from itertools import chain
 
+from pypaimon.common.read_support import managed_arrow_reader
 from pypaimon.execution.python.read.search.global_index_row_filter import string_match_fields
 from pypaimon.execution.python.read.search.batch_vector_search import BatchVectorSearch
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
@@ -247,8 +248,8 @@ def _index_tasks(operation, context, splits, predicate, scalar_operation=None):
 
 def _search_raw_split(context, split):
     table_read, column, query, limit, metric = context
-    scorer = DataEvolutionVectorRead(table_read.table, limit, column, query)
-    with table_read._to_managed_arrow_batch_reader([split]) as batch_reader:
+    scorer = DataEvolutionVectorRead(table_read._read_options.table, limit, column, query)
+    with managed_arrow_reader(table_read, [split]) as batch_reader:
         return _scores(scorer._score_raw_batches(batch_reader, query, metric, reject_nan=True))
 
 
@@ -290,15 +291,15 @@ def _search_batch_index_split(context, split, scalar_filter=None):
 
 def _search_batch_raw_split(context, split):
     table_read, column, queries, limit, metric = context
-    scorer = BatchVectorSearchReadImpl(table_read.table, limit, column, queries)
+    scorer = BatchVectorSearchReadImpl(table_read._read_options.table, limit, column, queries)
     prepared = [scorer._scoring_query(q, metric) for q in queries]
-    with table_read._to_managed_arrow_batch_reader([split]) as batch_reader:
+    with managed_arrow_reader(table_read, [split]) as batch_reader:
         return [_batch_scores(result) for result in scorer._score_raw_batch_queries(batch_reader, prepared)]
 
 
 def _search_batch_refine_split(context, split):
     table_read, column, queries, limit, metric, queries_by_row = context
-    scorer = BatchVectorSearchReadImpl(table_read.table, limit, column, queries)
+    scorer = BatchVectorSearchReadImpl(table_read._read_options.table, limit, column, queries)
     prepared = [scorer._scoring_query(q, metric) for q in queries]
     # Read the candidate union once, scoring each row only for its own queries.
     return [_batch_scores(result) for result in scorer._score_refine_splits(

@@ -44,7 +44,7 @@ class _Split:
 
 def _builder():
     table = SimpleNamespace(
-        is_primary_key_table=False, partition_keys=['pt'],
+        is_primary_key_table=False, partition_keys=['pt'], fields=[DataField(0, 'pt', AtomicType('INT'))],
         options=CoreOptions.from_dict({'data-evolution.enabled': 'true'}))
     return ReadBuilder(table).with_limit(10)
 

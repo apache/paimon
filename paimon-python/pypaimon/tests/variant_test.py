@@ -1491,7 +1491,7 @@ class TestVariantPaimonTable(unittest.TestCase):
                     field.type.fields[0].description,
                     '__VARIANT_METADATA$.ratio;false;UTC')
                 self.assertEqual(
-                    read._output_arrow_schema().field('ratio').type,
+                    read._read_options.output_schema().field('ratio').type,
                     pa.float32())
                 if isinstance(table, RustTable):
                     projected = read.to_arrow(splits)

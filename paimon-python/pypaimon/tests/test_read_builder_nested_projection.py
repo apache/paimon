@@ -277,7 +277,7 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
         names = [f.name for f in rb.read_type()]
         self.assertEqual(names, ['val', 'pk'])
         # No nested paths derived; only names are stored.
-        self.assertIsNone(rb._output_name_paths())
+        self.assertIsNone(rb.output_projection().nested_name_paths())
 
     def test_direct_read_elides_identity_but_retains_nested_adapter(self):
         table = python_table(self.table)
@@ -297,7 +297,7 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
     def test_named_ordinary_columns_keep_aliases_without_native_read(self):
         read = python_table(self.table).new_read_builder().with_projection({
             'value': 'val', 'key': 'pk'}).new_read()
-        self.assertEqual(['value', 'key'], read._output_arrow_schema().names)
+        self.assertEqual(['value', 'key'], read._read_options.output_schema().names)
         batch = pa.record_batch([
             pa.array(['x']), pa.array([7], type=pa.int64()),
         ], names=['val', 'pk'])
@@ -344,17 +344,17 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
     def test_dotted_name_resolves_to_nested_path(self):
         rb = self.table.new_read_builder().with_projection(
             ['mv.latest_version', 'pk'])
-        self.assertEqual(rb._output_name_paths(), [['mv', 'latest_version'], ['pk']])
+        self.assertEqual(rb.output_projection().nested_name_paths(), [['mv', 'latest_version'], ['pk']])
         names = [f.name for f in rb.read_type()]
         self.assertEqual(names, ['mv', 'pk'])
         self.assertEqual(['latest_version'], [f.name for f in rb.read_type()[0].type.fields])
-        self.assertEqual(['mv_latest_version', 'pk'], rb.new_read()._output_arrow_schema().names)
+        self.assertEqual(['mv_latest_version', 'pk'], rb.new_read()._read_options.output_schema().names)
 
     def test_dotted_name_unknown_top_silently_skipped(self):
         rb = self.table.new_read_builder().with_projection(
             ['nope.x', 'val'])
         # Only 'val' resolved, with no nested field actually selected.
-        self.assertIsNone(rb._output_name_paths())
+        self.assertIsNone(rb.output_projection().nested_name_paths())
         names = [f.name for f in rb.read_type()]
         self.assertEqual(names, ['val'])
 
@@ -362,7 +362,7 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
         rb = self.table.new_read_builder().with_projection(
             ['mv.no_such_subfield', 'pk'])
         # The bad path drops out, the plain name survives.
-        self.assertIsNone(rb._output_name_paths())
+        self.assertIsNone(rb.output_projection().nested_name_paths())
         names = [f.name for f in rb.read_type()]
         self.assertEqual(names, ['pk'])
 
@@ -372,11 +372,11 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
 
         self.assertEqual(
             [['attrs', 'key.with.dots'], ['attrs', 'other']],
-            rb._output_name_paths(),
+            rb.output_projection().nested_name_paths(),
         )
         self.assertEqual(
             ['attrs_key_with_dots', 'attrs_other'],
-            rb.new_read()._output_arrow_schema().names,
+            rb.new_read()._read_options.output_schema().names,
         )
         self.assertEqual(
             ['attrs'], [field.name for field in rb.read_type()])
@@ -424,7 +424,7 @@ class StreamReadBuilderNestedProjectionTest(_ReadBuilderTestBase):
         )
         table_read = stream.with_include_row_kind().new_read()
         self.assertEqual(batch._output_projection, table_read._read_options.output_projection)
-        self.assertTrue(table_read.include_row_kind)
+        self.assertTrue(table_read._read_options.include_row_kind)
 
         # Exercise the configured scan through its public iterator. Native
         # owns its read type in Rust and does not expose Python scanner fields.

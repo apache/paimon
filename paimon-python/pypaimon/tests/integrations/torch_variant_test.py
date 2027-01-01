@@ -255,7 +255,7 @@ def test_map_variant_rows(variant_builder):
     builder, _ = variant_builder
     builder.table = builder.table.copy({'read.parallelism': '1'})
     read, splits = builder.new_read(), builder.new_scan().plan().splits()
-    assert read._output_arrow_schema().field('score').type == pa.float32()
+    assert read._read_options.output_schema().field('score').type == pa.float32()
     _assert_rows(_assert_map_indexing(read, splits), _expected_rows())
 
 

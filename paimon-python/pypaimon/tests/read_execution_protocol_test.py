@@ -36,6 +36,25 @@ from pypaimon.utils.range import Range
 pytestmark = pytest.mark.execution_defaults
 
 
+@pytest.mark.parametrize('native', [False, True])
+def test_explicit_read_type_binds_renamed_field_by_id(tmp_path, native):
+    from dataclasses import replace
+    from pypaimon.schema.data_types import AtomicType
+
+    table = _table(tmp_path, native)
+    source = table.fields[0]
+    renamed = replace(source, name='renamed')
+    builder = table.new_read_builder().with_read_type([renamed, source]).with_filter('id > 1')
+    with pytest.raises(ValueError, match='Conflicting read types'):
+        builder.with_read_type([source, replace(renamed, type=AtomicType('BIGINT'))])
+    scan, read = builder.new_scan(), builder.new_read()
+    builder.with_projection(['id'])
+    plan = pickle.loads(pickle.dumps(scan)).plan()
+    assert read.to_arrow(plan).to_pydict() == {'renamed': [2, 3], 'id': [2, 3]}
+    assert [(row.get_field(0), row.get_field(1)) for row in read.to_iterator(plan)] == [(2, 2), (3, 3)]
+    assert builder.new_read().to_arrow(plan).to_pydict() == {'id': [2, 3]}
+
+
 def test_native_read_and_scan_reuse_sdk_handles(tmp_path):
     import pypaimon_rust as sdk
     builder = _table(tmp_path, native=True).new_read_builder()
@@ -295,7 +314,7 @@ def test_read_round_trip_rebuilds_worker_handles(tmp_path, native):
     restored, short = pickle.loads(pickle.dumps((read, short)))
     assert type(restored) is type(read)
     restored = copy_reader(restored, limit=2)
-    assert restored.update_read and short.update_read
+    assert restored._read_options.update_read and short._read_options.update_read
     assert restored.to_arrow(plan).to_pydict() == {'id': [1, 2]}
     assert short.to_arrow(plan).to_pydict() == {'id': [1]}
 
@@ -311,7 +330,7 @@ def test_ray_worker_preserves_reader_options_without_capturing_handles(tmp_path,
     assert reader.to_arrow(plan).to_pydict() == {'key': [2, 3]}
     factory = PreResolvedSplitProvider.from_read(reader, plan).reader_factory(limit=1)
     worker = pickle.loads(pickle.dumps(factory))()
-    assert worker.update_read
+    assert worker._read_options.update_read
     assert worker.to_arrow(plan).to_pydict() == {'key': [2]}
     assert reader.to_arrow(plan).to_pydict() == {'key': [2, 3]}
 
@@ -333,7 +352,7 @@ def test_native_scan_captures_update_mode_independently_of_later_builder_changes
     assert table.new_read_builder().new_read().to_arrow(ordinary.plan()).to_pydict() == {'id': [1, 2, 3]}
     with pytest.raises(ValueError, match='Update reads require a snapshot scan'):
         update.with_shard(0, 1).plan()
-    assert builder.new_read().update_read
+    assert builder.new_read()._read_options.update_read
 
 
 def test_cached_scanner_does_not_modify_previous_plan_statistics(table):
@@ -394,7 +413,7 @@ def test_native_shard_update_returns_a_pyarrow_stream(tmp_path):
 
 def test_empty_native_arrow_read_uses_rust_schema_without_polling(tmp_path):
     read = _table(tmp_path, native=True).new_read_builder().new_read()
-    with patch.object(type(read), '_output_arrow_schema', side_effect=AssertionError('Python schema')):
+    with patch.object(type(read._read_options), 'output_schema', side_effect=AssertionError('Python schema')):
         reader = read.to_arrow_batch_reader([])
         assert reader.schema.names == ['id']
         assert reader.schema.field('id').metadata[b'PARQUET:field_id'] == b'0'
