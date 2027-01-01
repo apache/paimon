@@ -745,3 +745,12 @@ SELECT * FROM sys.catalog_options;
 1 rows in set
 */
 ```
+
+## Limitations
+
+**Partition range comparisons.** The `files`, `buckets`, `file_key_ranges`, and `file_indexes`
+system tables expose `partition` as a `STRING`. Flink and Spark SQL compare partition values
+lexicographically. For example, `partition < '{3}'` also matches `'{20}'` even when the
+underlying partition key is an `INT`. The Java API uses the underlying partition key type for
+single-column range predicates and compares the full formatted partition string for
+multi-column range predicates.

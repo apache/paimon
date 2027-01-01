@@ -27,8 +27,10 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFilePathFactory;
+import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.predicate.UpperTransform;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.FileStoreTable;
@@ -202,6 +204,39 @@ public class FileIndexesTableTest extends TableTestBase {
         assertThat(read(indexes)).isEmpty();
         assertIndexRows(
                 read(indexes.copy(Collections.singletonMap("scan.snapshot-id", "1"))), "EMBEDDED");
+    }
+
+    @Test
+    public void testPartitionFilterBeforeIndexRead() throws Exception {
+        FileIndexesTable indexes = createTable("PartitionIndexes", "1 B");
+        FileStoreTable table = getTable(identifier("PartitionIndexes"));
+        write(table, GenericRow.of(3, 2));
+
+        PredicateBuilder builder = new PredicateBuilder(FileIndexesTable.TABLE_TYPE);
+        assertThat(readWithFilter(indexes, builder.equal(0, "{02}"))).isEmpty();
+        Predicate other = builder.equal(0, BinaryString.fromString("{2}"));
+        Predicate conflicting = PredicateBuilder.and(builder.equal(0, "{1}"), other);
+        assertThat(indexes.newScan().withFilter(conflicting).plan().splits()).isEmpty();
+
+        List<InternalRow> rows = readWithFilter(indexes, other);
+        assertThat(rows).extracting(row -> row.getString(0).toString()).containsOnly("{2}");
+        int indexPath = builder.indexOf("index_file_path");
+        Path missing = new Path(rows.get(0).getString(indexPath).toString());
+        assertThat(table.fileIO().delete(missing, false)).isTrue();
+
+        // Even a residual partition filter must run before opening the excluded index.
+        UpperTransform upper =
+                new UpperTransform(
+                        Collections.singletonList(
+                                new FieldRef(0, "partition", DataTypes.STRING())));
+        Predicate target = builder.equal(upper, BinaryString.fromString("{1}"));
+        assertThat(readWithFilter(indexes, target))
+                .extracting(row -> row.getString(0).toString())
+                .containsOnly("{1}");
+        assertThat(readWithFilter(indexes, builder.isNull(0))).isEmpty();
+        assertThatThrownBy(() -> readWithFilter(indexes, other))
+                .isInstanceOf(UncheckedIOException.class)
+                .hasMessageContaining(missing.toString());
     }
 
     @Test

@@ -82,6 +82,15 @@ class PaimonSystemTableTest extends PaimonSparkTestBase {
       Row("{2024-10-10, 01}", 0) :: Row("{2024-10-10, 01}", 1) :: Row("{2024-10-10, 01}", 2) :: Nil)
   }
 
+  test("system table: compare partition ranges as strings") {
+    sql("CREATE TABLE T (a INT, pt INT) PARTITIONED BY (pt)")
+    sql("INSERT INTO T VALUES (1, 1), (2, 2), (3, 20), (4, 4)")
+
+    checkAnswer(
+      sql("SELECT `partition` FROM `T$files` WHERE `partition` BETWEEN '{1}' AND '{3}'"),
+      Seq(Row("{1}"), Row("{2}"), Row("{20}")))
+  }
+
   test("system table: date partition table") {
     sql(s"""
            |CREATE TABLE T (a INT, p1 DATE, p2 INT)
