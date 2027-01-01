@@ -44,6 +44,26 @@ public final class PartitionTopNUtils {
                     "Cannot find top partitions for a non-partitioned table.");
         }
         validateParameters(partitionType, num, partitionFieldCount);
+        if (num == 1 && partitionFieldCount == partitionType.getFieldCount()) {
+            RecordComparator comparator =
+                    CodeGenUtils.newRecordComparator(partitionType.getFieldTypes());
+            BinaryRow maxPartition = null;
+            for (PartitionEntry entry : partitionEntries) {
+                if (entry.fileCount() <= 0) {
+                    continue;
+                }
+                BinaryRow partition = entry.partition();
+                if (maxPartition == null || comparator.compare(partition, maxPartition) > 0) {
+                    maxPartition = partition;
+                }
+            }
+            List<BinaryRow> result = new ArrayList<>(1);
+            if (maxPartition != null) {
+                result.add(maxPartition);
+            }
+            return result;
+        }
+
         List<List<BinaryRow>> groups =
                 partitionGroupsDescending(
                         partitionEntries.stream()
