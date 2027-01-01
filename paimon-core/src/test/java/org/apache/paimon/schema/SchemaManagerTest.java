@@ -913,23 +913,36 @@ public class SchemaManagerTest {
                 .containsEntry("fields.renamed_metrics.map.storage-layout", "shared-shredding");
     }
 
+    private static Schema rowKindSchema() {
+        return Schema.newBuilder()
+                .column("id", DataTypes.INT())
+                .column("op", DataTypes.STRING())
+                .column("other", DataTypes.STRING())
+                .primaryKey("id")
+                .option("bucket", "1")
+                .option(CoreOptions.ROWKIND_FIELD.key(), "op")
+                .build();
+    }
+
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    public void testRenameRowKindField(boolean reuseName) throws Exception {
-        Schema schema =
-                Schema.newBuilder()
-                        .column("id", DataTypes.INT())
-                        .column("op", DataTypes.STRING())
-                        .column("other", DataTypes.STRING())
-                        .primaryKey("id")
-                        .option(CoreOptions.ROWKIND_FIELD.key(), "op")
-                        .build();
-        retryArtificialException(() -> manager.createTable(schema));
+    @CsvSource({
+        "false, false, operation, DELETE",
+        "true, false, operation, DELETE",
+        "true, true, op, INSERT"
+    })
+    public void testRenameRowKindField(
+            boolean reuseName, boolean reselect, String expectedField, RowKind expectedKind)
+            throws Exception {
+        retryArtificialException(() -> manager.createTable(rowKindSchema()));
 
         List<SchemaChange> changes = new ArrayList<>();
         changes.add(SchemaChange.renameColumn("op", "operation"));
         if (reuseName) {
             changes.add(SchemaChange.renameColumn("other", "op"));
+        }
+        if (reselect) {
+            // The option text matches the original value, but now selects a different column.
+            changes.add(SchemaChange.setOption(CoreOptions.ROWKIND_FIELD.key(), "op"));
         }
         TableSchema renamed = retryArtificialException(() -> manager.commitChanges(changes));
 
@@ -937,8 +950,34 @@ public class SchemaManagerTest {
                 RowKindGenerator.create(renamed, CoreOptions.fromMap(renamed.options()));
         GenericRow row =
                 GenericRow.of(1, BinaryString.fromString("-D"), BinaryString.fromString("+I"));
-        assertThat(RowKindGenerator.getRowKind(generator, row)).isEqualTo(RowKind.DELETE);
-        assertThat(renamed.options()).containsEntry(CoreOptions.ROWKIND_FIELD.key(), "operation");
+        assertThat(RowKindGenerator.getRowKind(generator, row)).isEqualTo(expectedKind);
+        assertThat(renamed.options()).containsEntry(CoreOptions.ROWKIND_FIELD.key(), expectedField);
+    }
+
+    @Test
+    public void testRenameRowKindFieldWithSnapshot() throws Exception {
+        Path tableRoot = new Path(tempDir.toString(), "table");
+        SchemaManager manager = new FileSystemSchemaManager(LocalFileIO.create(), tableRoot);
+        manager.createTable(rowKindSchema());
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), tableRoot);
+        try (TableWriteImpl<?> write = table.newWrite("u");
+                TableCommitImpl commit = table.newCommit("u")) {
+            write.write(GenericRow.of(1, BinaryString.fromString("+I"), null), 0);
+            commit.commit(1, write.prepareCommit(false, 1));
+        }
+
+        SchemaChange rename = SchemaChange.renameColumn("op", "operation");
+        SchemaChange reuse = SchemaChange.renameColumn("other", "op");
+        String key = CoreOptions.ROWKIND_FIELD.key();
+        assertThatThrownBy(
+                        () ->
+                                manager.commitChanges(
+                                        rename, reuse, SchemaChange.setOption(key, "op")))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("Change 'rowkind.field' is not supported yet.");
+        TableSchema renamed =
+                manager.commitChanges(rename, reuse, SchemaChange.setOption(key, "operation"));
+        assertThat(renamed.options()).containsEntry(key, "operation");
     }
 
     @Test

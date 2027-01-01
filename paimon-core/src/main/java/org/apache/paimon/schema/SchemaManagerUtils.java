@@ -97,6 +97,7 @@ import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELE
 import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP;
 import static org.apache.paimon.CoreOptions.PK_CLUSTERING_OVERRIDE;
 import static org.apache.paimon.CoreOptions.PRODUCT_FAIL_ON_OVERFLOW;
+import static org.apache.paimon.CoreOptions.ROWKIND_FIELD;
 import static org.apache.paimon.CoreOptions.SEQUENCE_FIELD;
 import static org.apache.paimon.CoreOptions.SUM_FAIL_ON_OVERFLOW;
 import static org.apache.paimon.catalog.AbstractCatalog.DB_SUFFIX;
@@ -165,7 +166,11 @@ final class SchemaManagerUtils {
         for (SchemaChange change : changes) {
             if (change instanceof SetOption) {
                 SetOption setOption = (SetOption) change;
-                String oldValue = oldOptions.get(setOption.key());
+                // Compare the row kind column by its current name after any preceding renames.
+                String oldValue =
+                        ROWKIND_FIELD.key().equals(setOption.key())
+                                ? newOptions.get(setOption.key())
+                                : oldOptions.get(setOption.key());
                 String newValue = setOption.value();
                 boolean unchanged =
                         Objects.equals(oldValue, newValue)
@@ -329,9 +334,7 @@ final class SchemaManagerUtils {
                             if (rename.fieldNames().length == 1) {
                                 // Follow the field before a later change can reuse its old name.
                                 newOptions.replace(
-                                        CoreOptions.ROWKIND_FIELD.key(),
-                                        fieldName,
-                                        rename.newName());
+                                        ROWKIND_FIELD.key(), fieldName, rename.newName());
                                 moveStatsMode(rename, newOptions, statsModeSources);
                             }
                             return;
