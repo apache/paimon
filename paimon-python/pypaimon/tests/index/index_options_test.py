@@ -104,6 +104,7 @@ def test_defers_field_option_parsing_to_rust(tmp_path, field_options):
     assert actual['fields.embedding.index-options'] == field_options
 
 
+@pytest.mark.execution_defaults
 @pytest.mark.parametrize('streaming', [False, True])
 def test_distinct_scalar_field_options_reach_native_scan(tmp_path, streaming):
     table = _table(tmp_path, False, {
@@ -128,6 +129,7 @@ def test_distinct_scalar_field_options_reach_native_scan(tmp_path, streaming):
     assert options['fields.amount.index-options'] != options['fields.other.index-options']
 
 
+@pytest.mark.execution_defaults
 @pytest.mark.parametrize('global_index', [True, False])
 def test_index_field_options_do_not_disable_native_physical_reads(tmp_path, global_index):
     table = _table(tmp_path, False, {
