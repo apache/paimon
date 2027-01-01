@@ -437,7 +437,7 @@ public class HttpClient implements RESTClient {
         }
     }
 
-    static <T> T decode(String body, Class<T> type, RequestMode mode)
+    private static <T> T decode(String body, Class<T> type, RequestMode mode)
             throws JsonProcessingException {
         if (mode != RequestMode.STRICT) {
             return RESTApi.fromJson(body, type);

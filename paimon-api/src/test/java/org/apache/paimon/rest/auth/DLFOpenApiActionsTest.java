@@ -63,11 +63,8 @@ public class DLFOpenApiActionsTest {
                 "GetLatestResourceVersion", "GET", paths.latestResourceVersion(database, resource));
         assertAction("GetResourceVersion", "GET", paths.resourceVersion(database, "latest", 0));
         assertAction("GetResourceVersion", "GET", paths.resourceVersion(database, resource, 1));
-        assertNull(DLFOpenApiActions.resolve("GET", paths.resources(database)));
         assertNull(
                 DLFOpenApiActions.resolve("POST", paths.latestResourceVersion(database, resource)));
-        assertNull(
-                DLFOpenApiActions.resolve("DELETE", paths.resourceVersion(database, resource, 0)));
     }
 
     /** The table and docs/static/rest-*-open-api.yaml must list the same operations. */

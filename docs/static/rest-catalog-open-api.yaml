@@ -2960,9 +2960,7 @@ components:
           enum: [".", ".."]
       description: >-
         Use a service base URI without a query or fragment. A mount path is allowed.
-        Callers must validate path parameters for all five operations before
-        selecting a DLF OpenAPI V4 action. Action templates only match the
-        request method and path structure. The prefix must be non-empty and
+        Validate path parameters before sending the request. The prefix must be non-empty and
         must not be "." or "..". The literal prefix %2E becomes %252E on the
         wire. Use well-formed Unicode for the original prefix, database and
         resource names.
