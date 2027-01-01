@@ -932,7 +932,7 @@ public class SchemaManagerTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"plain", "sequential"})
+    @ValueSource(strings = {"plain", "sequential", "dedicated"})
     public void testRenameColumnKeepsMapStorageLayoutOptions(String placementPolicy)
             throws Exception {
         retryArtificialException(
@@ -955,6 +955,15 @@ public class SchemaManagerTest {
                 .containsEntry(
                         "fields.renamed.map.shared-shredding.column-placement-policy",
                         placementPolicy);
+        if ("dedicated".equals(placementPolicy)) {
+            assertThat(latest.get().options())
+                    .doesNotContainKey("fields.metrics.map.shared-shredding.required-keys")
+                    .containsEntry("fields.renamed.map.shared-shredding.required-keys", "b,a");
+            retryArtificialException(
+                    () -> manager.commitChanges(SchemaChange.dropColumn("renamed")));
+            assertThat(retryArtificialException(() -> manager.latest()).get().options())
+                    .doesNotContainKey("fields.renamed.map.shared-shredding.required-keys");
+        }
     }
 
     private Schema mapStorageLayoutSchema(String layout) {
@@ -966,6 +975,9 @@ public class SchemaManagerTest {
         if (layout != null) {
             options.put("fields.metrics.map.storage-layout", layout);
             options.put("fields.metrics.map.shared-shredding.max-columns", "2");
+        }
+        if ("dedicated".equals(placementPolicy)) {
+            options.put("fields.metrics.map.shared-shredding.required-keys", "b,a");
         }
         if (placementPolicy != null) {
             options.put(

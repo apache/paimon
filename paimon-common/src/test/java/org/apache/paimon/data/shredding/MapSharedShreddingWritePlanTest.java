@@ -175,6 +175,37 @@ class MapSharedShreddingWritePlanTest {
         assertThat(physicalMap.getMap(4)).isEqualTo(intKeyMap(0, 90));
     }
 
+    @Test
+    void testDedicatedColumnsAcrossFiles() {
+        RowType type =
+                DataTypes.ROW(
+                        DataTypes.FIELD(
+                                0,
+                                "tags",
+                                DataTypes.MAP(DataTypes.STRING().notNull(), DataTypes.INT())));
+        Options options = new Options();
+        options.setString("fields.tags.map.storage-layout", "shared-shredding");
+        options.setString("fields.tags.map.shared-shredding.column-placement-policy", "dedicated");
+        options.setString("fields.tags.map.shared-shredding.required-keys", "b, a, b");
+        MapSharedShreddingWritePlanFactory factory =
+                new MapSharedShreddingWritePlanFactory(type, options);
+        assertThat(factory.shouldInferWritePlan()).isFalse();
+        ShreddingWritePlan previous = factory.createWritePlan(Collections.emptyList());
+        InternalRow first =
+                previous.toPhysicalRow(GenericRow.of(stringKeyMap("a", 1))).getRow(0, 4);
+        assertThat(first.isNullAt(1)).isTrue();
+        assertThat(first.getInt(2)).isEqualTo(1);
+        factory.onFileCompleted(previous);
+
+        ShreddingWritePlan plan = factory.createWritePlan(Collections.emptyList());
+        InternalRow map =
+                plan.toPhysicalRow(GenericRow.of(stringKeyMap("a", 2, "c", 3, "b", 4)))
+                        .getRow(0, 4);
+        assertThat(map.getInt(1)).isEqualTo(4);
+        assertThat(map.getInt(2)).isEqualTo(2);
+        assertThat(map.getMap(3)).isEqualTo(intKeyMap(2, 3));
+    }
+
     private static MapSharedShreddingWritePlanFactory createFactory(
             RowType logicalType, int maxColumns) {
         return createFactory(logicalType, maxColumns, null);

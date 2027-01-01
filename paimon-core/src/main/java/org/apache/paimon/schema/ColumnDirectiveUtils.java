@@ -448,6 +448,12 @@ public final class ColumnDirectiveUtils {
                             + fieldName
                             + "."
                             + CoreOptions.MAP_SHARED_SHREDDING_COLUMN_PLACEMENT_POLICY);
+            options.remove(
+                    CoreOptions.FIELDS_PREFIX
+                            + "."
+                            + fieldName
+                            + "."
+                            + CoreOptions.MAP_SHARED_SHREDDING_REQUIRED_KEYS);
         }
     }
 

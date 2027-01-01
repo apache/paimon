@@ -38,6 +38,7 @@ public class MapSharedShreddingWritePlanFactory implements ShreddingWritePlanFac
     private final Map<String, Integer> fieldToMaxColumns;
     private final Map<String, MapSharedShreddingColumnPlacementPolicy> fieldToColumnPlacementPolicy;
     private final MapSharedShreddingContext context;
+    private final Map<String, List<String>> requiredKeys = new LinkedHashMap<>();
 
     public MapSharedShreddingWritePlanFactory(RowType logicalRowType, Options options) {
         this.logicalRowType = logicalRowType;
@@ -48,8 +49,12 @@ public class MapSharedShreddingWritePlanFactory implements ShreddingWritePlanFac
                 MapSharedShreddingUtils.buildColumnToNumColumns(shreddingFields, coreOptions);
         this.fieldToColumnPlacementPolicy = new LinkedHashMap<>();
         for (String field : shreddingFields) {
-            fieldToColumnPlacementPolicy.put(
-                    field, coreOptions.mapSharedShreddingColumnPlacementPolicy(field));
+            MapSharedShreddingColumnPlacementPolicy policy =
+                    coreOptions.mapSharedShreddingColumnPlacementPolicy(field);
+            fieldToColumnPlacementPolicy.put(field, policy);
+            if (policy == MapSharedShreddingColumnPlacementPolicy.DEDICATED) {
+                requiredKeys.put(field, coreOptions.mapSharedShreddingRequiredKeys(field));
+            }
         }
         this.context = new MapSharedShreddingContext(fieldToMaxColumns);
     }
@@ -77,8 +82,11 @@ public class MapSharedShreddingWritePlanFactory implements ShreddingWritePlanFac
     @Override
     public ShreddingWritePlan createWritePlan(List<InternalRow> sampleRows) {
         checkArgument(shouldCreateWritePlan(), "MAP shared-shredding write plan is not active.");
+        Map<String, Integer> widths = context.computeNextK();
+        // Dedicated columns keep their configured width across rolling files.
+        requiredKeys.forEach((field, keys) -> widths.put(field, keys.size()));
         return new MapSharedShreddingWritePlan(
-                logicalRowType, context.computeNextK(), fieldToColumnPlacementPolicy);
+                logicalRowType, widths, fieldToColumnPlacementPolicy, requiredKeys);
     }
 
     @Override

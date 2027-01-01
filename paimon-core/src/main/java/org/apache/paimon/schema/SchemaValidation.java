@@ -21,6 +21,7 @@ package org.apache.paimon.schema;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.CoreOptions.ChangelogProducer;
 import org.apache.paimon.CoreOptions.ExternalPathStrategy;
+import org.apache.paimon.CoreOptions.MapSharedShreddingColumnPlacementPolicy;
 import org.apache.paimon.CoreOptions.MapStorageLayout;
 import org.apache.paimon.CoreOptions.MergeEngine;
 import org.apache.paimon.TableType;
@@ -1026,8 +1027,24 @@ public class SchemaValidation {
                                 "Column '%s' is configured with map.storage-layout=shared-shredding but its map key type is nullable.",
                                 fieldName));
             }
-            options.mapSharedShreddingMaxColumns(fieldName);
-            options.mapSharedShreddingColumnPlacementPolicy(fieldName);
+            int maxColumns = options.mapSharedShreddingMaxColumns(fieldName);
+            List<String> required = options.mapSharedShreddingRequiredKeys(fieldName);
+            if (options.mapSharedShreddingColumnPlacementPolicy(fieldName)
+                    == MapSharedShreddingColumnPlacementPolicy.DEDICATED) {
+                checkArgument(
+                        !required.isEmpty(),
+                        "Dedicated column '%s' needs required-keys.",
+                        fieldName);
+                checkArgument(
+                        required.size() <= maxColumns,
+                        "The number of required-keys for '%s' exceeds max-columns.",
+                        fieldName);
+            } else {
+                checkArgument(
+                        required.isEmpty(),
+                        "Column '%s' requires the dedicated policy to use required-keys.",
+                        fieldName);
+            }
         }
 
         if (hasSharedShredding) {

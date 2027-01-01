@@ -114,6 +114,9 @@ public class CoreOptions implements Serializable {
     public static final String MAP_SHARED_SHREDDING_COLUMN_PLACEMENT_POLICY =
             "map.shared-shredding.column-placement-policy";
 
+    public static final String MAP_SHARED_SHREDDING_REQUIRED_KEYS =
+            "map.shared-shredding.required-keys";
+
     public static final String FILE_INDEX = "file-index";
 
     public static final String COLUMNS = "columns";
@@ -6406,6 +6409,20 @@ public class CoreOptions implements Serializable {
                         .defaultValue(MapSharedShreddingColumnPlacementPolicy.LRU));
     }
 
+    public List<String> mapSharedShreddingRequiredKeys(String fieldName) {
+        String keys =
+                options.get(
+                        FIELDS_PREFIX + "." + fieldName + "." + MAP_SHARED_SHREDDING_REQUIRED_KEYS);
+        if (keys == null) {
+            return Collections.emptyList();
+        }
+        return Arrays.stream(keys.split(","))
+                .map(String::trim)
+                .filter(k -> !k.isEmpty())
+                .distinct()
+                .collect(Collectors.toList());
+    }
+
     /** MAP storage layout. */
     public enum MapStorageLayout implements DescribedEnum {
         DEFAULT(
@@ -6451,7 +6468,8 @@ public class CoreOptions implements Serializable {
         LRU(
                 "lru",
                 "Reuse physical columns for recently seen keys and evict the least recently used "
-                        + "column when necessary.");
+                        + "column when necessary."),
+        DEDICATED("dedicated", "Reserve one column per required key for the entire file.");
 
         private final String value;
         private final String description;

@@ -292,8 +292,10 @@ public class MapSharedShreddingUtils {
             DataType valueType, List<Integer> sortedColumns, boolean includeOverflow) {
         RowType.Builder builder = RowType.builder();
         builder.field(MapSharedShreddingDefine.FIELD_MAPPING, new ArrayType(new IntType()));
+        // A row can leave a slot empty even when all present MAP values must be non-null.
+        DataType slotType = valueType.nullable();
         for (Integer column : sortedColumns) {
-            builder.field(MapSharedShreddingDefine.physicalColumnName(column), valueType);
+            builder.field(MapSharedShreddingDefine.physicalColumnName(column), slotType);
         }
         if (includeOverflow) {
             builder.field(MapSharedShreddingDefine.OVERFLOW, new MapType(new IntType(), valueType));
