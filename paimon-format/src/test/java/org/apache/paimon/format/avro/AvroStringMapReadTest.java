@@ -122,7 +122,7 @@ class AvroStringMapReadTest {
                 FormatWriter writer =
                         format.createWriterFactory(rowType(nullableWriteType)).create(out, "null");
                 CloseableIterator<InternalRow> reader =
-                        format.createReaderFactory(rowType, rowType, Collections.emptyList())
+                        format.createReaderFactory(() -> rowType, rowType, Collections.emptyList())
                                 .createReader(
                                         new FormatReaderContext(
                                                 fileIO,
@@ -190,7 +190,8 @@ class AvroStringMapReadTest {
                 FormatWriter writer =
                         format.createWriterFactory(rowType(false)).create(out, "null");
                 CloseableIterator<InternalRow> reader =
-                        format.createReaderFactory(nullable, nullable, Collections.emptyList())
+                        format.createReaderFactory(
+                                        () -> nullable, nullable, Collections.emptyList())
                                 .createReader(
                                         new FormatReaderContext(
                                                 fileIO,

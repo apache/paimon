@@ -22,7 +22,7 @@ import json
 from typing import Dict, List, Optional
 
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-from pypaimon.read.predicate_json_parser import (
+from pypaimon.common.auth_transform import (
     _collect_all_field_refs_from_transform, parse_column_masking)
 from pypaimon.schema.data_types import DataField
 from pypaimon.table.special_fields import SpecialFields

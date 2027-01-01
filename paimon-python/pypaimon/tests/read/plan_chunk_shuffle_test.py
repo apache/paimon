@@ -15,9 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.tests.split_utils import split_bucket, split_deletions, split_rows, split_snapshot, split_streaming
-from pypaimon.read.split import is_native_split, split_files, split_partition
+from pypaimon.table.source.split import is_native_split, split_files, split_partition
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 import json
@@ -30,7 +30,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 
 
 pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
@@ -90,7 +90,7 @@ def _create_chunk_table(kind, tmp_path):
             for file in split_files(split):
                 if not file.file_name.endswith('.parquet'):
                     continue
-                from pypaimon.read.split import DataSplit
+                from pypaimon.table.source.split import DataSplit
                 one = DataSplit(files=[file], partition=split_partition(split), bucket=split_bucket(split),
                                 raw_convertible=not de)
                 row = builder.with_projection(['id']).new_read().to_arrow([one]).to_pylist()[0]

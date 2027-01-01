@@ -27,7 +27,7 @@ import pytest
 from pypaimon import CatalogFactory
 from pypaimon import Schema
 from pypaimon.tests.split_utils import python_split
-from pypaimon.read.split import Split, split_files, split_partition
+from pypaimon.table.source.split import Split, split_files, split_partition
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.python.read.predicate import predicate_to_arrow
@@ -159,7 +159,7 @@ def test_predicate_preserves_deletion_vector_positions(tmp_path, mode, batch_siz
     from dataclasses import replace
     from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
     from pypaimon.table.row.generic_row import GenericRow
-    from pypaimon.write.commit_message import CommitMessage
+    from pypaimon.execution.common.commit_message import CommitMessage
 
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', False)
@@ -209,7 +209,7 @@ def test_predicate_preserves_deletion_vector_positions(tmp_path, mode, batch_siz
         assert read.new_read().to_arrow(splits).column('id').to_pylist() == expected
     if mode != 'append':
         from copy import copy
-        from pypaimon.globalindex.indexed_split import IndexedSplit
+        from pypaimon.table.source.indexed_split import IndexedSplit
         from pypaimon.utils.range import Range
 
         # PK indexes select physical positions in one source file. Exercise

@@ -21,10 +21,11 @@ import unittest
 from pathlib import Path
 
 from pypaimon.common.binary_io import decode_modified_utf8, decode_str_array, encode_modified_utf8
-from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.execution.python.read.scan_distribution import filter_files
+from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-from pypaimon.read.query_auth_split import QueryAuthSplit
-from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
+from pypaimon.common.split_serializer import deserialize_split_v1, serialize_split_v1
 from pypaimon.schema.data_types import AtomicType, DataField
 
 # Hand-built BinaryArray<string> == ["id", "longcolumn12"]: hits both the inline
@@ -145,6 +146,8 @@ class SplitSerializerTest(unittest.TestCase):
                 frame = serialize_split_v1(QueryAuthSplit(inner, auth))
                 copy = deserialize_split_v1(frame, self._partition_fields())
                 self.assertEqual(serialize_split_v1(copy), frame)
+                expected = None if auth is not None and auth.filter else inner.merged_row_count()
+                self.assertEqual(copy.merged_row_count(), expected)
                 if auth is None:
                     self.assertIsNone(copy.auth_result)
                 else:
@@ -203,11 +206,11 @@ class SplitSerializerTest(unittest.TestCase):
             visited.append(file.file_name)
             return len(visited) == 2
 
-        selected = split.filter_file(keep_second)
+        selected = filter_files(split, keep_second)
         self.assertEqual(visited, ['file-a', 'file-b'])
         self.assertEqual(selected.files, [split.files[1]])
         self.assertEqual(selected.data_deletion_files, [split.data_deletion_files[1]])
-        self.assertIsNone(split.filter_file(lambda file: False))
+        self.assertIsNone(filter_files(split, lambda file: False))
 
     def test_streaming_java_flag_survives_decoding_and_selection(self):
         data = bytearray(_GOLDEN_DATA_SPLIT_V1)
@@ -220,7 +223,7 @@ class SplitSerializerTest(unittest.TestCase):
             seen.append(file.file_name)
             return file.file_name == 'file-b'
 
-        selected = split.filter_file(keep)
+        selected = filter_files(split, keep)
         self.assertEqual(seen, ['file-a', 'file-b'])
         self.assertEqual(selected.data_deletion_files, [split.data_deletion_files[1]])
         self.assertTrue(selected.is_streaming)

@@ -21,7 +21,7 @@ import re
 
 import pyarrow as pa
 
-from pypaimon.read.predicate_json_parser import _DATE_EXTRACT_NAMES
+from pypaimon.common.auth_transform import _DATE_EXTRACT_NAMES
 from pypaimon.schema.data_types import decimal_arrow_type
 
 

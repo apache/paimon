@@ -21,8 +21,8 @@ import unittest
 
 import pyarrow as pa
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import DataEvolutionGlobalIndexScanner
-from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.tests.data_evolution_test_helpers import BatchModeMixin, DataEvolutionTestBase
 from pypaimon.utils.range import Range
 
@@ -69,7 +69,7 @@ class GlobalIndexFamilyParityTest(BatchModeMixin, DataEvolutionTestBase, unittes
                     # extend the indexed selection with these unindexed rows.
                     self._append(table, [5], ['match'])
                     coverage = {}
-                    for entry in IndexFileHandler(table).scan(None):
+                    for entry in IndexManifestFile(table).read_snapshot(table.latest_snapshot()):
                         meta = entry.index_file.global_index_meta
                         if meta is not None:
                             coverage.setdefault(entry.index_file.index_type, []).append(

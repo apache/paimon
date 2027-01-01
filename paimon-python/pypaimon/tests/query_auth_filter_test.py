@@ -154,7 +154,7 @@ def test_limit_is_applied_after_masked_filter(table):
     assert read(table, predicate, projection=['id'], limit=1) == [{'id': 2}]
 
 
-def test_plan_all_authorizes_every_column_before_exposing_inventory(table):
+def test_all_files_requires_authorization_for_every_column(table):
     from pypaimon.catalog.catalog_exception import TableNoPermissionException
     selected = []
 
@@ -168,7 +168,7 @@ def test_plan_all_authorizes_every_column_before_exposing_inventory(table):
     scan = table.new_read_builder().with_projection(['id']).new_scan()
     assert scan.plan().splits()
     with pytest.raises(TableNoPermissionException):
-        scan.plan_all()
+        scan.plan(all_files=True)
     assert selected == [['id'], None]
 
 
@@ -288,16 +288,11 @@ def test_explain_keeps_masked_filter_candidates(table):
 
 
 @pytest.mark.parametrize('table', ['partitioned-append', 'partitioned-primary-key'], indirect=True)
-@pytest.mark.parametrize('file_scanner_selector', [False, True])
-def test_explicit_partition_filter_on_masked_key_is_rejected(table, file_scanner_selector):
+def test_explicit_partition_filter_on_masked_key_is_rejected(table):
     authorize(table, rules())
     predicate = PredicateBuilder(table.fields).equal('secret', 'alpha')
     builder = table.new_read_builder()
-    if file_scanner_selector:
-        scan = builder.new_scan()
-        scan.file_scanner.partition_key_predicate = predicate.new_index(0)
-    else:
-        scan = builder.with_partition_filter(predicate).new_scan()
+    scan = builder.with_partition_filter(predicate).new_scan()
     with pytest.raises(ValueError, match='partition filters cannot reference masked columns'):
         scan.plan()
 
@@ -313,9 +308,9 @@ def test_file_partition_selection_survives_masked_predicate_pruning(
     if derived_partition:
         predicate = predicates.and_predicates([predicate, predicates.equal('secret', 'alpha')])
     builder = table.new_read_builder().with_filter(predicate).with_projection(['id'])
+    if selected_partition is not None:
+        builder.with_partition_filter(predicates.equal('secret', selected_partition))
     scan = builder.new_scan()
-    scan.file_scanner.partition_key_predicate = (
-        None if selected_partition is None else predicates.equal('secret', selected_partition).new_index(0))
     plan = scan.plan()
     expected = ({'alpha'} if derived_partition else {'alpha', 'beta', 'gamma'})
     if selected_partition is not None:
@@ -353,7 +348,7 @@ def test_write_scan_restores_filter_after_rules_are_removed(table):
     assert scanner.predicate is None
     assert scanner.auth_has_non_partition_filter
     state[0] = None
-    splits = scan.plan_all().splits()
+    splits = scan.plan(all_files=True).splits()
     scanner = scan._execution._file_scanner()
     assert scanner.predicate == predicate
     assert not scanner.auth_has_non_partition_filter

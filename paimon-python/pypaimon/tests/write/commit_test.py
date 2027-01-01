@@ -24,19 +24,18 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
-from pypaimon.execution.native.write.commit import NativeTableCommit
+from pypaimon.tests.commit_utils import is_native_commit
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.options import Options
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.commit_utils import message_files, python_message, python_messages
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.native.write.native_commit import (
     create_native_commit,
     validate_file_store_messages,
 )
-from pypaimon.write.table_write import StreamTableWrite
 
 
 def requires_native(test):
@@ -98,18 +97,16 @@ def _must_not_fallback(commit, method='commit'):
 @requires_native
 def test_bulk_filter_keeps_original_messages_and_respects_overrides(tmp_path):
     from pypaimon.execution.native.write.native_commit import to_native_commit_messages
-    from pypaimon.write.table_commit import messages_for_commit
 
     table = _table(tmp_path)
     message, = _prepare(table.new_batch_write_builder(), [{'id': 1, 'pt': 'a'}])
     empty, = to_native_commit_messages(table, [CommitMessage(('a',), 0, [])])
     with patch.object(type(message), 'is_empty', side_effect=AssertionError('per-message call')):
-        filtered = messages_for_commit(table, [empty, message])
+        filtered = to_native_commit_messages(table, [empty, message], publication=True)
         assert len(filtered) == 1 and filtered[0] is message
-        assert messages_for_commit(table, filtered) is filtered
     edited = python_message(message)
     with patch.object(edited, 'is_empty', return_value=True) as overridden:
-        assert messages_for_commit(table, [empty, edited]) == []
+        assert to_native_commit_messages(table, [empty, edited], publication=True) == []
         overridden.assert_called_once_with()
 
 
@@ -206,7 +203,7 @@ def test_commit_passes_native_messages_through_pickle_and_publication(tmp_path):
     try:
         with patch('pypaimon.execution.common.commit_rows.serialize_commit_message',
                    side_effect=AssertionError('serialized')), \
-                patch('pypaimon.write.commit_message_serializer.deserialize_commit_message',
+                patch('pypaimon.execution.python.write.commit_message_serializer.deserialize_commit_message',
                       side_effect=AssertionError('decoded')):
             assert type(messages[0]) is NativeMessage
             assert messages[0].bucket() == 0
@@ -277,7 +274,8 @@ def test_commit_increment_metadata_matches_v14(tmp_path):
     from dataclasses import replace
     from pypaimon_rust import CommitMessage as NativeMessage
     from pypaimon.tests.commit_message_serializer_test import _JAVA_RICH_INDEXED
-    from pypaimon.write.commit_message_serializer import deserialize_commit_message, serialize_commit_message
+    from pypaimon.execution.common.commit_rows import serialize_commit_message
+    from pypaimon.execution.python.write.commit_message_serializer import deserialize_commit_message
 
     table = _table(tmp_path, 'unpartitioned')
     prepared, = _prepare(table.new_batch_write_builder(), [{'id': 1, 'pt': 'a'}])
@@ -298,14 +296,15 @@ def test_commit_increment_metadata_matches_v14(tmp_path):
     assert to_native_commit_messages(table, [native])[0] is native
     assert native.new_files_increment().new_index_files()[0].file_name() == entry.index_file.file_name
     assert native.compact_increment().deleted_index_files()[0].file_name() == 'compact_index_deletes'
-    assert serialize_commit_message(native, []) == body
+    assert native.serialize() == body
 
 
 @requires_native
 def test_native_commit_rebuilds_python_and_edited_messages_with_java_v14(tmp_path):
     from pypaimon.execution.native.write.native_commit import to_native_commit_messages
     from pypaimon.tests.commit_message_serializer_test import _JAVA_RICH_INDEXED
-    from pypaimon.write.commit_message_serializer import deserialize_commit_message, serialize_commit_message
+    from pypaimon.execution.common.commit_rows import serialize_commit_message
+    from pypaimon.execution.python.write.commit_message_serializer import deserialize_commit_message
 
     table = _table(tmp_path, 'unpartitioned')
     message, = _prepare(table.new_batch_write_builder(), [{'id': 1, 'pt': 'a'}])
@@ -319,11 +318,15 @@ def test_native_commit_rebuilds_python_and_edited_messages_with_java_v14(tmp_pat
     message.check_from_snapshot = 7
     message.total_buckets = 5
     with patch.dict(sys.modules, {'pypaimon.execution.python.write.commit_message_serializer': None}):
-        imported, rebuilt = to_native_commit_messages(table, [indexed, message], conflict_check=True)
+        imported, rebuilt = to_native_commit_messages(table, [indexed, message])
         assert imported.serialize() == _JAVA_RICH_INDEXED
         assert rebuilt.serialize() == serialize_commit_message(message, [])
     assert rebuilt.total_buckets() == 5
     assert rebuilt.check_from_snapshot() == 7
+    for invalid in (True, -1, 1 << 63):
+        message.check_from_snapshot = invalid
+        with pytest.raises(ValueError, match="Invalid row-ID conflict check snapshot"):
+            to_native_commit_messages(table, [message])
 
 
 def _seed(table):
@@ -350,7 +353,7 @@ def test_commit_follows_table_backend(tmp_path, backend):
     commit = builder.new_commit()
     try:
         commit.commit(_prepare(builder, [{'id': 1, 'pt': 'a'}]))
-        assert isinstance(commit._execution, NativeTableCommit) == isinstance(table, RustTable)
+        assert is_native_commit(commit._execution) == isinstance(table, RustTable)
         assert _rows(table) == [{'id': 1, 'pt': 'a'}]
     finally:
         commit.close()
@@ -365,7 +368,7 @@ def test_overwrite_builder_api_is_batch_only(tmp_path):
     with pytest.raises(AttributeError):
         stream.overwrite({'pt': 'a'})
     with pytest.raises(TypeError):
-        StreamTableWrite(table, stream.commit_user, {'pt': 'a'})
+        stream.new_write({'pt': 'a'})
 
 
 @requires_native
@@ -585,7 +588,7 @@ def test_abort_removes_uncommitted_files(tmp_path, rest_client, overwrite):
 @pytest.mark.parametrize('serialized', [False, True])
 def test_python_written_escaped_partition_supports_native_abort(
         tmp_path, rest_client, serialized):
-    from pypaimon.write.commit_message_serializer import deserialize_commit_message, serialize_commit_message
+    from pypaimon.execution.python.write.commit_message_serializer import deserialize_commit_message
 
     table = _table(tmp_path, catalog=rest_client)
     builder = table.new_batch_write_builder()
@@ -594,8 +597,8 @@ def test_python_written_escaped_partition_supports_native_abort(
     assert table.file_io.exists(file.file_path)
     assert '/pt=a%2Fb/' in file.file_path
     if serialized:
-        messages = [deserialize_commit_message(serialize_commit_message(message, table.partition_keys_fields),
-                                               table.partition_keys_fields) for message in messages]
+        messages = [deserialize_commit_message(message.serialize(), table.partition_keys_fields)
+                    for message in messages]
         validate_file_store_messages(table, messages)
 
     commit = builder.new_commit()
@@ -622,14 +625,18 @@ def test_commit_preparation_error_does_not_publish(tmp_path, failure):
         with patch('pypaimon.execution.native.write.native_commit.create_native_commit', return_value=native) as create:
             if failure == 'construction':
                 create.side_effect = RuntimeError('unsupported FileIO')
-            with patch('pypaimon.execution.native.write.native_commit.to_native_commit_messages',
-                       side_effect=ValueError('unsupported payload')):
-                with pytest.raises(RuntimeError if failure == 'construction' else ValueError, match='unsupported'):
+                with pytest.raises(RuntimeError, match='unsupported FileIO'):
                     commit.commit(messages)
-        if failure == 'construction':
-            assert commit._execution is None
-        else:
-            assert isinstance(commit._execution, NativeTableCommit)
+                create.assert_called_once()
+            else:
+                with patch('pypaimon.execution.native.write.native_commit.to_native_commit_messages',
+                           side_effect=ValueError('unsupported payload')):
+                    with pytest.raises(ValueError, match='unsupported payload'):
+                        commit.commit(messages)
+                create.assert_not_called()
+        assert commit._execution is None
+        with pytest.raises(RuntimeError, match='one-time'):
+            commit.commit(messages)
         native.commit.assert_not_called()
         native.abort.assert_not_called()
         assert _rows(table) == []
@@ -716,7 +723,7 @@ def test_filesystem_snapshot_properties_follow_backend(tmp_path, properties, ove
                wraps=create_native_commit) as create:
         commit.commit(_prepare(builder, [{'id': 1, 'pt': None}]), snapshot_properties=properties)
         assert create.call_count == int(isinstance(table, RustTable))
-        assert isinstance(commit._execution, NativeTableCommit) == isinstance(table, RustTable)
+        assert is_native_commit(commit._execution) == isinstance(table, RustTable)
     assert table.snapshot_manager().get_latest_snapshot().properties == (properties or None)
     commit.close()
 
@@ -740,7 +747,7 @@ def test_callbacks_added_after_construction_use_native(
     callback.call.assert_called_once()
     context = callback.call.call_args[0][0]
     assert context.identifier == 7
-    assert context.snapshot.id == (2 if warmup else 1)
+    assert context.snapshot_id == (2 if warmup else 1)
     assert sum(entry.file.row_count for entry in context.commit_entries) == 1
     commit.close()
     callback.close.assert_called_once()
@@ -773,12 +780,14 @@ def test_overwrite_conversion_failure_leaves_all_partitions_unchanged(tmp_path):
     native = Mock()
     try:
         messages = _prepare(builder, [{'id': 4, 'pt': 'a'}])
-        with patch('pypaimon.execution.native.write.native_commit.create_native_commit', return_value=native), \
+        with patch('pypaimon.execution.native.write.native_commit.create_native_commit',
+                   return_value=native) as create, \
                 patch('pypaimon.execution.native.write.native_commit.to_native_commit_messages',
                       side_effect=ValueError('unsupported payload')):
             with pytest.raises(ValueError, match='unsupported payload'):
                 commit.commit(messages)
-        assert isinstance(commit._execution, NativeTableCommit)
+        create.assert_not_called()
+        assert commit._execution is None
         native.commit.assert_not_called()
         native.abort.assert_not_called()
         assert _rows(table) == [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}, {'id': 3, 'pt': None}]
@@ -798,7 +807,7 @@ def test_filesystem_overwrite_callbacks_follow_backend(tmp_path):
             wraps=create_native_commit) as create:
         commit.commit(_prepare(builder, [{'id': 1, 'pt': 'a'}]))
         assert create.call_count == int(isinstance(table, RustTable))
-        assert isinstance(commit._execution, NativeTableCommit) == isinstance(table, RustTable)
+        assert is_native_commit(commit._execution) == isinstance(table, RustTable)
     assert _rows(table) == [{'id': 1, 'pt': 'a'}]
     callback.call.assert_called_once()
     commit.close()
@@ -883,11 +892,10 @@ def test_close_releases_callbacks_once_even_if_executor_close_fails(tmp_path):
 @requires_native
 @pytest.mark.parametrize('mode', ['append', 'pk', 'de'])
 @pytest.mark.parametrize('overwrite', [False, True])
-def test_callbacks_keep_python_context_and_allow_native_read(
+def test_callbacks_receive_sdk_context_and_allow_native_read(
         tmp_path, rest_client, mode, overwrite):
-    from pypaimon.manifest.schema.manifest_entry import ManifestEntry
-    from pypaimon.table.row.generic_row import GenericRow
-    from pypaimon.write.commit_callback import CommitCallback, CommitCallbackContext
+    from pypaimon_rust import CommitCallbackContext, ManifestEntry
+    from pypaimon.write.commit_callback import CommitCallback
 
     table = _table(tmp_path, mode, catalog=rest_client)
     table = table.copy({
@@ -902,7 +910,7 @@ def test_callbacks_keep_python_context_and_allow_native_read(
         def call(self, context):
             assert isinstance(context, CommitCallbackContext)
             assert all(isinstance(entry, ManifestEntry) for entry in context.commit_entries)
-            assert all(isinstance(entry.partition, GenericRow) for entry in context.commit_entries)
+            assert all(isinstance(entry.partition, bytes) for entry in context.commit_entries)
             # Re-enter Rust's runtime from the Python callback after publication.
             with patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
@@ -926,23 +934,26 @@ def test_callbacks_keep_python_context_and_allow_native_read(
         assert actual_rows == rows
         assert context.identifier == BATCH_COMMIT_IDENTIFIER
         assert context.snapshot.properties == {'source': 'callback-test'}
-        assert context.snapshot == table.snapshot_manager().get_latest_snapshot()
+        assert context.snapshot.id == table.snapshot_manager().get_latest_snapshot().id
         adds = [entry for entry in context.commit_entries if entry.kind == 0]
         assert [entry.file.file_path for entry in adds] == paths
         assert all(table.file_io.exists(file_path) for file_path in paths)
         if mode == 'pk':
             file, = [entry.file for entry in adds]
+            from pypaimon.execution.native.file_metadata import data_file
+            file = data_file(file)
             assert file.min_key.values == file.max_key.values == [9]
             assert [field.name for field in file.key_stats.min_values.fields] == ['id']
         if mode == 'de':
             assert all(entry.file.first_row_id is not None for entry in adds)
-            assert all(entry.file.min_sequence_number == context.snapshot.id for entry in adds)
+            assert all(entry.file.min_sequence_number == context.snapshot_id for entry in adds)
         if overwrite:
             deletes = [entry for entry in context.commit_entries if entry.kind == 1]
             assert deletes
             assert all(entry.file.file_path for entry in deletes)
             if mode == 'pk':
-                assert [(e.file.min_key.values, e.file.max_key.values) for e in deletes] == [([1], [3])]
+                files = [data_file(e.file) for e in deletes]
+                assert [(file.min_key.values, file.max_key.values) for file in files] == [([1], [3])]
         follower.call.assert_called_once_with(context)
     finally:
         commit.close()
@@ -991,11 +1002,11 @@ def test_callback_recovery_and_error_preserve_files(
                 commit.commit(messages)
         assert attempts == [200], 'notification failure must not republish the snapshot'
         context = callback.call.call_args[0][0]
-        assert context.snapshot.id == 1
+        assert context.snapshot_id == 1
         assert context.snapshot.next_row_id == 1
         assert context.commit_entries[0].file.first_row_id == 0
         assert context.commit_entries[0].file.file_path == paths[0]
-        assert tuple(context.commit_entries[0].partition.values) == ('a/b%',)
+        assert context.commit_entries[0].partition_spec == {'pt': 'a/b%'}
         assert _rows(table) == [{'id': 1, 'pt': 'a/b%'}]
         assert all(table.file_io.exists(file_path) for file_path in paths)
         callback.call.assert_called_once()
@@ -1020,7 +1031,7 @@ def test_callback_empty_commit_and_prepublication_failure(tmp_path, rest_client)
         with _must_not_fallback(commit):
             commit.commit([], 1)
         context = callback.call.call_args[0][0]
-        assert context.snapshot.id == 1
+        assert context.snapshot_id == 1
         assert context.identifier == 1
         assert context.commit_entries == []
         bad = _prepare(builder, [{'id': 1, 'pt': None}], 2)

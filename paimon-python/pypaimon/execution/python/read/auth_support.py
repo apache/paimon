@@ -25,8 +25,8 @@ from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.python.read.query_auth_rules import QueryAuthRules
 from pypaimon.execution.python.read.push_down import exclude_predicate_with_fields
-from pypaimon.read.push_down_utils import predicate_field_names
-from pypaimon.read.query_auth_split import QueryAuthSplit
+from pypaimon.common.predicate_utils import predicate_field_names
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
 from pypaimon.table.special_fields import SpecialFields
 
 
@@ -76,7 +76,7 @@ def latest_auth_fields(table):
     loader = getattr(environment, "catalog_loader", None)
     if loader is not None and environment.identifier is not None:
         return loader.load().get_table(environment.identifier).fields
-    latest = table.metadata_reader().latest_schema()
+    latest = table.schema_manager.latest()
     return latest.fields if latest is not None else table.fields
 
 
@@ -99,10 +99,6 @@ def _authorization_fields(table):
     if table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
         fields = SpecialFields.row_type_with_row_tracking(fields)
     return {field.name for field in fields}
-
-
-def authorization_columns(table, read_type, predicate=None, partition_predicate=None):
-    return query_auth_columns(read_type, predicate, partition_predicate, _authorization_fields(table))
 
 
 def authorize(table, query_auth_fn, read_type, predicate=None, partition_predicate=None):
@@ -198,7 +194,7 @@ def __try_parse_partition_predicate(table, json_str, partition_keys, partition_i
 
 
 def _authorize_update(table):
-    """Require the same whole-table grant as plan_all for fast paths."""
+    """Require the same whole-table grant as plan(all_files=True) for fast paths."""
     from pypaimon.catalog.catalog_exception import TableNoPermissionException
 
     query_auth = table_query_auth(table)

@@ -28,9 +28,9 @@ from pypaimon.table.table_factory import is_rust_table
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.schema.data_types import PyarrowFieldParser
-from pypaimon.execution.native.write.native_update import NativeTableUpdateByRowId
-from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
-from pypaimon.execution.native.write.native_write import NativeTableWrite
+from pypaimon_rust import TableUpdateByRowId as RustTableUpdateByRowId
+from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
+from pypaimon.execution.native.write.builder import NativeTableWrite
 from pypaimon.execution.native.runtime import native_runtime_available
 
 pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
@@ -158,7 +158,8 @@ def test_escaped_partition_sidecar_reads_do_not_require_the_primary_file(tmp_pat
 @pytest.mark.python_only
 @pytest.mark.parametrize('file_uri', [False, True])
 def test_serialized_abort_deletes_escaped_data_and_sidecars_but_preserves_committed_files(tmp_path, file_uri):
-    from pypaimon.write.commit_message_serializer import deserialize_commit_message, serialize_commit_message
+    from pypaimon.execution.common.commit_rows import serialize_commit_message
+    from pypaimon.execution.python.write.commit_message_serializer import deserialize_commit_message
 
     schema = pa.schema([('id', pa.int32()), ('value', pa.string()), ('p', pa.string())])
     table = _table(tmp_path.as_uri() if file_uri else tmp_path, schema=schema, partition_keys=['p'])
@@ -199,10 +200,10 @@ def test_sidecars_keep_updates_native_and_apply_deletion_vectors(tmp_path, strea
     data = pa.table({'_ROW_ID': [5, 7], 'value': ['changed-5', 'changed-7']})
     if incremental:
         updater = update.new_update_by_row_id(1) if stream else update.new_update_by_row_id()
-        assert isinstance(updater, NativeTableUpdateByRowId)
+        assert isinstance(updater, RustTableUpdateByRowId)
         messages = updater.update_columns(data, ['value'])
     else:
-        with patch.object(TableUpdateByRowId, 'update_columns',
+        with patch.object(PythonTableUpdateByRowId, 'update_columns',
                           side_effect=AssertionError('Python update')):
             messages = (update.update_by_arrow_with_row_id(data, 1) if stream
                         else update.update_by_arrow_with_row_id(data))
@@ -418,7 +419,7 @@ def test_sidecars_materialize_inline_blob_references(tmp_path, option):
     read = descriptor_table.new_read_builder().with_projection(['payload'])
     assert read.new_read().to_arrow(read.new_scan().plan().splits())['payload'][5].as_py() == reference
     update_builder = table.new_batch_write_builder()
-    with patch.object(TableUpdateByRowId, 'update_columns', side_effect=AssertionError('Python update')):
+    with patch.object(PythonTableUpdateByRowId, 'update_columns', side_effect=AssertionError('Python update')):
         updates = update_builder.new_update().update_by_arrow_with_row_id(
             pa.table({'_ROW_ID': [5], 'value': ['changed-5']}))
     _commit(update_builder, updates)

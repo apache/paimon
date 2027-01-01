@@ -774,6 +774,15 @@ use this method for batched reads. The default `get_item()` also calls it.
 If a requested mask key matches an existing feature, the LeRobot 0.7 adapter
 raises `ValueError` at dataset construction to avoid overwriting that feature.
 
+On LeRobot 0.7, use `dataset.get_raw_item(0)` on a single source when building
+your own training windows, as in LeRobot's action tokenizer. With the offsets
+above, `dataset[0]["action"]` contains three actions and
+`dataset.get_raw_item(0)["action"]` contains only the first.
+Positions are relative to the selected episodes. A list or slice returns a
+dictionary of lists in request order. Raw frames retain `task_index` and omit
+derived labels, padding masks and video columns. Stored images are decoded
+without augmentation or depth unit conversion.
+
 For datasets with `subtask_index`, `to_dataloader()` always returns integer
 `subtask_index` tensors and matching boolean `subtask_index_is_valid` masks,
 including time windows. Missing labels use `-1` with a false mask; individual
@@ -820,7 +829,9 @@ Single-source `meta.stats` uses source-local statistics; it is `None` if the
 source has no Dataset statistics. On LeRobot 0.7, Multi exposes `stats`, aggregated
 by LeRobot from source-local summaries on first access. Missing source statistics
 raise on access; if all sources lack statistics, the result is `None`.
-Frame reads remain available. For training with quantiles, see
+Frame reads remain available. For a held-out split, see
+[Normalize using training Episodes only](#normalize-using-training-episodes-only).
+For training with quantiles, see
 [Keep normalization consistent after a merge](#keep-normalization-consistent-after-a-merge).
 
 Without `tag_name`, the latest snapshots are used. Frame lookups use the BTree
@@ -831,15 +842,11 @@ MP4 videos use timestamp seeks verified against their sample table and returned 
 Decoder replicas share read-only timelines; uniform timing is stored compactly.
 Unsupported timelines or mismatched timestamps fall back to TorchCodec exact mode.
 
-LeRobot uses the table's execution backend for frame lookup and reads.
-To use Python, open the catalog with `native.enabled=false`. Reads stay on the
-selected snapshot.
+Frame lookups and reads use the selected table snapshot.
 
 Set `table = table.copy({"read.video.max-open-decoders": "8"})` before
 constructing the dataset to limit cached decoders per camera per worker (default: 16).
 Each open decoder uses memory and a file handle, so usage grows with cameras and workers.
-`read.video.max-cached-files` limits pooled Arrow S3/OSS file handles per camera and
-worker (default: 0).
 `read.video.decode-parallelism` limits concurrent video decodes across all cameras in each
 Dataset worker (default: 16). Set it to 1 for serial decoding. Parallel decoding
 applies to video windows without `image_transforms` and uses more CPU and memory.
@@ -889,3 +896,59 @@ dataset = PaimonLeRobotDataset(reader)
 `source` exposes `read_indices` and optional `file_io`. Pass
 `schema=source.schema` for eager schema validation. `PaimonDatasetReader`
 reuses the standard Episode, delta-window, media, and Torch handling.
+
+### Normalize using training Episodes only
+
+Selecting `episodes` on a single-source `PaimonLeRobotDataset` limits the
+frames you read. Its `meta.stats` still describes the full source, so changing
+a held-out Episode can change the inputs to your policy. To fit normalization
+on the training split, read the [Episode summaries](#scan-lerobot-episodes)
+at the same tag as the frames.
+
+This LeRobot 0.7 example uses a single source with float state and action
+vectors recorded on every frame. The ACT configuration `cfg` uses `MEAN_STD`
+for these two features. Use the same training Episode IDs and tag for the
+scan and the training Dataset.
+
+```python
+import numpy as np
+from lerobot.datasets.compute_stats import aggregate_stats
+from lerobot.policies.act import make_act_pre_post_processors
+from pypaimon.data.generic_variant import GenericVariant
+
+
+def training_stats(conn, group, tag, train_ids):
+    if not train_ids:
+        raise ValueError("Select at least one training Episode")
+    metrics = ("min", "max", "mean", "std", "count")
+    scan = conn.scan_lerobot_episodes(group, tag_name=tag, episodes=train_ids)
+    summaries = []
+    rows = scan.select(["episode_index", "length", "stats"]).to_arrow()
+    for row in rows.to_pylist():
+        data = row["stats"]
+        raw = GenericVariant.from_arrow_struct(data).to_python() if data else {}
+        summary = {}
+        for key in ("observation.state", "action"):
+            values = (raw or {}).get(key) or {}
+            if any(values.get(k) is None for k in metrics):
+                raise ValueError(f"Missing {key} statistics in Episode {row['episode_index']}")
+            summary[key] = {k: np.atleast_1d(values[k]) for k in metrics}
+            if summary[key]["count"].item() != row["length"]:
+                raise ValueError(f"Incomplete {key} statistics in Episode {row['episode_index']}")
+        summaries.append(summary)
+    return aggregate_stats(summaries)
+
+
+# Hold out Episode 1. Pass episodes=train_ids and tag_name=tag to the training Dataset.
+train_ids, tag = [2, 0], "s1"
+stats = training_stats(conn, "robot_data", tag, train_ids)
+preprocess, postprocess = make_act_pre_post_processors(cfg, stats)
+```
+
+The scan rejects duplicate or missing Episode IDs. With `episodes=[2, 0]`,
+the Dataset retains that list but reads frames in storage order. LeRobot weights the
+summaries by frame count, so a four-frame Episode contributes twice as much
+as a two-frame Episode. This counts each action once, even when action windows
+overlap or include padding. Save the fitted statistics and reuse the same
+processors for evaluation. For exact quantiles, compute them from the original
+training frames.

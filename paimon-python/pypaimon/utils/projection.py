@@ -82,7 +82,7 @@ class Projection(ABC):
     @staticmethod
     def empty() -> "Projection":
         """The empty projection: no columns selected."""
-        return _EmptyProjection()
+        return TopLevelProjection(())
 
     @staticmethod
     def of(indexes_or_paths) -> "Projection":
@@ -95,7 +95,7 @@ class Projection(ABC):
         ``project``.
         """
         if not indexes_or_paths:
-            return _EmptyProjection()
+            return Projection.empty()
         first_is_path = isinstance(indexes_or_paths[0], (list, tuple))
         for entry in indexes_or_paths[1:]:
             entry_is_path = isinstance(entry, (list, tuple))
@@ -110,27 +110,7 @@ class Projection(ABC):
     @staticmethod
     def range(start_inclusive: int, end_exclusive: int) -> "Projection":
         """Top-level projection over a contiguous index range."""
-        if end_exclusive <= start_inclusive:
-            return _EmptyProjection()
         return TopLevelProjection(range(start_inclusive, end_exclusive))
-
-
-class _EmptyProjection(Projection):
-
-    def project(self, row_type) -> List[DataField]:
-        return []
-
-    def is_nested(self) -> bool:
-        return False
-
-    def to_top_level_indexes(self) -> List[int]:
-        return []
-
-    def to_nested_indexes(self) -> List[List[int]]:
-        return []
-
-    def to_name_paths(self, row_type) -> List[List[str]]:
-        return []
 
 
 class TopLevelProjection(Projection):
@@ -140,6 +120,8 @@ class TopLevelProjection(Projection):
         self.indexes = list(indexes)
 
     def project(self, row_type) -> List[DataField]:
+        if not self.indexes:
+            return []
         fields = _row_fields(row_type)
         return [fields[i] for i in self.indexes]
 
@@ -153,8 +135,7 @@ class TopLevelProjection(Projection):
         return [[i] for i in self.indexes]
 
     def to_name_paths(self, row_type) -> List[List[str]]:
-        fields = _row_fields(row_type)
-        return [[fields[i].name] for i in self.indexes]
+        return [[field.name] for field in self.project(row_type)]
 
 
 class _ResolvedPath(NamedTuple):

@@ -24,7 +24,7 @@ from parameterized import parameterized
 from pypaimon import Schema
 from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.execution.python.table.format.format_table import FormatTable
-from pypaimon.read.split import is_native_split
+from pypaimon.table.source.split import is_native_split
 from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
@@ -76,7 +76,10 @@ class RESTFormatTableTest(RESTBaseTest):
         table_commit.close()
 
         read_builder = table.new_read_builder()
-        splits = read_builder.new_scan().plan().splits()
+        scan = read_builder.new_scan()
+        splits = scan.plan().splits()
+        if isinstance(table, FormatTable):
+            self.assertEqual(scan.plan(all_files=True).splits(), splits)
         table_read = read_builder.new_read()
         actual = table_read.to_pandas(splits).sort_values(by="b").reset_index(drop=True)
         expected = pa.Table.from_pydict(
@@ -122,7 +125,8 @@ class RESTFormatTableTest(RESTBaseTest):
             read_builder.new_read().to_arrow([
                 splits_by_name[path.rsplit("/", 1)[-1]]
             ]).num_rows
-            for path in commit_messages[0].written_paths
+            for path in ([message.target_path() for message in commit_messages] if is_native_split(splits[0])
+                         else commit_messages[0].written_paths)
         ]
         self.assertEqual([2, 2, 1], row_counts)
 

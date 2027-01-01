@@ -20,7 +20,6 @@
 import json
 import os
 from contextlib import ExitStack, nullcontext
-from types import ModuleType
 from unittest.mock import Mock, patch
 
 import pyarrow as pa
@@ -33,10 +32,10 @@ from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, 
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.native.table import _native_table
-from pypaimon.execution.native.write.native_write import (
+from pypaimon.execution.native.write.builder import (
     NativeBatchTableWrite, NativePostponeFixedBucketTableWrite, NativeTableWrite,
 )
-from pypaimon.write.postpone_bucket import PostponeBucketPlan
+from pypaimon.tests.commit_utils import bucket_plan, plan_counts
 
 native = pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
 SCHEMA = pa.schema([('id', pa.int64()), ('pt', pa.string()), ('value', pa.string())])
@@ -168,64 +167,64 @@ def test_write_ray_reuses_coordination_without_switching_local_writer(tmp_path, 
     if staged:
         writer.write_arrow_batch(pa.RecordBatch.from_pylist(
             [{'id': 1, 'pt': 'a', 'value': 'local'}], schema=SCHEMA))
-    module = ModuleType('pypaimon.write.ray_datasink')
-    module.write_paimon_dataset = Mock()
     dataset = object()
-    with patch.dict('sys.modules', {'pypaimon.write.ray_datasink': module}), \
+    with patch('pypaimon.ray.write.write_paimon_dataset') as write_dataset, \
             patch('pypaimon.execution.python.write.builder.new_writer', side_effect=AssertionError('Python writer')):
         assert writer.write_ray(dataset, overwrite=True, concurrency=3,
                                 ray_remote_args={'num_cpus': 2}, hash_fixed_precluster='map_groups',
-                                static_partition=partition) is None
-    module.write_paimon_dataset.assert_called_once_with(
+                                static_partition=partition) is write_dataset.return_value
+    write_dataset.assert_called_once_with(
         dataset, table, overwrite=True, concurrency=3, ray_remote_args={'num_cpus': 2},
         hash_fixed_precluster='map_groups', static_partition={'pt': 'builder'} if partition is None else partition)
-    assert writer._native_writer is not None
+    assert writer._execution is not None
     underlying.close.assert_not_called()
 
 
-@pytest.mark.parametrize('plan', [None, PostponeBucketPlan({('a',): 4})])
+@pytest.mark.parametrize('plan', [None, {}, {('a',): 4}])
 @pytest.mark.parametrize('overwrite', [False, True])
 def test_postpone_ray_preserves_fixed_bucket_planner(tmp_path, plan, overwrite):
     table = _writer_table(tmp_path, 'postpone')
+    if plan is not None:
+        plan = bucket_plan(table, plan)
     writer = NativePostponeFixedBucketTableWrite(table, 'job', {} if overwrite else None, plan, Mock())
-    module = ModuleType('pypaimon.write.ray_datasink')
-    module.write_paimon_dataset = Mock()
-    with patch.dict('sys.modules', {'pypaimon.write.ray_datasink': module}):
+    with patch('pypaimon.ray.write.write_paimon_dataset') as write_dataset:
         writer.write_ray(object(), hash_fixed_precluster='off')
-    options = module.write_paimon_dataset.call_args[1]
-    planner = options['postpone_bucket_planner']
-    assert planner.current_plan().as_dict() == ({} if plan is None else {('a',): 4})
+    options = write_dataset.call_args[1]
+    if plan is None:
+        assert plan_counts(options['postpone_bucket_planner'].current_plan()) == {}
+    else:
+        assert options['postpone_bucket_plan'] is plan
+        assert 'postpone_bucket_planner' not in options
     assert options['static_partition'] == ({} if overwrite else None)
-    assert writer._native_writer is not None
+    assert writer._execution is not None
 
 
 @pytest.mark.parametrize('mode', ['append', 'builder-overwrite', 'call-overwrite', 'call-partition', 'call-empty'])
 @pytest.mark.parametrize('explicit_plan', [False, True])
 def test_ray_postpone_plans_use_effective_overwrite(tmp_path, mode, explicit_plan):
-    from pypaimon.execution.native.write.postpone_bucket import NativePostponeBucketPlanner
-    from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner
-
     table = _table(CatalogFactory.create({'warehouse': str(tmp_path)}), 'postpone')
-    planner = NativePostponeBucketPlanner if isinstance(table, RustTable) else PythonPostponeBucketPlanner
-    plan = PostponeBucketPlan({('a',): 8}) if explicit_plan else None
+    plan = bucket_plan(table, {('a',): 8}) if explicit_plan else None
     partition = {} if mode == 'builder-overwrite' else None
-    module = ModuleType('pypaimon.write.ray_datasink')
-    module.write_paimon_dataset = Mock()
-    with patch.object(planner, '_load_bucket_metadata', return_value={('a',): 4}), \
-            patch.dict('sys.modules', {'pypaimon.write.ray_datasink': module}):
-        builder = table.new_postpone_fixed_bucket_write_builder()
+    create = table._write.create_postpone_bucket_planner
+    with patch.object(table._write, 'create_postpone_bucket_planner', wraps=create) as planner, \
+            patch('pypaimon.ray.write.write_paimon_dataset') as write_dataset:
+        builder = table._write.postpone_write_builder(table, plan)
         if partition is not None:
             builder.overwrite(partition)
-        if plan is not None:
-            builder.with_bucket_plan(plan)
         writer = builder.new_write()
         try:
             writer.write_ray(object(), overwrite=mode == 'call-overwrite', static_partition=(
                 {'pt': 'a'} if mode == 'call-partition' else {} if mode == 'call-empty' else None))
         finally:
             writer.close()
-    actual = module.write_paimon_dataset.call_args[1]['postpone_bucket_planner'].current_plan().as_dict()
-    assert actual == ({('a',): 8} if explicit_plan else {('a',): 4} if mode == 'append' else {})
+    options = write_dataset.call_args[1]
+    if explicit_plan:
+        planner.assert_not_called()
+        assert plan_counts(options['postpone_bucket_plan']) == {('a',): 8}
+    else:
+        assert plan_counts(options['postpone_bucket_planner'].current_plan()) == {}
+        if isinstance(table, RustTable):
+            planner.assert_called_once_with(table, overwrite=mode != 'append')
 
 
 @pytest.mark.parametrize('mode', ['append', 'fixed', 'data-evolution'])
@@ -241,7 +240,7 @@ def test_non_video_group_boundaries_validate_without_switching(tmp_path, mode):
         for count in (True, False, 0, -1, 1.0, '1', None):
             with pytest.raises(ValueError, match='positive integer'):
                 writer.roll_before_group_if_needed(count)
-    assert writer._native_writer is not None
+    assert writer._execution is not None
     underlying.close.assert_not_called()
 
 
@@ -252,9 +251,9 @@ def test_pk_complete_write_type_keeps_table_order_and_native_writer(tmp_path, na
     assert writer.with_write_type(iter(names)) is writer
     writer.write_arrow_batch(pa.RecordBatch.from_pylist(
         [{'id': 1, 'pt': 'a', 'value': 'x'}], schema=SCHEMA))
-    assert underlying.write_arrow.call_args[0][0].schema.names == SCHEMA.names
+    assert underlying.write_arrow_batch.call_args[0][0].schema.names == SCHEMA.names
     underlying.with_write_type.assert_called_once_with(list(names))
-    assert writer._native_writer is underlying
+    assert writer._execution is underlying
 
 
 @pytest.mark.parametrize('full_input', [False, True])
@@ -269,7 +268,7 @@ def test_append_write_type_preserves_input_routing_columns_for_core(tmp_path, fu
     assert actual.schema.names == data.schema.names
     assert actual.to_pylist() == data.to_pylist()
     assert bucket is None
-    assert writer._native_writer is not None
+    assert writer._execution is not None
 
 
 def test_stream_new_bucket_restores_sequences_after_a_checkpoint(rest_catalog):
@@ -328,18 +327,18 @@ def test_standard_rest_query_auth_write_table_keeps_native_publication(rest_cata
     assert table.table_schema.id != catalog.get_table('default.t').table_schema.id
     with patch.object(table.catalog_loader, 'native_catalog', side_effect=AssertionError('reopen')):
         assert _native_table(table) is table._native
-        assert table._native.schema().options()['query-auth.enabled'] == 'true'
+        assert table._native.schema().options['query-auth.enabled'] == 'true'
 
 
 @pytest.mark.execution_defaults
 def test_read_based_updates_delegate_standard_rest_authorization_to_core(rest_catalog):
-    from pypaimon.execution.native.write.native_update import create_native_update
 
     catalog, _ = rest_catalog
     table = _table(catalog, 'data-evolution', guarded=True)
-    with patch('pypaimon.execution.native.write.native_update._native_table') as create:
-        create_native_update(table, 'test', ['value'])
-    create.assert_called_once_with(table)
+    with patch('pypaimon.execution.native.table._native_table') as create:
+        update = table.new_batch_write_builder().with_commit_user('test').new_update().with_update_type(['value'])
+    create.assert_called_with(table)
+    update._update.with_update_type.assert_called_once_with(['value'])
 
 
 def _rows(table):

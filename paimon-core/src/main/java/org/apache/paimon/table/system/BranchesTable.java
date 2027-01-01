@@ -269,6 +269,12 @@ public class BranchesTable implements ReadonlyTable {
                     Timestamp.fromLocalDateTime(DateTimeUtils.toLocalDateTime(creationTime)));
         }
 
+        private static boolean isListedBranch(BranchManager branchManager, String branchName) {
+            // The main branch uses the table root, so it can exist without appearing in branches().
+            return !BranchManager.isMainBranch(branchName)
+                    && branchManager.branchExists(branchName);
+        }
+
         private List<InternalRow> branches(FileStoreTable table, Predicate predicate)
                 throws IOException {
             BranchManager branchManager = table.branchManager();
@@ -282,7 +288,7 @@ public class BranchesTable implements ReadonlyTable {
                         && predicate.visit(LeafPredicateExtractor.INSTANCE).get(BRANCH_NAME)
                                 != null) {
                     String equalValue = ((LeafPredicate) predicate).literals().get(0).toString();
-                    if (branchManager.branchExists(equalValue)) {
+                    if (isListedBranch(branchManager, equalValue)) {
                         result.add(createBranchRow(equalValue, tablePath));
                     }
                     return result;
@@ -304,7 +310,7 @@ public class BranchesTable implements ReadonlyTable {
                     if (inElements.isPresent()) {
                         for (Object element : inElements.get()) {
                             String branchName = element.toString();
-                            if (branchManager.branchExists(branchName)) {
+                            if (isListedBranch(branchManager, branchName)) {
                                 result.add(createBranchRow(branchName, tablePath));
                             }
                         }

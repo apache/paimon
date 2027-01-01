@@ -21,9 +21,9 @@ from typing import Optional
 
 from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
 from pypaimon.common.options import CoreOptions
-from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.read.query_auth_split import QueryAuthSplit
-from pypaimon.read.split import DataSplit
+from pypaimon.table.source.indexed_split import IndexedSplit
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
+from pypaimon.table.source.split import DataSplit
 from pypaimon.utils.range import Range
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 

@@ -24,19 +24,19 @@ import pyarrow as pa
 import pytest
 
 from pypaimon.tests.commit_utils import message_files, python_message
-from pypaimon.write.row_id_conflict import message_snapshot
+from pypaimon.execution.common.row_id import message_snapshot
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.tests.table_utils import python_table
 from pypaimon import Schema
 from pypaimon.execution.native.rust_table import RustTable
-from pypaimon.execution.native.write.commit import NativeTableCommit
+from pypaimon.tests.commit_utils import is_native_commit
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.execution.python.manifest.manifest_sidecar import read_sidecar, SUFFIX
 from pypaimon.utils.range import Range
 from pypaimon.execution.native.write.native_commit import validate_file_store_messages
-from pypaimon.execution.native.write.native_write import NativeTableWrite
+from pypaimon.execution.native.write.builder import NativeTableWrite
 
 pytestmark = pytest.mark.execution_defaults
 
@@ -73,7 +73,7 @@ def _commit(builder, messages, identifier=None, overwrite=False):
                 commit.commit(messages)
             else:
                 commit.commit(messages, identifier)
-        assert isinstance(commit._execution, NativeTableCommit)
+        assert is_native_commit(commit._execution)
     finally:
         commit.close()
 
@@ -311,7 +311,7 @@ def test_blob_update_rejects_stale_range_before_publication(rest_client, rewrite
     from dataclasses import replace
 
     from pypaimon.schema.data_types import AtomicType, DataField
-    from pypaimon.write.commit_message import CommitMessage
+    from pypaimon.execution.common.commit_message import CommitMessage
 
     fields = [DataField(0, 'id', AtomicType('BIGINT')), DataField(1, 'payload', AtomicType('BLOB'))]
     options = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}

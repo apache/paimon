@@ -15,52 +15,66 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import Any, Callable, Dict, Iterator, List, Optional, TYPE_CHECKING, Union
+from dataclasses import dataclass, fields
+from typing import Any, Dict, Iterator, List, Optional, TYPE_CHECKING, Union
 
-import pandas
 import pyarrow
 
-
 from pypaimon.common.predicate import Predicate
-from pypaimon.read.plan import ScanPlan, resolve_read_input
-from pypaimon.read.split import PlannedSplit
-from pypaimon.read.read_type import output_schema
+from pypaimon.common import cached_property
+from pypaimon.table.source.plan import ScanPlan
+from pypaimon.table.source.split import PlannedSplit
+from pypaimon.common.read_projection import OutputProjection, output_schema
 from pypaimon.schema.data_types import DataField
 from pypaimon.table import source
+from pypaimon.torch.factory import TorchReadMixin
 
-from pypaimon.read import read_support
-from pypaimon.read.constants import ROW_KIND_COLUMN
+from pypaimon.common import read_support
 
 
 if TYPE_CHECKING:
+    import pandas
     from pypaimon.table.table import Table
 
 
-class TableRead(source.TableRead):
+@dataclass(eq=False, repr=False)
+class TableRead(TorchReadMixin, source.TableRead):
     """Public read facade selecting the configured execution backend."""
 
-    _row_kind_column = ROW_KIND_COLUMN
+    table: "Table"
+    predicate: Optional[Predicate]
+    read_type: List[DataField]
+    include_row_kind: bool = False
+    output_projection: Optional[OutputProjection] = None
+    limit: Optional[int] = None
+    update_read: bool = False
 
-    def __init__(
-        self,
-        table,
-        predicate: Optional[Predicate],
-        read_type: List[DataField],
-        include_row_kind: bool = False,
-        output_projection=None,
-        limit: Optional[int] = None,
-    ):
-        self.table: "Table" = table
-        self.predicate = predicate
-        self.read_type = read_type
-        self.output_projection = output_projection
-        self.include_row_kind = include_row_kind
-        self.limit = limit
-        self._execution = table._read_builder_type.prepare_read(self)
+    @cached_property
+    def _execution(self):
+        return self.table._read.prepare_read(self)
 
-    @property
-    def _reader_type(self):
-        return self._execution.reader_type
+    def __setattr__(self, name, value):
+        if name in TableRead.__dataclass_fields__:
+            self.__dict__.pop('_execution', None)
+        super().__setattr__(name, value)
+
+    def __getstate__(self):
+        # The table and options travel to the worker, the prepared reader stays local.
+        state = self.__dict__.copy()
+        state.pop('_execution', None)
+        slots = {key: getattr(self, key) for cls in type(self).__mro__
+                 for key in getattr(cls, '__slots__', ()) if hasattr(self, key)}
+        return (state, slots) if slots else state
+
+    def _read_options(self, **overrides):
+        """Capture constructor fields without the executor, caches or subclass state."""
+        return {field.name: overrides.get(field.name, getattr(self, field.name)) for field in fields(TableRead)}
+
+    def __setstate__(self, state):
+        read_support.restore_state(self, state)
+
+    def _read_row_ids(self, plan, row_ids, *, blob_parallelism=None):
+        return self.table._read.reader.read_row_ids(self, plan, row_ids, blob_parallelism=blob_parallelism)
 
     def to_iterator(self, splits: Union[ScanPlan, List[PlannedSplit]]) -> Iterator:
         """Lazily read InternalRows from a scan Plan or its list of splits.
@@ -73,7 +87,7 @@ class TableRead(source.TableRead):
         VARIANT extraction expressions require native reading.
         """
         if self.limit is None or self.limit > 0:
-            yield from self._reader_type(self).read_rows(resolve_read_input(splits))
+            yield from self.table._read.reader.read_rows(self, splits)
 
     def to_arrow_batch_reader(
             self,
@@ -92,8 +106,7 @@ class TableRead(source.TableRead):
         serial. ``blob_parallelism`` follows the backend-specific defaults
         and total worker budget described in :meth:`to_arrow`.
         """
-        return self._reader_type(self).to_arrow_batch_reader(
-            resolve_read_input(splits), parallelism, blob_parallelism)
+        return self.table._read.reader.arrow_batch_reader(self, splits, parallelism, blob_parallelism)
 
     def _to_managed_arrow_batch_reader(
             self,
@@ -101,8 +114,8 @@ class TableRead(source.TableRead):
             blob_parallelism: Optional[int] = None,
             parallelism: Optional[int] = None):
         """Close the input on early exit, including retained Python generators."""
-        return self._reader_type(self).managed_arrow_batch_reader(
-            resolve_read_input(splits), parallelism, blob_parallelism)
+        return self.table._read.reader.arrow_batch_reader(
+            self, splits, parallelism, blob_parallelism, managed=True)
 
     def to_arrow(
         self,
@@ -140,21 +153,17 @@ class TableRead(source.TableRead):
                 toward a total budget of 64, but retains at least one read per
                 split worker; more than 64 split workers can exceed that budget.
         """
-        return self._reader_type(self)._materialize(resolve_read_input(splits), parallelism, blob_parallelism)
-
-    @property
-    def nested_name_paths(self):
-        return self.output_projection.nested_name_paths() if self.output_projection else None
+        return self.table._read.reader.to_arrow(self, splits, parallelism, blob_parallelism)
 
     def _output_arrow_schema(self):
         """Describe the logical projection without opening a reader."""
-        return output_schema(self._execution.schema_for_read(self.read_type), self.output_projection)
+        return output_schema(self.table._read.reader.schema_for_read(self), self.output_projection)
 
     def to_pandas(
         self,
         splits: Union[ScanPlan, List[PlannedSplit]],
         parallelism: Optional[int] = None,
-    ) -> pandas.DataFrame:
+    ) -> "pandas.DataFrame":
         """Read ``splits`` into a pandas ``DataFrame``.
 
         See :meth:`to_arrow` for the semantics of ``parallelism``.
@@ -199,78 +208,12 @@ class TableRead(source.TableRead):
         See `Ray Data API <https://docs.ray.io/en/latest/data/api/doc/ray.data.read_datasource.html>`_
         for details.
         """
-        from pypaimon.read.datasource.ray_datasource import create_ray_dataset
-        from pypaimon.read.datasource.split_provider import PreResolvedSplitProvider
+        from pypaimon.ray.datasource import create_ray_dataset
+        from pypaimon.ray.split_provider import PreResolvedSplitProvider
         return create_ray_dataset(
             PreResolvedSplitProvider.from_read(self, splits),
             ray_remote_args=ray_remote_args, concurrency=concurrency,
             override_num_blocks=override_num_blocks, read_args=read_args)
 
-    def to_torch(
-        self,
-        splits: Union[ScanPlan, List[PlannedSplit]],
-        streaming: bool = False,
-        prefetch_concurrency: int = 1,
-        *,
-        blob_parallelism: Optional[int] = None,
-        cache_blob_descriptors: bool = False,
-        descriptor_cache_max_bytes: Optional[int] = None,
-        batch_format: str = "row",
-        batch_size: Optional[int] = None,
-        to_tensor_fn: Optional[Callable] = None,
-        shuffle: bool = False,
-        seed: int = 0,
-        buffer_size: int = 1000,
-        max_buffer_input_splits: int = 10,
-        auto_detect_rank: bool = False,
-        sharding_rank: Optional[int] = None,
-        sharding_world_size: Optional[int] = None,
-    ) -> "torch.utils.data.Dataset":
-        """Wrap Paimon table data in a PyTorch Dataset.
 
-        Args:
-            splits: Splits to read.
-            streaming: Whether to return an iterable dataset. Non-streaming
-                eligible data-evolution reads fetch map-style batches lazily
-                by row ID.
-            prefetch_concurrency: Reader threads per DataLoader worker in row
-                format. Binding limits read serially to preserve the selected
-                prefix.
-            blob_parallelism: Maximum concurrent BLOB range reads per split
-                for map-style datasets. None uses automatic concurrency for
-                aligned Python OSS BLOB batches with automatic split parallelism.
-                Other reads keep the Arrow reader default.
-            cache_blob_descriptors: Preload projected scalars and one managed
-                BLOB location per row for repeated map-style position reads
-                on unfiltered Data Evolution splits.
-            descriptor_cache_max_bytes: Limit on retained Arrow data and encoded
-                file paths when caching (default 64 MiB). Exceeding this
-                limit raises MemoryError during Dataset construction.
-            batch_format: ``"row"``, ``"pyarrow"``, or ``"torch"``. Batch
-                formats require streaming. Map-style row format supports named
-                columns, nested paths and float32 VARIANT extractions. Native
-                reads on row-tracked Data Evolution tables can load these
-                projections on demand. VARIANT extraction requires native
-                reading in both map-style and streaming row formats.
-            batch_size: Rows per batch; ``None`` preserves reader batches when
-                unshuffled, or emits shuffle blocks of at most buffer_size rows.
-            to_tensor_fn: Optional RecordBatch converter for Torch batches.
-            shuffle: Whether to shuffle rows in a bounded buffer before output.
-            auto_detect_rank: Whether streaming reads shard by DDP rank.
-            sharding_rank: Explicit rank in the intended DDP process group.
-            sharding_world_size: Explicit size of that process group.
-        """
-        from pypaimon.read.datasource.torch_factory import create_torch_dataset
-        return create_torch_dataset(
-            self, splits, streaming=streaming, prefetch_concurrency=prefetch_concurrency,
-            blob_parallelism=blob_parallelism, cache_blob_descriptors=cache_blob_descriptors,
-            descriptor_cache_max_bytes=descriptor_cache_max_bytes, batch_format=batch_format,
-            batch_size=batch_size, to_tensor_fn=to_tensor_fn, shuffle=shuffle, seed=seed,
-            buffer_size=buffer_size, max_buffer_input_splits=max_buffer_input_splits,
-            auto_detect_rank=auto_detect_rank, sharding_rank=sharding_rank,
-            sharding_world_size=sharding_world_size)
-
-    convert_rows_to_arrow_batch = staticmethod(read_support.convert_rows_to_arrow_batch)
-
-
-__all__ = ["TableRead", "ROW_KIND_COLUMN"]
+__all__ = ["TableRead"]

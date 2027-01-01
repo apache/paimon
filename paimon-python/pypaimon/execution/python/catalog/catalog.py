@@ -15,7 +15,6 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.catalog.catalog import Catalog
 from pypaimon.catalog.metadata import PagedList, Partition
 from pypaimon.execution.python.schema_manager import validate_table_schema
@@ -36,17 +35,22 @@ class PythonCatalog(Catalog):
 
 
 def list_partitions_from_file_system(table: Table) -> 'PagedList[Partition]':
-    """Convert the selected scan's partition entries to a single catalog page.
+    """List all file-store levels or discover format-table directories in one page."""
+    from pypaimon.execution.python.table.format.format_table import FormatTable
 
-    Mirrors Java CatalogUtils.listPartitionsFromFileSystem for file stores and format tables.
-    """
+    if isinstance(table, FormatTable):
+        from pypaimon.execution.python.read.format_table_scan import list_format_partitions
+        return PagedList(list_format_partitions(table))
+
+    from pypaimon.execution.python.manifest.partition_listing import partition_entries
+
+    table._require_file_store("partition listing")
     scan = table.new_read_builder().new_scan()
-    # Include partitions whose files are all at level zero, even with deletion vectors.
-    if py_options.batch_scan_skip_level0(table.options):
-        scan.file_scanner.skip_level0 = False
-    return PagedList(elements=[
-        Partition(spec=entry.spec, record_count=entry.record_count, file_size_in_bytes=entry.file_size_in_bytes,
-                  file_count=entry.file_count, last_file_creation_time=entry.last_file_creation_time,
-                  total_buckets=entry.total_buckets)
-        for entry in scan.list_partition_entries()
+    files = scan._execution.plan_files(include_level0=True)
+    paths = table.path_factory()
+    return PagedList([
+        Partition(spec=paths.partition_spec(entry.partition.values), record_count=entry.record_count,
+                  file_size_in_bytes=entry.file_size_in_bytes, file_count=entry.file_count,
+                  last_file_creation_time=entry.last_file_creation_time or 0, total_buckets=entry.total_buckets)
+        for entry in partition_entries(files)
     ])

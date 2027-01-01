@@ -26,11 +26,11 @@ import pytest
 
 from pypaimon import Schema
 from pypaimon.tests.commit_utils import message_files
-from pypaimon.write.row_id_conflict import message_snapshot
+from pypaimon.execution.common.row_id import message_snapshot
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.execution.native.write.native_update import NativeShardTableUpdator
+from pypaimon_rust import ShardTableUpdator as RustShardTableUpdator
 
 
 def _append(table, data):
@@ -76,14 +76,14 @@ def test_shards_keep_unchanged_partition_carriers(
     builder = target.new_stream_write_builder() if stream else target.new_batch_write_builder()
     with ExitStack() as stack:
         if isinstance(rest_client, RustCatalog):
-            stack.enter_context(patch('pypaimon.write.table_update.ShardTableUpdator',
+            stack.enter_context(patch('pypaimon.execution.python.write.table_update.ShardTableUpdator',
                                       side_effect=AssertionError('Python shard fallback')))
         update = builder.new_update()
         if partition_only:
             update.with_update_type(['p'])
         shard = update.new_shard_updator(0, 1)
         if isinstance(rest_client, RustCatalog):
-            assert isinstance(shard, NativeShardTableUpdator)
+            assert isinstance(shard, RustShardTableUpdator)
         try:
             with shard.arrow_reader() as reader:
                 batches = list(reader)

@@ -27,11 +27,12 @@ from threading import Event
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.table.source.plan import plan_snapshot_id
+from pypaimon.utils.arrow_utils import as_array
 from pypaimon.snapshot import time_travel_util
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
+from pypaimon.common.read_projection import table_arrow_schema
 from pypaimon.multimodal.query import ScanQuery
-from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.multimodal.arrow_utils import reader_from_generator
 
@@ -198,17 +199,18 @@ class TemporalAlignment:
                 or not isinstance(parallelism, int) or parallelism <= 0):
             raise ValueError("parallelism must be a positive integer.")
 
-        anchor_metadata = _metadata_batches(
-            self._anchor, self._on, self._by, batch_size)
-        new_read = self._anchor._table._temporal.payload_reader()
+        cache = self._anchor._table._temporal.payload_cache()
 
         def prepare_source(source):
-            source.plan()
-            return _RowIdFetcher(source.query, new_read, source.payload_schema.names)
+            fetcher = _RowIdFetcher(source.query, cache, source.by + (source.on,), source.payload_schema.names)
+            source.plan(fetcher.metadata_plan)
+            return fetcher
 
-        tasks = [partial(_RowIdFetcher, self._anchor, new_read)]
+        tasks = [partial(_RowIdFetcher, self._anchor, cache, self._by + (self._on,))]
         tasks.extend(partial(prepare_source, source) for source in self._sources)
         anchor_fetcher, *source_fetchers = _run_source_tasks(tasks, parallelism)
+        anchor_metadata = _metadata_batches(
+            self._anchor, self._on, self._by, batch_size, anchor_fetcher.metadata_plan)
         schema = self._output_schema(anchor_fetcher.schema, source_fetchers)
         self.schema = schema
 
@@ -410,12 +412,9 @@ class _AsOfJoinRight:
         ])
         self._index = None
 
-    def plan(self):
-        metadata = _metadata_table(self.query, self.on, self.by)
-        backend = self.query._table._temporal
-        self._time_keys = backend.time_keys(metadata[self.on].combine_chunks(), self.time_type)
-        self._row_ids = metadata[_ROW_ID].combine_chunks()
-        self._index = backend.build_index(self, metadata)
+    def plan(self, plan):
+        metadata = _metadata_table(self.query, self.on, self.by, plan)
+        self._index = self.query._table._temporal.build_index(self, metadata)
 
     @staticmethod
     def output_field(field, effective=True):
@@ -650,6 +649,7 @@ def _pin_scan_to_snapshot(query):
         table = table.copy_with_snapshot(snapshot)
     pinned = ScanQuery(table)
     pinned._predicate = query._predicate
+    pinned._row_ids = query._row_ids
     pinned._projection = query._projection
     pinned._limit = query._limit
     pinned._include_row_id = query._include_row_id
@@ -680,7 +680,7 @@ def _query_schema_and_paths(query):
         CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true",
     })
     builder = query._configured_read_builder(table)
-    schema = PyarrowFieldParser.from_paimon_schema(builder._output_fields())
+    schema = table_arrow_schema(table, builder._output_fields())
     paths = builder._output_name_paths()
     if paths is None:
         paths = [[field.name] for field in schema]
@@ -688,63 +688,54 @@ def _query_schema_and_paths(query):
 
 
 def _table_schema(query):
-    return PyarrowFieldParser.from_paimon_schema(query._table.fields)
+    return table_arrow_schema(query._table)
 
 
-def _metadata_table(query, on, by):
+def _metadata_table(query, on, by, plan):
     read_builder, splits, key_columns, output_columns = (
-        _metadata_builders(query, on, by))
+        _metadata_builders(query, on, by, plan))
     if getattr(query, "_temporal_empty", False):
         return _empty_metadata(query, key_columns, output_columns)
     arrow = read_builder.new_read().to_arrow(splits)
     metadata = arrow.select(output_columns).combine_chunks()
     _validate_metadata(query, metadata, key_columns)
-    sort_keys = [(name, "ascending") for name in output_columns]
-    return metadata.take(pc.sort_indices(metadata, sort_keys=sort_keys))
+    return metadata
 
 
-def _metadata_batches(query, on, by, batch_size):
+def _metadata_batches(query, on, by, batch_size, plan=None):
     read_builder, splits, key_columns, output_columns = (
-        _metadata_builders(query, on, by))
+        _metadata_builders(query, on, by, plan))
     if getattr(query, "_temporal_empty", False):
         return
-    reader = read_builder.new_read()._to_managed_arrow_batch_reader(splits)
-    try:
-        pending = []
-        pending_rows = 0
+    read = read_builder.new_read()
+    reader = read._to_managed_arrow_batch_reader(splits)
+
+    def validated():
         for batch in reader:
-            metadata = pa.Table.from_batches([batch]).select(output_columns)
-            _validate_metadata(query, metadata, key_columns)
-            start = 0
-            while start < len(metadata):
-                size = min(batch_size - pending_rows, len(metadata) - start)
-                pending.append(metadata.slice(start, size))
-                pending_rows += size
-                start += size
-                if pending_rows == batch_size:
-                    yield pa.concat_tables(pending)
-                    pending = []
-                    pending_rows = 0
-        if pending:
-            yield pa.concat_tables(pending)
+            metadata = batch.select(output_columns)
+            _validate_metadata(query, pa.Table.from_batches([metadata]), key_columns)
+            yield metadata
+
+    try:
+        for batch in read.table._data.rebatch(validated(), batch_size):
+            yield pa.Table.from_batches([batch])
     finally:
         reader.close()
 
 
-def _metadata_builders(query, on, by):
+def _metadata_builders(query, on, by, plan):
     key_columns = list(dict.fromkeys(by + (on,)))
     output_columns = key_columns + [_ROW_ID]
     table = query._table.copy_without_time_travel({
         CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true",
     })
     plan_builder = table.new_read_builder()
-    if query._predicate is not None:
-        plan_builder = plan_builder.with_filter(query._predicate)
+    query._apply_filters(plan_builder)
     plan_builder = plan_builder.with_projection(key_columns)
     if query._limit is not None:
         plan_builder = plan_builder.with_limit(query._limit)
     read_builder, splits = table._temporal.metadata_read(
-        query, plan_builder, key_columns, output_columns)
+        query, plan_builder, key_columns, output_columns, plan)
     return read_builder, splits, key_columns, output_columns
 
 
@@ -769,7 +760,7 @@ def _validate_metadata(query, metadata, key_columns):
 
 class _RowIdFetcher:
 
-    def __init__(self, query, new_read, output_names=None):
+    def __init__(self, query, cache, keys, output_names=None):
         query_schema, query_paths = _query_schema_and_paths(query)
         visible_projection = query._effective_projection()
         if output_names is None:
@@ -801,11 +792,10 @@ class _RowIdFetcher:
                 plan_projection = list(dict.fromkeys(
                     path[0] for path in projected_paths))
             plan_builder = plan_builder.with_projection(plan_projection)
-        if query._predicate is not None:
-            plan_builder = plan_builder.with_filter(query._predicate)
+        query._apply_filters(plan_builder)
         projection = visible_projection or [field.name for field in table.fields]
-        self._read, splits, self._schema = table._temporal.payload_read(
-            query, plan_builder, projection, new_read, self._schema, visible_paths)
+        self._read, splits, self._schema, self.metadata_plan = table._temporal.payload_read(
+            query, plan_builder, projection, cache, self._schema, visible_paths, keys)
         self._row_id_index = table._row_id_index(splits)
 
     @property
@@ -820,7 +810,8 @@ class _RowIdFetcher:
             )
 
         try:
-            arrow = self._row_id_index.read(self._read, row_ids)
+            ids = as_array(pa.array(row_ids, type=pa.int64()))
+            arrow = self._read._read_row_ids(self._row_id_index.select(ids), ids)
         except KeyError as error:
             # Temporal keys already came from this snapshot. A missing payload
             # row is a consistency error, unlike an arbitrary point lookup.

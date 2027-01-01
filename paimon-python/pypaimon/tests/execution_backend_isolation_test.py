@@ -101,6 +101,7 @@ sys.meta_path.insert(0, BlockOtherBackend())
 import pickle
 import pypaimon.multimodal as pm
 from pypaimon import CatalogFactory, Schema, Table
+from pypaimon.cli.cli_table import _read_system_table
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.table.system.system_table_loader import SYSTEM_TABLES, load
 
@@ -130,11 +131,10 @@ for view in (table, Table.from_path(table.location(), {'native.enabled': sys.arg
              table.copy({}), pickle.loads(pickle.dumps(table))):
     assert type(view) is expected
     assert is_rust_table(view) == native
-    metadata = view.metadata_reader()
-    assert metadata.latest_schema().id == table.schema().id
-    assert metadata.snapshot(1).id == 1
-    assert metadata.path_factory().manifest_path() == table.path_factory().manifest_path()
-    assert metadata.path_factory().relative_bucket_path(('a/b',), 0, True) == 'pt=a%2Fb/bucket-0'
+    assert view.schema_manager.latest().id == table.schema().id
+    assert view.snapshot(1).id == 1
+    assert view.path_factory().manifest_path() == table.path_factory().manifest_path()
+    assert view.path_factory().relative_bucket_path(('a/b',), 0) == 'pt=a%2Fb/bucket-0'
 
 class CustomTable(expected):
     pass
@@ -142,13 +142,22 @@ class CustomTable(expected):
 custom = CustomTable(table.file_io, table.identifier, table.location(), table.schema())
 assert not is_rust_table(custom)
 assert len(db.catalog.list_partitions_paged('default.docs').elements) == 2
-assert table.manifest_file_reader().read_snapshot(table.latest_snapshot())
+for name in ('manifests', 'files'):
+    assert _read_system_table(table, name, 1).num_rows == 1
 for name in SYSTEM_TABLES:
     read = load(name, table).new_read_builder()
     rows = read.new_read().to_arrow(read.new_scan().plan().splits())
+    if name == 'files':
+        assert rows.num_rows > 0
     assert rows.column_names == [field.name for field in read.read_type()]
 results = docs.search_vectors([[0., 1.], [1., 0.]]).limit(2).select(['id']).with_score().order_by_score().to_arrow()
 assert [t['id'][0].as_py() for t in results] == [0, 1]
+before_index = table.latest_snapshot()
+assert table.create_global_index('id', 'btree') > 0
+for view, count in ((table, 2), (table.copy_with_snapshot(before_index), 0)):
+    builder = load('table_indexes', view).new_read_builder().with_projection(['index_type', 'index_field_name'])
+    indexes = builder.new_read().to_arrow(builder.new_scan().plan().splits())
+    assert indexes.to_pydict() == {'index_type': ['btree'] * count, 'index_field_name': ['id'] * count}
 rest = CatalogFactory.create({
     'metastore': 'rest', 'uri': sys.argv[3], 'warehouse': 'warehouse', 'native.enabled': sys.argv[2],
     'token.provider': 'bear', 'token': 'test-token', 'data-token.enabled': 'false'})

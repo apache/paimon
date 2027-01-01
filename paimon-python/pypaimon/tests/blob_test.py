@@ -40,7 +40,7 @@ from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.execution.python.common.delta_varint_compressor import DeltaVarintCompressor
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.options import Options
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.execution.python.read.reader.concat_batch_reader import (BlobFallbackBatchReader)
 from pypaimon.execution.python.read.reader.format_blob_reader import (BlobRecordIterator, FormatBlobReader)
@@ -155,7 +155,7 @@ def _fake_blob_values(reader, positions):
 class RowUtilsTest(unittest.TestCase):
 
     def test_blob_validation_only_scans_blob_fields(self):
-        from pypaimon.execution.common.row_input import value_for_arrow
+        from pypaimon.execution.python.write.row_utils import value_for_arrow
 
         class TrackingList(list):
             def __init__(self, values):
@@ -2056,7 +2056,7 @@ class BlobTest(unittest.TestCase):
     def test_descriptor_field_indices_for_table_includes_blob_view_fields(self):
         from pypaimon.common.options import Options
         from pypaimon.common.options.core_options import CoreOptions
-        from pypaimon.read.read_type import descriptor_field_indices_for_table
+        from pypaimon.common.read_projection import descriptor_field_indices_for_table
         from pypaimon.schema.data_types import AtomicType, DataField
 
         class _Table:
@@ -2076,7 +2076,7 @@ class BlobTest(unittest.TestCase):
     def test_descriptor_field_indices_include_descriptor_fields_without_blob_as_descriptor(self):
         from pypaimon.common.options import Options
         from pypaimon.common.options.core_options import CoreOptions
-        from pypaimon.read.read_type import descriptor_field_indices_for_table
+        from pypaimon.common.read_projection import descriptor_field_indices_for_table
         from pypaimon.schema.data_types import AtomicType, DataField
 
         class _Table:
@@ -2095,7 +2095,7 @@ class BlobTest(unittest.TestCase):
     def test_offset_row_get_blob_v1_descriptor_without_blob_as_descriptor(self):
         from pypaimon.common.options import Options
         from pypaimon.common.options.core_options import CoreOptions
-        from pypaimon.read.read_type import descriptor_field_indices_for_table
+        from pypaimon.common.read_projection import descriptor_field_indices_for_table
         from pypaimon.schema.data_types import AtomicType, DataField
         from pypaimon.table.row.offset_row import OffsetRow
 
@@ -2154,6 +2154,14 @@ class BlobTest(unittest.TestCase):
             blob = row.get_blob(0)
             self.assertIsInstance(blob, BlobRef)
             self.assertEqual(blob.to_data(), data)
+
+    def test_offset_row_custom_decoder_receives_descriptor_flag(self):
+        from pypaimon.table.row.offset_row import OffsetRow
+
+        row = OffsetRow((b"ref", b"raw"), 0, 2, blob_field_indices=[0, 1],
+                        descriptor_field_indices=[0], blob_decoder=lambda raw, descriptor: (raw, descriptor))
+        self.assertEqual((b"ref", True), row.get_blob(0))
+        self.assertEqual((b"raw", False), row.get_blob(1))
 
     def test_offset_row_get_blob_materialized_descriptor_payload(self):
         from pypaimon.table.row.blob import BlobData
@@ -2622,7 +2630,7 @@ class BlobTest(unittest.TestCase):
             schema = PyarrowFieldParser.from_paimon_schema(fields)
             batch_reader = RecordReaderToBatchAdapter(limited, schema)
             if getattr(batch_reader, 'blob_field_indices', None) is None:
-                from pypaimon.read.read_type import (
+                from pypaimon.common.read_projection import (
                     blob_field_indices, descriptor_field_indices_for_table,
                     vector_field_indices)
                 batch_reader.file_io = file_io
@@ -3034,30 +3042,31 @@ class BlobTest(unittest.TestCase):
         lookup = BlobViewLookup(object())
         lookup._store_chunk_results({view_struct: descriptor}, set())
 
-        state = SimpleNamespace(_blob_as_descriptor=True, _blob_view_output_indices=(1,))
-        table_read = SimpleNamespace(_execution=state)
+        state = PythonTableRead.__new__(PythonTableRead)
+        state._blob_as_descriptor = True
+        state._blob_view_output_indices = (1,)
         reader = SimpleNamespace(blob_view_lookup=lookup)
         row = OffsetRow((view_bytes, view_bytes), 0, 2)
 
-        converted = PythonTableRead(table_read)._serialize_blob_view_row_tuple(row, reader)
+        converted = state._serialize_blob_view_row_tuple(row, reader)
 
         self.assertEqual(converted[0], view_bytes)
         self.assertEqual(converted[1], descriptor.serialize())
 
         state._blob_view_output_indices = ()
-        skipped = PythonTableRead(table_read)._serialize_blob_view_row_tuple(
+        skipped = state._serialize_blob_view_row_tuple(
             row, SimpleNamespace())
         self.assertEqual(skipped, (view_bytes, view_bytes))
 
         state._blob_view_output_indices = (1,)
         state._blob_as_descriptor = False
-        not_descriptor = PythonTableRead(table_read)._serialize_blob_view_row_tuple(row, reader)
+        not_descriptor = state._serialize_blob_view_row_tuple(row, reader)
         self.assertEqual(not_descriptor, (view_bytes, view_bytes))
 
     def test_offset_row_get_blob_v1_resolved_blob_view_field(self):
         from pypaimon.common.options import Options
         from pypaimon.common.options.core_options import CoreOptions
-        from pypaimon.read.read_type import descriptor_field_indices_for_table
+        from pypaimon.common.read_projection import descriptor_field_indices_for_table
         from pypaimon.schema.data_types import AtomicType, DataField
         from pypaimon.table.row.offset_row import OffsetRow
 
@@ -3115,7 +3124,7 @@ class BlobTest(unittest.TestCase):
 
         from pypaimon.common.options import Options
         from pypaimon.common.options.core_options import CoreOptions
-        from pypaimon.read.read_type import descriptor_field_indices_for_table
+        from pypaimon.common.read_projection import descriptor_field_indices_for_table
         from pypaimon.schema.data_types import AtomicType, DataField
         from pypaimon.common.uri_reader import FileUriReader
         from pypaimon.table.row.blob import BlobRef, BlobViewStruct
@@ -3799,7 +3808,7 @@ class BlobEndToEndTest(unittest.TestCase):
                         reader.close()
 
     def test_split_read_passes_blob_file_size(self):
-        from pypaimon.read.split import DataSplit
+        from pypaimon.table.source.split import DataSplit
         from pypaimon.execution.python.read.split_read import (DataEvolutionSplitRead, RawFileSplitRead)
 
         fields = [
@@ -6077,7 +6086,7 @@ class CapBlobParallelismTest(unittest.TestCase):
 
     def test_cap(self):
         from pypaimon.execution.python.read.blob_read_support import cap_blob_parallelism as f
-        from pypaimon.read.constants import MAX_TOTAL_BLOB_WORKERS as cap
+        from pypaimon.common.read_support import MAX_TOTAL_BLOB_WORKERS as cap
         self.assertEqual(f(1, 1), 1)             # serial blobs, untouched
         self.assertEqual(f(16, 1), 1)            # B<=1 untouched
         self.assertEqual(f(4, 8), 8)             # 32 <= cap, untouched
@@ -6093,7 +6102,7 @@ class CoalesceRangesTest(unittest.TestCase):
     (JingsongLi's IO-merging suggestion) while returning identical bytes."""
 
     def test_single_lane_runs_without_executor(self):
-        from pypaimon.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
         from unittest.mock import patch
 
         with tempfile.TemporaryDirectory() as directory:

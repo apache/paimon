@@ -20,9 +20,9 @@ import binascii
 import os
 import sys
 import threading
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from concurrent.futures import Future
-from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -53,7 +53,9 @@ from pypaimon.execution.python.schema.variant_shredding import (
 )
 from pypaimon.execution.python.read.variant_shredding import assemble_shredded_column
 from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.row_range_filter_record_reader import select_batch_ranges
 from pypaimon.execution.python.schema.arrow_schema import parquet_storage_schema
+from pypaimon.execution.python.schema.nested_types import contains_type, is_variant
 from pypaimon.schema.data_types import (
     ArrayType,
     AtomicType,
@@ -696,7 +698,7 @@ class FormatPyArrowReader(RecordBatchReader):
     def _has_projected_variant(self) -> bool:
         return any(
             f.name in self.existing_fields
-            and _contains_variant(f.type)
+            and contains_type(f.type, is_variant)
             for f in self.read_fields)
 
     @staticmethod
@@ -1114,18 +1116,17 @@ class _RowRunSlicer:
         self._stream_offset = 0
         self._segment_index = 0
         self._run_index = 0
-        self._pending: Deque[RecordBatch] = deque()
 
     def next_batch(
             self, batches: Iterator[RecordBatch]) -> Optional[RecordBatch]:
-        while not self._pending:
-            batch = next(batches, None)
-            if batch is None:
-                return None
-            self._slice_batch(batch)
-        return self._pending.popleft()
+        for batch in batches:
+            selected = self._slice_batch(batch)
+            if selected is not None:
+                return selected
+        return None
 
-    def _slice_batch(self, batch: RecordBatch) -> None:
+    def _slice_batch(self, batch: RecordBatch) -> Optional[RecordBatch]:
+        spans = []
         batch_start = self._stream_offset
         batch_end = batch_start + batch.num_rows
         self._stream_offset = batch_end
@@ -1138,7 +1139,7 @@ class _RowRunSlicer:
                         self._segment_index][1]):
                 self._segment_index += 1
             if self._segment_index >= len(self._segments):
-                return
+                break
 
             segment_start, segment_end, file_start = self._segments[
                 self._segment_index]
@@ -1160,27 +1161,14 @@ class _RowRunSlicer:
                 if lower < upper:
                     offset = (
                         position - batch_start + lower - local_start)
-                    self._pending.append(
-                        batch.slice(offset, upper - lower))
+                    spans.append((offset, offset + upper - lower))
                 if run_end <= local_end:
                     run_index += 1
                 else:
                     break
             self._run_index = run_index
             position = part_end
-
-
-def _contains_variant(data_type) -> bool:
-    if isinstance(data_type, AtomicType):
-        return data_type.type.upper() == 'VARIANT'
-    if isinstance(data_type, (ArrayType, MultisetType)):
-        return _contains_variant(data_type.element)
-    if isinstance(data_type, MapType):
-        return (_contains_variant(data_type.key)
-                or _contains_variant(data_type.value))
-    if isinstance(data_type, RowType):
-        return any(_contains_variant(field.type) for field in data_type.fields)
-    return False
+        return select_batch_ranges(batch, spans)
 
 
 def _assemble_variant_column(column, data_type, schema_cache):

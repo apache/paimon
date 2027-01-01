@@ -19,12 +19,14 @@
 
 from collections import defaultdict
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
+from pypaimon.execution.python.globalindex.sorted_index_schema import compatible_index_files
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.read.predicate import evaluate
-from pypaimon.table.source.search_types import (FullTextScanPlan, FullTextScan)
+from pypaimon.execution.python.read.search.search_types import (FullTextScanPlan, FullTextScan)
 from pypaimon.execution.python.globalindex.data_evolution_global_index_coverage import DataEvolutionGlobalIndexCoverage
-from pypaimon.globalindex.full_text_options import FULL_TEXT_IDENTIFIER
-from pypaimon.table.source.full_text_search_split import (
+from pypaimon.globalindex.index_types import FULL_TEXT_IDENTIFIER
+from pypaimon.execution.python.read.search.full_text_search_split import (
     IndexFullTextSearchSplit,
     RawFullTextSearchSplit,
 )
@@ -46,7 +48,6 @@ class DataEvolutionFullTextScan(FullTextScan):
         self._filter = filter_
 
     def scan(self) -> FullTextScanPlan:
-        from pypaimon.index.index_file_handler import IndexFileHandler
 
         if not self._text_columns:
             return FullTextScanPlan([])
@@ -59,7 +60,6 @@ class DataEvolutionFullTextScan(FullTextScan):
         if snapshot is None:
             return FullTextScanPlan([])
 
-        index_file_handler = IndexFileHandler(table=self._table)
         partition_filter = self._partition_filter
 
         def index_file_filter(entry):
@@ -74,7 +74,7 @@ class DataEvolutionFullTextScan(FullTextScan):
                 and _supports_full_text_search(entry.index_file.index_type)
             )
 
-        from pypaimon.read.push_down_utils import predicate_field_names
+        from pypaimon.common.predicate_utils import predicate_field_names
         filter_names = predicate_field_names(self._filter) if self._filter is not None else set()
         filter_ids = {field.id for field in self._table.fields if field.name in filter_names}
 
@@ -88,9 +88,10 @@ class DataEvolutionFullTextScan(FullTextScan):
             return (meta is not None and file.index_type in ('btree', 'bitmap')
                     and bool(filter_ids.intersection([meta.index_field_id] + list(meta.extra_field_ids or []))))
 
-        entries = index_file_handler.scan(snapshot, selected)
+        entries = IndexManifestFile(self._table).read_snapshot(snapshot, selected)
         all_index_files = [entry.index_file for entry in entries if index_file_filter(entry)]
         scalar_files = [entry.index_file for entry in entries if entry.index_file.index_type in ('btree', 'bitmap')]
+        scalar_files = compatible_index_files(self._table, scalar_files)
         # Java requires an existing full-text definition before admitting raw ranges.
         if not all_index_files:
             return FullTextScanPlan([], snapshot)

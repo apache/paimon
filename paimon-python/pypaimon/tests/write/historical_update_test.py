@@ -25,16 +25,16 @@ import pytest
 
 from pypaimon import Schema
 from pypaimon.tests.commit_utils import message_files
-from pypaimon.write.row_id_conflict import message_snapshot
+from pypaimon.execution.common.row_id import message_snapshot
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.execution.native.write.native_update import NativeShardTableUpdator
+from pypaimon_rust import ShardTableUpdator as RustShardTableUpdator
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
-from pypaimon.execution.native.write.native_update import NativeTableUpdateByRowId
+from pypaimon_rust import TableUpdateByRowId as RustTableUpdateByRowId
 
 
 _OPERATIONS = ['row_id', 'incremental', 'groups', 'predicate', 'shard', 'merge']
@@ -100,7 +100,7 @@ def _update(table, operation, stream):
             return update.update_by_arrow_batches_with_row_id(iter([changed]), **kwargs)
         if operation == 'incremental':
             updater = update.new_update_by_row_id(**kwargs)
-            assert isinstance(updater, NativeTableUpdateByRowId) == isinstance(table, RustTable)
+            assert isinstance(updater, RustTableUpdateByRowId) == isinstance(table, RustTable)
             return updater.update_columns(changed, ['value'])
         if operation == 'predicate':
             predicate = table.new_read_builder().new_predicate_builder().equal('id', 1)
@@ -111,7 +111,7 @@ def _update(table, operation, stream):
                 WhenMatched.update({'value': source_col('value')})], **kwargs)
         shard = update.new_shard_updator(0, 1)
         if isinstance(table, RustTable):
-            assert isinstance(shard, NativeShardTableUpdator)
+            assert isinstance(shard, RustShardTableUpdator)
         try:
             seen = []
             for batch in shard.arrow_reader():
@@ -159,7 +159,7 @@ def test_historical_delete_does_not_delete_newer_rows(rest_client, stream, opera
     kwargs = dict(commit_identifier=37) if stream else {}
     with ExitStack() as stack:
         if isinstance(rest_client, RustCatalog):
-            stack.enter_context(patch('pypaimon.write.table_delete.TableDeleteByRowId.delete',
+            stack.enter_context(patch('pypaimon.execution.python.write.table_delete.PythonTableDeleteByRowId.delete',
                                       side_effect=AssertionError('Python historical delete fallback')))
         if operation == 'row_id':
             messages = update.delete_by_row_id([0, 0], **kwargs)
@@ -327,7 +327,7 @@ def test_captured_empty_update_view_stays_empty(rest_client, operation):
     else:
         shard = update.new_shard_updator(0, 1)
         if isinstance(rest_client, RustCatalog):
-            assert isinstance(shard, NativeShardTableUpdator)
+            assert isinstance(shard, RustShardTableUpdator)
         try:
             assert list(shard.arrow_reader()) == []
             messages = shard.prepare_commit()
@@ -385,3 +385,30 @@ def test_row_id_merge_respects_independent_source_read_view(rest_client, source_
         _commit(latest, messages)
         expected['keep'] = expected_values + ([300] if len(expected_values) == 2 else [])
     assert _rows(latest) == expected
+
+
+def test_mixed_update_snapshots_cannot_overwrite_a_concurrent_update(tmp_path):
+    from pypaimon import CatalogFactory
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    schema = pa.schema([('id', pa.int32()), ('value', pa.int64())])
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
+        'file.format': 'parquet', 'row-tracking.enabled': 'true',
+        'data-evolution.enabled': 'true', 'write-only': 'true',
+    }), False)
+    table = catalog.get_table('default.t')
+
+    def update(row_id, value):
+        updater = table.new_batch_write_builder().new_update().with_update_type(['value'])
+        return updater.update_by_arrow_with_row_id(pa.table({'_ROW_ID': [row_id], 'value': [value]}))
+
+    _append(table, pa.table({'id': [0], 'value': [10]}, schema=schema))
+    first = update(0, 11)
+    _append(table, pa.table({'id': [1], 'value': [20]}, schema=schema))
+    second = update(1, 21)
+    _commit(table, update(1, 99))
+    head = table.latest_snapshot().id
+    with pytest.raises(ValueError, match='different row-id check snapshots'):
+        _commit(table, first + second)
+    assert table.latest_snapshot().id == head
+    assert _rows(table) == {'id': [0, 1], 'value': [10, 99]}

@@ -224,10 +224,12 @@ class EmptyProjectionTest(unittest.TestCase):
         self.assertEqual(Projection.of([]).to_nested_indexes(), [])
 
     def test_empty_factory(self):
-        p = Projection.empty()
-        self.assertEqual(p.project(_three_top_fields()), [])
-        self.assertFalse(p.is_nested())
-        self.assertEqual(p.to_name_paths(_three_top_fields()), [])
+        for p in (Projection.empty(), Projection.of([]), Projection.range(5, 1)):
+            self.assertEqual(p.project(_three_top_fields()), [])
+            self.assertFalse(p.is_nested())
+            self.assertEqual(p.to_name_paths(_three_top_fields()), [])
+            # An empty projection does not need a resolved schema.
+            self.assertEqual(p.columns(None), [])
 
 
 if __name__ == '__main__':

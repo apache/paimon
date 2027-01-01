@@ -78,17 +78,7 @@ def _track(cls, method, operation, exercised):
 
 def _track_operations():
     """Observe successful operations without changing the selected backend."""
-    from pypaimon.execution.native.read.plan import NativeTableScan
-    from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
-    from pypaimon.execution.native.read.table_read import NativeTableRead
-    from pypaimon.execution.native.write.native_merge_into import NativeTableMergeInto
-    from pypaimon.execution.native.write.native_update import (
-        NativePredicateTableUpdate, NativeTableUpdateByRowId,
-        NativeTableUpsert, NativeShardTableUpdator,
-    )
-    from pypaimon.execution.native.write.native_write import NativeTableWrite
-    from pypaimon.execution.native.write import builder
-    from pypaimon.write.table_update import BatchTableUpdate, TableUpdate
+    import pypaimon_rust as sdk
 
     def prepared(owner, result, *args, **kwargs):
         return result is not None
@@ -96,27 +86,28 @@ def _track_operations():
     def read(owner, result, splits, *args, **kwargs):
         return result is not None and splits
 
-    def written(owner, result, data, *args, **kwargs):
-        return owner._native_writer is not None and data.num_rows
+    def written(owner, result, batch, *args, **kwargs):
+        return batch.num_rows
 
-    def native_row_update(owner, messages, *args, **kwargs):
-        return messages and owner.table._write is builder
-
-    def updated(owner, messages, *args, **kwargs):
+    def updated(_receiver, messages, *args, **kwargs):
         return messages
 
-    _track(NativeTableScan, '_plan', 'plan', prepared)
-    _track(StreamTableScan, 'plan', 'plan', prepared)
-    _track(NativeTableRead, 'read_batches', 'read', read)
-    _track(NativeTableWrite, 'write_arrow_batch', 'write', written)
-    _track(builder, 'prepare_commit', 'commit', prepared)
-    _track(TableUpdate, '_update_by_arrow_with_row_id', 'update.row_id', native_row_update)
-    _track(BatchTableUpdate, 'update_by_arrow_batches_with_row_id', 'update.grouped', native_row_update)
-    _track(NativePredicateTableUpdate, 'update', 'update.predicate', updated)
-    _track(NativeTableUpsert, 'upsert', 'update.upsert', updated)
-    _track(NativeTableUpdateByRowId, 'update_columns', 'update.incremental', updated)
-    _track(NativeTableMergeInto, 'prepare_commit', 'update.merge', updated)
-    _track(NativeShardTableUpdator, 'prepare_commit', 'update.shard', updated)
+    _track(sdk.TableScan, 'plan', 'plan', prepared)
+    _track(sdk.StreamTableScan, 'plan', 'plan', prepared)
+    _track(sdk.TableRead, 'read_arrow', 'read', read)
+    for cls in (sdk.BatchTableWrite, sdk.StreamTableWrite):
+        _track(cls, 'write_arrow', 'write', written)
+        _track(cls, 'write_arrow_batch', 'write', written)
+    for cls in (sdk.BatchTableCommit, sdk.StreamTableCommit):
+        _track(cls, 'commit', 'commit', lambda *args, **kwargs: True)
+    for cls in (sdk.BatchTableUpdate, sdk.StreamTableUpdate):
+        _track(cls, 'update_by_arrow_with_row_id', 'update.row_id', updated)
+        _track(cls, 'update_by_predicate', 'update.predicate', updated)
+        _track(cls, 'upsert_by_key', 'update.upsert', updated)
+        _track(cls, 'merge_from', 'update.merge', updated)
+    _track(sdk.BatchTableUpdate, 'update_by_arrow_batches_with_row_id', 'update.grouped', updated)
+    _track(sdk.TableUpdateByRowId, 'update_columns', 'update.incremental', updated)
+    _track(sdk.ShardTableUpdator, 'prepare_commit', 'update.shard', updated)
 
 
 @pytest.hookimpl(hookwrapper=True)

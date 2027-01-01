@@ -29,7 +29,7 @@ from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.ray import compute_columns as ray_compute
 from pypaimon.read.table_scan import TableScan
 from pypaimon.tests.multimodal_columns_test import _blobs, _files, _rows, _snapshot
-from pypaimon.write.table_commit import BatchTableCommit
+from pypaimon.execution.common.commit import BatchCommit as BatchTableCommit
 
 ray = pytest.importorskip("ray")
 
@@ -76,11 +76,11 @@ def _prepare_without_replanning(context, plan):
 
     other = ("pypaimon.execution.python.write.table_update.ShardTableUpdator"
              if is_rust_table(context[0])
-             else "pypaimon.execution.native.write.native_update.create_native_shard_updator")
+             else "pypaimon.execution.native.write.native_update.shard_updator")
     if is_rust_table(context[0]):
         from pypaimon_rust.datafusion import RowIdPlan
         assert isinstance(plan, RowIdPlan)
-    with patch.object(TableScan, "plan_all", side_effect=AssertionError("worker replanned the table")), \
+    with patch.object(TableScan, "plan", side_effect=AssertionError("worker replanned the table")), \
             patch("pypaimon.ray.compute_columns.capture_row_id_plan",
                   side_effect=AssertionError("worker recaptured a plan")), \
             patch(other, side_effect=AssertionError("worker switched backends")):
@@ -272,11 +272,15 @@ def test_interrupt_cancels_running_and_queued_shards(frames, tmp_path, ray_clust
     ray_get = ray.get
 
     def pause_before_writing(context, plan):
-        from pypaimon.ray.compute_columns import _prepare_shard
-
-        (tmp_path / ("worker-%s" % ray.get_runtime_context().get_task_id())).touch()
-        time.sleep(3)
-        return _prepare_shard(context, plan)
+        worker = ray.get_runtime_context()
+        (tmp_path / ("worker-%s" % worker.get_task_id())).touch()
+        # A reused worker can observe the cancellation before receiving SIGINT.
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if worker.is_canceled():
+                return "observed cancellation"
+            time.sleep(0.02)
+        raise AssertionError("running shard was not cancelled")
 
     def interrupt_after_worker_starts(refs):
         if isinstance(refs, list):
@@ -295,8 +299,10 @@ def test_interrupt_cancels_running_and_queued_shards(frames, tmp_path, ray_clust
     assert len(submitted) == 2
     assert not drained
     for ref in submitted:
-        with pytest.raises(ray.exceptions.TaskCancelledError):
-            ray_get(ref, timeout=15)
+        try:
+            assert ray_get(ref, timeout=15) == "observed cancellation"
+        except ray.exceptions.TaskCancelledError:
+            pass
     assert len(list(tmp_path.glob("worker-*"))) == 1
     assert _snapshot(frames) == source
 
@@ -361,7 +367,7 @@ def test_worker_write_failure_preserves_phase_and_cause(frames, ray_cluster, mon
         from pypaimon.ray.compute_columns import _prepare_shard
 
         if is_rust_table(context[0]):
-            from pypaimon.execution.native.write.native_update import NativeShardTableUpdator as Updater
+            from pypaimon_rust import ShardTableUpdator as Updater
         else:
             from pypaimon.execution.python.write.table_update import ShardTableUpdator as Updater
         with patch.object(Updater, "update_by_arrow_batch", side_effect=OSError("shard write failed")):
@@ -441,7 +447,7 @@ def test_invalid_ray_options_are_rejected_before_mutation(frames, options, match
     source = _snapshot(frames)
     schema_id = frames.raw_table.table_schema.id
     field_names = frames.raw_table.field_names
-    with patch.object(TableScan, "plan_all", side_effect=AssertionError("must not plan the table")):
+    with patch.object(TableScan, "plan", side_effect=AssertionError("must not plan the table")):
         with pytest.raises(ValueError, match=match):
             if add:
                 frames.add_columns(pa.schema([("feature", pa.int64())]),

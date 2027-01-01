@@ -129,6 +129,27 @@ class BranchesTableTest extends TableTestBase {
     }
 
     @Test
+    void testMainBranchExcludedFromEqualFilter() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(BranchesTable.TABLE_TYPE);
+        assertThat(readBranchNames(builder.equal(0, BinaryString.fromString("main")))).isEmpty();
+    }
+
+    @Test
+    void testMainBranchExcludedFromInFilter() throws Exception {
+        table.createBranch("audit");
+
+        PredicateBuilder builder = new PredicateBuilder(BranchesTable.TABLE_TYPE);
+        assertThat(
+                        readBranchNames(
+                                builder.in(
+                                        0,
+                                        Arrays.asList(
+                                                BinaryString.fromString("main"),
+                                                BinaryString.fromString("audit")))))
+                .containsExactly("audit");
+    }
+
+    @Test
     void testReadWithBranchNameNotEqualFilter() throws Exception {
         table.createBranch("my_branch1", "2023-07-17");
         table.createBranch("my_branch2", "2023-07-18");

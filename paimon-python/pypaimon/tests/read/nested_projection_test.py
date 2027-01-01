@@ -28,9 +28,47 @@ from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.data.map_shared_shredding import is_map_selected_keys_field
-from pypaimon.read.datasource.split_provider import CatalogSplitProvider, PreResolvedSplitProvider
-from pypaimon.read.read_type import output_schema
-from pypaimon.schema.data_types import PyarrowFieldParser, RowType
+from pypaimon.ray.split_provider import CatalogSplitProvider, PreResolvedSplitProvider
+from pypaimon.common.read_projection import output_schema
+from pypaimon.schema.data_types import AtomicType, DataField, MultisetType, PyarrowFieldParser, RowType
+
+
+@pytest.mark.execution_defaults
+def test_native_multiset_schema_and_round_trip(tmp_path):
+    # MULTISET is supported by Core but has no Python Arrow type mapping.
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True})
+    catalog.create_database('default', True)
+    catalog.create_table('default.t', Schema([
+        DataField(0, 'id', AtomicType('INT', False), 'identifier'),
+        DataField(1, 'bag', MultisetType(False, AtomicType('STRING', False))),
+    ]), False)
+    table = catalog.get_table('default.t')
+    builder = table.new_read_builder()
+    declared = builder.arrow_schema()
+    assert declared.field('id').metadata == {b'description': b'identifier'}
+    bag = declared.field('bag')
+    assert not bag.nullable and pa.types.is_map(bag.type)
+    assert not bag.type.item_field.nullable
+    read = builder.new_read()
+    assert PreResolvedSplitProvider.from_read(read, []).arrow_schema().equals(declared, check_metadata=True)
+
+    write = table.new_batch_write_builder()
+    writer, commit = write.new_write(), write.new_commit()
+    try:
+        assert writer._execution.input_schema().field('bag').type == bag.type
+        writer.write_arrow(pa.table({'id': [1], 'bag': [[('orange', 2)]]}, schema=declared))
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+    result = read.to_arrow(builder.new_scan().plan())
+    assert result.to_pylist() == [{'id': 1, 'bag': [('orange', 2)]}]
+    assert result.schema.field('bag').nullable
+    assert result.schema.equals(read._output_arrow_schema(), check_metadata=True)
+
+    audit = catalog.get_table('default.t$audit_log').new_read_builder().with_projection(['bag'])
+    assert audit.new_read().to_arrow([]).schema.equals(audit.arrow_schema(), check_metadata=True)
+    assert audit.arrow_schema().field('bag').type == bag.type
 
 
 @pytest.mark.execution_defaults
@@ -215,8 +253,8 @@ def test_builder_replacement_and_ray_provider_use_one_read_type(tmp_path):
 @pytest.mark.parametrize('mode', ['append', 'de', 'pk'])
 @pytest.mark.execution_defaults
 def test_nested_variant_and_map_types_are_structured_native_requests(tmp_path, mode):
-    from pypaimon.read.variant_read_type import with_variant_extractions
-    from pypaimon.read.read_type import project_read_type
+    from pypaimon.schema.variant_read_type import with_variant_extractions
+    from pypaimon.common.read_projection import project_read_type
 
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
@@ -294,7 +332,7 @@ def test_shredded_variant_projection_retains_fallbacks_and_nulls(tmp_path, mode)
 
 def test_explicit_nested_read_type_preserves_structured_output(tmp_path):
     table, _ = _table(tmp_path, 'append', False)
-    from pypaimon.read.read_type import project_read_type
+    from pypaimon.common.read_projection import project_read_type
     fields = project_read_type(table.fields, [['profile', 'detail', 'score'], ['id']])
     builder = table.new_read_builder().with_read_type(fields)
     result = builder.new_read().to_arrow(builder.new_scan().plan().splits()).sort_by('id')
@@ -313,6 +351,7 @@ def test_empty_reader_request_keeps_filtered_rows_and_limit(tmp_path, mode, entr
     else:
         builder.with_projection([])
     builder.with_filter(table.new_read_builder().new_predicate_builder().greater_than('id', 1)).with_limit(1)
+    assert builder.explain().projection == []
     splits = builder.new_scan().plan().splits()
     read = builder.new_read()
     for result in (read.to_arrow(splits), read.to_arrow_batch_reader(splits).read_all()):
@@ -434,10 +473,10 @@ def test_whole_parent_and_child_apply_authorization_before_extraction(
 def test_map_projection_preserves_masked_key_nullability(rest_catalog):
     table = _masked_table(rest_catalog, 'pk', 'id')
     builder = table.new_read_builder().with_projection(['attrs', "attrs['overflow']", 'id'])
-    # A logical NOT NULL key becomes nullable after masking. Test the captured
-    # batch schema independently of the core's conservative read nullability.
-    with patch('pypaimon.read.table_read.read_arrow_schema', PyarrowFieldParser.from_paimon_schema), \
-            patch('pypaimon.execution.python.read.projection.read_arrow_schema', PyarrowFieldParser.from_paimon_schema):
+    # The projection must preserve the masked batch's nullability even when
+    # its declared schema uses the logical NOT NULL key.
+    assert not PyarrowFieldParser.from_paimon_schema(builder.read_type()).field('id').nullable
+    with patch('pypaimon.execution.python.read.projection.read_arrow_schema', PyarrowFieldParser.from_paimon_schema):
         splits = builder.new_scan().plan().splits()
         result = builder.new_read().to_arrow_batch_reader(splits).read_all()
     assert result.num_rows == 3
@@ -510,8 +549,8 @@ def test_map_aggregation_projects_keys_after_merging_original_values(tmp_path, d
 
 @pytest.mark.execution_defaults
 def test_reversed_nested_variant_fields_keep_their_own_paths(tmp_path):
-    from pypaimon.read.read_type import project_read_type
-    from pypaimon.read.variant_read_type import with_variant_extractions
+    from pypaimon.common.read_projection import project_read_type
+    from pypaimon.schema.variant_read_type import with_variant_extractions
 
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)

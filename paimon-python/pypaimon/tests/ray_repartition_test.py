@@ -50,7 +50,7 @@ import unittest
 import pyarrow as pa
 import ray
 
-from pypaimon.read.split import split_files
+from pypaimon.table.source.split import split_files
 from pypaimon import CatalogFactory, Schema
 
 
@@ -467,6 +467,34 @@ class RayShuffleTest(unittest.TestCase):
             {os.path.basename(os.path.dirname(path)) for path in files},
         )
         self.assertEqual(20, len(self._read_table(identifier)))
+
+    def test_explicit_postpone_plan_is_complete_and_skips_inference(self):
+        from contextlib import closing
+        from unittest.mock import patch
+        from pypaimon.tests.commit_utils import plan_counts
+
+        schema = pa.schema([('id', pa.int32()), ('pt', pa.string())])
+        identifier = self._make_table(
+            'ray_postpone_plan', schema, primary_keys=['pt', 'id'], partition_keys=['pt'],
+            options={'bucket': '-2', 'postpone.default-bucket-num': '2'})
+        table = CatalogFactory.create(self.catalog_options).get_table(identifier)
+        data = ray.data.from_arrow(pa.table({'id': [1, 2], 'pt': ['a', 'b']}, schema=schema))
+
+        def write(counts):
+            builder = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan(counts)
+            with closing(builder.new_write()) as writer:
+                return writer.write_ray(data, hash_fixed_precluster='off')
+
+        counts = {('a',): 3, ('b',): 5}
+        with patch('pypaimon.ray.write._collect_partition_stats', side_effect=AssertionError('re-planned input')):
+            with self.assertRaisesRegex(Exception, 'Missing bucket plan|does not contain an input partition'):
+                write({('a',): 3})
+            self.assertIsNone(table.latest_snapshot())
+            result = write(counts)
+        self.assertEqual(2, result.row_count)
+        self.assertEqual(table.latest_snapshot().id, result.snapshot_id)
+        self.assertEqual(counts, plan_counts(table._write.create_postpone_bucket_planner(table).current_plan()))
+        self.assertEqual([1, 2], sorted(self._read_table(identifier)['id'].tolist()))
 
     def test_partitioned_fixed_bucket_roundtrip(self):
         """Partitioned table — confirms the post-groupby schema does not

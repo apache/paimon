@@ -35,6 +35,7 @@ conn = lance_tests.conn
     ("payload != 'abc'", [2, 4, 5], [1, 2, 4, 5]),
     ("payload IN ('abc', 'def')", [1, 2], []),
     ("payload = ''", [4], []),
+    ("id = 2 OR (payload = 'abc' AND id < 3)", [1, 2], [2]),
 ])
 def test_export_lance_preserves_blob_predicate_mode(
         conn, tmp_path, as_descriptor, include_payload, where, payload_ids, descriptor_ids):

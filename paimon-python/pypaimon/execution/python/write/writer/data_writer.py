@@ -36,7 +36,6 @@ from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.row_kind import RowKind
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.execution.python.utils.file_store_path_factory import canonical_data_file_path
 from pypaimon.execution.python.write.map_shared_shredding_writer import MapSharedShreddingWriter
 from pypaimon.execution.python.write.writer.metadata_stats import (
     ValueStatsCollector, build_stats, column_stats,
@@ -619,7 +618,7 @@ class DataWriter(ABC):
 
         # New files use Java's escaped partition names, including on the pure
         # Python writer path. Never introduce another Python-specific layout.
-        return canonical_data_file_path(self.table, self.partition, self.bucket, file_name)
+        return self.table.path_factory().physical_data_file_path(self.partition, self.bucket, file_name)
 
     def _should_write_row_sidecar(self) -> bool:
         return (

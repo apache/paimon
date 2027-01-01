@@ -19,16 +19,15 @@
 
 import asyncio
 from concurrent.futures import Future, ThreadPoolExecutor
+import inspect
 import json
-import subprocess
-import sys
 import threading
 from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
 
-from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.read.plan import Plan
@@ -41,20 +40,15 @@ _ENGINES = [False, pytest.param(True, marks=[
 
 
 def test_streaming_executors_declare_the_same_control_protocol():
-    # CI instruments Native plan() with a variadic wrapper. Inspect the real
-    # declarations in a fresh interpreter rather than that test-only wrapper.
-    script = """
-import inspect
-from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
-from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
-for name in ('plan', 'checkpoint', 'restore', 'watermark',
-             'notify_checkpoint_complete', 'close'):
-    assert inspect.signature(getattr(AsyncStreamingTableScan, name)) == inspect.signature(
-        getattr(StreamTableScan, name)), name
-"""
-    result = subprocess.run([sys.executable, '-c', script], stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, universal_newlines=True)
-    assert result.returncode == 0, result.stdout
+    from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
+    native = pytest.importorskip('pypaimon_rust').StreamTableScan
+
+    def parameters(scan, name):
+        return list(inspect.signature(getattr(scan, name)).parameters.values())[1:]
+
+    for name in ('plan', 'checkpoint', 'restore', 'watermark',
+                 'notify_checkpoint_complete', 'close', 'stream', 'stream_sync'):
+        assert parameters(AsyncStreamingTableScan, name) == parameters(native, name), name
 
 
 def _table(tmp_path, native):
@@ -133,6 +127,8 @@ def test_control_methods_share_checkpoints_watermarks_and_explicit_ack(tmp_path,
         scan.plan()
     with pytest.raises(RuntimeError, match='closed'):
         scan.restore(1)
+    with pytest.raises(RuntimeError, match='closed'):
+        scan.notify_checkpoint_complete(3)
 
 
 @pytest.mark.parametrize('native', _ENGINES)
@@ -171,6 +167,25 @@ def test_empty_follow_up_is_not_emitted_and_retains_retryable_progress(tmp_path,
 
 
 @pytest.mark.parametrize('native', _ENGINES)
+def test_restore_discards_pending_frame_before_resuming_stream(tmp_path, native):
+    table = _table(tmp_path, native)
+    _write(table, 10)
+    _write(table, 20)
+    scan = table.new_stream_read_builder().with_consumer_id('job').new_streaming_scan()
+    iterator = scan.stream_sync()
+    try:
+        assert plan_snapshot_id(next(iterator)) == 2
+        scan.restore(1)
+        assert plan_snapshot_id(next(iterator)) == 1
+        assert table.consumer_manager().consumer('job') is None
+        assert plan_snapshot_id(next(iterator)) == 2
+        assert table.consumer_manager().consumer('job').next_snapshot == 2
+    finally:
+        iterator.close()
+        scan.close()
+
+
+@pytest.mark.parametrize('native', _ENGINES)
 def test_cancelled_yield_is_not_acknowledged_by_a_new_iterator(tmp_path, native):
     table = _table(tmp_path, native)
     _write(table, 10)
@@ -180,9 +195,8 @@ def test_cancelled_yield_is_not_acknowledged_by_a_new_iterator(tmp_path, native)
     async def scenario():
         iterator = scan.stream()
         assert plan_snapshot_id(await iterator.__anext__()) == 1
-        assert scan._pending_consumer_snapshot == 2
+        assert scan.checkpoint() == 2
         await iterator.aclose()
-        assert scan._pending_consumer_snapshot is None
         resumed = scan.stream()
         try:
             with pytest.raises(asyncio.TimeoutError):
@@ -198,7 +212,7 @@ def test_cancelled_yield_is_not_acknowledged_by_a_new_iterator(tmp_path, native)
 
 
 @pytest.mark.parametrize('native', _ENGINES)
-def test_old_iterator_close_does_not_clear_a_new_iterator_pending_frame(tmp_path, native):
+def test_iterators_only_acknowledge_and_cancel_their_own_frames(tmp_path, native):
     table = _table(tmp_path, native)
     _write(table, 10)
     scan = table.new_stream_read_builder().with_consumer_id('owners').new_streaming_scan()
@@ -210,12 +224,12 @@ def test_old_iterator_close_does_not_clear_a_new_iterator_pending_frame(tmp_path
             assert plan_snapshot_id(await old.__anext__()) == 1
             _write(table, 20)
             assert plan_snapshot_id(await current.__anext__()) == 2
-            assert table.consumer_manager().consumer('owners').next_snapshot == 2
+            # The first iterator is still open and never resumed after its yield.
+            assert table.consumer_manager().consumer('owners') is None
             await old.aclose()
-            assert scan._pending_consumer_snapshot == 3
-            await current.aclose()
-            assert scan._pending_consumer_snapshot is None
-            assert table.consumer_manager().consumer('owners').next_snapshot == 2
+            _write(table, 30)
+            assert plan_snapshot_id(await current.__anext__()) == 3
+            assert table.consumer_manager().consumer('owners').next_snapshot == 3
         finally:
             await old.aclose()
             await current.aclose()
@@ -227,17 +241,24 @@ def test_old_iterator_close_does_not_clear_a_new_iterator_pending_frame(tmp_path
 
 
 @pytest.mark.parametrize('native', _ENGINES)
-def test_sync_iterator_close_discards_unacknowledged_frame(tmp_path, native):
+@pytest.mark.parametrize('close_first', [False, True])
+def test_sync_iterator_switch_discards_unacknowledged_frame(tmp_path, native, close_first):
     table = _table(tmp_path, native)
     _write(table, 10)
     scan = table.new_stream_read_builder().with_consumer_id('sync-close').new_streaming_scan()
     iterator = scan.stream_sync()
     try:
         assert plan_snapshot_id(next(iterator)) == 1
-        assert scan._pending_consumer_snapshot == 2
-        iterator.close()
-        assert scan._pending_consumer_snapshot is None
-        assert table.consumer_manager().consumer('sync-close') is None
+        assert scan.checkpoint() == 2
+        if close_first:
+            iterator.close()
+        _write(table, 20)
+        resumed = scan.stream_sync()
+        try:
+            assert plan_snapshot_id(next(resumed)) == 2
+            assert table.consumer_manager().consumer('sync-close') is None
+        finally:
+            resumed.close()
     finally:
         iterator.close()
         scan.close()
@@ -254,11 +275,11 @@ def test_ack_failure_keeps_pending_checkpoint_for_retry(tmp_path, native):
         iterator = scan.stream()
         assert plan_snapshot_id(await iterator.__anext__()) == 1
         failure = OSError('consumer storage unavailable')
-        with patch.object(scan, 'notify_checkpoint_complete', side_effect=failure):
+        with patch.object(type(scan), 'notify_checkpoint_complete', side_effect=failure):
             with pytest.raises(OSError) as caught:
                 await iterator.__anext__()
             assert caught.value is failure
-        assert scan._pending_consumer_snapshot == 2
+        assert scan.checkpoint() == 2
         assert table.consumer_manager().consumer('ack-retry') is None
         retry = scan.stream()
         try:
@@ -283,7 +304,7 @@ def test_prefetch_failure_is_not_hidden_or_advanced(tmp_path):
     future = Future()
     failure = OSError('prefetch manifest unavailable')
     future.set_exception(failure)
-    scan._execution._prefetch_future = future
+    scan._prefetch_future = future
     try:
         with pytest.raises(OSError) as caught:
             scan.plan()
@@ -308,7 +329,7 @@ def test_restoring_during_prefetch_does_not_apply_its_stale_result(tmp_path):
         return original_result(timeout=5)
 
     future.result = result
-    scan._execution._prefetch_future = future
+    scan._prefetch_future = future
     try:
         with ThreadPoolExecutor(max_workers=1) as executor:
             planning = executor.submit(scan.plan)
@@ -319,69 +340,65 @@ def test_restoring_during_prefetch_does_not_apply_its_stale_result(tmp_path):
                 planning.result(timeout=5)
         assert scan.checkpoint() == 7
         assert scan.watermark() is None
-        assert scan._execution._prefetch_future is None
+        assert scan._prefetch_future is None
     finally:
         scan.close()
 
 
-def test_native_stream_returns_core_plan_without_copying_or_decoding():
-    from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
-
-    class CoreScan:
-        def __copy__(self):
-            raise AssertionError('copied the stream cursor')
-
-        def plan(self):
-            return expected
-
-    expected = object()
-    with patch('pypaimon.execution.native.read.streaming_table_scan.native_stream_scan', return_value=CoreScan()):
-        scan = StreamTableScan(object())
+@pytest.mark.execution_defaults
+def test_native_stream_returns_core_plan_without_copying_or_decoding(tmp_path):
+    from pypaimon_rust import Plan as NativePlan, StreamTableScan
+    table = _table(tmp_path, True)
+    _write(table, 10)
+    scan = table.new_stream_read_builder().new_streaming_scan()
     try:
-        assert scan.plan() is expected
+        assert type(scan) is StreamTableScan
+        with patch.object(StreamTableScan, '__copy__', side_effect=AssertionError('copied scan')), \
+                patch.object(NativePlan, 'splits', side_effect=AssertionError('decoded splits')):
+            plan = scan.plan()
+            assert type(plan) is NativePlan
+            assert plan.snapshot_id() == 1
     finally:
         scan.close()
 
 
+@pytest.mark.parametrize('native', _ENGINES)
 @pytest.mark.parametrize('old_watermark', [None, 50])
 @pytest.mark.parametrize('next_poll', ['wait', 'irrelevant', 'empty'])
-def test_poll_error_preserves_watermark_before_later_none_or_empty_poll(old_watermark, next_poll):
-    from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
+def test_poll_error_preserves_watermark_before_later_none_or_empty_poll(
+        tmp_path, native, old_watermark, next_poll):
+    table = _table(tmp_path, native)
+    _write(table, 10, watermark=old_watermark)
+    fail = False
 
-    class CoreScan:
-        def __init__(self):
-            self.next_id = 1
-            self.last_watermark = old_watermark
+    def select(bucket):
+        if fail:
+            raise ValueError('bad split')
+        return False
 
-        def checkpoint(self):
-            return self.next_id
-
-        def watermark(self):
-            return self.last_watermark
-
-        def restore(self, checkpoint):
-            self.next_id = checkpoint
-
-        def plan(self):
-            if self.next_id == 1:
-                raise ValueError('bad split')
-            if next_poll != 'wait':
-                self.next_id = 3
-            if next_poll == 'empty':
-                self.last_watermark = 100
-            return None
-
-    with patch('pypaimon.execution.native.read.streaming_table_scan.native_stream_scan', return_value=CoreScan()):
-        scan = StreamTableScan(object())
+    scan = table.new_stream_read_builder().with_bucket_filter(select).new_streaming_scan()
     try:
+        assert plan_snapshot_id(scan.plan()) == 1
+        assert scan.watermark() == old_watermark
+        _write(table, 20, watermark=75)
+        fail = True
         with pytest.raises(ValueError, match='bad split'):
             scan.plan()
-        assert scan.checkpoint() == 1
+        assert scan.checkpoint() == 2
         assert scan.watermark() == old_watermark
-        scan.restore(2)
+        if next_poll != 'wait':
+            _write(table, 30, watermark=100)
+            if next_poll == 'irrelevant':
+                path = table.snapshot_manager().get_snapshot_path(3)
+                metadata = json.loads(table.file_io.read_file_utf8(path))
+                metadata.pop('changelogManifestList')
+                metadata.pop('changelogManifestListSize', None)
+                table.file_io.overwrite_file_utf8(path, json.dumps(metadata))
+        fail = False
+        scan.restore(3)
         assert scan.plan() is None
         assert scan.watermark() == (100 if next_poll == 'empty' else old_watermark)
-        assert scan.checkpoint() == (2 if next_poll == 'wait' else 3)
+        assert scan.checkpoint() == (3 if next_poll == 'wait' else 4)
     finally:
         scan.close()
 
@@ -420,38 +437,36 @@ def test_missing_checkpoint_periodically_distinguishes_publication_from_expirati
         scan.close()
 
 
-@pytest.mark.parametrize('result', [None, object()])
-def test_close_during_planning_does_not_return_or_restore_a_frame(result):
-    from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
-
+@pytest.mark.parametrize('native', _ENGINES)
+@pytest.mark.parametrize('action', ['close', 'restore'])
+@pytest.mark.parametrize('selected', [True, False])
+def test_in_flight_plan_cannot_override_close_or_restore(tmp_path, native, action, selected):
+    table = _table(tmp_path, native)
+    _write(table, 10, watermark=100)
     entered, release = threading.Event(), threading.Event()
 
-    class CoreScan:
-        restored = []
+    def select(bucket):
+        entered.set()
+        assert release.wait(10)
+        return selected
 
-        def checkpoint(self):
-            return 1
-
-        def plan(self):
-            entered.set()
-            assert release.wait(5)
-            return result
-
-        def restore(self, checkpoint):
-            self.restored.append(checkpoint)
-
-    core = CoreScan()
-    with patch('pypaimon.execution.native.read.streaming_table_scan.native_stream_scan', return_value=core):
-        scan = StreamTableScan(object())
+    scan = table.new_stream_read_builder().with_bucket_filter(select).new_streaming_scan()
+    scan.restore(1)
     try:
         with ThreadPoolExecutor(max_workers=1) as executor:
             planning = executor.submit(scan.plan)
-            assert entered.wait(5)
-            scan.close()
-            release.set()
-            with pytest.raises(RuntimeError, match='closed'):
-                planning.result(timeout=5)
-        assert core.restored == []
+            try:
+                assert entered.wait(10)
+                if action == 'close':
+                    scan.close()
+                else:
+                    scan.restore(7)
+            finally:
+                release.set()
+            message = 'closed' if action == 'close' else 'restored during planning'
+            with pytest.raises(RuntimeError, match=message):
+                planning.result(timeout=10)
+        assert scan.checkpoint() == (1 if action == 'close' else 7)
+        assert scan.watermark() is None
     finally:
-        release.set()
         scan.close()

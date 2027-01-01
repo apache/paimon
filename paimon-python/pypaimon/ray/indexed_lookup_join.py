@@ -21,11 +21,12 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pypaimon.common.predicate import Predicate
-from pypaimon.schema.data_types import PyarrowFieldParser
+from pypaimon.common.read_projection import table_arrow_schema
 
 
 def _prepare_lookup(table, key):
-    return table._read_builder_type.indexed_lookup().prepare_lookup(table, key)
+    lookup = table._new_indexed_lookup(key)
+    return table._copy_with_snapshot(lookup.snapshot()), lookup
 
 
 def _contains_null_type(dtype):
@@ -39,7 +40,7 @@ def _contains_null_type(dtype):
 def _output_schema(source_schema, table, source_on, lookup_on, projection):
     if len(set(source_schema.names)) != len(source_schema.names):
         raise ValueError("Source column names must be unique")
-    lookup_schema = PyarrowFieldParser.from_paimon_schema(table.fields)
+    lookup_schema = table_arrow_schema(table)
     if source_on not in source_schema.names:
         raise ValueError("Source key {!r} is not a column".format(source_on))
     if source_schema.field(source_on).type != lookup_schema.field(lookup_on).type:
@@ -58,17 +59,16 @@ def _output_schema(source_schema, table, source_on, lookup_on, projection):
 class _LookupBatch:
     """One actor owns a fixed read view and its index metadata."""
 
-    def __init__(self, table, source_schema, source_on, lookup_on, projection,
+    def __init__(self, prepared, source_schema, source_on, lookup_on, projection,
                  lookup_filter, output_batch_size):
-        self.table = table
+        self.table, self.scanner = prepared
         self.source_schema = source_schema
         self.source_on = source_on
         self.lookup_on = lookup_on
         self.projection = projection
         self.lookup_filter = lookup_filter
         self.output_batch_size = output_batch_size
-        self.output_schema = _output_schema(source_schema, table, source_on, lookup_on, projection)
-        self.scanner = table._read_builder_type.indexed_lookup().LookupIndex(table, lookup_on)
+        self.output_schema = _output_schema(source_schema, self.table, source_on, lookup_on, projection)
 
     def __call__(self, batch):
         if batch.schema != self.source_schema:
@@ -91,7 +91,7 @@ class _LookupBatch:
         if self.lookup_filter is not None:
             builder.with_filter(self.lookup_filter)
         # Only the exact key index selects candidates. Check the residual on data.
-        plan = self.scanner.plan(builder, keys)
+        plan = self.scanner.plan(keys)
         left = pa.table({"key": batch[self.source_on], "source_row": pa.array(range(batch.num_rows))})
         with builder.new_read()._to_managed_arrow_batch_reader(plan) as reader:
             for record_batch in reader:
@@ -108,13 +108,7 @@ class _LookupBatch:
                                                schema=self.output_schema)
 
     def close(self):
-        if self.scanner is not None:
-            self.scanner.close()
-            self.scanner = None
-
-    def __del__(self):
-        if getattr(self, "scanner", None) is not None:
-            self.close()
+        self.scanner = None
 
 
 def indexed_lookup_join(source, lookup_table, catalog_options, *, source_on, lookup_on,
@@ -157,7 +151,8 @@ def indexed_lookup_join(source, lookup_table, catalog_options, *, source_on, loo
         raise ValueError("source_on and lookup_on must each name one column")
     if lookup_filter is not None and not isinstance(lookup_filter, Predicate):
         raise TypeError("lookup_filter must be a Paimon Predicate")
-    table = _prepare_lookup(CatalogFactory.create(catalog_options).get_table(lookup_table), lookup_on)
+    prepared = _prepare_lookup(CatalogFactory.create(catalog_options).get_table(lookup_table), lookup_on)
+    table, _ = prepared
     projection = table.field_names if lookup_projection is None else list(lookup_projection)
     source_schema = source.schema()
     if source_schema is not None and not isinstance(source_schema.base_schema, pa.Schema):
@@ -181,7 +176,7 @@ def indexed_lookup_join(source, lookup_table, catalog_options, *, source_on, loo
     schema = _output_schema(source_schema, table, source_on, lookup_on, projection)
     result = source.map_batches(
         _LookupBatch, batch_format="pyarrow", batch_size=batch_size, concurrency=concurrency,
-        fn_constructor_args=(table, source_schema, source_on, lookup_on, projection,
+        fn_constructor_args=(prepared, source_schema, source_on, lookup_on, projection,
                              lookup_filter, output_batch_size))
     # Ray may skip map_batches entirely for an empty source; retain its join schema.
     return result.union(ray_data.from_arrow(schema.empty_table()))

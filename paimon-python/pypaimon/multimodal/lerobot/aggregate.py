@@ -34,7 +34,6 @@ from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.globalindex.index_types import BITMAP_IDENTIFIER, BTREE_IDENTIFIER
-from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.multimodal.arrow_utils import strict_arrow_table
 from pypaimon.multimodal.lerobot.loader import (
     _commit_messages, _prepare_dataset, _video_fps,
@@ -144,7 +143,7 @@ def _recover_incomplete_append(connection, table_name):
             raise RuntimeError(
                 "LeRobot %s has fewer rows than Dataset metadata; rollback "
                 "cannot restore the group." % name)
-        previous = next((snapshot for snapshot in reversed(table.metadata_reader().list_snapshots())
+        previous = next((snapshot for snapshot in reversed(table.snapshot_manager().list_snapshots())
                          if snapshot.next_row_id == expected[name]), None)
         if previous is None:
             raise RuntimeError(
@@ -395,16 +394,22 @@ def _check_widened_frame_indexes(table, changes):
                if isinstance(change, UpdateColumnType)}
     if not widened:
         return
-    fields = {field.id: field.name for field in table.fields if field.name in widened}
-    for entry in IndexFileHandler(table).scan(None):
-        index = entry.index_file
-        meta = index.global_index_meta
-        if index.index_type in (BTREE_IDENTIFIER, BITMAP_IDENTIFIER) and meta is not None:
-            indexed = {meta.index_field_id, *(meta.extra_field_ids or ())}
-            conflicts = sorted(fields[field_id] for field_id in indexed.intersection(fields))
-            if conflicts:
-                raise ValueError("Cannot widen LeRobot frame columns %s with an existing %s index."
-                                 % (conflicts, index.index_type))
+    from pypaimon.table.system.system_table_loader import load
+
+    _, view = table.snapshot_view(None)
+    builder = load("table_indexes", view).new_read_builder()
+    builder.with_filter(builder.new_predicate_builder().is_in("index_type", [BTREE_IDENTIFIER, BITMAP_IDENTIFIER]))
+    builder.with_projection(["index_type", "index_field_id", "index_field_name"])
+    fields = {field.id: field.name for field in table.fields}
+    for row in builder.new_read().to_iterator(builder.new_scan().plan().splits()):
+        # Only the first key has an ID in $table_indexes. Match the remaining names
+        # at comma boundaries so a field like "score,rank" is checked as a whole.
+        first = fields.get(row["index_field_id"], "")
+        remaining = (row["index_field_name"] or "")[len(first):] + ","
+        conflicts = sorted(name for name in widened if name == first or f",{name}," in remaining)
+        if conflicts:
+            raise ValueError("Cannot widen LeRobot frame columns %s with an existing %s index."
+                             % (conflicts, row["index_type"]))
 
 
 def _validate_import_episodes(plan, ordinal, mixed_fps):
@@ -899,6 +904,11 @@ def _import_sources(connection, table_name, sources, batch_size, options,
         episode_builder = episodes.new_batch_write_builder()
         episode_commit = episode_builder.new_commit()
         stack.callback(episode_commit.close)
+        # Initialize all three lazy committers before local or Ray writers stage files.
+        commit.publisher()
+        episode_commit.publisher()
+        with closing(tables["datasets"].new_batch_write_builder().new_commit()) as dataset_commit:
+            dataset_commit.publisher()
         episode_write = episode_builder.new_write()
         stack.callback(episode_write.close)
         episode_commit_started = False

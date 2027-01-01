@@ -20,7 +20,7 @@ from typing import Optional
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.catalog_loader import CatalogLoader
 from pypaimon.common.identifier import Identifier
-from pypaimon.snapshot.snapshot_commit import SnapshotCommit
+from pypaimon.execution.python.snapshot.snapshot_commit import SnapshotCommit
 from pypaimon.execution.python.snapshot.snapshot_loader import SnapshotLoader
 
 

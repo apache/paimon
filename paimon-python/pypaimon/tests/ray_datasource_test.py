@@ -29,9 +29,9 @@ from ray.data import DataContext
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.tests.split_utils import python_split
-from pypaimon.read.split import split_files
-from pypaimon.read.datasource.ray_datasource import RayDatasource
-from pypaimon.read.datasource.split_provider import CatalogSplitProvider
+from pypaimon.table.source.split import split_files
+from pypaimon.ray.datasource import RayDatasource
+from pypaimon.ray.split_provider import CatalogSplitProvider
 from pypaimon.read.table_read import TableRead
 
 
@@ -96,9 +96,9 @@ def test_task_metadata_matches_limited_rows(catalog_options, limit, task_limit, 
 
 @pytest.mark.parametrize("index_end,expected", [(0, []), (2, [1, 2])])
 def test_task_counts_only_indexed_rows_inside_file_slice(catalog_options, index_end, expected):
-    from pypaimon.globalindex.indexed_split import IndexedSplit
-    from pypaimon.read.datasource.split_provider import PreResolvedSplitProvider
-    from pypaimon.read.sliced_split import SlicedSplit
+    from pypaimon.table.source.indexed_split import IndexedSplit
+    from pypaimon.ray.split_provider import PreResolvedSplitProvider
+    from pypaimon.table.source.sliced_split import SlicedSplit
     from pypaimon.utils.range import Range
 
     table = CatalogFactory.create(catalog_options).get_table("default.data")
@@ -128,7 +128,7 @@ def test_task_preserves_captured_plan_after_public_split_access(catalog_options)
     split, = provider.splits()
     assert isinstance(split, Split)
     assert source.estimate_inmemory_data_size() == task.metadata.size_bytes == split.total_size()
-    from pypaimon.read.datasource.split_provider import PreResolvedSplitProvider
+    from pypaimon.ray.split_provider import PreResolvedSplitProvider
     splits = provider.splits()
     splits.clear()
     assert source.estimate_inmemory_data_size() == split.total_size()
@@ -140,8 +140,8 @@ def test_task_preserves_captured_plan_after_public_split_access(catalog_options)
 @pytest.mark.parametrize("resolved", [False, True])
 @pytest.mark.parametrize("empty", [False, True])
 def test_tasks_honor_overridden_splits(catalog_options, resolved, empty):
-    from pypaimon.globalindex.indexed_split import IndexedSplit
-    from pypaimon.read.datasource.split_provider import PreResolvedSplitProvider
+    from pypaimon.table.source.indexed_split import IndexedSplit
+    from pypaimon.ray.split_provider import PreResolvedSplitProvider
     from pypaimon.utils.range import Range
 
     class Selected(PreResolvedSplitProvider if resolved else CatalogSplitProvider):
@@ -167,7 +167,7 @@ def test_tasks_honor_overridden_splits(catalog_options, resolved, empty):
 
 
 def test_custom_grouping_receives_public_splits(catalog_options):
-    from pypaimon.read.datasource.split_provider import estimate_split_size
+    from pypaimon.ray.split_provider import estimate_split_size
 
     class CustomGroups(RayDatasource):
         def _distribute_splits_into_equal_chunks(self, splits, n_chunks):
@@ -182,7 +182,7 @@ def test_custom_grouping_receives_public_splits(catalog_options):
 
 def test_task_metadata_preserves_escaped_partition_paths(rest_catalog):
     import pyarrow.fs as fs
-    from pypaimon.read.datasource.split_provider import PreResolvedSplitProvider
+    from pypaimon.ray.split_provider import PreResolvedSplitProvider
 
     catalog, _ = rest_catalog
     data = pa.table({"id": [1], "p": ["a/b"]})
@@ -349,9 +349,9 @@ def test_worker_closes_batch_reader(catalog_options, finish, fail_close):
 
 
 def test_indexed_split_task_metadata(catalog_options: Dict[str, str]) -> None:
-    from pypaimon.globalindex.indexed_split import IndexedSplit
-    from pypaimon.read.datasource.ray_datasource import estimate_split_size
-    from pypaimon.read.datasource.split_provider import PreResolvedSplitProvider
+    from pypaimon.table.source.indexed_split import IndexedSplit
+    from pypaimon.ray.datasource import estimate_split_size
+    from pypaimon.ray.split_provider import PreResolvedSplitProvider
     from pypaimon.utils.range import Range
 
     table = CatalogFactory.create(catalog_options).get_table("default.data")
@@ -372,9 +372,9 @@ def test_indexed_split_task_metadata(catalog_options: Dict[str, str]) -> None:
 def test_indexed_split_size_before_deletions(
     catalog_options: Dict[str, str], first_row_id: Optional[int], sizes: List[int]
 ) -> None:
-    from pypaimon.globalindex.indexed_split import IndexedSplit
-    from pypaimon.read.datasource.ray_datasource import estimate_split_size
-    from pypaimon.read.split import DataSplit
+    from pypaimon.table.source.indexed_split import IndexedSplit
+    from pypaimon.ray.datasource import estimate_split_size
+    from pypaimon.table.source.split import DataSplit
     from pypaimon.table.source.deletion_file import DeletionFile
     from pypaimon.utils.range import Range
 
@@ -389,9 +389,9 @@ def test_indexed_split_size_before_deletions(
 
 
 def test_skewed_lookup_tasks_read_the_selected_rows(catalog_options: Dict[str, str]) -> None:
-    from pypaimon.globalindex.indexed_split import IndexedSplit
-    from pypaimon.read.datasource.split_provider import PreResolvedSplitProvider
-    from pypaimon.read.split import Split
+    from pypaimon.table.source.indexed_split import IndexedSplit
+    from pypaimon.ray.split_provider import PreResolvedSplitProvider
+    from pypaimon.table.source.split import Split
     from pypaimon.utils.range import Range
 
     table = CatalogFactory.create(catalog_options).get_table("default.data").copy({
@@ -420,9 +420,9 @@ def test_skewed_lookup_tasks_read_the_selected_rows(catalog_options: Dict[str, s
 
 
 def test_size_uses_union_of_row_ids_across_column_files(catalog_options: Dict[str, str]) -> None:
-    from pypaimon.globalindex.indexed_split import IndexedSplit
-    from pypaimon.read.datasource.ray_datasource import estimate_split_size
-    from pypaimon.read.split import DataSplit
+    from pypaimon.table.source.indexed_split import IndexedSplit
+    from pypaimon.ray.datasource import estimate_split_size
+    from pypaimon.table.source.split import DataSplit
     from pypaimon.utils.range import Range
 
     table = CatalogFactory.create(catalog_options).get_table("default.data")
@@ -434,3 +434,25 @@ def test_size_uses_union_of_row_ids_across_column_files(catalog_options: Dict[st
     assert base.merged_row_count() == 16
     # Three selected rows out of sixteen, rounded up to the next whole byte.
     assert estimate_split_size(IndexedSplit(base, [Range(100, 100), Range(200, 201)])) == 31
+
+
+@pytest.mark.execution_defaults
+def test_explicit_native_split_list_uses_plan_for_ray_tasks(catalog_options):
+    from pypaimon.ray.split_provider import PreResolvedSplitProvider
+    from pypaimon_rust import Plan
+
+    provider = CatalogSplitProvider("default.data", dict(catalog_options, **{"native.enabled": True}))
+    splits = provider.splits() * 4
+    selected = PreResolvedSplitProvider(provider.table(), splits, provider.read_type())
+    assert isinstance(selected.read_input(), Plan)
+    assert len(selected.splits()) == len(splits)
+    with patch("pypaimon.ray.split_provider.estimate_split_size", side_effect=AssertionError("Python sizing")):
+        tasks = RayDatasource(selected).get_read_tasks(2)
+    assert len(tasks) == 2
+    assert sum(task.metadata.num_rows for task in tasks) == 20
+    assert sum(task.metadata.size_bytes for task in tasks) == sum(split.total_size() for split in splits)
+
+    selected.splits().clear()
+    assert not selected.read_input()
+    assert RayDatasource(selected).estimate_inmemory_data_size() == 0
+    assert RayDatasource(selected).get_read_tasks(2) == []

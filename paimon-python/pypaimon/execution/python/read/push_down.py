@@ -22,7 +22,7 @@ from typing import Dict, List, Optional, Set, Union
 
 from pypaimon.common.predicate import ARRAY_METHODS, Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.read.push_down_utils import _split_and, predicate_field_names
+from pypaimon.common.predicate_utils import _split_and, predicate_field_names
 
 
 _UNSAFE_ARROW_FILTER_METHODS = frozenset([
@@ -59,6 +59,10 @@ def extract_partition_spec_from_predicate(
             continue
         if p.field in partition_keys:
             value = p.literals[0]
+            # Binary partitions may use plain text or the Python writer's bytes representation.
+            # Keep the row filter when a single directory spelling could miss matches.
+            if isinstance(value, bytes):
+                return None
             spec[p.field] = value if isinstance(value, datetime) and value.tzinfo is None else str(value)
     if set(spec.keys()) == set(partition_keys):
         return spec

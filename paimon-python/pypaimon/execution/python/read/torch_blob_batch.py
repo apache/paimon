@@ -22,11 +22,11 @@ from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.read.blob_read_support import cap_blob_parallelism
 from pypaimon.execution.python.read.reader.format_blob_reader import FormatBlobReader
-from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.read.constants import MAX_TOTAL_BLOB_WORKERS
-from pypaimon.read.split import DataSplit
+from pypaimon.table.source.indexed_split import IndexedSplit
+from pypaimon.common.read_support import MAX_TOTAL_BLOB_WORKERS
+from pypaimon.table.source.split import DataSplit
 from pypaimon.read.table_read import TableRead
-from pypaimon.schema.data_types import AtomicType
+from pypaimon.schema.data_types import ArrayType, AtomicType
 from pypaimon.table.row.blob import Blob
 from pypaimon.table.special_fields import SpecialFields
 
@@ -98,7 +98,7 @@ def _payloads(read, files, name, parallelism, session):
     budget = session.capacity
     if session.auto_oss:
         parallelism = budget
-    workers = min(budget, len(files), py_options.read_parallelism(read._execution._read_parallelism, None, len(files)))
+    workers = min(budget, len(files), read._execution.read_parallelism(len(files)))
 
     def fetch(refs, limit):
         ids, blobs = zip(*refs)
@@ -129,7 +129,9 @@ def _scalar_rows(dataset, read, splits, files, key):
     from pypaimon.execution.python.read.reader.format_pyarrow_reader import (
         _DecodedRowGroupCache, _FileFormatDatasetCache)
 
-    if len(read.read_type) > 8 or any(f.type.type not in ('INT', 'BIGINT') for f in read.read_type):
+    if len(read.read_type) > 8 or any(
+            not isinstance(f.type, AtomicType) or f.type.type not in ('INT', 'BIGINT')
+            for f in read.read_type):
         return read.to_arrow(splits, blob_parallelism=dataset._blob_parallelism).to_pylist()
 
     # The range session has already reset inherited state after a fork.
@@ -140,7 +142,7 @@ def _scalar_rows(dataset, read, splits, files, key):
         size = 8 * 1024 * 1024
         # Never widen a restricted split to read an entire file.
         whole_files = all(type(s) is DataSplit and all(f.row_count <= 8192 for f in s.files)
-                          for s in dataset.splits)
+                          for s in dataset._row_id_index.splits)
         with range_read_session.SESSION_INIT_LOCK:
             if dataset._scalar_cache is None:
                 dataset._scalar_cache = (_FileFormatDatasetCache(size) if whole_files
@@ -171,9 +173,17 @@ def _scalar_rows(dataset, read, splits, files, key):
     jobs = zip(splits, files)
     if len(splits) == 1:
         return gather(next(jobs))
-    workers = py_options.read_parallelism(read._execution._read_parallelism, None, len(splits))
+    workers = read._execution.read_parallelism(len(splits))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         return [row for group in pool.map(gather, jobs) for row in group]
+
+
+def _batch_field_supported(dtype):
+    # Integer arrays (e.g. multi-label targets) can be projected intact by
+    # the same Parquet read. Keep nested BLOBs and complex types on the planner.
+    return isinstance(dtype, AtomicType) or (
+        isinstance(dtype, ArrayType) and isinstance(dtype.element, AtomicType)
+        and dtype.element.type in ('TINYINT', 'SMALLINT', 'INT', 'BIGINT'))
 
 
 def try_read_blob_batch(dataset, splits, row_ids):
@@ -184,13 +194,13 @@ def try_read_blob_batch(dataset, splits, row_ids):
     fields = read.read_type
     if (options.query_auth_enabled or options.get(py_options.READ_PARALLELISM) is not None
             or read._execution.output_projection is not None
-            or any(not isinstance(f.type, AtomicType) for f in fields)
+            or any(not _batch_field_supported(f.type) for f in fields)
             or read.predicate is not None or read.limit is not None
             or options.get(CoreOptions.BLOB_AS_DESCRIPTOR) or options.blob_descriptor_fields()
             or options.blob_view_fields() or options.video_frame_fields()
             or len({f.name for f in fields}) != len(fields)):
         return None
-    from pypaimon.read.read_type import blob_field_indices
+    from pypaimon.common.read_projection import blob_field_indices
     blobs = blob_field_indices(fields)
     if len(blobs) != 1 or len(fields) < 2:
         return None
@@ -230,7 +240,7 @@ def try_read_blob_batch(dataset, splits, row_ids):
 def preload_torch_descriptors(dataset, max_bytes):
     """Store one path per managed file and one compact location per Dataset position."""
     import pyarrow as pa
-    from pypaimon.read.read_type import blob_field_indices
+    from pypaimon.common.read_projection import blob_field_indices
     from pypaimon.table.row.blob import BlobDescriptor, BlobDescriptorSerde
 
     read = dataset.table_read
@@ -245,7 +255,7 @@ def preload_torch_descriptors(dataset, max_bytes):
                              | options.video_frame_fields())
             or any(not isinstance(f.type, AtomicType) for f in fields)
             or any(type(split) is not DataSplit or split.is_streaming
-                   or any(f.external_path is not None for f in split.files) for split in dataset.splits)):
+                   or any(f.external_path is not None for f in split.files) for split in dataset._row_id_index.splits)):
         raise ValueError("cache_blob_descriptors requires unrestricted splits and one managed BLOB")
     name = names[blobs.pop()]
     key = SpecialFields.ROW_ID.name
@@ -256,10 +266,10 @@ def preload_torch_descriptors(dataset, max_bytes):
     pieces = []
     start = size = 0
     # Keep scan order and check the physical row IDs before trusting Dataset positions.
-    with descriptors._to_managed_arrow_batch_reader(dataset.splits, parallelism=1) as stream:
+    with descriptors._to_managed_arrow_batch_reader(dataset._row_id_index.splits, parallelism=1) as stream:
         for batch in stream:
             end = start + batch.num_rows
-            if end > len(dataset) or batch[key].to_pylist() != dataset._row_ids.take(range(start, end)):
+            if end > len(dataset) or batch[key].to_pylist() != dataset._row_id_index.row_ids_at(range(start, end)):
                 raise RuntimeError("Descriptor order differs from Dataset positions")
             start = end
             keys, offsets, lengths = [], [], []

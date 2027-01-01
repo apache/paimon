@@ -24,7 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.write.row_id_conflict import message_snapshot
+from pypaimon.execution.common.row_id import message_snapshot
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 from pypaimon.schema.data_types import AtomicType

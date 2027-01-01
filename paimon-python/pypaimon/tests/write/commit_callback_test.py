@@ -70,7 +70,7 @@ class CommitCallbackTest(unittest.TestCase):
         return self.catalog.get_table(f'default.{table_name}')
 
     def _lose_commit_response_once(self, table_commit):
-        real_commit = python_commit(table_commit).file_store_commit.snapshot_commit.commit
+        real_commit = python_commit(table_commit).snapshot_commit.commit
         attempts = []
 
         def commit_then_lose_response(
@@ -80,9 +80,9 @@ class CommitCallbackTest(unittest.TestCase):
                 base_snapshot_uuid, snapshot, statistics))
             raise TimeoutError('lost snapshot commit response')
 
-        python_commit(table_commit).file_store_commit.snapshot_commit.commit = (
+        python_commit(table_commit).snapshot_commit.commit = (
             commit_then_lose_response)
-        python_commit(table_commit).file_store_commit._commit_retry_wait = lambda _: None
+        python_commit(table_commit)._commit_retry_wait = lambda _: None
         return attempts
 
     def test_callback_invoked_on_commit(self):
@@ -104,7 +104,7 @@ class CommitCallbackTest(unittest.TestCase):
 
         self.assertEqual(1, len(callback.contexts))
         ctx = callback.contexts[0]
-        self.assertEqual(1, ctx.snapshot.id)
+        self.assertEqual(1, ctx.snapshot_id)
         self.assertEqual('APPEND', ctx.snapshot.commit_kind)
         self.assertGreater(len(ctx.commit_entries), 0)
 
@@ -167,7 +167,7 @@ class CommitCallbackTest(unittest.TestCase):
 
         self.assertEqual([1], attempts)
         self.assertEqual(1, len(callback.contexts))
-        self.assertEqual(1, callback.contexts[0].snapshot.id)
+        self.assertEqual(1, callback.contexts[0].snapshot_id)
         self.assertGreater(len(callback.contexts[0].commit_entries), 0)
         for entry in callback.contexts[0].commit_entries:
             self.assertIsNotNone(entry.file.first_row_id)
@@ -201,12 +201,12 @@ class CommitCallbackTest(unittest.TestCase):
         callback = RecordingCallback()
         table_commit.add_commit_callback(callback)
         attempts = self._lose_commit_response_once(table_commit)
-        python_commit(table_commit).file_store_commit.truncate_table(
+        python_commit(table_commit).truncate_table(
             BATCH_COMMIT_IDENTIFIER)
 
         self.assertEqual([2], attempts)
         self.assertEqual(1, len(callback.contexts))
-        self.assertEqual(2, callback.contexts[0].snapshot.id)
+        self.assertEqual(2, callback.contexts[0].snapshot_id)
         read_builder = table.new_read_builder()
         splits = read_builder.new_scan().plan().splits()
         self.assertEqual(0, read_builder.new_read().to_arrow(splits).num_rows)
@@ -233,7 +233,7 @@ class CommitCallbackTest(unittest.TestCase):
 
         self.assertEqual(1, len(cb1.contexts))
         self.assertEqual(1, len(cb2.contexts))
-        self.assertEqual(cb1.contexts[0].snapshot.id, cb2.contexts[0].snapshot.id)
+        self.assertEqual(cb1.contexts[0].snapshot_id, cb2.contexts[0].snapshot_id)
 
         table_write.close()
         table_commit.close()
@@ -333,7 +333,7 @@ class CommitCallbackTest(unittest.TestCase):
 
         self.assertEqual(3, len(callback.contexts))
         for i, ctx in enumerate(callback.contexts):
-            self.assertEqual(i + 1, ctx.snapshot.id)
+            self.assertEqual(i + 1, ctx.snapshot_id)
 
         table_write.close()
         table_commit.close()

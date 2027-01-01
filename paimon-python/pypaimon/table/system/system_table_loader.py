@@ -88,5 +88,5 @@ def load(name: str, base_table: "Table") -> Optional["SystemTable"]:
     if factory is not None:
         return factory(base_table)
     if base_table is not None and name in ('audit_log', 'binlog', 'physical_files_size'):
-        return base_table.metadata_reader().load_system_table(name)
+        return base_table._read.load_system_table(base_table, name)
     return None

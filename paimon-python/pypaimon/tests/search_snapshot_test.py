@@ -23,9 +23,10 @@ import pytest
 
 import pypaimon.multimodal as pm
 from pypaimon.multimodal.query import ScanQuery
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
-from pypaimon.table.source.search_types import FullTextScanPlan
-from pypaimon.table.source.full_text_search_split import RawFullTextSearchSplit
+from pypaimon.execution.python.read.search.search_types import FullTextScanPlan
+from pypaimon.execution.python.read.search.full_text_search_split import RawFullTextSearchSplit
 from pypaimon.execution.python.read.search.vector_search_scan import DataEvolutionVectorScan
 from pypaimon.utils.range import Range
 
@@ -158,7 +159,7 @@ def test_time_travel_survives_concurrent_writes_and_retained_tag_snapshot(table,
     def update_before_lookup(execution, result):
         table.update("id = 1", {"category": "blocked"})
         if selector in ("tag", "version"):
-            assert execution._table._read_snapshot.id == source.id
+            assert execution._table.resolve_snapshot().id == source.id
         # Read-option copies must retain the captured snapshot too.
         execution._table = execution._table.copy({"read.batch-size": "2"})
         return lookup(execution, result)
@@ -231,7 +232,7 @@ def test_indexed_search_lookup_uses_planned_snapshot(tmp_path):
 
     def record_plan(scan):
         result = plan(scan)
-        lookup_snapshots.append(result.snapshot_id)
+        lookup_snapshots.append(plan_snapshot_id(result))
         return result
 
     def append_before_lookup(execution, result):

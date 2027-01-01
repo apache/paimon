@@ -29,13 +29,13 @@ import pyarrow as pa
 import pytest
 from parameterized import parameterized
 
-from pypaimon.read.split import split_files
+from pypaimon.table.source.split import split_files
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.schema.data_types import (ArrayType, AtomicType, DataField,
                                         MapType, PyarrowFieldParser)
@@ -411,6 +411,7 @@ class ReaderBasicTest(unittest.TestCase):
             serial_df.reset_index(drop=True),
             parallel_df.reset_index(drop=True))
 
+    @pytest.mark.usefixtures("python_catalog")
     def test_mixed_add_and_delete_entries_compute_stats(self):
         """Test record_count calculation with mixed ADD/DELETE entries in same partition."""
         pa_schema = pa.schema([
@@ -470,6 +471,7 @@ class ReaderBasicTest(unittest.TestCase):
         self.assertEqual(stat.file_count, 0)
         self.assertEqual(stat.file_size_in_bytes, 1248)
 
+    @pytest.mark.usefixtures("python_catalog")
     def test_delete_entries_compute_stats(self):
         """Test record_count calculation across multiple partitions."""
         pa_schema = pa.schema([
@@ -1058,7 +1060,7 @@ class ReaderBasicTest(unittest.TestCase):
             null_counts = [0, 0]
         else:
             # All fields case
-            test_fields = table.table_schema.fields
+            test_fields = table.fields
             min_values = [1, "apple", 10.5, "electronics"]
             max_values = [100, "zebra", 999.9, "toys"]
             null_counts = [0, 0, 0, 0]

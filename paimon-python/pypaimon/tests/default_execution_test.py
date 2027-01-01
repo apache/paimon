@@ -27,7 +27,7 @@ from pypaimon.table.table_factory import is_rust_table
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.table.table import Table
 from pypaimon.execution.native.runtime import native_runtime_available
-from pypaimon.execution.native.write.native_write import NativeTableWrite
+from pypaimon.execution.native.write.builder import NativeTableWrite
 
 
 pytestmark = pytest.mark.execution_defaults
@@ -70,8 +70,8 @@ def test_default_execution_roundtrip(request, monkeypatch, tmp_path, source, mod
         assert isinstance(writer, NativeTableWrite) == native
         writer.write_arrow(data)
         commit.commit(writer.prepare_commit())
-        from pypaimon.execution.native.write.commit import NativeTableCommit
-        assert isinstance(commit._execution, NativeTableCommit) == native
+        from pypaimon.tests.commit_utils import is_native_commit
+        assert is_native_commit(commit._execution) == native
     finally:
         writer.close()
         commit.close()
@@ -79,19 +79,23 @@ def test_default_execution_roundtrip(request, monkeypatch, tmp_path, source, mod
     read_builder = table.new_read_builder()
     scan = read_builder.new_scan()
     splits = scan.plan().splits()
-    from pypaimon.execution.native.read.plan import NativeTableScan
-    assert isinstance(scan._execution, NativeTableScan) == native
     if native:
+        from pypaimon_rust import TableScan as RustTableScan
+        assert isinstance(scan._execution, RustTableScan)
+
         def reject_python_read(*args, **kwargs):
             raise AssertionError('Default Native read fell back to Python')
 
         monkeypatch.setattr('pypaimon.execution.python.read.table_read.PythonTableRead._materialize',
                             reject_python_read)
     else:
+        from pypaimon.execution.python.read.table_scan import PythonTableScan
+        assert isinstance(scan._execution, PythonTableScan)
+
         def reject_native_read(*args, **kwargs):
             raise AssertionError('Explicit Python read used Rust')
 
-        monkeypatch.setattr('pypaimon.execution.native.read.table_read.NativeTableRead.read_batches',
+        monkeypatch.setattr('pypaimon.execution.native.read.table_read.read_batches',
                             reject_native_read)
     actual = read_builder.new_read().to_arrow(splits).to_pylist()
     assert sorted(actual, key=lambda row: row['id']) == data.to_pylist()

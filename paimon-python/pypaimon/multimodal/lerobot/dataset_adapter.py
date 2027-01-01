@@ -206,6 +206,14 @@ class PaimonLeRobotDataset(_PaimonDatasetInit, LeRobotDataset, _SingleDataset):
             return reader
         return _TemporalReader(reader, self._padding_key_format)
 
+    def get_raw_item(self, idx):
+        """Read a raw frame, or a dictionary of columns for a slice or list.
+
+        Indices refer to the selected episodes. Skip temporal windows, video
+        decoding, image transforms and task label lookup.
+        """
+        return self.reader.get_raw_item(idx)
+
     def get_item(self, index):
         """Read one frame with the dataset's temporal padding keys."""
         return self._ensure_reader().get_item(index)

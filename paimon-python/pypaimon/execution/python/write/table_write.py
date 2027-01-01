@@ -15,11 +15,11 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from functools import cached_property
 from typing import List, Optional
 
 import pyarrow as pa
 
+from pypaimon.common import cached_property
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.common.table_options import ChangelogProducer, MergeEngine
@@ -27,24 +27,22 @@ from pypaimon.execution.python.schema.arrow_schema import normalize_arrow_string
 from pypaimon.schema.arrow_schema import arrow_schemas_compatible, normalize_arrow_write_nullability
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.row.blob import BlobConsumer
-from pypaimon.execution.common.row_input import (
-    require_columns,
-    row_to_named_values,
-    validate_write_columns,
-)
-from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.commit_identifier import validate_commit_identifier
+from pypaimon.execution.python.write.row_utils import require_columns, row_to_named_values, validate_write_columns
+from pypaimon.execution.common.commit_message import CommitMessage
+from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER, validate_commit_identifier
+from pypaimon.table import sink
+from pypaimon.execution.common.write import DistributedWrite
 from pypaimon.execution.python.write.file_store_write import FileStoreWrite
 
 from pypaimon.execution.python.write.pandas_input import pandas_write_batch
 from pypaimon.execution.python.write.row_kind import pandas_required_fields, write_value_schema
 
 
-class PythonTableWrite:
+class PythonTableWrite(DistributedWrite):
     """Bound Python writer implementing the common write execution protocol."""
 
-    def initialize(self, table, commit_user, static_partition: Optional[dict] = None,
-                   *, restore_snapshot_id=None):
+    def __init__(self, table, commit_user, static_partition: Optional[dict] = None,
+                 *, restore_snapshot_id=None):
         from pypaimon.execution.python.file_store_table import FileStoreTable
 
         self.table: FileStoreTable = table
@@ -81,19 +79,21 @@ class PythonTableWrite:
         from pypaimon.execution.python.write.row_key_extractor import create_row_key_extractor
         return create_row_key_extractor(self.table, ignore_existing=static_partition is not None)
 
-    def write_arrow(self, data, bucket: Optional[int] = None, *, write_batch=None):
+    def write_arrow(self, data, bucket: Optional[int] = None):
         """Write Arrow data, optionally to a bucket assigned upstream."""
         data = self._prepare_arrow_schema(data)
-        write_batch = write_batch or self.write_arrow_batch
         if isinstance(data, pa.RecordBatch):
-            return write_batch(data, bucket)
+            return self.write_arrow_batch(data, bucket)
         for batch in data.to_batches():
-            write_batch(batch, bucket)
+            self.write_arrow_batch(batch, bucket)
 
     def write_arrow_batch(self, data: pa.RecordBatch, bucket: Optional[int] = None):
         if bucket is not None:
             return self._write_precomputed_bucket(data, bucket)
-        data = self._prepare_arrow_data(data)
+        return self.write_prepared_arrow_batch(self._prepare_arrow_data(data))
+
+    def write_prepared_arrow_batch(self, data: pa.RecordBatch):
+        """Route an already validated batch without filtering or casting it twice."""
         if data.num_rows == 0:
             return
 
@@ -145,7 +145,7 @@ class PythonTableWrite:
         if not isinstance(self.row_key_extractor, DynamicBucketRowKeyExtractor):
             if bucket_mode == BucketMode.HASH_DYNAMIC:
                 raise RuntimeError("Dynamic bucket extractor is not configured")
-        from pypaimon.index.dynamic_bucket import MAX_DYNAMIC_BUCKETS
+        from pypaimon.execution.python.write.dynamic_bucket import MAX_DYNAMIC_BUCKETS
         upper_bound = (MAX_DYNAMIC_BUCKETS if bucket_mode == BucketMode.HASH_DYNAMIC
                        else self.table.options.get(CoreOptions.BUCKET))
         if not 0 <= bucket < upper_bound:
@@ -207,7 +207,7 @@ class PythonTableWrite:
             partition, bucket, row, values_by_name
         )
 
-    def write_pandas(self, dataframe, *, write_batch=None):
+    def write_pandas(self, dataframe):
         write_cols = self.file_store_write.write_cols
         if write_cols is not None:
             # Column-subset write: build the
@@ -220,7 +220,7 @@ class PythonTableWrite:
         routing = self._write_routing_columns(single_bucket=False) if table is not None and write_cols else ()
         record_batch = pandas_write_batch(
             dataframe, pa_schema, self.table_pyarrow_schema, routing, pandas_required_fields(table))
-        return (write_batch or self.write_arrow_batch)(record_batch)
+        return self.write_arrow_batch(record_batch)
 
     def with_write_type(self, write_cols: List[str]):
         write_cols = validate_write_columns(write_cols)
@@ -284,10 +284,7 @@ class PythonTableWrite:
             if abort is not None:
                 abort()
 
-    def _prepare_commit(self, commit_identifier):
-        return self.prepare_commit(commit_identifier)
-
-    def prepare_commit(self, commit_identifier) -> List[CommitMessage]:
+    def _prepare_commit(self, commit_identifier) -> List[CommitMessage]:
         commit_identifier = validate_commit_identifier(commit_identifier)
         commit_messages = self.file_store_write._prepare_commit_messages(commit_identifier)
         prepare_indexes = getattr(self.row_key_extractor, "prepare_commit", None)
@@ -441,3 +438,18 @@ class PythonTableWrite:
                          f"Input schema is: {data_schema} "
                          f"Table schema is: {self.table_pyarrow_schema} "
                          f"Write cols is: {self.file_store_write.write_cols}")
+
+
+class PythonBatchTableWrite(PythonTableWrite, sink.BatchTableWrite):
+    _batch_committed = False
+
+    def prepare_commit(self) -> List[sink.BatchCommitMessage]:
+        if self._batch_committed:
+            raise RuntimeError('BatchTableWrite only supports one-time committing.')
+        self._batch_committed = True
+        return self._prepare_commit(BATCH_COMMIT_IDENTIFIER)
+
+
+class PythonStreamTableWrite(PythonTableWrite):
+    def prepare_commit(self, commit_identifier) -> List[sink.BatchCommitMessage]:
+        return self._prepare_commit(commit_identifier)

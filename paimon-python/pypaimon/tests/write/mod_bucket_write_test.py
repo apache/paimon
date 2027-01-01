@@ -24,12 +24,11 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
+from pypaimon.tests.commit_utils import is_native_writer, python_messages
 from pypaimon.tests.split_utils import split_bucket
-from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 from pypaimon.execution.python.write.row_key_extractor import FixedBucketRowKeyExtractor
 
 
@@ -124,7 +123,7 @@ def test_hive_precomputed_bucket_does_not_calculate_hashes(rest_catalog):
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
-        assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
+        assert is_native_writer(writer) == isinstance(table, RustTable)
         with ExitStack() as guard:
             if isinstance(table, RustTable):
                 guard.enter_context(patch(
@@ -135,7 +134,7 @@ def test_hive_precomputed_bucket_does_not_calculate_hashes(rest_catalog):
                                           side_effect=AssertionError('Python commit fallback')))
             else:
                 guard.enter_context(patch.object(
-                    writer._execution.row_key_extractor, '_extract_buckets_batch',
+                    writer.row_key_extractor, '_extract_buckets_batch',
                     side_effect=AssertionError('automatic routing')))
             writer.write_arrow(pa.table({'id': pa.array([17], pa.int32()), 'value': ['explicit']}), bucket=3)
             messages = writer.prepare_commit()
@@ -164,7 +163,7 @@ def test_mod_regular_and_precomputed_writes_share_buckets(
     values = [minimum, -17, -3, -1, 0, 5, 17, maximum]
     arrow_schema = pa.schema([('id', data_type), ('value', pa.string())])
     try:
-        assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
+        assert is_native_writer(writer) == isinstance(table, RustTable)
         with ExitStack() as guards:
             if isinstance(table, RustTable):
                 guards.enter_context(patch(

@@ -33,16 +33,17 @@ from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
-from pypaimon.globalindex.batch_vector_search import BatchVectorSearch
+from pypaimon.execution.python.read.search.batch_vector_search import BatchVectorSearch
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
+from pypaimon.globalindex.index_types import LUMINA_IDENTIFIERS, VINDEX_IDENTIFIERS
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.execution.python.globalindex.offset_global_index_reader import OffsetGlobalIndexReader
 from pypaimon.globalindex.vector_search import VectorSearch
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.execution.python.read.search.result import vector_score_order
-from pypaimon.table.source.search_types import BatchVectorSearchRead, VectorSearchRead
+from pypaimon.execution.python.read.search.search_types import BatchVectorSearchRead, VectorSearchRead
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.table.source.vector_search_split import (
+from pypaimon.execution.python.read.search.vector_search_split import (
     IndexVectorSearchSplit,
     RawVectorSearchSplit,
 )
@@ -58,7 +59,7 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
     from pypaimon.execution.python.read.search.vector_scoring import Vector
-    from pypaimon.read.split import Split
+    from pypaimon.table.source.split import Split
     from pypaimon.read.table_read import TableRead
 
     _BatchStream = Generator[pa.RecordBatch, None, None]
@@ -157,7 +158,6 @@ class AbstractVectorSearchReadImpl:
             self._scalar_pre_filter = self._refine_scalar_result(index_splits, result, snapshot)
             return index_splits, raw_splits
 
-        from pypaimon.table.source.vector_search_split import RawVectorSearchSplit
         index_type = _vector_index_type(index_splits)
         # Preserve the persisted metric even when these ANN segments are
         # replaced by exact raw reads.
@@ -311,10 +311,11 @@ class AbstractVectorSearchReadImpl:
     def _prepare_raw_search(self, index_splits, raw_splits, snapshot):
         raw_ranges = _raw_row_ranges(raw_splits)
         pre_filter = self._raw_pre_filter(raw_splits, snapshot)
-        if (index_splits and self._index_metric is None and raw_ranges
-                and (pre_filter is None or pre_filter)):
-            # Raw rows still need the persisted metric after all ANN ranges were skipped.
-            self._load_raw_search_metrics(index_splits)
+        if self._index_metric is None and raw_ranges and (pre_filter is None or pre_filter):
+            # ANN ranges may have been skipped during search or pruned during planning.
+            sources = index_splits or [s._metric_source for s in raw_splits if s._metric_source is not None]
+            if sources:
+                self._load_raw_search_metrics(sources)
         return raw_ranges, pre_filter
 
     def _open_offset_reader(self, vector_index_files, row_range_start, row_range_end,
@@ -339,7 +340,7 @@ class AbstractVectorSearchReadImpl:
         reader = _create_vector_reader(
             vector_index_files[0].index_type,
             self._table.file_io,
-            self._table.path_factory().global_index_path_factory().index_path(),
+            self._table.path_factory().index_path(),
             index_io_meta_list,
             self._resolved_index_options(vector_index_files[0].index_type),
             metric_only=metric_only,
@@ -388,7 +389,7 @@ class AbstractVectorSearchReadImpl:
         splits: "List[Split]"
         table_read, splits = self._plan_raw_read(raw_row_ranges, include_filter, snapshot)
         metric = self._search_metric(index_type)
-        workers = _raw_read_workers(table_read, splits)
+        workers = _raw_read_workers(table_read, len(splits))
         if workers <= 1:
             source = table_read._to_managed_arrow_batch_reader(splits)
         else:
@@ -614,7 +615,7 @@ class AbstractVectorSearchReadImpl:
             union_candidates.to_range_list(), include_filter=False, snapshot=snapshot)
         metric = self._search_metric(index_type)
         query_vectors = [self._scoring_query(q, metric) for q in query_vectors]
-        workers = _raw_read_workers(table_read, splits)
+        workers = _raw_read_workers(table_read, len(splits))
         if workers <= 1:
             return self._score_refine_splits(
                 table_read, splits, queries_by_row, query_vectors)
@@ -815,7 +816,7 @@ class BatchVectorSearchReadImpl(AbstractVectorSearchReadImpl,
         table_read, splits = self._plan_raw_read(raw_row_ranges, True, snapshot)
         metric = self._search_metric(index_type)
         queries = [self._scoring_query(q, metric) for q in self._query_vectors]
-        workers = _raw_read_workers(table_read, splits)
+        workers = _raw_read_workers(table_read, len(splits))
         if workers <= 1:
             return self._score_raw_splits(table_read, splits, queries)
 
@@ -853,9 +854,9 @@ class BatchVectorSearchReadImpl(AbstractVectorSearchReadImpl,
         return [_scored_result(heap) for heap in heaps]
 
 
-def _raw_read_workers(table_read, splits):
-    parallelism = table_read._execution._read_parallelism
-    return min(len(splits), py_options.read_parallelism(parallelism, None, len(splits)))
+def _raw_read_workers(table_read: "TableRead", num_splits: int) -> int:
+    parallelism = table_read.table.options.get(py_options.READ_PARALLELISM)
+    return min(num_splits, py_options.read_parallelism(parallelism, None, num_splits))
 
 
 def _parallel_raw_batches(
@@ -928,18 +929,15 @@ def _merge_index_scores(merged_scores, result):
 
 def _create_vector_reader(index_type, file_io, index_path, index_io_meta_list, options=None, *, metric_only=False):
     """Create a global index reader for vector search."""
-    from pypaimon.execution.python.globalindex.lumina.lumina_vector_global_index_reader import (
-        LUMINA_IDENTIFIERS,
-        LuminaVectorGlobalIndexReader,
-    )
-    from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS
-    from pypaimon.execution.python.globalindex.vindex.vindex_vector_global_index_reader import (
-        PythonVindexVectorGlobalIndexReader)
     if index_type in LUMINA_IDENTIFIERS:
+        from pypaimon.execution.python.globalindex.lumina.lumina_vector_global_index_reader import (
+            LuminaVectorGlobalIndexReader)
         return LuminaVectorGlobalIndexReader(
             file_io, index_path, index_io_meta_list, options
         )
     if index_type in VINDEX_IDENTIFIERS:
+        from pypaimon.execution.python.globalindex.vindex.vindex_vector_global_index_reader import (
+            PythonVindexVectorGlobalIndexReader)
         return PythonVindexVectorGlobalIndexReader(
             file_io, index_path, index_io_meta_list, options, metric_only=metric_only
         )
@@ -1093,9 +1091,6 @@ def _configured_vector_metric(options, vector_column, index_type=None):
 
 
 def _raw_search_metric(table, vector_column, options, index_type=None):
-    from pypaimon.execution.python.globalindex.lumina.lumina_vector_global_index_reader import LUMINA_IDENTIFIERS
-    from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS
-
     table_map = _table_options_map(table)
     for source in (options, table_map):
         configured = _configured_vector_metric(source, vector_column, index_type)

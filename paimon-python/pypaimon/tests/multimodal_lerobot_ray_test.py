@@ -660,8 +660,7 @@ class LeRobotRayImportTest(unittest.TestCase):
 
             def get(self, ref, **kwargs):
                 result = ray.get(ref, **kwargs)
-                prepared = result[0] if isinstance(result, tuple) else result
-                if prepared and hasattr(prepared[0], "new_files"):
+                if isinstance(result, tuple) and result[0]:
                     table = connection.get_table("broken_frames").raw_table
                     files_before_failure.extend(_bucket_files(table))
                     received.touch()
@@ -704,8 +703,8 @@ class LeRobotRayImportTest(unittest.TestCase):
 
                 def prepare(*args):
                     from pypaimon.multimodal.lerobot.ray_loader import _prepare_merged_source
-                    from pypaimon.write.table_write import BatchTableWrite
-                    from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
+                    from pypaimon.execution.python.write.table_write import PythonBatchTableWrite as BatchTableWrite
+                    from pypaimon.execution.native.write.builder import NativeBatchTableWrite
 
                     def failing_close(original):
                         def fail_close(write):
@@ -798,8 +797,8 @@ class LeRobotRayImportTest(unittest.TestCase):
                     raise TimeoutError("Late worker was not released")
                 time.sleep(0.01)
             # Record actual file creation before handing ownership over.
-            from pypaimon.write.table_write import BatchTableWrite
-            from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
+            from pypaimon.execution.python.write.table_write import PythonBatchTableWrite as BatchTableWrite
+            from pypaimon.execution.native.write.builder import NativeBatchTableWrite
 
             def recorded(original):
                 def commit(write):

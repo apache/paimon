@@ -204,7 +204,6 @@ def test_floating_sequence_order(make_table, type_, order, grouping, streaming):
 
 
 @pytest.mark.parametrize('streaming', [False, True])
-@pytest.mark.parametrize('direct', [False, True])
 @pytest.mark.parametrize('sequence,type_,error', [
     ('missing', pa.int64(), ValueError),
     ('seq,seq', pa.int64(), ValueError),
@@ -212,21 +211,16 @@ def test_floating_sequence_order(make_table, type_, order, grouping, streaming):
     ('seq', pa.list_(pa.int64()), NotImplementedError),
 ])
 def test_dynamic_bucket_sequence_rejected_before_index_creation(
-        make_table, streaming, direct, sequence, type_, error):
+        make_table, streaming, sequence, type_, error):
     from pathlib import Path
-    from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite
 
     table, _ = make_table({'bucket': '-1'}, sequence_type=type_)
     table = table.copy({'sequence.field': sequence})
     builder = (table.new_stream_write_builder() if streaming
                else table.new_batch_write_builder())
-    writer_class = StreamTableWrite if streaming else BatchTableWrite
     with patch('pypaimon.execution.python.write.row_key_extractor.create_row_key_extractor') as extractor:
         with pytest.raises(error):
-            if direct:
-                writer_class(table, 'test')
-            else:
-                builder.new_write()
+            builder.new_write()
         extractor.assert_not_called()
     assert table.snapshot_manager().get_latest_snapshot() is None
     assert list(Path(table.table_path).glob('index/*')) == []

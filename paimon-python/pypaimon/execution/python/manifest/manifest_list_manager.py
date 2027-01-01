@@ -21,12 +21,11 @@ from typing import List, Optional, TYPE_CHECKING
 import fastavro
 
 from pypaimon.execution.python.common import table_options as py_options
-from pypaimon.manifest.reader import ManifestListReader
 
 from pypaimon.execution.python.filesystem.caching_file_io import (
     CachingInputStream, _open_input_stream_with_known_size)
-from pypaimon.manifest.schema.manifest_file_meta import (
-    MANIFEST_FILE_META_SCHEMA, ManifestFileMeta)
+from pypaimon.execution.python.manifest.avro import MANIFEST_FILE_META_SCHEMA, avro_codec
+from pypaimon.execution.python.manifest.manifest_file_meta import ManifestFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.table.row.binary_row import BinaryRow
@@ -36,12 +35,10 @@ if TYPE_CHECKING:
     from pypaimon.table.table import Table
 
 
-class ManifestListManager(ManifestListReader):
+class ManifestListManager:
     """Manager for manifest list files in Avro format using unified FileIO."""
 
     def __init__(self, table: "Table"):
-        from pypaimon.manifest import avro_codec
-
         self.table = table
         manifest_path = table.table_path.rstrip('/')
         self.manifest_path = f"{manifest_path}/manifest"
@@ -52,12 +49,8 @@ class ManifestListManager(ManifestListReader):
         """Read base + delta manifest lists for full file state."""
         if snapshot is None:
             return []
-        manifest_files = []
-        base_manifests = self.read(snapshot.base_manifest_list, snapshot.base_manifest_list_size)
-        manifest_files.extend(base_manifests)
-        delta_manifests = self.read(snapshot.delta_manifest_list, snapshot.delta_manifest_list_size)
-        manifest_files.extend(delta_manifests)
-        return manifest_files
+        return (self.read(snapshot.base_manifest_list, snapshot.base_manifest_list_size)
+                + self.read(snapshot.delta_manifest_list, snapshot.delta_manifest_list_size))
 
     def read_base(self, snapshot: Snapshot) -> List[ManifestFileMeta]:
         """Read only the base manifest list for the given snapshot."""

@@ -19,6 +19,7 @@ import shutil
 import tempfile
 import unittest
 import uuid
+from types import SimpleNamespace
 from unittest import mock
 
 import pyarrow as pa
@@ -112,6 +113,36 @@ class ProcessRowIdRangesTest(unittest.TestCase):
             [Range(0, 2), Range(3, 5), Range(6, 8)],
             [Range(9, 9)],
         ], batches)
+
+    def test_append_plans_once_before_processing(self):
+        target = self._create({"row-tracking.enabled": "true", "write-only": "true"})
+        self._write(target, 2)
+        self._write(target, 1)
+        batches = []
+
+        def processor(ranges):
+            if not batches:
+                self._write(target, 1)
+            batches.append(ranges)
+
+        process_row_id_ranges(target, self.catalog_options, rows_per_commit=1, processor=processor)
+        self.assertEqual([[Range(0, 1)], [Range(2, 2)]], batches)
+
+    def test_column_file_connects_groups_across_splits(self):
+        target = self._create({"row-tracking.enabled": "true", "data-evolution.enabled": "true"})
+        # A column file covering [1, 2] overlaps both [0, 1] and [2, 3].
+        column = SimpleNamespace(first_row_id=1, row_count=2)
+        plan = mock.Mock()
+        plan.splits.return_value = [
+            SimpleNamespace(files=[SimpleNamespace(first_row_id=2, row_count=2), column,
+                                   SimpleNamespace(first_row_id=4, row_count=2)]),
+            SimpleNamespace(files=[SimpleNamespace(first_row_id=0, row_count=2), column]),
+        ]
+        batches = []
+        with mock.patch("pypaimon.read.table_scan.TableScan.plan", return_value=plan) as scan:
+            process_row_id_ranges(target, self.catalog_options, rows_per_commit=1, processor=batches.append)
+        scan.assert_called_once_with(all_files=True)
+        self.assertEqual([[Range(0, 3)], [Range(4, 5)]], batches)
 
     def test_processor_failure_stops_later_batches(self):
         target = self._create({

@@ -35,6 +35,7 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.function.Supplier;
 
 /** TEXT {@link FileFormat}. */
 public class TextFileFormat extends FileFormat {
@@ -50,7 +51,7 @@ public class TextFileFormat extends FileFormat {
 
     @Override
     public FormatReaderFactory createReaderFactory(
-            RowType dataSchemaRowType,
+            Supplier<RowType> dataSchemaSupplier,
             RowType projectedRowType,
             @Nullable List<Predicate> filters) {
         // For text format, since it only has one string column, the projectedRowType will typically

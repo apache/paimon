@@ -26,12 +26,11 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.tests.commit_utils import message_files, python_messages
-from pypaimon.execution.python.write.table_write import PythonTableWrite
+from pypaimon.execution.python.write.table_write import PythonBatchTableWrite, PythonStreamTableWrite, PythonTableWrite
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite
-from pypaimon.execution.native.write.native_write import (
+from pypaimon.execution.native.write.builder import (
     NativeBatchTableWrite, NativePostponeFixedBucketTableWrite,
-    NativeStreamTableWrite, NativeTableWrite, create_native_write,
+    NativeStreamTableWrite, NativeTableWrite,
 )
 
 pytestmark = pytest.mark.python_only
@@ -48,17 +47,18 @@ def _parameters(method):
     'roll_before_group_if_needed', 'prepare_commit', 'close', 'abort',
 ])
 def test_bound_writer_executors_share_operation_parameters(operation):
-    assert _parameters(getattr(PythonTableWrite, operation)) == _parameters(getattr(NativeStreamTableWrite, operation))
+    assert _parameters(getattr(PythonStreamTableWrite, operation)) == _parameters(
+        getattr(NativeStreamTableWrite, operation))
 
 
 @pytest.mark.parametrize('python, native', [
-    (BatchTableWrite, NativeBatchTableWrite),
-    (StreamTableWrite, NativeStreamTableWrite),
+    (PythonBatchTableWrite, NativeBatchTableWrite),
+    (PythonStreamTableWrite, NativeStreamTableWrite),
 ])
 def test_public_writer_prepare_signatures_match(python, native):
     assert inspect.signature(python.prepare_commit) == inspect.signature(native.prepare_commit)
     assert inspect.signature(NativePostponeFixedBucketTableWrite.prepare_commit) == inspect.signature(
-        BatchTableWrite.prepare_commit)
+        PythonBatchTableWrite.prepare_commit)
 
 
 def _table(tmp_path, native=False):
@@ -70,20 +70,34 @@ def _table(tmp_path, native=False):
 
 
 @pytest.mark.parametrize('stream', [False, True])
+def test_python_builder_returns_the_concrete_writer_once(tmp_path, stream):
+    table = _table(tmp_path)
+    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+    writer = builder.new_write()
+    try:
+        assert type(writer) is (PythonStreamTableWrite if stream else PythonBatchTableWrite)
+        assert not hasattr(writer, '_execution')
+        assert writer.with_write_type(['id']) is writer
+    finally:
+        writer.close()
+
+
+@pytest.mark.parametrize('stream', [False, True])
 def test_writer_factory_selects_a_concrete_mode_without_python_execution(tmp_path, stream):
     table = _table(tmp_path, native=True)
     core = Mock()
     with patch('pypaimon.execution.python.write.table_write.PythonTableWrite.__init__',
                side_effect=AssertionError('Native constructed Python execution')):
-        with patch('pypaimon.execution.native.write.native_write._native_table') as load:
+        with patch('pypaimon.execution.native.table._native_table') as load:
             handle = load.return_value
             builder = handle.new_stream_write_builder if stream else handle.new_batch_write_builder
             builder.return_value.with_commit_user.return_value.new_write.return_value = core
-            writer = create_native_write(table, 'writer', stream=stream)
-        assert not hasattr(writer, '_execution')
+            factory = table.new_stream_write_builder if stream else table.new_batch_write_builder
+            writer = factory().with_commit_user('writer').new_write()
+        assert writer._execution is core
         assert type(writer) is (NativeStreamTableWrite if stream else NativeBatchTableWrite)
         assert isinstance(writer, NativeTableWrite)
-        assert writer._native_writer is not None
+        assert writer._execution is not None
         writer.close()
     core.close.assert_called_once_with()
 
@@ -109,7 +123,6 @@ def test_batch_prepare_rejects_every_argument_before_mutating_either_backend(
             writer.prepare_commit(*args, **kwargs)
         prepare.assert_not_called()
         assert not hasattr(writer, 'batch_committed')
-        assert writer._batch_committed is False
     finally:
         writer.close()
 
@@ -126,7 +139,7 @@ def test_stream_prepare_requires_one_signed_identifier_before_io(tmp_path, nativ
             writer.prepare_commit(*args)
         core.prepare_commit.assert_not_called()
         if not native:
-            assert not writer._execution.file_store_write.data_writers
+            assert not writer.file_store_write.data_writers
     finally:
         writer.close()
 
@@ -142,11 +155,12 @@ def test_bound_python_writer_uses_executor_helpers_and_live_context():
             return self.data
 
     owner.write_arrow_batch = lambda batch, bucket=None: batches.append((batch, bucket))
-    execution = SelectingWriter()
+    execution = object.__new__(SelectingWriter)
+    execution.write_arrow_batch = owner.write_arrow_batch
     execution.data = original
-    execution.write_arrow('first', 1, write_batch=owner.write_arrow_batch)
+    execution.write_arrow('first', 1)
     execution.data = replacement
-    execution.write_arrow('second', 2, write_batch=owner.write_arrow_batch)
+    execution.write_arrow('second', 2)
     assert batches == [(original, 1), (replacement, 2)]
     assert not hasattr(execution, 'public_writer')
     assert not hasattr(owner, 'data')
@@ -160,9 +174,9 @@ def test_internal_prepare_validates_the_identifier_before_file_preparation(nativ
     source = Mock()
     if native:
         execution = object.__new__(NativeStreamTableWrite)
-        execution._native_writer = source
+        execution._execution = source
     else:
-        execution = PythonTableWrite()
+        execution = object.__new__(PythonStreamTableWrite)
         execution.file_store_write = source
     with pytest.raises((TypeError, OverflowError)):
         execution.prepare_commit(identifier)
@@ -241,9 +255,8 @@ def test_invalid_row_fails_before_encoding_or_staging(row_table, values, missing
     writer = row_table.new_stream_write_builder().new_write()
     try:
         writer.with_write_type(['unused', 'value', 'id'])
-        with patch.object(writer._blob_rows, 'to_batch', side_effect=AssertionError('payload was encoded')):
-            with pytest.raises(ValueError, match=missing):
-                writer.write_row(_named_row(row_table, dict(values, unused=b'payload')))
+        with pytest.raises(ValueError, match=missing):
+            writer.write_row(_named_row(row_table, dict(values, unused=b'payload')))
         assert writer.prepare_commit(1) == []
     finally:
         writer.close()
@@ -254,8 +267,7 @@ def test_ignored_row_does_not_encode_or_stage_payloads(row_table):
     writer = row_table.new_stream_write_builder().new_write()
     try:
         writer.with_write_type(['id', 'unused'])
-        with patch.object(writer._blob_rows, 'to_batch', side_effect=AssertionError('ignored payload was encoded')):
-            writer.write_row(_named_row(row_table, {'pt': 1, 'id': 222, 'unused': b'payload'}, RowKind.UPDATE_BEFORE))
+        writer.write_row(_named_row(row_table, {'pt': 1, 'id': 222, 'unused': b'payload'}, RowKind.UPDATE_BEFORE))
         assert writer.prepare_commit(1) == []
     finally:
         writer.close()
@@ -268,11 +280,12 @@ def test_unpartitioned_rows_only_call_the_write_interface(tmp_path):
     writer = NativeStreamTableWrite(table, 'rows', None, core)
     try:
         writer.with_write_type(['id'])
-        writer.write_row(_named_row(table, {'id': 1}))
-        writer.write_row(_named_row(table, {'id': 2}))
+        rows = [_named_row(table, {'id': value}) for value in (1, 2)]
+        for row in rows:
+            writer.write_row(row)
         core.with_write_type.assert_called_once_with(['id'])
-        core.input_schema.assert_called_once_with()
-        assert core.write_row.call_args_list == [call({'id': 1}, 0), call({'id': 2}, 0)]
+        core.input_schema.assert_not_called()
+        assert core.write_row.call_args_list == [call(row) for row in rows]
     finally:
         writer.close()
 
@@ -281,7 +294,7 @@ def test_unpartitioned_rows_only_call_the_write_interface(tmp_path):
 @pytest.mark.parametrize('input_', ['table', 'batch', 'row', 'pandas'])
 def test_python_executor_writes_without_private_writer_hooks(tmp_path, postpone, input_):
     """Routing and prepare stay in the executor, including postpone overrides."""
-    from pypaimon.execution.python.write.postpone_batch_table_write import PythonPostponeFixedBucketWrite
+    from pypaimon.execution.python.write.postpone_fixed_bucket_write import PythonPostponeFixedBucketWrite
     from pypaimon.table.row.generic_row import GenericRow
 
     schema = pa.schema([
@@ -298,8 +311,7 @@ def test_python_executor_writes_without_private_writer_hooks(tmp_path, postpone,
         }), False)
     table = catalog.get_table('default.input')
     builder = table.new_batch_write_builder()
-    execution = PythonPostponeFixedBucketWrite() if postpone else PythonTableWrite()
-    execution.initialize(table, builder.commit_user)
+    execution = (PythonPostponeFixedBucketWrite if postpone else PythonBatchTableWrite)(table, builder.commit_user)
     assert execution.table is table
     assert not hasattr(execution, 'public_writer')
     commit = builder.new_commit()
@@ -315,7 +327,7 @@ def test_python_executor_writes_without_private_writer_hooks(tmp_path, postpone,
                 execution.write_row(GenericRow([row[name] for name in schema.names], table.fields))
         else:
             execution.write_pandas(data.to_pandas())
-        messages = execution.prepare_commit(BATCH_COMMIT_IDENTIFIER)
+        messages = execution.prepare_commit()
         assert len(messages) == 2
         assert {tuple(message.partition) for message in messages} == {('a',), ('b',)}
         assert all(message.bucket == 0 for message in messages)

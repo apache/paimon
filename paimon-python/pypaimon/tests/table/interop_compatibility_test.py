@@ -25,13 +25,13 @@ import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import is_native_writer, message_files
 from pypaimon.tests.split_utils import mock_native_split
-from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.python.schema.map_shared_shredding import is_shared_shredding
 from pypaimon.data.generic_variant import GenericVariant
-from pypaimon.execution.native.read.table_read import NativeTableRead, native_read
+from pypaimon.execution.native.read.table_read import native_read
+from pypaimon.execution.native.read import table_read as native_read_api
 from pypaimon.execution.native.runtime import native_runtime_available
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
@@ -122,7 +122,7 @@ def test_read_accepts_orc_map_files_after_option_changes(tmp_path, layout, overr
     table = _table(tmp_path, layout, **{'file.format': 'orc'}).copy(overrides)
     split = mock_native_split('data.orc')
     with patch('pypaimon.execution.native.read.table_read.native_read', return_value=[]) as native:
-        result = NativeTableRead(table.new_read_builder().new_read()).read_batches([split])
+        result = native_read_api.read_batches(table.new_read_builder().new_read(), [split])
         assert list(result) == []
         native.assert_called_once()
 
@@ -139,7 +139,7 @@ def test_default_bucketed_append_restores_advancing_sequence_ranges(rest_client,
         builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
         writer, commit = builder.new_write(), builder.new_commit()
         try:
-            assert isinstance(writer, NativeTableWrite)
+            assert is_native_writer(writer)
             writer.write_arrow(pa.Table.from_pydict({'id': [1], 'seq': [seq]}, schema=schema))
             messages = writer.prepare_commit(seq) if stream else writer.prepare_commit()
             ranges.extend((f.min_sequence_number, f.max_sequence_number)
@@ -169,13 +169,13 @@ def test_orc_native_read_propagates_errors(tmp_path, kind):
         else:
             error.__context__ = fork
     with patch('pypaimon.execution.native.read.table_read.native_read', side_effect=error) as native:
-        read = NativeTableRead(table.new_read_builder().new_read())
+        read = table.new_read_builder().new_read()
         if kind == 'ordinary':
             with pytest.raises(OSError, match='native read failed'):
-                read.read_batches([split])
+                native_read_api.read_batches(read, [split])
         else:
             with pytest.raises(ForkSafetyError):
-                read.read_batches([split])
+                native_read_api.read_batches(read, [split])
     native.assert_called_once()
 
 

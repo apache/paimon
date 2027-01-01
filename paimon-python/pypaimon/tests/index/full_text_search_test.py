@@ -27,8 +27,7 @@ from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.rest.api_response import GetTableSnapshotResponse, ErrorResponse
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import native_runtime_available
-from pypaimon.execution.native.read.builder import (_predicate_to_native)
-from pypaimon.snapshot.table_snapshot import TableSnapshot
+from pypaimon.catalog.metadata import TableSnapshot
 from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
 from pypaimon.tests.index import sorted_index_build_test as indexes
 from pypaimon.tests.vector_search_filter_test import match_query, boost_query
@@ -317,7 +316,7 @@ def test_scan_read_plan_pins_snapshot_and_accepts_reader_filters(rest_catalog):
               .with_query('content', match_query('paimon')).with_limit(64))
     plan = native.new_full_text_scan().scan()
     before = table.snapshot_manager().get_latest_snapshot().id
-    assert plan.snapshot().id() == before
+    assert plan.snapshot().id == before
     reader = native.new_full_text_read()
     indexes._append(table, _rows(8, 4), schema=SCHEMA)
     assert set(reader.read_plan(plan).row_ids()) == {0, 1, 2, 4, 5, 6, 7}
@@ -325,7 +324,7 @@ def test_scan_read_plan_pins_snapshot_and_accepts_reader_filters(rest_catalog):
     predicate = table.new_read_builder().new_predicate_builder().equal('id', 0)
     changed = (_native_table(table).new_full_text_search_builder()
                .with_query('content', match_query('paimon')).with_limit(64))
-    changed.with_filter(_predicate_to_native(predicate))
+    changed.with_filter(predicate)
     filtered = changed.new_full_text_read().read_plan(plan)
     assert filtered.snapshot_id() == before
     assert set(filtered.row_ids()) == {0}
@@ -383,8 +382,9 @@ def test_invalid_search_inputs_fail(rest_catalog, case):
     elif case == 'missing-column':
         builder = table.new_full_text_search_builder().with_query('missing', match_query('paimon')).with_limit(1)
     elif case == 'partition':
-        with pytest.raises(ValueError, match='Partition filter'):
-            _builder(table, partition=table.new_read_builder().new_predicate_builder().equal('id', 1))
+        partition = table.new_read_builder().new_predicate_builder().equal('id', 1)
+        with pytest.raises(NotImplementedError, match="non-partition field 'id'"):
+            _builder(table, partition=partition).execute_local()
         assert indexes._ids(table) == list(range(8))
         return
     else:

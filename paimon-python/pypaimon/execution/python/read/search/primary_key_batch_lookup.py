@@ -23,10 +23,10 @@ import pyarrow as pa
 
 from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
 from pypaimon.execution.python.index.pk.primary_key_index_source_policy import should_read
-from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.table.source.primary_key_scored_result import (
-    PrimaryKeyScoredResult, _partition_bytes, _ranges,
-)
+from pypaimon.table.source.indexed_split import IndexedSplit
+from pypaimon.execution.python.read.search.primary_key_splits import _partition_bytes
+from pypaimon.table.source.primary_key_scored_result import PrimaryKeyScoredResult
+from pypaimon.utils.range import Range
 from pypaimon.execution.python.utils.arrow_utils import zero_column_batch
 
 
@@ -90,7 +90,7 @@ def read_primary_key_batch(query, results):
             # intact in case we fall back to individual lookups.
             data = copy(data)
             data.data_deletion_files = None
-        rows = reader.to_arrow([IndexedSplit(data, _ranges(ordered))])
+        rows = reader.to_arrow([IndexedSplit(data, Range._from_sorted(ordered))])
         # Compacted source files are key-sorted. DVs preserve that physical
         # order; a tombstone or merge that removes additional rows prevents a
         # reliable ordinal mapping and requires the individual lookup path.

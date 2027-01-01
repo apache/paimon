@@ -19,8 +19,10 @@
 
 import threading
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+from contextlib import ExitStack, closing
+from dataclasses import dataclass
 from functools import cmp_to_key
-from typing import List, Optional, Union
+from typing import TYPE_CHECKING, List, Optional, Union
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -28,44 +30,57 @@ import pyarrow.compute as pc
 from pypaimon.execution.python.common.index_options import IndexOptions
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.common.external_path_provider import IndexPathProvider, global_index_external_paths
-from pypaimon.execution.python.globalindex.btree.btree_index_writer import (
-    BTREE_IDENTIFIER,
-    BTreeIndexWriter,
-)
-from pypaimon.execution.python.globalindex.bitmap.bitmap_index_writer import (
-    BITMAP_IDENTIFIER,
-    BitmapIndexWriter,
+from pypaimon.execution.python.globalindex.btree.btree_index_writer import BTreeIndexWriter
+from pypaimon.execution.python.globalindex.bitmap.bitmap_index_writer import BitmapIndexWriter
+from pypaimon.execution.python.globalindex.sorted_index_schema import (
+    SORTED_INDEX_IDENTIFIERS, validate_sorted_index_build,
 )
 from pypaimon.execution.python.globalindex.build_plan import (
     filter_non_indexable_splits as _filter_non_indexable_splits,
     split_by_contiguous_unindexed_row_range as _split_by_contiguous_unindexed_row_range,
     split_by_global_index_shard as _split_by_global_index_shard,
-    unindexed_row_ranges as _unindexed_row_ranges,
+    plan_index_ranges,
 )
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.execution.python.globalindex.key_serializer import create_serializer
-from pypaimon.globalindex.full_text_options import FULL_TEXT_IDENTIFIER
+from pypaimon.globalindex.index_types import (
+    BITMAP_IDENTIFIER, BTREE_IDENTIFIER, FULL_TEXT_IDENTIFIER, VINDEX_IDENTIFIERS,
+)
 from pypaimon.execution.python.write.native_full_text_index_writer import NativeFullTextIndexWriter
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
-from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS, is_multi_vector_type
+from pypaimon.execution.python.globalindex.vindex_options import is_multi_vector_type
 from pypaimon.execution.python.globalindex.vindex.vindex_vector_index_writer import (
     ADD_BATCH_SIZE,
     VindexVectorIndexWriter,
 )
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
-from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+from pypaimon.execution.python.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.table.row.generic_row import GenericRow
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.range import Range
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
+
+if TYPE_CHECKING:
+    from pypaimon.read.table_read import TableRead
+    from pypaimon.schema.data_types import DataField
 
 
-_SORTED_INDEX_IDENTIFIERS = (BTREE_IDENTIFIER, BITMAP_IDENTIFIER)
-_GENERIC_INDEX_IDENTIFIERS = tuple(VINDEX_IDENTIFIERS) + (FULL_TEXT_IDENTIFIER,)
+_GENERIC_INDEX_IDENTIFIERS = VINDEX_IDENTIFIERS + (FULL_TEXT_IDENTIFIER,)
 _SORTED_INDEX_RECORDS_PER_FILE_FLOATING = 1.2
+
+
+@dataclass(frozen=True)
+class _IndexBuildContext:
+    """Inputs shared by every shard of one scan, including remote workers."""
+
+    builder: 'PythonGlobalIndexBuilder'
+    index_field: 'DataField'
+    table_read: 'TableRead'
+    source_meta: bytes
 
 
 class PythonGlobalIndexBuilder:
@@ -79,13 +94,13 @@ class PythonGlobalIndexBuilder:
         self._options = Options({**self._table.options.to_map(), **self._user_options})
 
         if (
-            self._index_type not in _SORTED_INDEX_IDENTIFIERS
+            self._index_type not in SORTED_INDEX_IDENTIFIERS
             and self._index_type not in _GENERIC_INDEX_IDENTIFIERS
         ):
             raise ValueError(
                 "Python global index build currently supports %s and %s, got '%s'."
                 % (
-                    _SORTED_INDEX_IDENTIFIERS,
+                    SORTED_INDEX_IDENTIFIERS,
                     _GENERIC_INDEX_IDENTIFIERS,
                     self._index_type,
                 )
@@ -176,14 +191,22 @@ class PythonGlobalIndexBuilder:
             read_builder = read_builder.with_partition_filter(partition_filter)
 
         scan = read_builder.new_scan()
-        plan = scan.plan_all()
+        plan = scan.plan(all_files=True)
         splits = plan.splits()
         if not splits:
             return []
 
+        snapshot_id = plan_snapshot_id(plan)
+        if snapshot_id is None:
+            raise RuntimeError("Cannot build a global index without a scan snapshot.")
+        snapshot = self._table.snapshot_manager().get_snapshot_by_id(snapshot_id)
+        if snapshot is None:
+            raise RuntimeError("Global index scan snapshot %s is unavailable." % snapshot_id)
         index_field = self._table.field_dict[self._index_columns[0]]
-        snapshot = self._snapshot_for_plan(plan)
-        unindexed_ranges = _unindexed_row_ranges(
+        if self._index_type in SORTED_INDEX_IDENTIFIERS:
+            validate_sorted_index_build(
+                self._table.schema_manager.latest(), self._table.table_schema, (index_field.id,))
+        unindexed_ranges, replacements = plan_index_ranges(
             self._table,
             snapshot,
             partition_filter,
@@ -199,40 +222,35 @@ class PythonGlobalIndexBuilder:
             if not splits:
                 return []
 
-        read_type = [index_field, SpecialFields.ROW_ID]
         from pypaimon.read.table_read import TableRead
 
-        table_read = TableRead(
-            table=self._table,
-            predicate=None,
-            read_type=read_type,
+        context = _IndexBuildContext(
+            self,
+            index_field,
+            TableRead(table=self._table, predicate=None, read_type=[index_field, SpecialFields.ROW_ID]),
+            DataEvolutionIndexSourceMeta(snapshot.id, self._table.table_schema.id).serialize(),
         )
         index_paths = IndexPathProvider(self._table)
+        if self._index_type in SORTED_INDEX_IDENTIFIERS:
+            from pypaimon.execution.python.write.global_index_update_checker import build_index_delete_msgs
+            with ExitStack() as cleanup:
+                messages = self._build_sorted_index(splits, unindexed_ranges, context, index_paths, cleanup)
+                if messages and replacements:
+                    messages.extend(build_index_delete_msgs(replacements))
+                cleanup.pop_all()
+                return messages
 
-        if self._index_type in _SORTED_INDEX_IDENTIFIERS:
-            return self._build_sorted_index(
-                splits, unindexed_ranges, index_field, table_read, index_paths,
-                DataEvolutionIndexSourceMeta(snapshot.id).serialize() if snapshot else None)
+        shards = _split_by_global_index_shard(
+            splits, self._core_options.get(py_options.GLOBAL_INDEX_ROW_COUNT_PER_SHARD), unindexed_ranges)
+        if not shards:
+            return []
         if execution == "ray":
             from pypaimon.execution.python.globalindex.ray_index_build import build_vector_index
-            return build_vector_index(
-                self, splits, unindexed_ranges, index_field, table_read,
-                index_paths, concurrency, ray_remote_args)
-        return self._build_generic_index(
-            splits, unindexed_ranges, index_field, table_read, index_paths)
+            return build_vector_index(shards, context, index_paths, concurrency, ray_remote_args)
+        return self._build_generic_index(shards, context, index_paths)
 
-    def _snapshot_for_plan(self, plan):
-        snapshot_id = getattr(plan, "snapshot_id", None)
-        snapshot_manager = self._table.snapshot_manager()
-        if snapshot_id is not None:
-            return snapshot_manager.get_snapshot_by_id(snapshot_id)
-        return snapshot_manager.get_latest_snapshot()
-
-    def _build_sorted_index(
-        self, splits, unindexed_ranges, index_field, table_read, index_paths,
-        source_meta=None,
-    ) -> List[CommitMessage]:
-        key_serializer = create_serializer(index_field.type)
+    def _build_sorted_index(self, splits, unindexed_ranges, context, index_paths, cleanup) -> List[CommitMessage]:
+        key_serializer = create_serializer(context.index_field.type)
         configured_records_per_range = (
             py_options.sorted_index_records_per_range(self._core_options))
         if configured_records_per_range <= 0:
@@ -246,7 +264,7 @@ class PythonGlobalIndexBuilder:
         for split, row_range in _split_by_contiguous_unindexed_row_range(
             splits, unindexed_ranges
         ):
-            table = table_read.to_arrow([split])
+            table = context.table_read.to_arrow([split])
             if table is None or table.num_rows == 0:
                 continue
             rows = _extract_sorted_rows(
@@ -261,21 +279,22 @@ class PythonGlobalIndexBuilder:
             index_adds = []
             for chunk in _chunks(rows, records_per_range):
                 index_path = index_paths.new_root_path()
-                writer = self._create_sorted_index_writer(
-                    index_path, key_serializer)
-                for key, row_id in chunk:
-                    writer.write(key, row_id - row_range.from_)
-                result_entries = writer.finish()
+                with closing(self._create_sorted_index_writer(index_path, key_serializer)) as writer:
+                    path = "%s/%s" % (index_path.rstrip("/"), writer.file_name)
+                    cleanup.callback(self._table.file_io.delete_quietly, path)
+                    for key, row_id in chunk:
+                        writer.write(key, row_id - row_range.from_)
+                    result_entries = writer.finish()
                 index_adds.extend(
                     _to_index_manifest_entries(
                         self._table,
                         split.partition,
                         row_range,
-                        index_field.id,
+                        context.index_field.id,
                         self._index_type,
                         result_entries,
                         index_path,
-                        source_meta=source_meta,
+                        source_meta=context.source_meta,
                     )
                 )
             if index_adds:
@@ -310,33 +329,19 @@ class PythonGlobalIndexBuilder:
             )
         raise ValueError("Unsupported sorted global index type: %s" % self._index_type)
 
-    def _build_generic_index(
-        self, splits, unindexed_ranges, index_field, table_read, index_paths
-    ) -> List[CommitMessage]:
-        rows_per_shard = self._core_options.get(py_options.GLOBAL_INDEX_ROW_COUNT_PER_SHARD)
-        if rows_per_shard <= 0:
-            raise ValueError(
-                "Option 'global-index.row-count-per-shard' must be greater than 0."
-            )
-
+    def _build_generic_index(self, shards, context, index_paths) -> List[CommitMessage]:
         parallelism = self._core_options.get(py_options.GLOBAL_INDEX_BUILD_PARALLELISM)
         if parallelism <= 0:
             raise ValueError(
                 "Option 'global-index.build.parallelism' must be greater than 0."
             )
 
-        shards = _split_by_global_index_shard(
-            splits, rows_per_shard, unindexed_ranges)
-        if not shards:
-            return []
-
         if parallelism == 1 or len(shards) == 1:
             messages = []
             try:
                 for index_split, index_range in shards:
                     message = self._build_generic_shard(
-                        index_split, index_range, index_field, table_read,
-                        index_paths.new_root_path())
+                        index_split, index_range, context, index_paths.new_root_path())
                     if message is not None:
                         messages.append(message)
                 return messages
@@ -354,7 +359,7 @@ class PythonGlobalIndexBuilder:
 
         def build_shard(index_split, index_range, index_path):
             message = self._build_generic_shard(
-                index_split, index_range, index_field, table_read, index_path)
+                index_split, index_range, context, index_path)
             if message is not None:
                 with completed_lock:
                     completed.append(message)
@@ -401,17 +406,17 @@ class PythonGlobalIndexBuilder:
             raise
 
     def _build_generic_shard(
-        self, index_split, index_range, index_field, table_read, index_path: str, file_name=None
+        self, index_split, index_range, context: _IndexBuildContext, index_path: str, file_name=None
     ) -> Optional[CommitMessage]:
         writer = None
         try:
-            with table_read._to_managed_arrow_batch_reader([index_split]) as batch_reader:
+            with context.table_read._to_managed_arrow_batch_reader([index_split]) as batch_reader:
                 for batch in batch_reader:
                     if batch.num_rows == 0:
                         continue
                     if writer is None:
                         writer = self._create_generic_index_writer(
-                            index_path, index_field)
+                            index_path, context.index_field)
                         if file_name is not None:
                             writer.file_name = file_name
                     if self._index_type in VINDEX_IDENTIFIERS:
@@ -439,10 +444,11 @@ class PythonGlobalIndexBuilder:
                 self._table,
                 index_split.partition,
                 index_range,
-                index_field.id,
+                context.index_field.id,
                 self._index_type,
                 writer.finish(),
                 index_path,
+                source_meta=context.source_meta,
             )
             if not index_adds:
                 return None
@@ -467,16 +473,10 @@ class PythonGlobalIndexBuilder:
                 "%s/%s" % (index_path.rstrip("/"), file_name))
 
     def _delete_uncommitted_indexes(self, messages) -> None:
-        path_factory = self._table.path_factory().global_index_path_factory()
+        paths = self._table.path_factory()
         for message in messages:
             for index_add in message.index_adds:
-                index_file = index_add.index_file
-                file_path = (
-                    index_file.external_path
-                    if index_file.external_path is not None
-                    else path_factory.to_path(index_file.file_name)
-                )
-                self._table.file_io.delete_quietly(file_path)
+                self._table.file_io.delete_quietly(paths.index_file_path(index_add.index_file))
 
     def _create_generic_index_writer(self, index_path: str, index_field):
         if self._index_type in VINDEX_IDENTIFIERS:
@@ -580,7 +580,7 @@ def _to_index_manifest_entries(
     index_type: str,
     result_entries,
     index_path: str,
-    source_meta=None,
+    source_meta: bytes,
 ) -> List[IndexManifestEntry]:
     is_external = bool(global_index_external_paths(table.options))
     entries = []

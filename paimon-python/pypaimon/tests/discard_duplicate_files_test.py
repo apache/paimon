@@ -79,7 +79,7 @@ def test_retry_discards_only_files_published_by_concurrent_append(tmp_path):
     shared = _prepare(table, 1)
     fresh = _prepare(table, 2)
     commit = table.new_batch_write_builder().new_commit()
-    publisher = python_commit(commit).file_store_commit.snapshot_commit
+    publisher = python_commit(commit).snapshot_commit
     original = publisher.commit
 
     attempts = []
@@ -116,8 +116,8 @@ def test_enabled_option_keeps_selected_commit_backend(table):
     commit = table.new_batch_write_builder().new_commit()
     try:
         commit.commit(messages)
-        from pypaimon.execution.native.write.commit import NativeTableCommit
-        assert isinstance(commit._execution, NativeTableCommit) == is_rust_table(table)
+        from pypaimon.tests.commit_utils import is_native_commit
+        assert is_native_commit(commit._execution) == is_rust_table(table)
     finally:
         commit.close()
     assert table.snapshot_manager().get_latest_snapshot().total_record_count == 1

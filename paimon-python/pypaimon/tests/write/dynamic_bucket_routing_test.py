@@ -23,11 +23,11 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.table_utils import python_schema
 from pypaimon import Schema
-from pypaimon.execution.native.write.input_routing import NativeDynamicBucketAssigner, NativeDynamicBucketAssignerRouter
+from pypaimon_rust.datafusion import DynamicBucketAssigner as RustDynamicBucketAssigner, DynamicBucketAssignerRouter
 from pypaimon.execution.python.write.dynamic_bucket import DynamicBucketAssigner
 from pypaimon.tests.rest.rest_server import RESTCatalogServer
-from pypaimon.write.input_adapter import create_dynamic_bucket_assigner, create_dynamic_bucket_assigner_router
 from pypaimon.execution.python.write.input_routing import DynamicBucketInputRouter
 
 pytestmark = pytest.mark.execution_defaults
@@ -76,7 +76,7 @@ def test_dynamic_arrow_route_and_assignment_keep_one_restore_snapshot(rest_clien
     batch = pa.record_batch([['west', 'west', 'east'], [2, 1, 2]], names=['p', 'id'])
     chunked_input = pa.Table.from_batches([batch.slice(0, 1), batch.slice(1)])
     from pypaimon.tests.table_utils import python_table
-    reference = DynamicBucketInputRouter(table.table_schema)
+    reference = DynamicBucketInputRouter(python_schema(table))
     _, partition_hashes, hashes = reference.extract_hashes_batch(batch)
     reference_assigner = DynamicBucketAssigner(
         python_table(table), 1, 1, 0, 1, -1, snapshot=table.snapshot_manager().get_snapshot_by_id(snapshot_id))
@@ -85,19 +85,19 @@ def test_dynamic_arrow_route_and_assignment_keep_one_restore_snapshot(rest_clien
     with _forbid_python_input_execution(), \
             patch.object(RESTCatalogServer, '_table_query_auth_handle',
                          side_effect=AssertionError('Bucket restoration must not request SELECT')) as query:
-        router = create_dynamic_bucket_assigner_router(table, 1, 1)
-        assert isinstance(router, NativeDynamicBucketAssignerRouter)
+        router = table._write.create_dynamic_bucket_assigner_router(table, 1, 1)
+        assert isinstance(router, DynamicBucketAssignerRouter)
         routed = pickle.loads(pickle.dumps(router)).route(chunked_input)
         assert routed.schema.names == ['assigner', 'key_hash']
         assert routed.column(0).to_pylist() == [0] * batch.num_rows
         assert routed.column(1).to_pylist() == [value - (1 << 32) if value >= 1 << 31 else value for value in hashes]
-        assigner = create_dynamic_bucket_assigner(table, 1, 1, 0, base_snapshot_id=snapshot_id)
-        assert isinstance(assigner, NativeDynamicBucketAssigner)
+        assigner = table._write.create_dynamic_bucket_assigner(table, 1, 1, 0, base_snapshot_id=snapshot_id)
+        assert isinstance(assigner, RustDynamicBucketAssigner)
         assert assigner.restore_snapshot_id == snapshot_id
         assert assigner.assign(chunked_input, routed.column(1)).to_pylist() == expected
         assert assigner.assign(chunked_input).to_pylist() == expected
         # Overwrite ignores existing mappings and exposes an empty restore point.
-        overwritten = create_dynamic_bucket_assigner(table, 1, 1, 0, True, snapshot_id)
+        overwritten = table._write.create_dynamic_bucket_assigner(table, 1, 1, 0, True, snapshot_id)
         assert overwritten.restore_snapshot_id == 0
         assert overwritten.assign(chunked_input, routed.column(1)).to_pylist() == [0, 1, 0]
         query.assert_not_called()
@@ -112,8 +112,8 @@ def test_dynamic_precomputed_hashes_need_only_partition_input(rest_client, parti
         source['p'] = ['west'] * 3
     source = pa.table(source)
     with _forbid_python_input_execution():
-        routed = create_dynamic_bucket_assigner_router(table, 1, 1).route(source)
-        assigner = create_dynamic_bucket_assigner(table, 1, 1, 0, base_snapshot_id=0)
+        routed = table._write.create_dynamic_bucket_assigner_router(table, 1, 1).route(source)
+        assigner = table._write.create_dynamic_bucket_assigner(table, 1, 1, 0, base_snapshot_id=0)
         partitions = source.select(['p'] if partitioned else [])
         assert partitions.num_rows == 3
         hashes = pa.chunked_array([routed.column(1).slice(0, 1), routed.column(1).slice(1)])
@@ -138,7 +138,8 @@ def test_daft_fixed_and_dynamic_grouped_writes_skip_python_input_execution(
     with _forbid_python_input_execution(), \
             patch.object(RESTCatalogServer, '_table_query_auth_handle',
                          side_effect=AssertionError('Distributed writes must not request SELECT')) as query, \
-            patch('pypaimon.execution.python.write.builder.new_writer', side_effect=AssertionError('Writer replay')):
+            patch('pypaimon.execution.python.write.builder.new_writer',
+                  side_effect=AssertionError('Writer replay')):
         for rows, mode in [(first, 'append'), (second, 'append'), (overwritten, 'overwrite')]:
             assert _write_table(daft.from_pydict(rows), table, mode).to_pydict()['rows']
         query.assert_not_called()

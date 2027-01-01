@@ -27,14 +27,12 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.write.row_id_conflict import message_snapshot
+from pypaimon.execution.common.row_id import message_snapshot
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.execution.native.write.native_update import NativeTableUpdateByRowId
-from pypaimon.write.row_id_plan import capture_row_id_plan
-from pypaimon.write.table_delete import TableDeleteByRowId
-from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+from pypaimon_rust import TableUpdateByRowId as RustTableUpdateByRowId
+from pypaimon.execution.common.row_id import capture_row_id_plan
 
 pytestmark = pytest.mark.execution_defaults
 _ENGINES = [False, pytest.param(True, marks=pytest.mark.skipif(
@@ -83,11 +81,11 @@ def test_planned_worker_preserves_snapshot_and_cross_backend_commit(tmp_path, na
     worker_table = table
     captured = capture_row_id_plan(worker_table)
     _append(table, [3])
-    with patch('pypaimon.read.table_scan.TableScan.plan_all', side_effect=AssertionError('worker replanned')):
-        worker = TableUpdateByRowId(worker_table, 'planned', BATCH_COMMIT_IDENTIFIER, captured)
-        assert isinstance(worker._execution, NativeTableUpdateByRowId) == native
+    with patch('pypaimon.read.table_scan.TableScan.plan', side_effect=AssertionError('worker replanned')):
+        worker = worker_table._write.create_row_id_update(worker_table, 'planned', BATCH_COMMIT_IDENTIFIER, captured)
+        assert isinstance(worker, RustTableUpdateByRowId) == native
         updates = worker.update_columns(pa.table({'_ROW_ID': [1], 'value': [9]}), ['value'])
-        deletes = TableDeleteByRowId(worker_table, captured).delete([0])
+        deletes = worker_table._write.delete_planned_rows(worker_table, captured, [0])
     assert all(message_snapshot(message) == captured.snapshot_id() for message in updates + deletes)
     table.new_batch_write_builder().new_commit().commit(updates + deletes)
     builder = table.new_read_builder()
@@ -99,10 +97,11 @@ def test_planned_worker_preserves_snapshot_and_cross_backend_commit(tmp_path, na
 def test_planned_deleted_row_rejected_before_output(tmp_path, native):
     table = _table(tmp_path, native)
     _append(table, [1, 2])
-    table.new_batch_write_builder().new_commit().commit(TableDeleteByRowId(table).delete([0]))
+    builder = table.new_batch_write_builder()
+    builder.new_commit().commit(builder.new_update().delete_by_row_id([0]))
     captured = capture_row_id_plan(table)
-    worker = TableUpdateByRowId(table, 'deleted', BATCH_COMMIT_IDENTIFIER, captured)
-    assert isinstance(worker._execution, NativeTableUpdateByRowId) == native
+    worker = table._write.create_row_id_update(table, 'deleted', BATCH_COMMIT_IDENTIFIER, captured)
+    assert isinstance(worker, RustTableUpdateByRowId) == native
     before = set(Path(tmp_path).rglob('*.parquet'))
     with pytest.raises(ValueError, match='deleted.*ROW_ID|deleted.*row ID'):
         worker.update_columns(pa.table({'_ROW_ID': [1, 0], 'value': [9, 9]}), ['value'])
@@ -122,8 +121,8 @@ def test_planned_update_keeps_resolved_write_schema_with_older_files(tmp_path, n
     captured = capture_row_id_plan(view)
     assert view.table_schema.id == table.table_schema.id == 1
     assert view.resolve_snapshot().schema_id == 0
-    worker = TableUpdateByRowId(table, 'new-field', BATCH_COMMIT_IDENTIFIER, captured)
-    assert isinstance(worker._execution, NativeTableUpdateByRowId) == native
+    worker = table._write.create_row_id_update(table, 'new-field', BATCH_COMMIT_IDENTIFIER, captured)
+    assert isinstance(worker, RustTableUpdateByRowId) == native
     messages = worker.update_columns(pa.table({'_ROW_ID': [0], 'extra': [7]}), ['extra'])
     table.new_batch_write_builder().new_commit().commit(messages)
     read = table.new_read_builder()
@@ -135,7 +134,7 @@ def _run_transported(function, data):
     """Execute a serialized Ray callback in-process with the registered SDK."""
     cloudpickle = pytest.importorskip('cloudpickle')
     restored = cloudpickle.loads(cloudpickle.dumps(function))
-    with patch('pypaimon.read.table_scan.TableScan.plan_all', side_effect=AssertionError('worker replanned')):
+    with patch('pypaimon.read.table_scan.TableScan.plan', side_effect=AssertionError('worker replanned')):
         return restored(data)
 
 
@@ -262,16 +261,16 @@ def test_ray_delete_transports_arrow_ids_to_worker(
         put=lambda value: pickle.loads(pickle.dumps(value)), get=lambda value: value)
     monkeypatch.setitem(sys.modules, 'ray', scheduler)
     source = _dataset(pa.table({'_ROW_ID': pa.array(selected_ids, type=pa.int64())}))
-    delete = TableDeleteByRowId.delete
+    delete = table._write.delete_planned_rows
     received = []
 
-    def delete_arrow(worker, row_ids):
+    def delete_arrow(worker, plan, row_ids):
         assert isinstance(row_ids, (pa.Array, pa.ChunkedArray))
         assert row_ids.type == pa.int64()
         received.append(row_ids)
-        return delete(worker, row_ids)
+        return delete(worker, plan, row_ids)
 
-    with patch.object(TableDeleteByRowId, 'delete', delete_arrow):
+    with patch.object(table._write, 'delete_planned_rows', delete_arrow):
         messages, count = distributed_delete_apply(source, table, num_partitions=2)
     assert [ids.to_pylist() for ids in received] == ([selected_ids] if selected_ids else [])
     assert count == len(selected_ids)
@@ -291,6 +290,6 @@ def test_ray_delete_rejects_duplicate_ids_before_writing(tmp_path, monkeypatch):
         put=lambda value: pickle.loads(pickle.dumps(value)), get=lambda value: value)
     monkeypatch.setitem(sys.modules, 'ray', scheduler)
     source = _dataset(pa.table({'_ROW_ID': pa.array([0, 0], type=pa.int64())}))
-    with patch.object(TableDeleteByRowId, 'delete', side_effect=AssertionError('delete before validation')):
+    with patch.object(table._write, 'delete_planned_rows', side_effect=AssertionError('delete before validation')):
         with pytest.raises(ValueError, match='multiple source rows'):
             distributed_delete_apply(source, table, num_partitions=2)

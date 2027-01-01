@@ -25,7 +25,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon.tests.split_utils import split_bucket, split_streaming
-from pypaimon.read.split import is_native_split
+from pypaimon.table.source.plan import plan_snapshot_id
+from pypaimon.table.source.split import is_native_split
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
@@ -103,7 +104,7 @@ def test_pk_bucket_growth_and_partition_migration(tmp_path, cross_partition):
                 python_plan, python_rows = read(python_table(table), predicate, shard)
                 native_plan, native_rows = read(table, predicate, shard)
                 assert native_rows == python_rows
-                assert native_plan.snapshot_id == python_plan.snapshot_id == snapshot_id
+                assert plan_snapshot_id(native_plan) == plan_snapshot_id(python_plan) == snapshot_id
                 for view in (python_table(table), table):
                     _, limited = read(view, predicate, shard, limit=1)
                     assert len(limited) <= 1
@@ -119,7 +120,7 @@ def test_pk_bucket_growth_and_partition_migration(tmp_path, cross_partition):
             assert 1 in {split_bucket(split) for split in plan.splits()}
         # A time-travel scan must not use the latest migration/deletion state.
         old_plan, old_rows = read(view.copy({'scan.snapshot-id': '1'}))
-        assert old_plan.snapshot_id == 1
+        assert plan_snapshot_id(old_plan) == 1
         assert old_rows == initial
 
     # Java DeleteExistingProcessor emits DELETE in the old partition with

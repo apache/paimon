@@ -20,7 +20,7 @@ from typing import Any, List, Optional
 
 import pyarrow
 
-from pypaimon.execution.python.read.system.timestamps import metadata_local_millis
+from pypaimon.execution.python.utils.temporal_utils import metadata_local_millis
 
 
 _TIMESTAMP_TYPE = pyarrow.timestamp("ms")
@@ -38,7 +38,7 @@ def _to_json(value: Any) -> str:
 
 
 def build_rows(table, predicate) -> pyarrow.Table:
-    schemas = table.metadata_reader().list_schemas()
+    schemas = table.schema_manager.list_all()
 
     schema_ids: List[int] = []
     fields_jsons: List[str] = []

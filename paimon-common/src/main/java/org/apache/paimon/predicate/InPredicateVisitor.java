@@ -19,8 +19,10 @@
 package org.apache.paimon.predicate;
 
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 /** A utils to handle {@link Predicate}. */
 public class InPredicateVisitor {
@@ -37,7 +39,8 @@ public class InPredicateVisitor {
         }
 
         CompoundPredicate compoundPredicate = (CompoundPredicate) predicate;
-        List<Object> leafValues = new ArrayList<>();
+        // System tables may emit one row per lookup key.
+        Set<Object> leafValues = new LinkedHashSet<>();
         List<Predicate> children = compoundPredicate.children();
         for (Predicate leaf : children) {
             if (leaf instanceof LeafPredicate
@@ -51,6 +54,6 @@ public class InPredicateVisitor {
                 return Optional.empty();
             }
         }
-        return Optional.of(leafValues);
+        return Optional.of(new ArrayList<>(leafValues));
     }
 }

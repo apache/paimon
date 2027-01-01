@@ -667,31 +667,19 @@ public class CompactProcedure extends BaseProcedure {
                     if (coordinator == null
                             || coordinator.snapshot().id() != planningSnapshot.id()) {
                         coordinator =
-                                candidateFilesPerBatch == null
-                                        ? new DataEvolutionCompactCoordinator(
-                                                table,
-                                                partitionPredicate,
-                                                table.coreOptions().blobCompactionEnabled(),
-                                                table.coreOptions().vectorCompactionEnabled(),
-                                                planningSnapshot)
-                                        : new DataEvolutionCompactCoordinator(
-                                                table,
-                                                partitionPredicate,
-                                                table.coreOptions().blobCompactionEnabled(),
-                                                table.coreOptions().vectorCompactionEnabled(),
-                                                planningSnapshot,
-                                                candidateFilesPerBatch);
+                                newDataEvolutionCompactCoordinator(
+                                        table,
+                                        partitionPredicate,
+                                        planningSnapshot,
+                                        candidateFilesPerBatch);
                         coordinator
                                 .withCompletedNormalFiles(completedNormalFiles)
                                 .withCompletedVectorFiles(completedVectorFiles);
                         coordinatorRef.set(coordinator);
                     }
                     List<DataEvolutionCompactTask> tasks =
-                            filterIdlePartitions(
-                                    coordinator.plan(),
-                                    table,
-                                    partitionPredicate,
-                                    partitionIdleTime);
+                            planDataEvolutionCompactionBatch(
+                                    coordinator, table, partitionIdleTime, null);
                     return new DataEvolutionRewriteExecutor.PlanResult(
                             tasks, coordinator.isScanFinished());
                 };
@@ -732,17 +720,44 @@ public class CompactProcedure extends BaseProcedure {
                 commitObserver);
     }
 
-    private static List<DataEvolutionCompactTask> filterIdlePartitions(
-            List<DataEvolutionCompactTask> tasks,
+    static DataEvolutionCompactCoordinator newDataEvolutionCompactCoordinator(
             FileStoreTable table,
             @Nullable PartitionPredicate partitionPredicate,
-            @Nullable Duration partitionIdleTime) {
-        if (partitionIdleTime == null) {
+            Snapshot snapshot,
+            @Nullable Integer candidateFilesPerBatch) {
+        CoreOptions options = table.coreOptions();
+        boolean compactBlob = options.blobCompactionEnabled();
+        boolean compactVector = options.vectorCompactionEnabled();
+        return candidateFilesPerBatch == null
+                ? new DataEvolutionCompactCoordinator(
+                        table, partitionPredicate, compactBlob, compactVector, snapshot)
+                : new DataEvolutionCompactCoordinator(
+                        table,
+                        partitionPredicate,
+                        compactBlob,
+                        compactVector,
+                        snapshot,
+                        candidateFilesPerBatch);
+    }
+
+    /** Plans one coordinator batch, pinning idle metadata reads only for previews. */
+    static List<DataEvolutionCompactTask> planDataEvolutionCompactionBatch(
+            DataEvolutionCompactCoordinator coordinator,
+            FileStoreTable table,
+            @Nullable Duration partitionIdleTime,
+            @Nullable Snapshot previewSnapshot) {
+        List<DataEvolutionCompactTask> tasks = coordinator.plan();
+        if (partitionIdleTime == null || tasks.isEmpty()) {
             return tasks;
         }
-        SnapshotReader snapshotReader = table.newSnapshotReader();
-        if (partitionPredicate != null) {
-            snapshotReader.withPartitionFilter(partitionPredicate);
+        List<BinaryRow> partitions =
+                tasks.stream()
+                        .map(DataEvolutionCompactTask::partition)
+                        .distinct()
+                        .collect(Collectors.toList());
+        SnapshotReader snapshotReader = table.newSnapshotReader().withPartitionFilter(partitions);
+        if (previewSnapshot != null) {
+            snapshotReader.withSnapshot(previewSnapshot);
         }
         Map<BinaryRow, Long> partitionInfo =
                 snapshotReader.partitionEntries().stream()
@@ -750,12 +765,7 @@ public class CompactProcedure extends BaseProcedure {
                                 Collectors.toMap(
                                         PartitionEntry::partition,
                                         PartitionEntry::lastFileCreationTime));
-        long historyMilli =
-                LocalDateTime.now()
-                        .minus(partitionIdleTime)
-                        .atZone(ZoneId.systemDefault())
-                        .toInstant()
-                        .toEpochMilli();
+        long historyMilli = partitionIdleCutoff(partitionIdleTime);
         return tasks.stream()
                 .filter(task -> partitionInfo.get(task.partition()) <= historyMilli)
                 .collect(Collectors.toList());

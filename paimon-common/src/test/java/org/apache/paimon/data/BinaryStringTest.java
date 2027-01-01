@@ -22,6 +22,7 @@ import org.apache.paimon.memory.MemorySegment;
 import org.apache.paimon.testutils.junit.parameterized.ParameterizedTestExtension;
 import org.apache.paimon.testutils.junit.parameterized.Parameters;
 import org.apache.paimon.utils.SortUtil;
+import org.apache.paimon.utils.StringUtils;
 
 import org.junit.jupiter.api.TestTemplate;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -236,6 +237,29 @@ public class BinaryStringTest {
         assertThat(segment1.compare(segment2, 0, 0, 9)).isGreaterThan(0);
         SortUtil.putStringNormalizedKey(fromString("abcab"), segment1, 0, 9);
         assertThat(segment1.compare(segment2, 0, 0, 9)).isLessThan(0);
+    }
+
+    @TestTemplate
+    public void compareToWithSharedPrefix() {
+        // the first difference may fall on any byte of an 8-byte word or in the remaining bytes
+        for (int prefix = 0; prefix <= 20; prefix++) {
+            String shared = StringUtils.repeat("p", prefix);
+            for (String suffix : new String[] {"", "0123456789"}) {
+                BinaryString small = fromString(shared + "a" + suffix);
+                BinaryString large = fromString(shared + "b" + suffix);
+                BinaryString nonAscii = fromString(shared + "é" + suffix);
+
+                assertThat(small.compareTo(fromString(shared + "a" + suffix))).isEqualTo(0);
+                assertThat(small.compareTo(large)).isLessThan(0);
+                assertThat(large.compareTo(small)).isGreaterThan(0);
+                // bytes are unsigned
+                assertThat(large.compareTo(nonAscii)).isLessThan(0);
+                assertThat(nonAscii.compareTo(large)).isGreaterThan(0);
+                // a prefix is smaller
+                assertThat(fromString(shared).compareTo(small)).isLessThan(0);
+                assertThat(small.compareTo(fromString(shared))).isGreaterThan(0);
+            }
+        }
     }
 
     @TestTemplate

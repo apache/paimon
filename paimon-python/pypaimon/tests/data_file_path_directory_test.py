@@ -28,7 +28,6 @@ from unittest import mock
 import pyarrow as pa
 
 from pypaimon.utils import path_options
-from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon import CatalogFactory, Schema
 
 
@@ -105,27 +104,25 @@ class DataFilePathDirectoryTest(unittest.TestCase):
         table = self._create_with_options(
             "db.t_native", {"data-file.path-directory": "data"})
         scan = table.new_read_builder().new_scan()
-        with mock.patch("pypaimon.execution.native.runtime.native_runtime_available", return_value=True):
-            self.assertIsInstance(NativeTableScan(scan), NativeTableScan)
+        from pypaimon_rust import TableScan as RustTableScan
+        self.assertIsInstance(scan._execution, RustTableScan)
 
     @pytest.mark.execution_defaults
     def test_write_dispatches_with_configured_directory(self):
         table = self._create_with_options(
             "db.t_native_write", {"data-file.path-directory": "data"})
-        from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
+        from pypaimon.execution.native.write.builder import NativeBatchTableWrite
 
         builder = table.new_batch_write_builder()
         adapter = mock.Mock(spec=NativeBatchTableWrite)
         messages = []
         adapter.prepare_commit.return_value = messages
-        with mock.patch("pypaimon.execution.native.write.native_write.create_native_write",
+        with mock.patch("pypaimon.execution.native.write.builder.create_native_write",
                         return_value=adapter) as prepare:
             writer = builder.new_write()
         self.assertIs(writer, adapter)
-        prepare.assert_called_once_with(
-            table, builder.commit_user, None, False,
-            restore_snapshot_id=None, fixed_bucket=False, bucket_plan=None)
-        self.assertEqual(prepare.call_args[0][0].options.to_map()['data-file.path-directory'], 'data')
+        prepare.assert_called_once_with(builder, builder._context)
+        self.assertEqual(prepare.call_args[0][0].table.options.to_map()['data-file.path-directory'], 'data')
         batch = pa.record_batch(
             [pa.array([1], type=pa.int32()), ['a']], names=['id', 'v'])
         try:
@@ -145,13 +142,13 @@ class DataFilePathDirectoryTest(unittest.TestCase):
         sentinel = mock.Mock()
         try:
             with mock.patch(
-                    "pypaimon.execution.native.write.native_commit.create_native_commit", return_value=sentinel), \
+                    "pypaimon.execution.native.write.native_commit.create_native_commit",
+                    return_value=sentinel) as create, \
                     mock.patch(
                         "pypaimon.execution.native.write.native_commit.to_native_commit_messages", return_value=[]):
-                prepared, messages = commit._prepare([])
-                self.assertIs(prepared._native_commit, sentinel)
-                self.assertTrue(prepared._is_batch)
-                self.assertEqual(messages, [])
+                prepared = commit.publisher()
+                self.assertIs(prepared, sentinel)
+                self.assertTrue(create.call_args.kwargs['batch'])
         finally:
             commit.close()
         sentinel.close.assert_called_once_with()

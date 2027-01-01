@@ -24,14 +24,14 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.tests.split_utils import python_split, split_bucket, split_deletions, split_snapshot, split_streaming
-from pypaimon.read.split import is_native_split, split_files
+from pypaimon.table.source.split import is_native_split, split_files
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.identifier import Identifier
 from pypaimon.execution.python.read.scan_distribution import java_file_name_shard
-from pypaimon.read.split import DataSplit
+from pypaimon.table.source.split import DataSplit
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.row_kind import RowKind
 from pypaimon.utils.range import Range
@@ -105,8 +105,8 @@ def _read(table, window, predicate=None, limit=None, shard=None,
         scan.with_row_ranges(row_ranges)
     with ExitStack() as stack:
         if isinstance(table, RustTable):
-            stack.enter_context(patch.object(
-                scan, '_create_file_scanner', side_effect=AssertionError(
+            stack.enter_context(patch(
+                'pypaimon.execution.python.read.table_scan.FileScanner', side_effect=AssertionError(
                     'incremental native plan fell back to Python')))
         plan = scan.scan_with_stats()[0] if with_stats else scan.plan()
     with ExitStack() as stack:
@@ -396,7 +396,7 @@ def test_incremental_reader_preserves_all_physical_row_kinds(catalog):
 @pytest.mark.execution_defaults
 def test_stream_read_builder_combines_native_nested_projection_and_row_kind(
         catalog):
-    from pypaimon.read.streaming_table_scan import StreamTableScan
+    from pypaimon_rust import StreamTableScan
 
     schema = pa.schema([
         ('k', pa.int64()),
@@ -602,8 +602,9 @@ def test_timestamp_selection_is_deferred_until_planning(catalog):
     _write(table, 100, [{'k': 1, 'v': 'selected'}])
     with ExitStack() as stack:
         if isinstance(table, RustTable):
-            stack.enter_context(patch.object(
-                scan, '_create_file_scanner', side_effect=AssertionError('Python scanner ran')))
+            stack.enter_context(patch(
+                'pypaimon.execution.python.read.table_scan.FileScanner',
+                side_effect=AssertionError('Python scanner ran')))
         plan = scan.plan()
     assert plan_snapshot_id(plan) == 1
     assert builder.new_read().to_arrow(plan.splits()).to_pylist() == [{'k': 1, 'v': 'selected'}]
@@ -669,11 +670,9 @@ def test_sequence_source_after_blob_bunch_map_growth(catalog):
     assert reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pylist() == [{'_SEQUENCE_NUMBER': 3}]
 
 
-def _read_incremental_options(table, options, configure_scanner=False):
+def _read_incremental_options(table, options):
     builder = table.copy(options).new_read_builder()
     scan = builder.new_scan()
-    if configure_scanner:
-        assert scan.file_scanner.skip_level0 is None
     plan = scan.plan()
     return plan, builder.new_read().to_arrow(plan.splits()).to_pylist()
 
@@ -708,7 +707,7 @@ def test_snapshot_id_window(catalog, primary_key, window, expected):
     table = _table(catalog, 'snapshot_window', primary_key, {'bucket': '1'} if primary_key else None)
     for key in range(1, 4):
         _write(table, key * 100, [{'k': key, 'v': str(key)}])
-    plan, rows = _read_incremental_options(table, {'incremental-between': window}, configure_scanner=True)
+    plan, rows = _read_incremental_options(table, {'incremental-between': window})
     assert sorted(row['k'] for row in rows) == expected
     assert plan_snapshot_id(plan) == (max(expected) if expected else None)
 
@@ -816,6 +815,12 @@ def test_incremental_scan_mode(catalog, selector, window, producer, mode):
     for timestamp, value in ((100, '1'), (200, '2'), (300, '1')):
         _write(table, timestamp, [{'k': 1, 'v': value}])
     options = {selector: window, 'incremental-between-scan-mode': mode}
+    if mode == 'diff' and isinstance(table, RustTable):
+        # The intermediate update is undone by the last commit.
+        plan, rows = _read_incremental_options(table, options)
+        assert plan_snapshot_id(plan) == 3
+        assert rows == []
+        return
     if mode in ('diff', 'invalid'):
         with pytest.raises(NotImplementedError if mode == 'diff' else ValueError, match=mode):
             _read_incremental_options(table, options)

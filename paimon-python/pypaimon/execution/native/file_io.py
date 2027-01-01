@@ -47,8 +47,10 @@ class RustFileIO(FileIO):
             return str(local_path(path))
         return path
 
-    def _open_blob(self, descriptor, table_root=None):
+    def open_blob(self, descriptor, table_root=None):
         return self._io.open_blob(descriptor.serialize())
+
+    _open_blob = open_blob
 
     def _open_video(self, descriptor, cache=None):
         return self._open_blob(descriptor)
@@ -64,18 +66,17 @@ class RustFileIO(FileIO):
     def read_blobs_concurrent(self, blobs, parallelism, *, _session=None):
         from pypaimon.common.uri_reader import FileUriReader, HttpUriReader
         from pypaimon.table.row.blob import BlobRef
-        from pypaimon.execution.native.read.row_iterator import NativeUriReader, _NativeBlobRef
 
         results = [None] * len(blobs)
         groups = {}
         for index, blob in enumerate(blobs):
             if blob is None:
                 continue
-            if type(blob) in (BlobRef, _NativeBlobRef):
+            if type(blob) is BlobRef:
                 reader = blob.uri_reader
                 if type(reader) is HttpUriReader:
                     source = self
-                elif type(reader) in (FileUriReader, NativeUriReader) and isinstance(reader.file_io, RustFileIO):
+                elif type(reader) is FileUriReader and isinstance(reader.file_io, RustFileIO):
                     source = reader.file_io
                 else:
                     results[index] = blob.to_data()
@@ -150,6 +151,7 @@ class RustSourceFileIO:
     def __init__(self, options):
         self._options = options
         self._filesystems = {}
+        self._cached = None
 
     @staticmethod
     def to_filesystem_path(path):
@@ -182,5 +184,18 @@ class RustSourceFileIO:
         io, path = self._resolve(path)
         return io.new_input_stream(path)
 
+    def new_cached_input_stream(self, path, file_size, capacity, block_size):
+        if self._cached is None:
+            self._cached = RustSourceFileIO({
+                **self._options,
+                "local-cache.enabled": "true",
+                "local-cache.max-size": str(capacity),
+                "local-cache.block-size": str(block_size),
+                "local-cache.whitelist": "data",
+            })
+        io, path = self._cached._resolve(path)
+        return io.new_input_stream(path, file_size=file_size)
+
     def close(self):
+        self._cached = None
         self._filesystems.clear()

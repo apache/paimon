@@ -28,16 +28,16 @@ from unittest.mock import DEFAULT, patch
 import pyarrow as pa
 import pytest
 import pypaimon.multimodal as pmm
-from pypaimon.read.split import split_files
+from pypaimon.table.source.split import split_files
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.catalog.catalog_utils import get_table_if_exists
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.multimodal import source_col
-from pypaimon.common.json_util import JSON
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon import Schema as PaimonSchema
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
+from pypaimon.tests.table_utils import schema_file_path
 from pypaimon.utils.range import Range
 
 try:
@@ -186,6 +186,13 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertEqual([b"image-0", b"image-1", b"image-2", b"image-3"], images["image"])
         _, videos = table.scan().where("id < 2").read_blobs("video")
         self.assertEqual([b"complete-video-payload"] * 2, videos["video"])
+        # Payload scans still return video descriptors. Ordinary BLOBs must
+        # retain their bytes when both kinds of column are read together.
+        mixed = table.scan().where("id < 2")
+        for scalars, bodies in [mixed.read_blobs(), *mixed.stream_blobs()]:
+            ids = scalars.column("id").to_pylist()
+            self.assertEqual([("image-%d" % i).encode() for i in ids], bodies["image"])
+            self.assertEqual([b"complete-video-payload"] * len(ids), bodies["video"])
         for options in ({"scan.snapshot-id": str(snapshot.id)}, {"scan.tag-name": "after_old_append"}):
             with self.subTest(options=options):
                 historical = table.raw_table.copy(options)
@@ -2001,6 +2008,61 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertEqual([20], [obj.key for obj in store.list_objects(prefix="2", limit=1)])
         self.assertEqual(4, len(store.list_objects(prefix="")))
 
+    @pytest.mark.execution_defaults
+    def test_blob_store_standard_inputs_use_storage_reader(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from threading import Thread
+        from pypaimon.table.row.blob import BlobDescriptor
+
+        table = self.conn.create_table(
+            "source_objects", schema=_schema({"key": pa.string(), "payload": pa.large_binary()}),
+            options=_PARQUET_OPTIONS)
+        store = table.blobs(column="payload")
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                if len(requests) == 1:
+                    self.send_response(429)
+                    self.send_header("Retry-After", "0")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", "8")
+                self.end_headers()
+                self.wfile.write(b"--data--")
+
+            def log_message(self, *args):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                uri = "http://127.0.0.1:%d/object" % server.server_port
+                with patch("pypaimon.table.row.blob.BlobRef.new_input_stream",
+                           side_effect=AssertionError("HTTP reference opened in Python")), patch(
+                        "pypaimon.table.row.blob.BlobData.new_input_stream",
+                        side_effect=AssertionError("ordinary bytes opened as a stream")):
+                    store.put_object("http", uri=uri, offset=2, length=4)
+                    store.put_object("open", uri=uri + "/open", offset=2)
+                    store.put_object("inline", body=b"bytes")
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual(requests, ["/object", "/object", "/object/open"])
+        self.assertEqual(store.get_object("http").read(), b"data")
+        self.assertEqual(store.get_object("open").read(), b"data--")
+        self.assertEqual(store.get_object("inline").read(), b"bytes")
+        # A literal payload can begin with descriptor magic without referencing a file.
+        literal = BlobDescriptor("/must-not-open", 0, 4).serialize()
+        for version in (0, 1, 2):
+            key = "opaque-%d" % version
+            body = bytes([version]) + literal[1:]
+            store.put_object(key, body=body)
+            self.assertEqual(store.get_object(key).read(), body)
+
     def test_blob_store_put_object_accepts_blob_without_materializing(self):
         from pypaimon.table.row.blob import Blob, BlobDescriptor
 
@@ -2103,7 +2165,7 @@ class MultimodalTableTest(unittest.TestCase):
     @pytest.mark.python_only
     def test_blob_store_managed_object_reads_through_fuse_file_io(self):
         from pypaimon.common.file_io import FileIO
-        from pypaimon.filesystem.local_file_io import FuseLocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import FuseLocalFileIO
         from pypaimon.table.row.blob import BlobDescriptor
 
         table = self.conn.create_table(
@@ -2148,7 +2210,7 @@ class MultimodalTableTest(unittest.TestCase):
                 self.assertEqual(b"hdf5-payload", normalized.read())
 
     def test_blob_store_external_uris_do_not_use_fuse_file_io(self):
-        from pypaimon.filesystem.local_file_io import FuseLocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import FuseLocalFileIO
         from pypaimon.multimodal.blob_store import BlobObject
         from pypaimon.table.row.blob import BlobDescriptor
 
@@ -2228,10 +2290,10 @@ class MultimodalTableTest(unittest.TestCase):
         # only come from writers that skipped schema validation. Simulate it
         # by rewriting the committed schema file.
         table = self.conn.catalog.get_table("default.pk")
-        legacy_schema = replace(table.table_schema, primary_keys=["id"])
-        table.file_io.overwrite_file_utf8(
-            table.schema_manager._to_schema_path(legacy_schema.id),
-            JSON.to_json(legacy_schema, indent=2))
+        path = schema_file_path(table, table.table_schema.id)
+        legacy_schema = json.loads(table.file_io.read_file_utf8(path))
+        legacy_schema["primaryKeys"] = ["id"]
+        table.file_io.overwrite_file_utf8(path, json.dumps(legacy_schema))
 
         with self.assertRaisesRegex(ValueError, "primary keys"):
             self.conn.get_table("pk")
@@ -2772,7 +2834,11 @@ class MultimodalTableTest(unittest.TestCase):
         table = pmm.MultimodalTable(catalog, "default.tracked", catalog.get_table("default.tracked"))
         table.add([{"id": 10}, {"id": 20}])
         ids = pa.chunked_array([[1], [0, 1]], type=pa.int64())
-        assert table.take_batch(ids, columns="id")["id"].to_pylist() == [20, 10, 20]
+        with patch("pypaimon.multimodal.table._coerce_row_ids", side_effect=AssertionError("scalar conversion")):
+            query = table.take_row_ids(ids).where("id > 10").select("id")
+            assert query.to_list() == [{"id": 20}]
+            assert table.take_row_ids(ids).select("id").limit(1).to_arrow().num_rows == 1
+            assert table.take_batch(ids, columns="id")["id"].to_pylist() == [20, 10, 20]
         assert table.take_batch([], columns="id").num_rows == 0
         with self.assertRaisesRegex(KeyError, "Row IDs not found"):
             table.take_batch([0, 9])
@@ -3694,7 +3760,7 @@ class MultimodalTableTest(unittest.TestCase):
                 ray.shutdown()
 
     def test_map_with_blobs_rejects_foreign_nested_descriptors(self):
-        from pypaimon.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
         from pypaimon.ray.ray_paimon import _map_blob_batch
         from pypaimon.table.row.blob import BlobDescriptor
 
@@ -3777,7 +3843,7 @@ class MultimodalTableTest(unittest.TestCase):
 
     @unittest.skipIf(ray is None, "ray is not installed")
     def test_ray_filter_preserves_map_blob_bytes(self):
-        from pypaimon.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
         from pypaimon.ray import map_with_blobs
 
         schema = _schema({"id": pa.int32(), "assets": pa.map_(pa.string(), pa.large_binary())})
@@ -3810,7 +3876,7 @@ class MultimodalTableTest(unittest.TestCase):
 
     @unittest.skipIf(ray is None, "ray is not installed")
     def test_map_with_blobs_python_object_columns(self):
-        from pypaimon.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
         from pypaimon.ray.ray_paimon import _map_blob_batch
         from pypaimon.table.row.blob import BlobDescriptor
 
@@ -4141,7 +4207,7 @@ class MultimodalTableTest(unittest.TestCase):
             options=_PARQUET_OPTIONS)
         row_ids = {row["label"]: row["_ROW_ID"]
                    for row in users.scan().select(["label"]).with_row_id().to_list()}
-        files = {file.file_name for split in users.raw_table.new_read_builder().new_scan().plan_all().splits()
+        files = {file.file_name for split in users.raw_table.new_read_builder().new_scan().plan(all_files=True).splits()
                  for file in split_files(split)}
         with patch.object(users.raw_table.file_io, "read_ranges_coalesced",
                           side_effect=AssertionError("must not fetch media")):
@@ -4152,7 +4218,7 @@ class MultimodalTableTest(unittest.TestCase):
             {row["_ROW_ID"]: row["label"]
              for row in users.scan().select(["label"]).with_row_id().to_list()})
         current_files = {file.file_name: file
-                         for split in users.raw_table.new_read_builder().new_scan().plan_all().splits()
+                         for split in users.raw_table.new_read_builder().new_scan().plan(all_files=True).splits()
                          for file in split_files(split)}
         self.assertTrue(files.issubset(current_files))
         self.assertTrue(all(file.write_cols == ["label"] for name, file in current_files.items() if name not in files))
@@ -4257,35 +4323,29 @@ class MultimodalTableTest(unittest.TestCase):
     @pytest.mark.execution_defaults
     def test_update_by_row_id_never_replays_native_failures(self):
         pytest.importorskip("pypaimon_rust")
-        from unittest.mock import Mock
 
         users = self.conn.create_table(
             "users", schema=_schema({"id": pa.int32(), "label": pa.string()}),
             data=[{"id": 7, "label": "first"}, {"id": 7, "label": "second"}], options=_PARQUET_OPTIONS)
         row_ids = {row["label"]: row["_ROW_ID"]
                    for row in users.scan().select(["label"]).with_row_id().to_list()}
-        from pypaimon.execution.native.write import native_update
-        with patch.object(native_update, "create_native_predicate_update",
-                          wraps=native_update.create_native_predicate_update) as prepare:
-            users.update(where="_ROW_ID = %s" % row_ids["second"], values={"label": "updated"})
-        prepare.assert_called_once()
-        predicate = prepare.call_args[0][2]
-        self.assertEqual("_ROW_ID", predicate.field)
-        self.assertEqual([row_ids["second"]], predicate.literals)
+        from pypaimon_rust import BatchTableUpdate
+        users.update(where="_ROW_ID = %s" % row_ids["second"], values={"label": "updated"})
         expected = {row_ids["first"]: "first", row_ids["second"]: "updated"}
         self.assertEqual(expected, {row["_ROW_ID"]: row["label"]
                                     for row in users.scan().select(["label"]).with_row_id().to_list()})
 
         snapshot = users.raw_table.snapshot_manager().get_latest_snapshot().id
-        backend = Mock()
         error = OSError("native execution failed")
-        backend.update.side_effect = error
-        with patch.object(native_update, "create_native_predicate_update", return_value=backend), patch(
+        with patch.object(BatchTableUpdate, "update_by_predicate", side_effect=error) as update, patch(
                 "pypaimon.execution.python.write.table_update.PythonTableUpdate",
                 side_effect=AssertionError("must not replay a failed Native update")):
             with self.assertRaises(OSError) as failure:
                 users.update(where="_ROW_ID = %s" % row_ids["second"], values={"label": "bad"})
-        backend.update.assert_called_once()
+        update.assert_called_once()
+        predicate = update.call_args.args[0]
+        self.assertEqual("_ROW_ID", predicate.field)
+        self.assertEqual([row_ids["second"]], predicate.literals)
         self.assertIs(failure.exception, error)
         self.assertEqual(snapshot, users.raw_table.snapshot_manager().get_latest_snapshot().id)
         self.assertEqual(expected, {row["_ROW_ID"]: row["label"]
@@ -4309,6 +4369,22 @@ class MultimodalTableTest(unittest.TestCase):
         users.update(where="name NOT IN ('Alice', NULL)", values={"name": "unexpected"})
         users.delete(where="name IN ('Alice', NULL)")
         self.assertEqual(rows[1:], sorted(users.scan().to_list(), key=lambda row: row["id"]))
+
+    def test_invalid_in_lists_do_not_commit(self):
+        rows = [{"id": 1, "name": "Alice"}, {"id": 2, "name": "Bob"}]
+        users = self.conn.create_table(
+            "users", data=rows, schema=_schema({"id": pa.int32(), "name": pa.string()}),
+            options=_PARQUET_OPTIONS)
+        snapshots = users.raw_table.snapshot_manager()
+        before = snapshots.get_latest_snapshot().id
+
+        with self.assertRaisesRegex(ValueError, "IN list"):
+            users.update(where="id IN (1 2)", values={"name": "unexpected"})
+        with self.assertRaisesRegex(ValueError, "IN list"):
+            users.delete(where="id NOT IN (,)")
+
+        self.assertEqual(before, snapshots.get_latest_snapshot().id)
+        self.assertEqual(rows, sorted(users.scan().to_list(), key=lambda row: row["id"]))
 
     def test_delete_by_filter(self):
         users = self.conn.create_table(

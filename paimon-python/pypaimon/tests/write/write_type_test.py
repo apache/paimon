@@ -26,12 +26,11 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.tests.commit_utils import message_files, python_messages
+from pypaimon.tests.commit_utils import is_native_writer, message_files, python_messages
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.python.write.row_key_extractor import create_row_key_extractor
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 native = pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
@@ -59,8 +58,8 @@ def _rows(table):
 
 
 def _check_writer(stack, writer):
-    assert isinstance(writer, NativeTableWrite) == isinstance(writer.table, RustTable)
-    if isinstance(writer, NativeTableWrite):
+    assert is_native_writer(writer) == isinstance(writer.table, RustTable)
+    if is_native_writer(writer):
         stack.enter_context(patch(
             'pypaimon.execution.python.write.builder.new_writer',
             side_effect=AssertionError('Python fallback')))

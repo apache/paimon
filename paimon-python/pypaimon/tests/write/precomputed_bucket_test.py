@@ -22,11 +22,10 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon import CatalogFactory, Schema
-from pypaimon.tests.commit_utils import message_files, python_message, python_messages
+from pypaimon.tests.commit_utils import is_native_writer, message_files, python_message, python_messages
 from pypaimon.table.table_factory import is_rust_table
-from pypaimon.index.index_file_handler import IndexFileHandler
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 def _table(tmp_path, bucket, partitioned=False, options=None, primary_key=True):
@@ -55,7 +54,7 @@ def _rows(table):
 
 def _indexes(table):
     snapshot = table.snapshot_manager().get_latest_snapshot()
-    return [entry for entry in IndexFileHandler(table).scan(snapshot)
+    return [entry for entry in IndexManifestFile(table).read_snapshot(snapshot)
             if entry.index_file.index_type == 'HASH']
 
 
@@ -66,7 +65,7 @@ def test_precomputed_fixed_bucket_after_regular_write(tmp_path, streaming):
     builder = (table.new_stream_write_builder() if streaming
                else table.new_batch_write_builder())
     writer = builder.new_write()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         with patch('pypaimon.execution.python.write.builder.new_writer',
                    side_effect=AssertionError('Python fallback')):
@@ -92,7 +91,7 @@ def test_dynamic_index_keeps_upstream_bucket_on_restart(tmp_path, partitioned):
     for ids, values in [([1, 2], ['one', 'two']), ([2, 3], ['updated', 'three'])]:
         builder = table.new_batch_write_builder()
         writer = builder.new_write()
-        assert isinstance(writer, NativeTableWrite)
+        assert is_native_writer(writer)
         try:
             with patch('pypaimon.execution.python.write.builder.new_writer',
                        side_effect=AssertionError('Python fallback')):
@@ -144,7 +143,9 @@ def test_computes_java_hashes_for_multiple_batches(tmp_path, streaming, partitio
     # Restored hashes and indexes remain readable by Python's assigner.
     from pypaimon.execution.python.write.row_key_extractor import DynamicBucketRowKeyExtractor
 
-    extractor = DynamicBucketRowKeyExtractor(table.table_schema, table=table)
+    from pypaimon.tests.table_utils import python_table
+    restored = python_table(table)
+    extractor = DynamicBucketRowKeyExtractor(restored.table_schema, table=restored)
     assert extractor.extract_partition_bucket_batch(_batch([1, 2, 3], ['a', 'b', 'c']))[1] == [12, 12, 12]
 
 
@@ -176,7 +177,7 @@ def test_precomputed_append_projects_full_or_selected_schema(tmp_path):
     writer = builder.new_write()
     try:
         assert is_rust_table(table)
-        assert isinstance(writer, NativeTableWrite)
+        assert is_native_writer(writer)
         with patch('pypaimon.execution.python.write.builder.new_writer',
                    side_effect=AssertionError('Python fallback')):
             writer.with_write_type(['pt', 'id'])
@@ -206,9 +207,9 @@ def test_pinned_dynamic_configuration_survives_early_python_selection(tmp_path, 
     initial.new_commit().commit(first.prepare_commit())
     first.close()
     pinned_id = table.snapshot_manager().get_latest_snapshot().id
-    from pypaimon.execution.python.write.builder import new_writer
     from pypaimon.tests.table_utils import python_table
-    writer = new_writer(python_table(table), 'pinned-python', restore_snapshot_id=pinned_id)
+    builder = python_table(table).new_batch_write_builder().with_commit_user('pinned-python')
+    writer = builder.with_restore_snapshot(pinned_id).new_write()
     try:
         later = table.new_batch_write_builder()
         second = later.new_write()
@@ -217,7 +218,7 @@ def test_pinned_dynamic_configuration_survives_early_python_selection(tmp_path, 
         second.close()
         # The already-selected Python writer keeps its original restore point
         # even when the source table's default execution is Native.
-        assert writer._execution.row_key_extractor.base_snapshot_id == pinned_id
+        assert writer.row_key_extractor.base_snapshot_id == pinned_id
         writer.write_arrow(_batch([1], ['restored']), bucket=0)
         messages = writer.prepare_commit()
         assert message_files(messages[0])[0].min_sequence_number == 1
@@ -410,7 +411,7 @@ def test_empty_restore_does_not_apply_select_policy_to_python_writes(tmp_path, o
             authorize.assert_not_called()
             # Only the explicit whole-table read requires an unrestricted grant.
             with pytest.raises(TableNoPermissionException):
-                table.new_read_builder().new_scan().plan_all()
+                table.new_read_builder().new_scan().plan(all_files=True)
         builder.new_commit().commit(messages)
     finally:
         writer.close()

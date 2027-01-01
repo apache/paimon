@@ -23,11 +23,11 @@ from unittest.mock import patch
 
 import pytest
 
-from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon import Schema
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
-from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
+from pypaimon.common.split_serializer import deserialize_split_v1, serialize_split_v1
 from pypaimon.table.source.global_index_split_result import GlobalIndexSplitResult
 from pypaimon.tests.index import hybrid_search_test as hybrid
 from pypaimon.tests.index import pk_full_text_search_test as text
@@ -67,9 +67,9 @@ def test_pk_supplied_results_use_native_scan_and_preserve_metadata(source, snaps
     builder = latest.new_read_builder().with_projection(['id'])
     with patch.object(FileScanner, 'scan', side_effect=AssertionError('Python scan ran')):
         plan = builder.new_scan().with_global_index_result(result).plan()
-    assert plan_snapshot_id(plan) == result.snapshot_id
-    assert [serialize_split_v1(s) for s in plan.splits()] == [serialize_split_v1(s) for s in result.splits]
-    expected = captured.new_read_builder().with_projection(['id']).new_read().to_arrow(list(result.splits))
+    assert plan_snapshot_id(plan) == result.snapshot_id()
+    assert [serialize_split_v1(s) for s in plan.splits()] == [serialize_split_v1(s) for s in result.data_splits()]
+    expected = captured.new_read_builder().with_projection(['id']).new_read().to_arrow(list(result.data_splits()))
     actual = builder.new_read().to_arrow(plan.splits())
     assert actual.to_pylist() == expected.to_pylist()
 
@@ -110,8 +110,8 @@ def test_supplied_pk_splits_precede_ordinary_planning_hints(source, hint):
         scan.with_shard(1, 2)
     with patch.object(FileScanner, 'scan', side_effect=AssertionError('Python scan ran')):
         plan = scan.plan()
-    assert plan_snapshot_id(plan) == result.snapshot_id
-    assert [serialize_split_v1(s) for s in plan.splits()] == [serialize_split_v1(s) for s in result.splits]
+    assert plan_snapshot_id(plan) == result.snapshot_id()
+    assert [serialize_split_v1(s) for s in plan.splits()] == [serialize_split_v1(s) for s in result.data_splits()]
     if hint in ('filter', 'limit'):
         assert builder.new_read().to_arrow(plan.splits()).num_rows == 0
 
@@ -141,21 +141,20 @@ def test_search_result_hands_core_selection_directly_to_scan(source, pk_vector_t
     result = search.execute_local()
     from pypaimon_rust.datafusion import GlobalIndexResult
     result = pickle.loads(pickle.dumps(result))
-    assert isinstance(result._native_result, GlobalIndexResult)
-    assert 'splits' not in vars(result)
-    expected = sorted(position.row_position for position in result.positions)
+    assert type(result) is GlobalIndexResult and result.is_split_result()
+    expected = sorted(position[3] for position in result.positions())
     from pypaimon_rust import Split
-    for split in result.splits:
+    for split in result.data_splits():
         assert isinstance(split, Split)
         unscored = Split.deserialize(serialize_split_v1(split, include_scores=False))
         assert unscored.row_ranges() == split.row_ranges()
         assert unscored.scores() is None
         assert split.scores()
-    with patch('pypaimon.read.split_serializer.serialize_split_v1',
+    with patch('pypaimon.common.split_serializer.serialize_split_v1',
                side_effect=AssertionError('Native result round-tripped through Python')), \
             patch.object(FileScanner, 'scan', side_effect=AssertionError('Python scan ran')):
         plan = table.new_read_builder().new_scan().with_global_index_result(result).plan()
-    assert plan_snapshot_id(plan) == result.snapshot_id
+    assert plan_snapshot_id(plan) == result.snapshot_id()
     assert sorted(position for split in plan.splits() for start, end in split.row_ranges()
                   for position in range(start, end + 1)) == expected
 
@@ -169,14 +168,14 @@ def test_inspected_and_pickled_native_results_keep_selection(source):
     assert sorted(builder.new_read().to_arrow(plan.splits()).column('id').to_pylist()) == [1, 3]
     # Rust returns copies of the ranges and scores. Inspecting them must
     # preserve the original selection, including after a worker transfer.
-    for split in result.splits:
+    for split in result.data_splits():
         split.row_ranges().clear()
         split.scores().clear()
     with patch.object(FileScanner, 'scan', side_effect=AssertionError('Python scan ran')):
         plan = builder.new_scan().with_global_index_result(result).plan()
-    assert plan_snapshot_id(plan) == result.snapshot_id
+    assert plan_snapshot_id(plan) == result.snapshot_id()
     assert sum(split.row_count() for split in plan.splits()) == 2
-    assert [s.serialize() for s in plan.splits()] == [s.serialize() for s in transported.splits]
+    assert [s.serialize() for s in plan.splits()] == [s.serialize() for s in transported.data_splits()]
     assert sorted(builder.new_read().to_arrow(plan.splits()).column('id').to_pylist()) == [1, 3]
 
 
@@ -186,12 +185,12 @@ def test_empty_native_pk_search_preserves_java_snapshot_zero(source, rest_catalo
     options = {key: value for key, value in schema.options.items()
                if key not in ('path', 'createdBy', 'createdAt', 'updatedBy', 'updatedAt')}
     catalog.create_table('default.empty_text', Schema(
-        schema.fields, schema.partition_keys, schema.primary_keys, options), False)
+        source[0].fields, schema.partition_keys, schema.primary_keys, options), False)
     table = catalog.get_table('default.empty_text')
     assert table.table_path != source[0].table_path
     assert table.snapshot_manager().get_latest_snapshot() is None
     result = text._builder(table).execute_local()
-    assert result.snapshot_id == 0
+    assert result.snapshot_id() is None
     with patch.object(FileScanner, 'scan', side_effect=AssertionError('Python scan ran')):
         plan = table.new_read_builder().new_scan().with_global_index_result(result).plan()
     assert plan_snapshot_id(plan) == 0
@@ -202,12 +201,12 @@ def test_shallow_copy_preserves_the_original_selection(source):
     table = source[0]
     result = text._builder(table).execute_local()
     alias = copy.copy(result)
-    for split in alias.splits:
+    for split in alias.data_splits():
         split.row_ranges().clear()
         split.scores().clear()
     with patch.object(FileScanner, 'scan', side_effect=AssertionError('Python scan ran')):
         plan = table.new_read_builder().new_scan().with_global_index_result(result).plan()
-    assert plan_snapshot_id(plan) == result.snapshot_id
+    assert plan_snapshot_id(plan) == result.snapshot_id()
     assert sum(split.row_count() for split in plan.splits()) == 2
     assert all(split.scores() for split in plan.splits())
 
@@ -220,7 +219,7 @@ def test_pk_vector_results_use_the_same_native_scan(pk_vector_table):
     builder = table.new_read_builder().with_projection(['id'])
     with patch.object(FileScanner, 'scan', side_effect=AssertionError('Python scan ran')):
         plan = builder.new_scan().with_global_index_result(result).plan()
-    assert [serialize_split_v1(s) for s in plan.splits()] == [serialize_split_v1(s) for s in result.splits]
+    assert [serialize_split_v1(s) for s in plan.splits()] == [serialize_split_v1(s) for s in result.data_splits()]
     assert sorted(builder.new_read().to_arrow(plan.splits()).column('id').to_pylist()) == sorted(expected)
 
 

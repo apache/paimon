@@ -26,8 +26,9 @@ import pytest
 from pypaimon.tests.commit_utils import python_message
 from pypaimon.tests.write.conflict_detection_test import _make_entry
 from pypaimon.execution.python.write.commit.conflict_detection import ConflictDetection
-from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.row_id_conflict import RowIdExistenceConflict, check_row_id_conflicts
+from pypaimon.execution.common.commit_message import CommitMessage
+from pypaimon.execution.common.row_id import RowIdExistenceConflict
+from pypaimon.execution.common.row_id import check_row_id_conflicts
 
 
 def _native_error_module():
@@ -54,9 +55,10 @@ def _native_conflict(module):
 @pytest.mark.parametrize('from_entry', [False, True])
 def test_structured_conflict_survives_worker_serialization(from_entry):
     if from_entry:
-        error = RowIdExistenceConflict(_make_entry('staged.parquet', first_row_id=7))
+        entry = _make_entry('staged.parquet', first_row_id=7)
+        error = RowIdExistenceConflict('staged.parquet', 7, 100, 0, entry=entry)
     else:
-        error = RowIdExistenceConflict._from_fields(
+        error = RowIdExistenceConflict(
             file_name='staged.parquet', first_row_id=7,
             row_count=100, bucket=0, current_row_count=101)
     restored = pickle.loads(pickle.dumps(error))
@@ -69,17 +71,18 @@ def test_structured_conflict_survives_worker_serialization(from_entry):
 
 @pytest.mark.parametrize('batch', [False, True])
 def test_commit_translates_only_typed_row_id_conflicts(batch):
-    from pypaimon.execution.native.write.commit import NativeTableCommit
     from pypaimon.ray.row_id_conflict_rewriter import _find_row_id_conflict
 
     module = _native_error_module()
     native = _native_conflict(module)
     core = Mock()
     core.commit.side_effect = native
-    commit = NativeTableCommit(core, is_batch=batch)
+    from pypaimon.execution.native.write.native_commit import NativeBatchTableCommit, NativeStreamTableCommit
+    owner = (NativeBatchTableCommit if batch else NativeStreamTableCommit)(Mock(), 'user')
+    owner._execution = core
     with patch.dict(sys.modules, {'pypaimon_rust': module}):
         with pytest.raises(RowIdExistenceConflict) as raised:
-            commit.commit([], 7)
+            owner._publish([], 7, None)
     error = raised.value
     assert error.__cause__ is native
     assert error.entry is None
@@ -94,7 +97,6 @@ def test_commit_translates_only_typed_row_id_conflicts(batch):
 @pytest.mark.parametrize('opaque_message', ['unknown commit result', 'Row ID existence conflict: not a typed error'])
 @pytest.mark.parametrize('native_available', [False, True])
 def test_unknown_outcome_is_not_a_rewrite_signal(opaque_message, native_available):
-    from pypaimon.execution.native.write.commit import NativeTableCommit
     from pypaimon.ray.row_id_conflict_rewriter import _find_row_id_conflict
 
     module = _native_error_module()
@@ -104,7 +106,10 @@ def test_unknown_outcome_is_not_a_rewrite_signal(opaque_message, native_availabl
     core.commit.side_effect = failure
     with patch.dict(sys.modules, {'pypaimon_rust': module if native_available else None}):
         with pytest.raises(ValueError) as raised:
-            NativeTableCommit(core, is_batch=True).commit([], 7)
+            from pypaimon.execution.native.write.native_commit import NativeBatchTableCommit
+            owner = NativeBatchTableCommit(Mock(), 'user')
+            owner._execution = core
+            owner._publish([], 7, None)
     assert raised.value is failure
     assert _find_row_id_conflict(failure) is None
     core.abort.assert_not_called()
@@ -253,16 +258,27 @@ def test_delete_rejects_reassigned_current_file(first_row_id, row_count):
     assert conflict.current_row_count == row_count
 
 
-def test_conflict_type_remains_available_from_previous_module():
-    from pypaimon.write.row_id_conflict import RowIdExistenceConflict
-    from pypaimon.execution.python.write.commit.conflict_detection import RowIdExistenceConflict as Previous
-
-    assert Previous is RowIdExistenceConflict
+def test_missing_row_id_conflict_keeps_staged_file_details():
     entry = _make_entry('stale.parquet', first_row_id=7)
-    error = RowIdExistenceConflict(entry)
+    error = RowIdExistenceConflict(
+        entry.file.file_name, entry.file.first_row_id, entry.file.row_count, entry.bucket, entry=entry)
     assert error.entry is entry
     assert (error.file_name, error.first_row_id, error.row_count, error.bucket) == ('stale.parquet', 7, 100, 0)
     assert error.current_row_count is None
+
+
+def test_native_rewrite_returns_the_sdk_plan_without_materializing_groups():
+    from pypaimon.execution.native.write.builder import plan_row_id_rewrite
+
+    committer = Mock()
+    sdk_plan = object()
+    committer.plan_row_id_rewrite.return_value = sdk_plan
+    messages, snapshot = [object()], object()
+    with patch('pypaimon.execution.native.write.native_commit.prepare_native_row_id_conflict_check',
+               return_value=(committer, messages)):
+        assert plan_row_id_rewrite(object(), [], snapshot) is sdk_plan
+    committer.plan_row_id_rewrite.assert_called_once_with(messages, snapshot)
+    committer.close.assert_called_once_with()
 
 
 def test_ray_conflict_module_does_not_import_python_execution():
@@ -299,8 +315,8 @@ sys.meta_path.insert(0, Guard())
 import pyarrow as pa
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.write import native_commit
-from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.row_id_conflict import check_row_id_conflicts
+from pypaimon.execution.common.commit_message import CommitMessage
+from pypaimon.execution.common.row_id import check_row_id_conflicts
 class Core:
     checked = False
     closed = False

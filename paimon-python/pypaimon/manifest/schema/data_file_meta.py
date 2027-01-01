@@ -21,10 +21,8 @@ from typing import List, Optional
 
 from pypaimon.utils.range import Range
 from pypaimon.data.timestamp import Timestamp
-from pypaimon.manifest.schema.simple_stats import (KEY_STATS_SCHEMA, VALUE_STATS_SCHEMA,
-                                                   SimpleStats)
+from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.utils.file_store_path_factory import _is_null_or_whitespace_only
 
 
 @dataclass
@@ -79,13 +77,8 @@ class DataFileMeta:
     def creation_time_epoch_millis(self) -> Optional[int]:
         if self.creation_time is None:
             return None
-        from pypaimon.utils.temporal_utils import _local_to_utc_seconds
-
-        # Java stores Timestamp.now() as local wall-clock fields, then resolves
-        # LocalDateTime.atZone(systemDefault()) when an epoch instant is needed.
-        # Preserve the millisecond remainder, including for pre-epoch values.
-        seconds, millis = divmod(self.creation_time.get_millisecond(), 1000)
-        return _local_to_utc_seconds(seconds) * 1000 + millis
+        from pypaimon.common.time_utils import local_to_epoch_millis
+        return local_to_epoch_millis(self.creation_time.get_millisecond())
 
     def creation_time_as_datetime(self) -> Optional[datetime]:
         if self.creation_time is None:
@@ -169,21 +162,6 @@ class DataFileMeta:
         return ([path] if path else []) + [
             self.aligned_file_path(name, bucket_path) for name in self.extra_files]
 
-    def set_file_path(
-            self, table_path: str, partition: GenericRow, bucket: int,
-            default_part_value: str = "__DEFAULT_PARTITION__",
-            data_file_path_directory: Optional[str] = None):
-        from pypaimon.utils.path import resolve_path, to_file_io_path
-        path_builder = resolve_path(table_path, data_file_path_directory)
-        if data_file_path_directory is not None:
-            path_builder = to_file_io_path(path_builder)
-        partition_dict = partition.to_dict()
-        for field_name, field_value in partition_dict.items():
-            part_value = default_part_value if _is_null_or_whitespace_only(field_value) else str(field_value)
-            path_builder = f"{path_builder}/{field_name}={part_value}"
-        path_builder = f"{path_builder}/bucket-{str(bucket)}/{self.file_name}"
-        self.file_path = path_builder
-
     def copy_without_stats(self) -> 'DataFileMeta':
         """Create a new DataFileMeta without value statistics."""
         return replace(self, value_stats=SimpleStats.empty_stats(), value_stats_cols=[])
@@ -203,42 +181,3 @@ class DataFileMeta:
     def assign_sequence_number(self, min_sequence_number: int, max_sequence_number: int) -> 'DataFileMeta':
         """Create a new DataFileMeta with the assigned sequence numbers."""
         return replace(self, min_sequence_number=min_sequence_number, max_sequence_number=max_sequence_number)
-
-
-DATA_FILE_META_SCHEMA = {
-    "type": "record",
-    "name": "DataFileMeta",
-    "fields": [
-        {"name": "_FILE_NAME", "type": "string"},
-        {"name": "_FILE_SIZE", "type": "long"},
-        {"name": "_ROW_COUNT", "type": "long"},
-        {"name": "_MIN_KEY", "type": "bytes"},
-        {"name": "_MAX_KEY", "type": "bytes"},
-        {"name": "_KEY_STATS", "type": KEY_STATS_SCHEMA},
-        {"name": "_VALUE_STATS", "type": VALUE_STATS_SCHEMA},
-        {"name": "_MIN_SEQUENCE_NUMBER", "type": "long"},
-        {"name": "_MAX_SEQUENCE_NUMBER", "type": "long"},
-        {"name": "_SCHEMA_ID", "type": "long"},
-        {"name": "_LEVEL", "type": "int"},
-        {"name": "_EXTRA_FILES", "type": {"type": "array", "items": "string"}},
-        {"name": "_CREATION_TIME",
-         "type": [
-             "null",
-             {"type": "long", "logicalType": "timestamp-millis"}],
-         "default": None},
-        {"name": "_DELETE_ROW_COUNT", "type": ["null", "long"], "default": None},
-        {"name": "_EMBEDDED_FILE_INDEX", "type": ["null", "bytes"], "default": None},
-        {"name": "_FILE_SOURCE", "type": ["null", "int"], "default": None},
-        {"name": "_VALUE_STATS_COLS",
-         "type": ["null", {"type": "array", "items": "string"}],
-         "default": None},
-        {"name": "_EXTERNAL_PATH", "type": ["null", "string"], "default": None},
-        {"name": "_FIRST_ROW_ID", "type": ["null", "long"], "default": None},
-        {"name": "_WRITE_COLS",
-         "type": ["null", {"type": "array", "items": "string"}],
-         "default": None},
-        {"name": "_WRITE_COLS_SEQUENCES",
-         "type": ["null", {"type": "array", "items": "long"}],
-         "default": None},
-    ]
-}

@@ -17,9 +17,9 @@
 
 """Native/Python planner parity on persisted snapshots and data files."""
 
-from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.tests.split_utils import split_deletions, split_ranges
-from pypaimon.read.split import is_native_split, split_files
+from pypaimon.table.source.split import is_native_split, split_files
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
@@ -42,7 +42,7 @@ from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.utils.range import Range
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 
 
 @pytest.mark.execution_defaults

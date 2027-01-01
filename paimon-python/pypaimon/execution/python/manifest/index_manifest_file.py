@@ -18,23 +18,26 @@
 import uuid
 from collections import defaultdict
 from io import BytesIO
-from typing import List, Optional, TYPE_CHECKING
+from typing import Callable, List, Optional, TYPE_CHECKING
 
 import fastavro
 
 from pypaimon.execution.python.common import table_options as py_options
-from pypaimon.manifest.reader import IndexManifestFileReader
-
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
-from pypaimon.execution.python.manifest.centroid_index_groups import centroid_routers, check_centroid_deletes
-from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+from pypaimon.common.metadata import same_fields
+from pypaimon.execution.python.globalindex.index_file_utils import index_field_ids
+from pypaimon.execution.python.manifest.avro import avro_codec
+from pypaimon.execution.python.manifest.centroid_index_groups import (
+    centroid_routers, check_centroid_deletes,
+)
+from pypaimon.execution.python.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.table.row.generic_row import (GenericRowDeserializer,
                                             GenericRowSerializer)
-from pypaimon.execution.python.utils.file_store_path_factory import FileStorePathFactory
 
 if TYPE_CHECKING:
+    from pypaimon.snapshot.snapshot import Snapshot
     from pypaimon.table.table import Table
 
 # DV and global-index sub-schemas required by INDEX_MANIFEST_ENTRY_SCHEMA for
@@ -90,28 +93,32 @@ _ADD = 0
 _HASH_INDEX = "HASH"
 
 
-class IndexManifestFile(IndexManifestFileReader):
+class IndexManifestFile:
 
     DELETION_VECTORS_INDEX = "DELETION_VECTORS"
     HASH_INDEX = _HASH_INDEX
 
     def __init__(self, table: "Table"):
-        from pypaimon.manifest import avro_codec
-
         self.table = table
-        manifest_path = table.table_path.rstrip('/')
-        self.manifest_path = f"{manifest_path}/manifest"
-        self.file_io = table.file_io
-        self.partition_keys_fields = self.table.partition_keys_fields
-        self._codec = avro_codec(table.options.get(py_options.MANIFEST_COMPRESSION))
+
+    def read_snapshot(
+            self, snapshot: Optional["Snapshot"],
+            entry_filter: Optional[Callable[[IndexManifestEntry], bool]] = None) -> List[IndexManifestEntry]:
+        if snapshot is None or not snapshot.index_manifest:
+            return []
+        entries = self.read(snapshot.index_manifest)
+        return entries if entry_filter is None else [entry for entry in entries if entry_filter(entry)]
+
+    def _path(self, name):
+        return f"{self.table.table_path.rstrip('/')}/manifest/{name}"
 
     def read(self, index_manifest_name: str) -> List[IndexManifestEntry]:
-        index_manifest_path = f"{self.manifest_path}/{index_manifest_name}"
+        return _unique_index_entries(self._read_entries(index_manifest_name), {})
 
-        if not self.file_io.exists(index_manifest_path):
-            return []
+    def _read_entries(self, index_manifest_name):
+        index_manifest_path = self._path(index_manifest_name)
 
-        with self.file_io.new_input_stream(index_manifest_path) as input_stream:
+        with self.table.file_io.new_input_stream(index_manifest_path) as input_stream:
             file_bytes = input_stream.read()
 
         # Detect format: Avro files start with 'Obj' magic bytes
@@ -126,6 +133,7 @@ class IndexManifestFile(IndexManifestFileReader):
         try:
             buffer = BytesIO(file_bytes)
             reader = fastavro.reader(buffer)
+            partition_fields = self.table.partition_keys_fields
 
             for record in reader:
                 # Parse deletion vector ranges
@@ -161,7 +169,7 @@ class IndexManifestFile(IndexManifestFileReader):
                     kind=record['_KIND'],
                     partition=GenericRowDeserializer.from_bytes(
                         record['_PARTITION'],
-                        self.partition_keys_fields
+                        partition_fields
                     ),
                     bucket=record['_BUCKET'],
                     index_file=index_file_meta
@@ -184,6 +192,7 @@ class IndexManifestFile(IndexManifestFileReader):
         entries = []
         try:
             data = json.loads(file_bytes.decode('utf-8'))
+            partition_fields = self.table.partition_keys_fields
             for record in data:
                 index_file_data = record.get('index_file', {})
                 global_index_data = index_file_data.get('global_index_meta')
@@ -212,7 +221,7 @@ class IndexManifestFile(IndexManifestFileReader):
                 from pypaimon.table.row.generic_row import GenericRow
                 partition_values = record.get('partition', [])
                 # Use partition key fields from table schema
-                partition = GenericRow(partition_values, self.partition_keys_fields)
+                partition = GenericRow(partition_values, partition_fields)
 
                 entry = IndexManifestEntry(
                     kind=record.get('kind', 0),
@@ -258,11 +267,19 @@ class IndexManifestFile(IndexManifestFileReader):
     ) -> Optional[str]:
         if not adds and not deletes:
             return previous_name
-        previous = self.read(previous_name) if previous_name else []
-        _validate_global_index_deletes(previous, deletes)
-        delete_files = {(e.index_file.index_type, e.index_file.file_name) for e in deletes}
-        survivors = [e for e in previous
-                     if (e.index_file.index_type, e.index_file.file_name) not in delete_files]
+        current = {}
+        previous = _unique_index_entries(self._read_entries(previous_name), current) if previous_name else []
+        for entry in deletes:
+            meta = entry.index_file
+            original = current.pop(_file_key(entry), None)
+            if _is_global_index(meta.index_type):
+                if original is None:
+                    raise RuntimeError(
+                        'Trying to delete global index file %s which does not exist.' % meta.file_name)
+                _check_same_index_entry(original, entry, deleting=True)
+
+        survivors = [entry for entry in previous if _file_key(entry) in current]
+        adds = _unique_index_entries(adds, current)
         check_centroid_deletes(survivors, deletes)
         routers = centroid_routers(adds, survivors)
         if routers:
@@ -280,18 +297,20 @@ class IndexManifestFile(IndexManifestFileReader):
         return self.write(combined)
 
     def write(self, entries: List[IndexManifestEntry]) -> str:
-        file_name = f"{FileStorePathFactory.INDEX_MANIFEST_PREFIX}{uuid.uuid4()}"
-        path = f"{self.manifest_path}/{file_name}"
+        file_name = f"index-manifest-{uuid.uuid4()}"
+        path = self._path(file_name)
+        file_io = self.table.file_io
+        codec = avro_codec(self.table.options.get(py_options.MANIFEST_COMPRESSION))
         records = [self._to_avro_record(e) for e in entries]
         try:
             buffer = BytesIO()
             fastavro.writer(
                 buffer, INDEX_MANIFEST_ENTRY_SCHEMA, records,
-                codec=self._codec)
-            with self.file_io.new_output_stream(path) as output_stream:
+                codec=codec)
+            with file_io.new_output_stream(path) as output_stream:
                 output_stream.write(buffer.getvalue())
         except Exception as e:
-            self.file_io.delete_quietly(path)
+            file_io.delete_quietly(path)
             raise RuntimeError(
                 f"Exception occurs when writing records to {path}. Clean up."
             ) from e
@@ -332,27 +351,49 @@ class IndexManifestFile(IndexManifestFileReader):
         }
 
 
-def _validate_global_index_deletes(previous_entries, deleted_entries) -> None:
-    # Java combines global indexes by index type and file name. Verify each
-    # removal against the current entry, including metadata-only reassignment.
-    # HASH and DV keep their existing bucket/index-specific deletion rules.
-    current = {(entry.index_file.index_type, entry.index_file.file_name): entry
-               for entry in previous_entries if _is_global_index(entry.index_file.index_type)}
-    for deleted in deleted_entries:
-        meta = deleted.index_file
-        if not _is_global_index(meta.index_type):
+def _file_key(entry):
+    return entry.index_file.index_type, entry.index_file.file_name
+
+
+def _unique_index_entries(entries, current):
+    # Older manifests may repeat identical ADDs. Normalize them before planning
+    # deletes, while preserving distinct files belonging to the same sorted run.
+    result = []
+    for entry in entries:
+        key = _file_key(entry)
+        if _is_global_index(entry.index_file.index_type) and key in current:
+            _check_same_index_entry(current[key], entry)
             continue
-        previous = current.pop((meta.index_type, meta.file_name), None)
-        if previous is None:
-            raise RuntimeError(
-                'Trying to delete global index file %s which does not exist.' % meta.file_name)
-        previous_meta = previous.index_file
-        if (previous.partition != deleted.partition or previous.bucket != deleted.bucket
-                or previous_meta != meta or previous_meta.dv_ranges != meta.dv_ranges
-                or previous_meta.external_path != meta.external_path
-                or previous_meta.global_index_meta != meta.global_index_meta):
-            raise RuntimeError(
-                'Index file %s metadata does not match the current entry.' % meta.file_name)
+        current[key] = entry
+        result.append(entry)
+    return result
+
+
+def _check_same_index_entry(previous, entry, *, deleting=False):
+    if ((not deleting and previous.kind != entry.kind)
+            or previous.partition != entry.partition or previous.bucket != entry.bucket
+            or not _same_file_metadata(previous.index_file, entry.index_file)):
+        raise RuntimeError(
+            'Index file %s metadata does not match the current entry.' % entry.index_file.file_name)
+
+
+def _same_file_metadata(current: IndexFileMeta, deleted: IndexFileMeta) -> bool:
+    # Type and name already matched. Neither the file nor its nested records
+    # may delegate a persisted-field check to a client subclass's __eq__.
+    if (current.file_size != deleted.file_size or current.row_count != deleted.row_count
+            or current.external_path != deleted.external_path):
+        return False
+    meta = current.global_index_meta
+    if meta is None:
+        if deleted.global_index_meta is not None:
+            return False
+    elif not same_fields(GlobalIndexMeta, meta, deleted.global_index_meta):
+        return False
+    ranges, other = current.dv_ranges, deleted.dv_ranges
+    if ranges is None or other is None:
+        return ranges is other
+    return ranges.keys() == other.keys() and all(
+        same_fields(DeletionVectorMeta, dv, other[name]) for name, dv in ranges.items())
 
 
 def _validate_retained_global_index_files(
@@ -386,8 +427,7 @@ def _global_index_ranges(entries):
         # A centroid group has the same range and fields as its router.
         if meta.is_centroid_index() and not meta.is_centroid_router():
             continue
-        extra = () if meta.has_centroid_scalar_fields() else tuple(meta.extra_field_ids or ())
-        groups[tuple(entry.partition.values), file.index_type, meta.index_field_id, extra].append(entry)
+        groups[tuple(entry.partition.values), file.index_type, index_field_ids(meta)].append(entry)
     for ranges in groups.values():
         ranges.sort(key=lambda entry: entry.index_file.global_index_meta.row_range_start)
     return groups

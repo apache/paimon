@@ -20,6 +20,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from copy import copy
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -32,7 +33,7 @@ from pypaimon.execution.python.read.reader.deferred_blob_resolve_reader import D
 from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-from pypaimon.read.query_auth_split import QueryAuthSplit
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
 from pypaimon.execution.python.read.reader.format_blob_reader import (BlobRecordIterator)
 from pypaimon.table.row.blob import BlobDescriptor, BlobRef
 
@@ -227,6 +228,23 @@ class DeferredBlobResolveTest(unittest.TestCase):
         parallel_read.assert_not_called()
         self.assertEqual(1, result.num_rows)
         self.assertEqual(1, counting_file_io.blobs_fetched)
+
+    def test_limit_on_copied_read_does_not_prefetch_discarded_payloads(self):
+        table = self._create_table(
+            "defer_copied_limit", partition_keys=["sample_id"],
+            sample_ids=["a"] * 5 + ["b"] * 5)
+        table.file_io = _BlobCountingFileIO(table.file_io)
+        builder = table.new_read_builder()
+        splits = builder.new_scan().plan().splits()
+        self.assertEqual([5, 5], [split.merged_row_count() for split in splits])
+        original = builder.new_read()
+        limited = copy(original)
+        limited.limit = 2
+
+        result = limited.to_arrow(splits, parallelism=2)
+        self.assertEqual(2, result.num_rows)
+        self.assertEqual(2, table.file_io.blobs_fetched)
+        self.assertEqual(_ROW_COUNT, original.to_arrow(splits, parallelism=2).num_rows)
 
     def test_limit_covering_all_rows_preserves_parallelism(self):
         table = self._create_table(
@@ -652,6 +670,50 @@ def test_single_worker_deferred_blobs_coalesce_ranges(tmp_path, options, expecte
     assert ranges == expected_ranges
     assert len(opened) == 1
     assert closed == opened
+
+
+@pytest.mark.python_only
+def test_deferred_blobs_fill_arrow_in_input_order(tmp_path):
+    from pypaimon.execution.python.read.reader.deferred_blob_resolve_reader import _direct_blob_column
+    from pypaimon.table.row.blob import Blob
+
+    file_io = FileIO.get(str(tmp_path), Options({}))
+    source = bytes(range(251)) * 4800
+    for name in ('a', 'b'):
+        (tmp_path / name).write_bytes(source)
+
+    def ref(name, offset, length):
+        return Blob.from_bytes(BlobDescriptor(str(tmp_path / name), offset, length).serialize(), file_io)
+
+    spans = [('b', 700000, 8192), ('a', 0, 0), ('a', 64, 32768), ('b', 700000, 8192), ('a', 4096, 65536)] * 52
+    blobs = [ref(*span) for span in spans]
+    data = [blob.to_descriptor().serialize() for blob in blobs]
+    batch = pa.record_batch([pa.array(data, type=pa.large_binary())], names=["payload"])
+
+    class BatchReader(RecordBatchReader):
+        def read_arrow_batch(self):
+            return batch
+
+        def close(self):
+            pass
+
+    reader = DeferredBlobResolveReader(BatchReader(), file_io, ["payload"], blob_parallelism=4)
+    with patch.object(pa, 'array', side_effect=AssertionError('Rebuilding BLOBs from Python values')):
+        result = reader.read_arrow_batch().column("payload")
+    reader.close()
+    result.validate(full=True)
+    assert result.to_pylist() == [source[start:start + length] for _, start, length in spans]
+    assert _direct_blob_column(file_io, blobs + [None], 4) is None
+    assert _direct_blob_column(file_io, blobs + [ref('a', 0, -1)], 4) is None
+    assert _direct_blob_column(file_io, blobs[:64], 4) is None
+    assert _direct_blob_column(file_io, [ref('a', 0, 8 << 20)] * 64, 4) is None
+    for method in ('read_ranges_coalesced', 'read_blobs_concurrent'):
+        with patch.object(file_io, method) as wrapped:
+            assert _direct_blob_column(file_io, blobs, 4) is None
+            wrapped.assert_not_called()
+    with pytest.raises(IOError, match='Unexpected EOF'):
+        _direct_blob_column(file_io, blobs + [ref('b', len(source), 8)], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

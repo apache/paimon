@@ -22,11 +22,11 @@ from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.common.table_options import MergeEngine
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
 from pypaimon.execution.python.read.interval_partition import IntervalPartition
 from pypaimon.execution.python.read.scan_distribution import java_file_name_shard
 from pypaimon.execution.python.read.scanner.split_generator import AbstractSplitGenerator
-from pypaimon.read.split import Split
+from pypaimon.table.source.split import Split
 
 
 class PrimaryKeyTableSplitGenerator(AbstractSplitGenerator):

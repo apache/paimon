@@ -19,6 +19,7 @@ from collections import defaultdict
 
 import pyarrow
 
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.read.system.files import _render_partition
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.system.row_ranges_table import TABLE_TYPE
@@ -27,7 +28,7 @@ from pypaimon.execution.python.utils.range_helper import RangeHelper
 
 def build_rows(table, predicate) -> pyarrow.Table:
     snapshot = table.resolve_snapshot()
-    entries = table.manifest_file_reader().read_snapshot(snapshot)
+    entries = ManifestFileManager(table).read_snapshot(snapshot)
     return build_row_ranges(entries, snapshot.id)
 
 

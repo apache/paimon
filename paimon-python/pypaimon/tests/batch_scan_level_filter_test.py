@@ -24,8 +24,8 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.read.plan import plan_snapshot_id
-from pypaimon.read.split import split_files
+from pypaimon.table.source.plan import plan_snapshot_id
+from pypaimon.table.source.split import split_files
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
@@ -98,15 +98,6 @@ def test_batch_scan_level_filter_and_value_predicate(tmp_path, engine, dv, mor, 
     _write(table, [{'id': 1, 'v': 'updated'}, {'id': 2, 'v': 'new'}], 200)
     expected = ([{'id': 1, 'v': 'base'}] if skip_l0 else
                 [{'id': 1, 'v': 'updated'}, {'id': 2, 'v': 'new'}])
-    scanner = table.new_read_builder().new_scan().file_scanner
-    levels = [1] if skip_l0 else [0, 1]
-    assert sorted(entry.file.level for entry in scanner.plan_files()) == levels
-    scanner.only_read_real_buckets = True
-    assert sorted(entry.file.level for entry in scanner.plan_files()) == levels
-    scanner.skip_level0 = not skip_l0
-    assert sorted(entry.file.level for entry in scanner.plan_files()) == ([0, 1] if skip_l0 else [1])
-    scanner.skip_level0 = None
-    assert sorted(entry.file.level for entry in scanner.plan_files()) == levels
     plan, rows = _read(table)
     assert rows == expected
     assert plan_snapshot_id(plan) == 2
@@ -125,11 +116,11 @@ def test_write_and_incremental_scans_keep_l0(tmp_path, engine, dv):
     _write(table, [{'id': 1, 'v': 'updated'}, {'id': 2, 'v': 'new'}], 200)
     scan = table.new_read_builder().new_scan()
     assert sum(len(split_files(split)) for split in scan.plan().splits()) == 1
-    assert sum(len(split_files(split)) for split in scan.plan_all().splits()) == 2
+    assert sum(len(split_files(split)) for split in scan.plan(all_files=True).splits()) == 2
     assert sum(len(split_files(split)) for split in scan.plan().splits()) == 1
     incremental = table.copy({'incremental-between-timestamp': '100,200'})
-    scanner = incremental.new_read_builder().new_scan().file_scanner
-    assert [entry.file.level for entry in scanner.plan_files()] == [0]
+    plan = incremental.new_read_builder().new_scan().plan()
+    assert [file.level for split in plan.splits() for file in split_files(split)] == [0]
     assert _read(incremental)[1] == [{'id': 1, 'v': 'updated'}, {'id': 2, 'v': 'new'}]
 
 
@@ -141,6 +132,30 @@ def test_copy_can_disable_persisted_merge_on_read(tmp_path, override):
     assert _read(table)[1] == [{'id': 1, 'v': 'updated'}]
     table = table.copy({'deletion-vectors.merge-on-read': override})
     assert _read(table)[1] == [{'id': 1, 'v': 'base'}]
+
+
+@pytest.mark.parametrize('engine,dv', [('first-row', False), ('deduplicate', True)])
+def test_listing_partitions_includes_level_zero_without_changing_batch_scan(tmp_path, engine, dv):
+    from pypaimon.tests.table_utils import partition_rows
+    from pypaimon.table.source.split import split_partition
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    catalog.create_table('default.parts', Schema.from_pyarrow_schema(
+        SCHEMA, partition_keys=['v'], primary_keys=['v', 'id'], options={
+            'write-only': 'true', 'bucket': '1', 'merge-engine': engine,
+            'deletion-vectors.enabled': str(dv).lower(),
+        }), False)
+    table = catalog.get_table('default.parts')
+    _write(table, [{'id': 1, 'v': 'base'}], 100, level=1)
+    _write(table, [{'id': 2, 'v': 'pending'}], 200)
+    scan = table.new_read_builder().new_scan()
+    split, = scan.plan().splits()
+    assert split_partition(split).values == ['base']
+    assert sorted(row['partition'] for row in partition_rows(table)) == ['v=base', 'v=pending']
+    parts = catalog.list_partitions_paged('default.parts').elements
+    assert sorted(part.spec['v'] for part in parts) == ['base', 'pending']
+    assert len(scan.plan().splits()) == 1
 
 
 def test_first_row_streaming_and_overwrite_see_uncompacted_files(tmp_path):
@@ -156,6 +171,6 @@ def test_first_row_streaming_and_overwrite_see_uncompacted_files(tmp_path):
 
     _write(table, [{'id': 2, 'v': 'after'}], 200, overwrite=True)
     builder = table.new_read_builder()
-    plan = builder.new_scan().plan_all()
+    plan = builder.new_scan().plan(all_files=True)
     assert sum(len(split_files(split)) for split in plan.splits()) == 1
     assert builder.new_read().to_arrow(plan.splits()).to_pylist() == [{'id': 2, 'v': 'after'}]

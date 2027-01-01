@@ -439,7 +439,7 @@ class SequenceFieldReadE2ETest(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             wb.new_write()
         with self.assertRaises(NotImplementedError) as ctx:
-            table.new_read_builder().new_read()
+            table.new_read_builder().new_read().to_arrow([])
         self.assertIn('seq', str(ctx.exception))
 
 

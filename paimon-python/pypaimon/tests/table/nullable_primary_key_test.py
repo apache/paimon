@@ -25,7 +25,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.tests.commit_utils import python_messages
+from pypaimon.tests.commit_utils import is_native_writer, python_messages
 from pypaimon.tests.table_utils import rust_table
 from pypaimon.tests.table_utils import python_table
 from pypaimon import Schema
@@ -33,7 +33,6 @@ from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 _SCHEMA = pa.schema([('pt', pa.int32()), ('id', pa.int32()), ('value', pa.int32())])
 
@@ -62,7 +61,7 @@ def _table(catalog, name, bucket, engine='deduplicate', primary_key=True, extra=
 def _write(table, rows, stream=False, identifier=1, row_input=False):
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
+    assert is_native_writer(writer) == isinstance(table, RustTable)
     try:
         if row_input:
             for row in rows:
@@ -72,7 +71,7 @@ def _write(table, rows, stream=False, identifier=1, row_input=False):
                       for index, field in enumerate(_SCHEMA)]
             writer.write_arrow(pa.Table.from_arrays(arrays, schema=_SCHEMA))
         if isinstance(table, RustTable):
-            assert writer._native_writer is not None
+            assert is_native_writer(writer)
         messages = writer.prepare_commit(identifier) if stream else writer.prepare_commit()
         commit.commit(messages, identifier) if stream else commit.commit(messages)
         return messages
@@ -96,7 +95,7 @@ def _read(table, null_field=None, all_files=False):
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                 side_effect=AssertionError('Python read')
             ))
-        splits = (scan.plan_all() if all_files else scan.plan()).splits()
+        splits = scan.plan(all_files=all_files).splits()
         rows = read.to_arrow(splits).to_pylist()
     # All values in these fixtures are non-negative except the seeded MERGE target.
     return sorted((tuple(row[name] for name in _SCHEMA.names) for row in rows),
@@ -183,13 +182,13 @@ def test_nullable_scalar_key_distinguishes_null_from_default_value(rest_catalog,
         target = rust_table(table) if native else python_table(table)
         builder = target.new_batch_write_builder()
         writer, commit = builder.new_write(), builder.new_commit()
-        assert isinstance(writer, NativeTableWrite) == native
+        assert is_native_writer(writer) == native
         try:
             if native:
                 writer.write_arrow(pa.Table.from_arrays([
                     pa.array([row[index] for row in values], type=field.type)
                     for index, field in enumerate(input_schema)], schema=input_schema))
-                assert writer._native_writer is not None
+                assert is_native_writer(writer)
             else:
                 for row in values:
                     writer.write_row(GenericRow(list(row), table.fields))
@@ -237,7 +236,7 @@ def test_null_partition_requires_complete_dynamic_bucket_index(rest_catalog):
     try:
         # Simulate existing data whose HASH metadata is incomplete. Restoring
         # this partition must fail instead of assigning its keys new buckets.
-        writer._execution.row_key_extractor = DynamicBucketRowKeyExtractor(table.table_schema)
+        writer.row_key_extractor = DynamicBucketRowKeyExtractor(table.table_schema)
         writer.write_arrow(pa.Table.from_arrays([
             pa.array([None], type=pa.int32()), pa.array([None], type=pa.int32()),
             pa.array([10], type=pa.int32())], schema=_SCHEMA))

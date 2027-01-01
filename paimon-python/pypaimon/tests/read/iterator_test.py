@@ -24,11 +24,11 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.read.split import is_native_split
+from pypaimon.table.source.split import is_native_split
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
-from pypaimon.read.read_support import _add_row_kind_to_schema
+from pypaimon.common.read_projection import _add_row_kind_to_schema
 from pypaimon.table.row.row_kind import RowKind
 
 
@@ -260,7 +260,8 @@ def test_iterator_delegates_ordered_global_limit_in_one_native_read(tmp_path, pr
     assert config.limit == 3
     assert native.call_args.kwargs['parallelism'] == 1
     assert native.call_args.kwargs['ordered'] is True
-    assert config.include_row_kind is True
+    assert config is read and not config.include_row_kind
+    assert native.call_args.kwargs['internal_rows'] is True
     assert batches.closed
     assert read.limit == 3
 
@@ -419,6 +420,17 @@ def test_iterator_blob_accessors_survive_projection_and_close(tmp_path, descript
             result.append((row.get_field(2), [row.get_blob(index) for index in [0, 1] + ([3] if duplicate else [])]))
         iterator.close()
     result.sort(key=lambda pair: pair[0])
+    if descriptors and not inline:
+        from pypaimon.common.uri_reader import FileUriReader
+        from pypaimon.table.row.blob import BlobRef
+
+        large = result[0][1][1]
+        assert type(large) is BlobRef
+        assert type(large.uri_reader) is FileUriReader
+        assert large.uri_reader.file_io is table.file_io
+        with patch.object(table.file_io, 'new_input_stream', side_effect=AssertionError('opened entire file')):
+            with large.new_input_stream() as stream:
+                assert stream.read() == b'\x01' * 40
     payloads = [[None if blob is None else blob.to_data() for blob in blobs] for _, blobs in result]
     assert payloads == [[b'', b'\x01' * 40] + ([b'\x01' * 40] if duplicate else []),
                         [b'abc', None] + ([None] if duplicate else [])]
@@ -524,7 +536,7 @@ def test_iterator_reads_parquet_vector_sidecars_and_keeps_typed_accessors(tmp_pa
 def test_iterator_keeps_plan_authorization_across_splits(rest_catalog, mode):
     from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
     from pypaimon.common.predicate_builder import PredicateBuilder
-    from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
+    from pypaimon.common.split_serializer import deserialize_split_v1, serialize_split_v1
     from pypaimon.schema.schema_change import SchemaChange
 
     catalog, server = rest_catalog

@@ -20,6 +20,7 @@ import os
 from datetime import datetime, timedelta
 from typing import Optional
 
+from pypaimon.common.file_io import FileIO
 from pypaimon.common.json_util import JSON
 from pypaimon.common.time_utils import parse_duration_nanos
 from pypaimon.snapshot.snapshot import Snapshot
@@ -47,12 +48,11 @@ def duration_to_iso8601(td: timedelta) -> str:
 
 
 class PythonTagManager(TagManager):
-    """
-    Manager for Tag files.
+    """Read and write tag files using the table's FileIO."""
 
-    This class manages tag files stored in the table's tag directory.
-    Tags are essentially named snapshots that can be used for time travel queries.
-    """
+    def __init__(self, file_io: FileIO, table_path: str, branch: Optional[str] = None):
+        super().__init__(table_path, branch)
+        self.file_io = file_io
 
     def copy_with_branch(self, branch_name: str) -> 'PythonTagManager':
         return PythonTagManager(self.file_io, self.table_path, branch_name)

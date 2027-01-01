@@ -18,15 +18,14 @@
 
 def python_commit(owner):
     """Access a Python publisher only in tests that explicitly select it."""
-    from pypaimon.execution.python.write.table_commit import PythonTableCommit
-    commit, _ = owner._prepare([])
-    assert isinstance(commit, PythonTableCommit)
-    return commit
+    from pypaimon.execution.python.write.table_commit import PythonBatchTableCommit, PythonStreamTableCommit
+    assert isinstance(owner, (PythonBatchTableCommit, PythonStreamTableCommit))
+    return owner.publisher()
 
 
 def message_files(message):
     """Inspect file metadata without replacing the message sent to the committer."""
-    from pypaimon.write.commit_message import CommitMessage
+    from pypaimon.execution.common.commit_message import CommitMessage
     if isinstance(message, CommitMessage):
         return message.new_files
 
@@ -37,13 +36,13 @@ def message_files(message):
 
 def python_message(message):
     """Make an editable Python fixture from the Java body of a native message."""
-    from pypaimon.write.commit_message import CommitMessage
+    from pypaimon.execution.common.commit_message import CommitMessage
     if isinstance(message, CommitMessage):
         return message
 
     from pypaimon.schema.data_types import DataField
     from pypaimon.utils.path import to_file_io_path
-    from pypaimon.write.commit_message_serializer import deserialize_commit_message
+    from pypaimon.execution.python.write.commit_message_serializer import deserialize_commit_message
 
     increment = message.new_files_increment()
     files = increment.new_files() or increment.deleted_files() or increment.changelog_files()
@@ -58,3 +57,48 @@ def python_message(message):
 
 def python_messages(messages):
     return [python_message(message) for message in messages]
+
+
+def bucket_plan(table, counts):
+    """Construct the backend's worker input without reading manifests."""
+    from pypaimon.table.table_factory import is_rust_table
+    if not is_rust_table(table):
+        return dict(counts)
+    import pyarrow as pa
+    from pypaimon.schema.data_types import PyarrowFieldParser
+    schema = PyarrowFieldParser.from_paimon_schema([table.field_dict[name] for name in table.partition_keys])
+    columns = [pa.array([key[i] for key in counts], type=field.type) for i, field in enumerate(schema)]
+    schema = schema.append(pa.field('total_buckets', pa.int32(), nullable=False))
+    return pa.RecordBatch.from_arrays(columns + [pa.array(list(counts.values()), type=pa.int32())], schema=schema)
+
+
+def plan_counts(batch):
+    if isinstance(batch, dict):
+        return batch
+    return {tuple(row[:-1]): row[-1] for row in zip(*(column.to_pylist() for column in batch.columns))}
+
+
+def partition_stats(batch):
+    return {tuple(row[:-2]): row[-2:] for row in zip(*(column.to_pylist() for column in batch.columns))}
+
+
+def is_native_writer(writer):
+    try:
+        from pypaimon_rust import BatchTableWrite, StreamTableWrite
+    except ImportError:
+        return False
+    return isinstance(getattr(writer, '_execution', None), (BatchTableWrite, StreamTableWrite))
+
+
+def is_native_commit(execution):
+    try:
+        from pypaimon_rust import BatchTableCommit, StreamTableCommit
+    except ImportError:
+        return False
+    return isinstance(execution, (BatchTableCommit, StreamTableCommit))
+
+
+def writer_with_core(table, core):
+    """Inject a test SDK writer at the builder boundary."""
+    from pypaimon.execution.native.write.builder import NativeBatchTableWrite
+    return NativeBatchTableWrite(table, 'job', None, core)

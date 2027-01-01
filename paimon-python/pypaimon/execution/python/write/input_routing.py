@@ -25,8 +25,8 @@ import pyarrow as pa
 
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.execution.python.write.dynamic_bucket import DynamicBucketAssigner, compute_assigner
-from pypaimon.index.dynamic_bucket import resolve_bucket_snapshot, to_signed_int32
+from pypaimon.execution.python.write.bucket_metadata import resolve_bucket_snapshot
+from pypaimon.execution.python.write.dynamic_bucket import DynamicBucketAssigner, compute_assigner, to_signed_int32
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.bucket_mode import BucketMode
@@ -170,7 +170,9 @@ class PostponeFixedBucketInputRouter(PartitionKeyExtractor):
         self._bucket_plan = bucket_plan
 
     def num_buckets(self, partition: Tuple) -> int:
-        return self._bucket_plan.num_buckets(partition)
+        if partition not in self._bucket_plan:
+            raise ValueError("Missing bucket plan for partition {}".format(partition))
+        return self._bucket_plan[partition]
 
     def route(self, data) -> pa.Int32Array:
         """Return bucket IDs in input order, as the Native router does."""

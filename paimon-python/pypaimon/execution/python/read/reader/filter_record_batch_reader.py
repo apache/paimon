@@ -29,7 +29,7 @@ from pypaimon.execution.python.read.predicate import (
     TESTERS, _timestamp_literal_in_field_units, evaluate, predicate_to_arrow, timestamp_ticks)
 from pypaimon.common.predicate import ARRAY_METHODS, Predicate, TimestampLiterals
 from pypaimon.execution.python.read.push_down import has_array_predicate, predicate_supports_arrow_filter
-from pypaimon.read.push_down_utils import predicate_field_names
+from pypaimon.common.predicate_utils import predicate_field_names
 from pypaimon.execution.python.read.reader.iface.record_batch_reader import (
     InternalRowWrapperIterator,
     RecordBatchReader,

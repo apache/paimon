@@ -41,35 +41,50 @@ def test_native_vector_search_uses_the_bound_table(batch, declaration):
     elif declaration == 'dlf':
         values.update({'global-index.ivf-flat.index-columns': 'embedding',
                        'fields.embedding.index-options': '{"nlist":64}'})
-    table = SimpleNamespace(options=CoreOptions(Options(values)), catalog_loader=loader)
+    table = SimpleNamespace(
+        options=CoreOptions(Options(values)), catalog_loader=loader, is_snapshot_pinned=lambda: False)
     builder = SimpleNamespace(
         _table=table, _vector_column=SimpleNamespace(name='embedding'), _limit=2,
         _options={'ivf-flat.metric': 'l2'}, _filter=Predicate('equal', 0, 'id', [7]),
         _partition_filter=Predicate('equal', 1, 'pt', [1]))
     core = Mock()
-    core.is_primary_key_search.return_value = False
+    core.with_query_vector.return_value = core
+    core.with_query_vectors.return_value = core
     core.with_limit.return_value = core
     core.with_options.return_value = core
     native_table = Mock()
     native_table.new_vector_search_builder.return_value = core
     native_table.new_batch_vector_search_builder.return_value = core
     expected = [{7: -0.25, 9: -1.5}, {11: -2.0}]
-    core.execute.return_value = ([Mock(row_ids=Mock(return_value=scores)) for scores in expected]
-                                 if batch else Mock(row_ids=Mock(return_value=expected[0])))
+
+    def selection(scores):
+        from pypaimon.utils.roaring_bitmap import RoaringBitmap64
+        bitmap = RoaringBitmap64()
+        for row_id in scores:
+            bitmap.add(row_id)
+        return SimpleNamespace(results=lambda: bitmap._data, score_getter=lambda: scores.get)
+
+    core.execute.return_value = [selection(scores) for scores in expected] if batch else selection(expected[0])
     queries = [[1.0, 0.0], [0.0, 1.0]] if batch else [1.0, 0.0]
     with patch.object(loader, 'load', side_effect=AssertionError('Python catalog was reconstructed')), \
             patch.object(native_vector_search, '_native_table', return_value=native_table) as resolve:
-        result = native_vector_search.native_vector_search(builder, queries, batch=batch)
+        if batch:
+            builder._query_vectors = queries
+            result = native_vector_search.batch_vector_query(builder).execute()
+        else:
+            builder._query_vector = queries
+            result = native_vector_search.vector_query(builder).execute()
     assert result is not None
     resolve.assert_called_once()
     resolved_table = resolve.call_args[0][0]
+    core.with_snapshot.assert_not_called()
     core.with_vector_column.assert_called_once_with('embedding')
     core.with_limit.assert_called_once_with(2)
     assert resolved_table is table
     assert resolved_table.options.to_map() == values
     core.with_options.assert_called_once_with({'ivf-flat.metric': 'l2'})
-    core.with_filter.assert_called_once_with({'method': 'equal', 'field': 'id', 'literals': [7]})
-    core.with_partition_filter.assert_called_once_with({'method': 'equal', 'field': 'pt', 'literals': [1]})
+    core.with_filter.assert_called_once_with(builder._filter)
+    core.with_partition_filter.assert_called_once_with(builder._partition_filter)
     if batch:
         core.with_query_vectors.assert_called_once_with(queries)
         results = result

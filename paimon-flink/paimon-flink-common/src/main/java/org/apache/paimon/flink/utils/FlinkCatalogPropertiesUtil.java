@@ -122,28 +122,27 @@ public class FlinkCatalogPropertiesUtil {
             Pattern.compile("\\d+\\." + DATA_TYPE);
     private static final Pattern SCHEMA_COLUMN_VIRTUAL_SUFFIX =
             Pattern.compile("\\d+\\." + VIRTUAL);
+    private static final Pattern SCHEMA_COLUMN_COMMENT_SUFFIX =
+            Pattern.compile("\\d+\\." + COMMENT);
     private static final Set<Pattern> NON_PHYSICAL_KEY_PATTERNS =
             ImmutableSet.of(
                     SCHEMA_COLUMN_NAME_SUFFIX,
                     SCHEMA_COLUMN_METADATA_SUFFIX,
                     SCHEMA_COLUMN_EXPR_SUFFIX,
                     SCHEMA_COLUMN_DATATYPE_SUFFIX,
-                    SCHEMA_COLUMN_VIRTUAL_SUFFIX);
+                    SCHEMA_COLUMN_VIRTUAL_SUFFIX,
+                    SCHEMA_COLUMN_COMMENT_SUFFIX);
 
-    public static int nonPhysicalColumnsCount(
+    /** Returns stored positions in schema order, allowing gaps after native column drops. */
+    public static List<Integer> nonPhysicalColumnPositions(
             Map<String, String> tableOptions, List<String> physicalColumns) {
-        int count = 0;
-        for (Map.Entry<String, String> entry : tableOptions.entrySet()) {
-            if (isColumnNameKey(entry.getKey()) && !physicalColumns.contains(entry.getValue())) {
-                count++;
-            }
-        }
-
-        return count;
+        return nonPhysicalColumns(tableOptions, physicalColumns).values().stream()
+                .sorted()
+                .collect(Collectors.toList());
     }
 
     public static boolean isNonPhysicalColumnKey(String key) {
-        if (!key.startsWith(SCHEMA)) {
+        if (!key.startsWith(SCHEMA + ".")) {
             return false;
         }
         String suffix = key.substring(SCHEMA.length() + 1);
@@ -166,14 +165,19 @@ public class FlinkCatalogPropertiesUtil {
                                 key.substring(
                                         SCHEMA.length() + 1,
                                         key.indexOf(".", SCHEMA.length() + 1)));
-                nonPhysicalColumnIndex.put(entry.getValue(), index);
+                // Old schemas also stored name and type options for physical columns, which may
+                // since have been dropped by another catalog.
+                if (tableOptions.containsKey(compoundKey(SCHEMA, index, EXPR))
+                        || tableOptions.containsKey(compoundKey(SCHEMA, index, METADATA))) {
+                    nonPhysicalColumnIndex.put(entry.getValue(), index);
+                }
             }
         }
         return nonPhysicalColumnIndex;
     }
 
     private static boolean isColumnNameKey(String key) {
-        return key.startsWith(SCHEMA)
+        return key.startsWith(SCHEMA + ".")
                 && SCHEMA_COLUMN_NAME_SUFFIX.matcher(key.substring(SCHEMA.length() + 1)).matches();
     }
 

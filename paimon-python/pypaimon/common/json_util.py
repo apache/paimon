@@ -70,9 +70,14 @@ class JSON:
 
     @staticmethod
     def to_dict(obj: Any) -> Dict[str, Any]:
+        if isinstance(obj, dict):
+            return obj
         if callable(getattr(obj, "to_dict", None)):
             return obj.to_dict()
+        return JSON.dataclass_to_dict(obj)
 
+    @staticmethod
+    def dataclass_to_dict(obj: Any) -> Dict[str, Any]:
         result = {}
         for info in fields(obj):
             meta = info.metadata

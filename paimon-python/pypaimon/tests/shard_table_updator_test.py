@@ -31,11 +31,12 @@ from pypaimon.tests.commit_utils import python_messages
 class ShardUpdateValidationTest(unittest.TestCase):
 
     def test_empty_update_columns_are_rejected_before_selecting_a_backend(self):
-        from pypaimon.write.table_update import BatchTableUpdate, StreamTableUpdate
+        from pypaimon.execution.python.write import builder
+        from pypaimon.execution.python.write.table_update import PythonBatchTableUpdate, PythonStreamTableUpdate
 
-        for update_type in (BatchTableUpdate, StreamTableUpdate):
+        for update_type in (PythonBatchTableUpdate, PythonStreamTableUpdate):
             with self.subTest(update_type=update_type.__name__):
-                table = SimpleNamespace(field_names=['value'])
+                table = SimpleNamespace(field_names=['value'], _write=builder)
                 update = update_type(table, 'writer').with_update_type([])
                 with patch('pypaimon.execution.native.write.builder.prepare_native',
                            side_effect=AssertionError('Prepared a backend for invalid columns')) as prepare, \

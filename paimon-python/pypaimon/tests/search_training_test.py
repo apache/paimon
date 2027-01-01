@@ -242,6 +242,7 @@ def test_batch_windows_read_and_retain_context_once(frames, predicate, expected)
     assert [dataset[0]["state"] if len(dataset) else None for dataset in windows] == expected
     for dataset in windows[1:]:
         assert dataset._splits is windows[0]._splits
+        assert dataset._window_index is windows[0]._window_index
         for name in ("_row_ids", "_group_starts", "_group_lengths", "_group_first_orders"):
             assert np.shares_memory(getattr(dataset, name), getattr(windows[0], name))
             assert not getattr(dataset, name).flags.writeable
@@ -263,7 +264,8 @@ def test_batch_window_views_keep_stride_checkpoints_and_worker_reads(frames):
     assert windows[0]._reads
     assert not windows[1]._reads
     restored = pickle.loads(pickle.dumps(windows))
-    assert restored[0]._row_ids is restored[1]._row_ids
+    assert restored[0]._window_index is restored[1]._window_index
+    assert np.shares_memory(restored[0]._row_ids, restored[1]._row_ids)
     assert not restored[0]._reads and not restored[1]._reads
     restored[0].load_state_dict(state)
     loader = torch.utils.data.DataLoader(

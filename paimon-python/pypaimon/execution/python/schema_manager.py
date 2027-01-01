@@ -19,12 +19,12 @@ import re
 from collections import Counter
 from typing import List, Optional, Union
 
+from pypaimon.branch.branch_manager import BranchManager
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.catalog.catalog_exception import (ColumnAlreadyExistException,
                                                 ColumnNotExistException)
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH
-from pypaimon.schema.schema_manager import SchemaPaths, _option_bool
 from pypaimon.common.json_util import JSON
 from pypaimon.common.options import CoreOptions, Options
 from pypaimon.execution.python.common.table_options import JAVA_TRIM_CHARACTERS, MergeEngine
@@ -33,9 +33,10 @@ from pypaimon.execution.python.schema.column_directive_utils import (
     apply_add_column_directive, apply_directives,
     remove_dropped_directive_options)
 from pypaimon.execution.python.schema.data_type_casts import can_execute_cast, supports_cast
+from pypaimon.execution.python.schema.nested_types import contains_type
 from pypaimon.schema.data_types import (ArrayType, AtomicInteger, AtomicType, DataField,
                                         DataType, MapType, MultisetType, RowType,
-                                        VectorType, contains_decimal256,
+                                        VectorType, is_decimal256,
                                         is_array_blob_type, is_blob_file_field,
                                         is_blob_file_type, is_blob_type,
                                         is_map_blob_type, reassign_field_id)
@@ -59,17 +60,19 @@ def _find_field_index(fields: List[DataField], field_name: str) -> Optional[int]
     return None
 
 
-def _extract_row_data_fields(data_type, out_fields: List[DataField]) -> int:
-    """Match SchemaManagerUtils.extractRowDataFields. Each ARRAY or MAP
-    consumes a placeholder in the path, independent of its spelling.
-    """
+def _extract_row_data_fields(data_type, out_fields: List[DataField],
+                             field_names: List[str], depth: int) -> int:
+    """Collect nested ROW fields and return the path depth after ARRAY and MAP wrappers."""
     if isinstance(data_type, RowType):
         out_fields.extend(data_type.fields)
     elif isinstance(data_type, ArrayType):
-        return _extract_row_data_fields(data_type.element, out_fields) + 1
+        return _extract_row_data_fields(data_type.element, out_fields, field_names, depth + 1)
     elif isinstance(data_type, MapType):
-        return _extract_row_data_fields(data_type.value, out_fields) + 1
-    return 1
+        # Some clients use placeholders other than 'value' for map values.
+        if depth < len(field_names) and field_names[depth].lower() == 'key':
+            raise ValueError(f"Cannot alter a map key in column path '{'.'.join(field_names)}'.")
+        return _extract_row_data_fields(data_type.value, out_fields, field_names, depth + 1)
+    return depth
 
 
 def _wrap_new_row_type(data_type, nested_fields: List[DataField]):
@@ -133,7 +136,7 @@ def _update_intermediate_column(new_fields, previous_fields, depth, prev_depth,
         if field.name != field_names[depth]:
             continue
         nested_fields: List[DataField] = []
-        new_depth = depth + _extract_row_data_fields(field.type, nested_fields)
+        new_depth = _extract_row_data_fields(field.type, nested_fields, field_names, depth + 1)
         _update_intermediate_column(
             nested_fields, new_fields, new_depth, depth, field_names, update_last_fn)
         field = new_fields[i]
@@ -358,8 +361,8 @@ def _check_alter_table_option(options: dict, key: str, old_value: Optional[str],
         raise NotImplementedError(f"Change '{key}' is not supported yet.")
 
     if key == "data-evolution.nested-field.enabled":
-        old_enabled = _option_bool(raw_old)
-        new_enabled = _option_bool(raw_new)
+        old_enabled = OptionsUtils.is_enabled(raw_old)
+        new_enabled = OptionsUtils.is_enabled(raw_new)
         if old_enabled and not new_enabled:
             raise NotImplementedError(f"Cannot disable table option '{key}'.")
 
@@ -372,10 +375,10 @@ def _check_alter_table_option(options: dict, key: str, old_value: Optional[str],
             raise NotImplementedError("Cannot change bucket to -1.")
 
     if key == "deletion-vectors.enabled":
-        dv_modifiable = _option_bool(options.get("deletion-vectors.modifiable"))
+        dv_modifiable = OptionsUtils.is_enabled(options.get("deletion-vectors.modifiable"))
         if not dv_modifiable:
-            old_dv = _option_bool(raw_old)
-            new_dv = _option_bool(raw_new)
+            old_dv = OptionsUtils.is_enabled(raw_old)
+            new_dv = OptionsUtils.is_enabled(raw_new)
             if old_dv != new_dv:
                 raise NotImplementedError(
                     f"Cannot change deletion vectors mode from {str(old_dv).lower()} to {str(new_dv).lower()}. "
@@ -386,7 +389,7 @@ def _check_alter_table_option(options: dict, key: str, old_value: Optional[str],
     if key in ("ignore-delete", "ignore-update-before", "partial-update.remove-record-on-delete"):
         # The writers read ignore-update-before and partial-update.remove-record-on-delete as the
         # literal "true" only, like Java Boolean.parseBoolean.
-        parse = _option_bool if key == "ignore-delete" else (lambda v: str(v).lower() == "true")
+        parse = OptionsUtils.is_enabled if key == "ignore-delete" else (lambda v: str(v).lower() == "true")
         old_ignore = parse(raw_old)
         new_ignore = parse(raw_new)
         if old_ignore and not new_ignore:
@@ -460,7 +463,7 @@ def _validate_blob_fields(
     map_blob_field_names = {field.name for field in map_blob_fields}
 
     for field in fields:
-        if not is_blob_file_type(field.type) and _contains_blob_type(field.type):
+        if not is_blob_file_type(field.type) and contains_type(field.type, is_blob_type):
             raise ValueError(
                 f"Field '{field.name}' has unsupported nested BLOB type {field.type}. "
                 f"BLOB is only supported as a top-level BLOB, ARRAY<BLOB>, or "
@@ -601,7 +604,7 @@ def _validate_sequence_group_ordering_fields(
         for field_name in ordering_fields_str.split(","):
             field_name = field_name.strip()
             field = field_map.get(field_name)
-            if field is not None and _contains_blob_type(field.type):
+            if field is not None and contains_type(field.type, is_blob_type):
                 raise ValueError(
                     f"Field '{field_name}' with type {field.type} cannot be used as a "
                     f"sequence-group ordering field in option '{option_key}'."
@@ -633,7 +636,7 @@ def _validate_partial_update_delete_options(options: dict, primary_keys: List[st
         return
 
     ignore_delete = py_options.ignore_delete(core_options)
-    remove_record_on_delete = _option_bool(options.get("partial-update.remove-record-on-delete"))
+    remove_record_on_delete = OptionsUtils.is_enabled(options.get("partial-update.remove-record-on-delete"))
     remove_record_on_sequence_group = options.get("partial-update.remove-record-on-sequence-group")
     sequence_fields = set()
     for option_key in options:
@@ -780,12 +783,12 @@ def _duplicates(names: List[str]) -> List[str]:
 
 
 def validate_decimal_formats(schema: Union[Schema, TableSchema]):
-    if not any(contains_decimal256(field.type) for field in schema.fields):
+    wide_fields = [field for field in schema.fields if contains_type(field.type, is_decimal256)]
+    if not wide_fields:
         return
     options = CoreOptions.from_dict(schema.options)
     inline = options.blob_descriptor_fields() | options.blob_view_fields()
-    if not any(contains_decimal256(field.type) and (not is_blob_file_field(field) or field.name in inline)
-               for field in schema.fields):
+    if not any(not is_blob_file_field(field) or field.name in inline for field in wide_fields):
         return
     levels = schema.options.get(py_options.FILE_FORMAT_PER_LEVEL.key(), '')
     formats = list(levels.values()) if isinstance(levels, dict) else [
@@ -903,26 +906,11 @@ def _validate_row_tracking(options: dict, primary_keys: List[str]):
         )
 
 
-def _contains_blob_type(data_type: DataType) -> bool:
-    if is_blob_type(data_type):
-        return True
-    if isinstance(data_type, (ArrayType, MultisetType)):
-        return _contains_blob_type(data_type.element)
-    if isinstance(data_type, MapType):
-        return (
-            _contains_blob_type(data_type.key)
-            or _contains_blob_type(data_type.value)
-        )
-    if isinstance(data_type, RowType):
-        return any(_contains_blob_type(field.type) for field in data_type.fields)
-    return False
-
-
 def _handle_rename_column(change: RenameColumn, new_fields: List[DataField]):
-    from pypaimon.utils.file_store_path_factory import _is_null_or_whitespace_only
+    from pypaimon.execution.python.utils.string_utils import is_null_or_whitespace_only
 
     new_name = change.new_name
-    if _is_null_or_whitespace_only(new_name):
+    if is_null_or_whitespace_only(new_name):
         raise ValueError("Field names must contain at least one non-whitespace character.")
 
     def update_last(depth, fields, field_name):
@@ -1071,11 +1059,28 @@ def _external_schema_type_key(data_type: DataType):
     return prefix + (data_type,)
 
 
-class SchemaManager(SchemaPaths):
+def read_schema(file_io: FileIO, schema_path: str) -> TableSchema:
+    try:
+        return TableSchema.from_json(file_io.read_file_utf8(schema_path))
+    except FileNotFoundError as e:
+        raise RuntimeError(f"Schema file not found: {schema_path}") from e
+    except Exception as e:
+        raise RuntimeError(f"Failed to read schema from {schema_path}") from e
+
+
+class SchemaManager:
+    SCHEMA_PREFIX = "schema-"
 
     def __init__(self, file_io: FileIO, table_path: str, branch: str = DEFAULT_MAIN_BRANCH):
-        super().__init__(file_io, table_path, branch)
+        self.file_io = file_io
+        self.table_path = table_path
+        self.branch = BranchManager.normalize_branch(branch)
+        self.branch_path = BranchManager.branch_path(table_path, self.branch)
+        self.schema_path = f"{self.branch_path}/schema"
         self.schema_cache = {}
+
+    def get_schema_path(self, schema_id: int) -> str:
+        return f"{self.schema_path}/{self.SCHEMA_PREFIX}{schema_id}"
 
     def copy_with_branch(self, branch_name: str) -> 'SchemaManager':
         """Create a copy of SchemaManager for a different branch."""
@@ -1099,7 +1104,7 @@ class SchemaManager(SchemaPaths):
                 # The listing already confirms the file exists. It may still
                 # disappear between listing and opening it.
                 try:
-                    content = self.file_io.read_file_utf8(self._to_schema_path(max_version))
+                    content = self.file_io.read_file_utf8(self.get_schema_path(max_version))
                 except FileNotFoundError:
                     return None
                 self.schema_cache[max_version] = TableSchema.from_json(content)
@@ -1179,7 +1184,7 @@ class SchemaManager(SchemaPaths):
         )
         _validate_row_tracking(new_schema.options, new_schema.primary_keys)
         _validate_partial_update_delete_options(new_schema.options, new_schema.primary_keys)
-        schema_path = self._to_schema_path(new_schema.id)
+        schema_path = self.get_schema_path(new_schema.id)
         try:
             result = self.file_io.try_to_write_atomic(schema_path, JSON.to_json(new_schema, indent=2))
             if result:
@@ -1190,21 +1195,20 @@ class SchemaManager(SchemaPaths):
 
     def get_schema(self, schema_id: int) -> Optional[TableSchema]:
         if schema_id not in self.schema_cache:
-            schema_path = self._to_schema_path(schema_id)
+            schema_path = self.get_schema_path(schema_id)
             if not self.file_io.exists(schema_path):
                 return None
-            schema = TableSchema.from_path(self.file_io, schema_path)
-            self.schema_cache[schema_id] = schema
+            self.schema_cache[schema_id] = read_schema(self.file_io, schema_path)
         return self.schema_cache[schema_id]
 
     def earliest_creation_time(self) -> int:
         """Modification time of the earliest retained schema, in milliseconds."""
-        path = self._to_schema_path(0)
+        path = self.get_schema_path(0)
         if not self.file_io.exists(path):
             versions = self._list_versioned_files()
             if not versions:
                 raise FileNotFoundError(f"No schema found at {self.schema_path}")
-            path = self._to_schema_path(min(versions))
+            path = self.get_schema_path(min(versions))
         return self.file_io.get_file_status(path).mtime_ns // 1_000_000
 
     def _list_versioned_files(self) -> List[int]:
@@ -1219,9 +1223,9 @@ class SchemaManager(SchemaPaths):
         versions = []
         for status in statuses:
             name = status.path.split('/')[-1]
-            if name.startswith(self.schema_prefix):
+            if name.startswith(self.SCHEMA_PREFIX):
                 try:
-                    version = int(name[len(self.schema_prefix):])
+                    version = int(name[len(self.SCHEMA_PREFIX):])
                     versions.append(version)
                 except ValueError:
                     continue

@@ -21,16 +21,16 @@ Conflict detection for commit operations.
 
 import bisect
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.manifest.schema.file_entry import FileEntry
 from pypaimon.schema.data_types import RowType
 from pypaimon.utils.range import Range
 from pypaimon.execution.python.utils.range_helper import RangeHelper
-from pypaimon.write.row_id_conflict import RowIdExistenceConflict
+from pypaimon.execution.common.row_id import RowIdExistenceConflict
 from pypaimon.execution.python.write.commit.row_id_fields import resolve_write_fields
-from pypaimon.execution.python.write.commit.commit_scanner import CommitScanner
+from pypaimon.execution.python.write.commit.commit_scanner import CommitScanner, merge_entries
 
 
 class RowIdColumnConflictChecker:
@@ -172,14 +172,14 @@ class ConflictDetection:
             commit_kind,
             delta_index_entries=None):
         try:
-            FileEntry.merge_entries(delta_entries)
+            merge_entries(delta_entries)
         except Exception as e:
             return RuntimeError(
                 "File deletion conflicts detected! Give up committing. " + str(e))
 
         all_entries = list(base_entries) + list(delta_entries)
         try:
-            merged_entries = FileEntry.merge_entries(all_entries)
+            merged_entries = merge_entries(all_entries)
         except Exception as e:
             return RuntimeError(
                 "File deletion conflicts detected! Give up committing. " + str(e))
@@ -287,17 +287,9 @@ class ConflictDetection:
 
         delete_entries = [entry for entry in hash_entries if entry.kind == 1]
         add_entries = [entry for entry in hash_entries if entry.kind == 0]
-        current_entries = []
-        if latest_snapshot is not None and latest_snapshot.index_manifest is not None:
-            current_entries = [
-                entry for entry in IndexManifestFile(self.table).read(
-                    latest_snapshot.index_manifest)
-                if entry.kind == 0
-                and entry.index_file.index_type == IndexManifestFile.HASH_INDEX
-            ]
-
         current_names = {
-            entry.index_file.file_name for entry in current_entries
+            entry.index_file.file_name for entry in IndexManifestFile(self.table).read_snapshot(latest_snapshot)
+            if entry.kind == 0 and entry.index_file.index_type == IndexManifestFile.HASH_INDEX
         }
         for delete in delete_entries:
             if delete.index_file.file_name not in current_names:
@@ -343,14 +335,9 @@ class ConflictDetection:
         add_entries = [entry for entry in dv_entries if entry.kind == 0]
         delete_names = {entry.index_file.file_name for entry in delete_entries}
 
-        current_entries = []
-        if latest_snapshot is not None and latest_snapshot.index_manifest is not None:
-            current_entries = [
-                entry for entry in IndexManifestFile(self.table).read(
-                    latest_snapshot.index_manifest)
-                if entry.kind == 0
-                and entry.index_file.index_type == IndexManifestFile.DELETION_VECTORS_INDEX
-            ]
+        current_entries = IndexManifestFile(self.table).read_snapshot(
+            latest_snapshot,
+            lambda entry: entry.kind == 0 and entry.index_file.index_type == IndexManifestFile.DELETION_VECTORS_INDEX)
 
         current_names = {entry.index_file.file_name for entry in current_entries}
         for delete in delete_entries:
@@ -399,11 +386,10 @@ class ConflictDetection:
         ]
 
     def check_global_index_row_id_existence(self, base_entries, delta_index_entries=None):
-        if not self.data_evolution_enabled:
-            return None
-
         indexes_to_check = self.global_index_file_additions(delta_index_entries)
-        if not indexes_to_check:
+        if not indexes_to_check or self.table.is_primary_key_table:
+            return None
+        if not self.table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
             return None
 
         data_ranges = {}
@@ -454,7 +440,9 @@ class ConflictDetection:
             if stale is not None and (
                     current.file.first_row_id != stale.file.first_row_id
                     or current.file.row_count != stale.file.row_count):
-                return RowIdExistenceConflict._from_delete(stale, current)
+                return RowIdExistenceConflict(
+                    stale.file.file_name, stale.file.first_row_id, stale.file.row_count, stale.bucket,
+                    current.file.first_row_id, current.file.row_count, entry=stale)
 
         if next_row_id is None:
             return None
@@ -494,7 +482,8 @@ class ConflictDetection:
             key = (entry.partition, entry.bucket,
                    entry.file.first_row_id, entry.file.row_count)
             if key not in existing_index:
-                return RowIdExistenceConflict(entry)
+                return RowIdExistenceConflict(
+                    entry.file.file_name, entry.file.first_row_id, entry.file.row_count, entry.bucket, entry=entry)
 
         return None
 

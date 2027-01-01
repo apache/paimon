@@ -29,9 +29,10 @@ from pypaimon import Schema
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
+from pypaimon.common.split_serializer import deserialize_split_v1, serialize_split_v1
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.schema.schema_change import SchemaChange
+from pypaimon.tests.split_utils import split_raw
 
 pytestmark = pytest.mark.skipif(
     not native_runtime_available(), reason='Rust reader required')
@@ -91,7 +92,7 @@ def _read(table, projection=None, predicate=None, limit=None):
         plan = scan.plan()
         if isinstance(table, RustTable):
             stack.enter_context(patch.object(
-                plan, 'splits', side_effect=AssertionError('Materialized authorized plan')))
+                type(plan), 'splits', side_effect=AssertionError('Materialized authorized plan')))
             stack.enter_context(patch(
                 'pypaimon.read.table_read.TableRead._output_arrow_schema',
                 side_effect=AssertionError('Python recomputed an authorized native schema')))
@@ -309,7 +310,7 @@ def test_pk_row_kind_does_not_shift_a_hidden_string_filter(rest_catalog):
     predicate = PredicateBuilder(table.fields).contains('secret', 'vis')
     builder = table.new_read_builder().with_projection(['id']).with_filter(predicate)
     plan = builder.new_scan().plan()
-    assert any(not split.raw_convertible() for split in plan.splits())
+    assert any(not split_raw(split) for split in plan.splits())
     reader = TableRead(table, predicate, builder.read_type(), include_row_kind=True)
     rows = reader.to_arrow(plan.splits()).sort_by([('id', 'ascending')]).to_pylist()
     assert rows == [{'_row_kind': '+I', 'id': 1}, {'_row_kind': '+I', 'id': 2}]

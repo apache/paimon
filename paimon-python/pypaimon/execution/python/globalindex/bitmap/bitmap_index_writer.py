@@ -18,7 +18,9 @@
 """Bitmap global index writer compatible with Java's bitmap format."""
 
 from dataclasses import dataclass
+from functools import cmp_to_key
 import struct
+from contextlib import closing
 from typing import Dict, List
 
 from pypaimon.execution.python.globalindex.index_file_utils import (
@@ -26,10 +28,8 @@ from pypaimon.execution.python.globalindex.index_file_utils import (
     PositionOutput,
     new_global_index_file_name,
     var_len_int_size,
-    var_len_long_size,
     write_uncompressed_block,
     write_var_len_int,
-    write_var_len_long,
 )
 from pypaimon.execution.python.globalindex.result_entry import ResultEntry
 from pypaimon.globalindex.sorted_index_file_meta import SortedIndexFileMeta
@@ -57,7 +57,7 @@ class _DictionaryEntry:
         return (
             var_len_int_size(len(self.key))
             + len(self.key)
-            + var_len_long_size(self.bitmap_block.offset)
+            + var_len_int_size(self.bitmap_block.offset)
             + var_len_int_size(self.bitmap_block.length)
         )
 
@@ -118,14 +118,11 @@ class BitmapIndexWriter:
         self._file_io = file_io
         self._index_path = index_path.rstrip("/")
         self._key_serializer = key_serializer
-        self._comparator = key_serializer.create_comparator()
         self._dictionary_block_size = dictionary_block_size
         self._bitmaps: Dict[bytes, RoaringBitmap64] = {}
         self._null_rows = RoaringBitmap64()
         self._non_null_rows = RoaringBitmap64()
         self._row_count = 0
-        self._first_key = None
-        self._last_key = None
         self._closed = False
 
     def write(self, key, row_id: int) -> None:
@@ -135,13 +132,15 @@ class BitmapIndexWriter:
             return
 
         self._non_null_rows.add(row_id)
-        self._update_min_max(key)
         serialized_key = self._key_serializer.serialize(key)
         bitmap = self._bitmaps.get(serialized_key)
         if bitmap is None:
             bitmap = RoaringBitmap64()
             self._bitmaps[serialized_key] = bitmap
         bitmap.add(row_id)
+
+    def close(self):
+        self._closed = True
 
     def finish(self) -> List[ResultEntry]:
         if self._closed:
@@ -150,47 +149,47 @@ class BitmapIndexWriter:
         if self._row_count == 0:
             return []
 
+        # Java and Rust probe the dictionary in logical type order. Serialized
+        # keys (notably little-endian integers) need not have the same order.
+        order = cmp_to_key(self._key_serializer.create_comparator())
+        keys = sorted(self._bitmaps, key=lambda key: order(self._key_serializer.deserialize(key)))
         self._file_io.check_or_mkdirs(self._index_path)
         output = PositionOutput(
             self._file_io.new_output_stream(self._file_path()))
         try:
-            self._write(output)
-            output.close()
+            with closing(output):
+                self._write(output, keys)
         except Exception:
             self._file_io.delete_quietly(self._file_path())
             raise
 
         meta = SortedIndexFileMeta(
-            None if self._first_key is None
-            else self._key_serializer.serialize(self._first_key),
-            None if self._last_key is None
-            else self._key_serializer.serialize(self._last_key),
+            keys[0] if keys else None,
+            keys[-1] if keys else None,
             not self._null_rows.is_empty(),
         ).serialize()
         return [ResultEntry(self.file_name, self._row_count, meta)]
 
-    def _write(self, output: PositionOutput) -> None:
+    def _write(self, output: PositionOutput, keys: List[bytes]) -> None:
         null_rows_block = _write_bitmap_block(output, self._null_rows)
         non_null_rows_block = _write_bitmap_block(output, self._non_null_rows)
-        dictionary_blocks, value_count = self._write_dictionary_and_bitmap_blocks(
-            output)
+        dictionary_blocks = self._write_dictionary_and_bitmap_blocks(output, keys)
         index_block = _write_index_block(output, dictionary_blocks)
         output.write(
             _write_footer(
                 null_rows_block,
                 non_null_rows_block,
                 index_block,
-                value_count,
+                len(keys),
             )
         )
 
-    def _write_dictionary_and_bitmap_blocks(self, output: PositionOutput):
+    def _write_dictionary_and_bitmap_blocks(self, output: PositionOutput, keys: List[bytes]):
         dictionary_blocks = []
         current = _DictionaryBlockBuilder()
-        value_count = 0
 
-        for serialized_key, bitmap in sorted(self._bitmaps.items()):
-            bitmap_block = _write_bitmap_block(output, bitmap)
+        for serialized_key in keys:
+            bitmap_block = _write_bitmap_block(output, self._bitmaps[serialized_key])
             entry = _DictionaryEntry(serialized_key, bitmap_block)
             if (
                 current.has_entries()
@@ -199,17 +198,10 @@ class BitmapIndexWriter:
                 dictionary_blocks.append(_write_dictionary_block(output, current))
                 current = _DictionaryBlockBuilder()
             current.add(entry)
-            value_count += 1
 
         if current.has_entries():
             dictionary_blocks.append(_write_dictionary_block(output, current))
-        return dictionary_blocks, value_count
-
-    def _update_min_max(self, key) -> None:
-        if self._first_key is None or self._comparator(key, self._first_key) < 0:
-            self._first_key = key
-        if self._last_key is None or self._comparator(key, self._last_key) > 0:
-            self._last_key = key
+        return dictionary_blocks
 
     def _file_path(self) -> str:
         return "%s/%s" % (self._index_path, self.file_name)
@@ -224,7 +216,7 @@ def _write_dictionary_block(
     for entry in block.entries:
         data.extend(write_var_len_int(len(entry.key)))
         data.extend(entry.key)
-        data.extend(write_var_len_long(entry.bitmap_block.offset))
+        data.extend(write_var_len_int(entry.bitmap_block.offset))
         data.extend(write_var_len_int(entry.bitmap_block.length))
     block_info = _write_compressible_block(output, bytes(data))
     return _DictionaryBlockMeta(
@@ -243,7 +235,7 @@ def _write_index_block(
     for block in blocks:
         data.extend(write_var_len_int(len(block.first_key)))
         data.extend(block.first_key)
-        data.extend(write_var_len_long(block.offset))
+        data.extend(write_var_len_int(block.offset))
         data.extend(write_var_len_int(block.length))
     return _write_compressible_block(output, bytes(data))
 

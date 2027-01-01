@@ -20,7 +20,7 @@
 import pyarrow as pa
 import pytest
 
-from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.tests.split_utils import split_streaming
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.table.table_factory import is_rust_table
@@ -77,9 +77,8 @@ def _read(catalog):
     scan = builder.new_scan()
     plan = scan.plan()
     if is_rust_table(table):
-        from pypaimon.execution.native.read.plan import NativeTableScan
-        assert isinstance(scan._execution, NativeTableScan)
-        assert scan.file_scanner.plan_files() is not None
+        from pypaimon_rust import TableScan as RustTableScan
+        assert isinstance(scan._execution, RustTableScan)
     rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
     return plan, sorted(rows, key=lambda row: row['id'])
 
@@ -137,14 +136,12 @@ def test_latest_delta_blob_only_positions(tmp_path):
         assert reader.new_read().to_arrow(scan.plan().splits()).to_pydict() == {
             '_ROW_ID': [row_id], 'image': [[b'x', b'y'][row_id]]}
 
-    # Accessing the public file scanner must not enable snapshot index pruning.
+    # A limit must not enable snapshot index pruning on the latest delta.
     reader = table.copy({'scan.mode': 'latest-delta'}).new_read_builder()
     reader.with_filter(reader.new_predicate_builder().is_null('id'))
-    scan = reader.new_scan()
-    scan.file_scanner.limit = 2
+    scan = reader.with_limit(2).new_scan()
     assert reader.new_read().to_arrow(scan.plan().splits()).to_pydict() == {
         'id': [None, None], 'image': [b'x', b'y']}
-    assert scan.file_scanner.skip_level0 is None
 
 
 def test_latest_delta_keeps_only_updated_data_evolution_columns(tmp_path):
@@ -181,8 +178,8 @@ def test_latest_delta_keeps_only_updated_data_evolution_columns(tmp_path):
     scan = reader.new_scan()
     plan = scan.plan()
     if isinstance(table, RustTable):
-        from pypaimon.execution.native.read.plan import NativeTableScan
-        assert isinstance(scan._execution, NativeTableScan)
+        from pypaimon_rust import TableScan as RustTableScan
+        assert isinstance(scan._execution, RustTableScan)
     assert plan_snapshot_id(plan) == 2
     assert all(split_streaming(s) for s in plan.splits())
     assert reader.new_read().to_arrow(plan.splits()).to_pydict() == {

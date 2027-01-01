@@ -28,8 +28,8 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.common.uri_utils import table_relative_path
 from pypaimon.schema.data_types import PyarrowFieldParser, is_blob_type
+from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.table.row.blob import Blob, BlobData, BlobDescriptor
-from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.special_fields import SpecialFields
 
 
@@ -341,7 +341,7 @@ class BlobStore:
             table_commit.close()
 
     def _commit_column_updates(self, updates: Sequence[tuple]) -> None:
-        from pypaimon.write.row_id_plan import capture_row_id_plan
+        from pypaimon.execution.common.row_id import capture_row_id_plan
 
         update_columns = self._column_update_names(updates)
         targets, plan = self._read_update_targets(
@@ -357,13 +357,14 @@ class BlobStore:
             row = dict(target["columns"])
             row.update(columns)
             row[self.key_column] = key
-            rows.append(self._row_to_generic_row(row))
+            rows.append(row)
             row_ids_by_row.append([target["row_id"]])
 
         write_builder = self._raw_table.new_batch_write_builder()
         table_commit = write_builder.new_commit()
         try:
-            updater = write_builder.new_update().new_update_by_row_id(captured)
+            updater = self._raw_table._write.create_row_id_update(
+                self._raw_table, write_builder.commit_user, BATCH_COMMIT_IDENTIFIER, captured)
             messages = updater.update_rows_columns(
                 rows, row_ids_by_row, update_columns)
             if messages:
@@ -391,7 +392,7 @@ class BlobStore:
         read_builder = read_builder.with_projection(projection)
         read_builder = read_builder.with_filter(self._keys_predicate(keys))
         scan = read_builder.new_scan()
-        plan = scan.plan_all()
+        plan = scan.plan(all_files=True)
         table = read_builder.new_read().to_arrow(plan)
 
         targets = {}
@@ -421,12 +422,6 @@ class BlobStore:
         return PutObjectResult(
             key=row[self.key_column],
             size=_blob_size(blob),
-        )
-
-    def _row_to_generic_row(self, row: Mapping[str, object]) -> GenericRow:
-        return GenericRow(
-            [row.get(field.name) for field in self._raw_table.fields],
-            self._raw_table.fields,
         )
 
     def _read_rows(
@@ -520,19 +515,18 @@ class BlobStore:
             )
         if has_reference:
             descriptor = _coerce_descriptor(obj)
-            uri_reader = self._raw_table.file_io.uri_reader_factory.create(descriptor.uri)
-            return Blob.from_descriptor(uri_reader, descriptor)
-        if not has_body:
-            raise ValueError("Blob object spec requires 'body', 'descriptor', or 'uri'.")
-        body = obj.get("body")
-        if isinstance(body, Blob):
+        elif has_body:
+            body = obj["body"]
+            if not isinstance(body, Blob):
+                return BlobData(_body_to_bytes(body))
             try:
                 descriptor = body.to_descriptor()
             except RuntimeError:
                 return body
-            uri_reader = self._raw_table.file_io.uri_reader_factory.create(descriptor.uri)
-            return Blob.from_descriptor(uri_reader, descriptor)
-        return BlobData(_body_to_bytes(body))
+        else:
+            raise ValueError("Blob object spec requires 'body', 'descriptor', or 'uri'.")
+        reader = self._raw_table.file_io.uri_reader_factory.create(descriptor.uri)
+        return Blob.from_descriptor(reader, descriptor)
 
     def _selected_columns(
             self,

@@ -115,7 +115,7 @@ def test_merge_setup_failure_does_not_dispatch_raw_splits(tmp_path, api, paralle
     read = table.copy(_ADVANCED).new_read_builder().new_read()
     splits = splits * parallelism
     read = pickle.loads(pickle.dumps(read))
-    with patch('pypaimon.execution.native.read.builder._native_read_builder',
+    with patch('pypaimon.execution.native.rust_table.RustTable._native_table',
                side_effect=RuntimeError('native setup failed')), patch(
             'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read') as dispatch:
         with pytest.raises(RuntimeError, match='native setup failed'):
@@ -135,14 +135,15 @@ def test_merge_setup_failure_does_not_dispatch_raw_splits(tmp_path, api, paralle
      'Should not define aggregation'),
     ({'sequence.field': 'seq', 'merge-engine': 'first-row'}, 'FIRST_ROW'),
 ])
-def test_invalid_sequence_configuration_is_rejected_before_dispatch(tmp_path, options, match):
+def test_invalid_sequence_configuration_is_rejected_before_reading_rows(tmp_path, options, match):
     table = _table(tmp_path).copy(options)
     with pytest.raises(ValueError, match=match):
-        table.new_read_builder().new_read()
+        table.new_read_builder().new_read().to_arrow([])
 
 
 @pytest.mark.python_only
-def test_python_only_reader_retains_eager_merge_validation(tmp_path):
-    table = _table(tmp_path, _ADVANCED)
+def test_python_reader_rejects_unsupported_merge_before_reading_rows(tmp_path):
+    reader = _table(tmp_path, _ADVANCED).new_read_builder().new_read()
+    # TableRead prepares its execution lazily, even when there are no splits.
     with pytest.raises(NotImplementedError, match='sequence-group'):
-        table.new_read_builder().new_read()
+        reader.to_arrow([])

@@ -21,7 +21,7 @@ from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.schema.table_schema import TableSchema
-from pypaimon.table.simple_table import SimpleTable
+from pypaimon.execution.python.table.simple_table import SimpleTable
 
 
 # Fixed schema matching Java ObjectTable.SCHEMA

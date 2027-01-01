@@ -20,17 +20,27 @@ package org.apache.paimon.flink.action.cdc;
 
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.flink.action.cdc.kafka.KafkaSyncTableAction;
+import org.apache.paimon.flink.sink.cdc.CdcRecord;
+import org.apache.paimon.flink.sink.cdc.CdcRecordUtils;
 import org.apache.paimon.flink.sink.cdc.CdcSchema;
 import org.apache.paimon.flink.sink.cdc.RichCdcMultiplexRecord;
 import org.apache.paimon.flink.sink.cdc.UpdatedDataFieldsProcessFunction;
 import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.BatchTableWrite;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowKind;
 import org.apache.paimon.utils.JsonSerdeUtil;
 
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.JsonNode;
@@ -47,10 +57,13 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 
 /** Tests for single-table CDC schema initialization. */
 class SyncTableActionBaseTest {
@@ -234,6 +247,114 @@ class SyncTableActionBaseTest {
         }
     }
 
+    @Test
+    void testAllowNonStringToStringSchemaEvolution() throws Exception {
+        TypeMapping allowNonStringToString =
+                new TypeMapping(
+                        Collections.singleton(
+                                TypeMapping.TypeMappingMode.ALLOW_NON_STRING_TO_STRING));
+        try (TestingKafkaSyncTableAction action = new TestingKafkaSyncTableAction(warehouse)) {
+            action.withTableConfig(Collections.singletonMap("bucket", "1"));
+            action.sourceSchema =
+                    Schema.newBuilder()
+                            .column("id", DataTypes.INT().notNull())
+                            .column("s", DataTypes.VARCHAR(11))
+                            .column("v", DataTypes.INT().notNull())
+                            .column("w", DataTypes.INT())
+                            .primaryKey("id")
+                            .build();
+            action.beforeBuildingSourceSink();
+            action.writeRecord(1, "init", "123", "20");
+
+            action.sourceSchema =
+                    Schema.newBuilder()
+                            .column("id", DataTypes.INT().notNull())
+                            .column("s", DataTypes.INT().notNull())
+                            .column("v", DataTypes.STRING())
+                            .column("w", DataTypes.STRING().notNull())
+                            .primaryKey("id")
+                            .build();
+            assertThatThrownBy(action::beforeBuildingSourceSink)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining(
+                            "Paimon schema and source table schema are not compatible");
+
+            action.withTypeMapping(allowNonStringToString);
+
+            // Narrow VARCHAR(2) on v (INT holding 123) is rejected before altering the table.
+            action.sourceSchema =
+                    Schema.newBuilder()
+                            .column("id", DataTypes.INT().notNull())
+                            .column("s", DataTypes.INT().notNull())
+                            .column("v", DataTypes.VARCHAR(2))
+                            .column("w", DataTypes.STRING().notNull())
+                            .primaryKey("id")
+                            .build();
+            assertThatThrownBy(action::beforeBuildingSourceSink)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining(
+                            "Paimon schema and source table schema are not compatible");
+            assertThatThrownBy(
+                            () ->
+                                    action.evolveSchema(
+                                            CdcSchema.newBuilder()
+                                                    .column("id", DataTypes.INT().notNull())
+                                                    .column("s", DataTypes.INT().notNull())
+                                                    .column("v", DataTypes.VARCHAR(2))
+                                                    .column("w", DataTypes.STRING().notNull())
+                                                    .primaryKey("id")
+                                                    .build()))
+                    .isInstanceOf(UnsupportedOperationException.class);
+
+            // Sufficient string widths succeed and preserve historical value 123 intact.
+            action.sourceSchema =
+                    Schema.newBuilder()
+                            .column("id", DataTypes.INT().notNull())
+                            .column("s", DataTypes.INT().notNull())
+                            .column("v", DataTypes.VARCHAR(11))
+                            .column("w", DataTypes.STRING().notNull())
+                            .primaryKey("id")
+                            .build();
+            action.beforeBuildingSourceSink();
+
+            // First schema event keeps s as VARCHAR(11) and widens v to VARCHAR(11), w to STRING.
+            action.evolveSchema(
+                    CdcSchema.newBuilder()
+                            .column("id", DataTypes.INT().notNull())
+                            .column("s", DataTypes.INT().notNull())
+                            .column("v", DataTypes.VARCHAR(11))
+                            .column("w", DataTypes.STRING().notNull())
+                            .primaryKey("id")
+                            .build());
+            assertThat(action.fileStoreTable().schema().fields())
+                    .extracting(DataField::name, DataField::type)
+                    .containsExactly(
+                            tuple("id", DataTypes.INT().notNull()),
+                            tuple("s", DataTypes.VARCHAR(11)),
+                            tuple("v", DataTypes.VARCHAR(11)),
+                            tuple("w", DataTypes.STRING()));
+
+            // Write full-width INT into kept VARCHAR(11) and strings into evolved v/w, then read.
+            action.writeRecord(2, "-2147483648", "hello", "world");
+            assertThat(action.readRecords())
+                    .containsExactlyInAnyOrder("1,init,123,20", "2,-2147483648,hello,world");
+
+            // Primary key type change (INT -> STRING) is rejected at startup.
+            action.sourceSchema =
+                    Schema.newBuilder()
+                            .column("id", DataTypes.STRING().notNull())
+                            .column("s", DataTypes.INT().notNull())
+                            .column("v", DataTypes.STRING())
+                            .column("w", DataTypes.STRING().notNull())
+                            .primaryKey("id")
+                            .build();
+            assertThatThrownBy(action::beforeBuildingSourceSink)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining(
+                            "Paimon schema and source table schema are not compatible");
+        }
+    }
+
     private static class TestingKafkaSyncTableAction extends KafkaSyncTableAction
             implements AutoCloseable {
 
@@ -305,6 +426,47 @@ class SyncTableActionBaseTest {
                 function.close();
             }
             fileStoreTable = (FileStoreTable) catalog.getTable(identifier);
+        }
+
+        private void writeRecord(int id, String s, String v, String w) throws Exception {
+            Map<String, String> data = new HashMap<>();
+            data.put("id", String.valueOf(id));
+            data.put("s", s);
+            data.put("v", v);
+            data.put("w", w);
+            GenericRow row =
+                    CdcRecordUtils.toGenericRow(
+                                    new CdcRecord(RowKind.INSERT, data),
+                                    fileStoreTable.schema().fields(),
+                                    false)
+                            .orElseThrow(AssertionError::new);
+            BatchWriteBuilder writeBuilder = fileStoreTable.newBatchWriteBuilder();
+            try (BatchTableWrite write = writeBuilder.newWrite();
+                    BatchTableCommit commit = writeBuilder.newCommit()) {
+                write.write(row);
+                commit.commit(write.prepareCommit());
+            }
+        }
+
+        private List<String> readRecords() throws Exception {
+            ReadBuilder readBuilder = fileStoreTable.newReadBuilder();
+            List<String> rows = new ArrayList<>();
+            try (RecordReaderIterator<InternalRow> it =
+                    new RecordReaderIterator<>(
+                            readBuilder.newRead().createReader(readBuilder.newScan().plan()))) {
+                while (it.hasNext()) {
+                    InternalRow r = it.next();
+                    rows.add(
+                            r.getInt(0)
+                                    + ","
+                                    + r.getString(1)
+                                    + ","
+                                    + r.getString(2)
+                                    + ","
+                                    + r.getString(3));
+                }
+            }
+            return rows;
         }
 
         @Override

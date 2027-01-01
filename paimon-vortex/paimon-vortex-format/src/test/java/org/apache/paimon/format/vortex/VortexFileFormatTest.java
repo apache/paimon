@@ -58,7 +58,7 @@ public class VortexFileFormatTest {
                 new VortexFileFormat(
                         new FileFormatFactory.FormatContext(new Options(), 1024, 1024));
         RowType rowType = RowType.of(DataTypes.INT(), DataTypes.STRING());
-        assertDoesNotThrow(() -> format.createReaderFactory(rowType, rowType, null));
+        assertDoesNotThrow(() -> format.createReaderFactory(() -> rowType, rowType, null));
     }
 
     @Test

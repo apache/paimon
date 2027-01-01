@@ -34,6 +34,7 @@ import org.apache.paimon.catalog.TableMetadata;
 import org.apache.paimon.client.ClientPool;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.cache.CachingFileIO;
 import org.apache.paimon.hive.pool.CachedClientPool;
 import org.apache.paimon.operation.FileStoreScan;
 import org.apache.paimon.operation.Lock;
@@ -972,19 +973,21 @@ public class HiveCatalog extends AbstractCatalog {
     @Override
     public org.apache.paimon.table.Table getTable(Identifier identifier)
             throws TableNotExistException {
-        // Hive table's location can be arbitrarily specified (inherited from the database) and may
-        // use a schema different from that of the default warehouse. Even though it is not an
-        // external table in this case, the FileIO still needs to be obtained based on the path.
         return CatalogUtils.loadTable(
                 this,
                 identifier,
-                this::fileIO,
-                this::fileIO,
+                this::fileIOForTable,
+                this::fileIOForTable,
                 this::loadTableMetadata,
                 lockFactory().orElse(null),
                 lockContext().orElse(null),
                 context,
                 false);
+    }
+
+    private FileIO fileIOForTable(Path path) {
+        // Even a managed Hive table can inherit a different file system from its database.
+        return CachingFileIO.wrapWithCachingIfNeeded(fileIO(path), context, cacheManager);
     }
 
     @Override

@@ -22,11 +22,11 @@ import pyarrow as pa
 import pytest
 from unittest.mock import patch
 
+from pypaimon.tests.commit_utils import is_native_writer
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.row_kind import RowKind
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 def _table(tmp_path, options=None, with_op=False):
@@ -46,12 +46,12 @@ def _write(table, rows, stream=False):
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     if isinstance(table, RustTable):
-        assert isinstance(writer, NativeTableWrite)
+        assert is_native_writer(writer)
     try:
         for values, kind in rows:
             writer.write_row(GenericRow(values, table.fields, kind))
         if isinstance(table, RustTable):
-            assert writer._native_writer is not None
+            assert is_native_writer(writer)
         if stream:
             commit.commit(writer.prepare_commit(1), 1)
         else:
@@ -126,8 +126,8 @@ def test_mixed_arrow_and_row_writes_preserve_kinds(tmp_path, row_first, producer
                 {'id': [1], 'value': [10]}, schema=schema))
             writer.write_row(GenericRow([1, 20], table.fields, RowKind.DELETE))
         if isinstance(table, RustTable):
-            assert isinstance(writer, NativeTableWrite)
-            assert writer._native_writer is not None
+            assert is_native_writer(writer)
+            assert is_native_writer(writer)
         commit.commit(writer.prepare_commit())
     finally:
         writer.close()
@@ -149,7 +149,7 @@ def test_input_changelog_retry_preserves_published_chunks_and_all_inputs(tmp_pat
             schema=pa.schema([('id', pa.int64()), ('value', pa.int64())])))
         # Delay rolling until prepare so a retry can preserve already published
         # log chunks. These rows fold into one data row, but remain three logs.
-        bucket_writer = next(iter(writer._execution.file_store_write.data_writers.values()))
+        bucket_writer = next(iter(writer.file_store_write.data_writers.values()))
         bucket_writer.target_file_size = 1
         original = table.file_io.write_parquet
         state = {'changelogs': 0, 'failed': False}

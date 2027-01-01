@@ -20,7 +20,7 @@ import pyarrow as pa
 from pypaimon import PaimonVirtualFileSystem, Schema
 from pypaimon.execution.python.table.object.object_table import ObjectTable
 from pypaimon.execution.python.table.object.object_split import ObjectSplit
-from pypaimon.read.split import is_native_split
+from pypaimon.table.source.split import is_native_split
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 
@@ -103,6 +103,7 @@ class RESTObjectTableTest(RESTBaseTest):
         self.assertEqual(len(splits), 1)
         if isinstance(table, ObjectTable):
             self.assertIsInstance(splits[0], ObjectSplit)
+            self.assertEqual(scan.plan(all_files=True).splits(), splits)
         else:
             self.assertTrue(is_native_split(splits[0]))
 

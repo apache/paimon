@@ -28,7 +28,7 @@ import pyarrow.dataset as ds
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.read.split import split_files
+from pypaimon.table.source.split import split_files
 from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.execution.python.read.predicate import evaluate, predicate_to_arrow
 from pypaimon.schema.arrow_schema import read_arrow_schema

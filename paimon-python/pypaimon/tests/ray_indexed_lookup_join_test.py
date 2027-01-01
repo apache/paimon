@@ -19,6 +19,7 @@ from collections import Counter
 from contextlib import closing
 from importlib import import_module
 import json
+import pickle
 import subprocess
 import sys
 import textwrap
@@ -86,6 +87,7 @@ def records(batches):
 @pytest.mark.parametrize("kind", ["btree", "bitmap"])
 def test_index_lookup_preserves_duplicates_and_nulls(lookup, kind):
     table, _ = lookup
+    assert not hasattr(table.new_read_builder(), "new_indexed_lookup")
     table.create_global_index("col0", kind)
     lookup_batch = worker(table)
     try:
@@ -173,7 +175,7 @@ def test_projection_type_and_auth_validation(lookup):
 
 
 def test_unsupported_indexes_do_not_satisfy_preflight(lookup):
-    from pypaimon.index.index_file_handler import IndexFileHandler
+    from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
     table, _ = lookup
     entries = [SimpleNamespace(index_file=SimpleNamespace(index_type="fm", global_index_meta=object()),
                                partition=None)]
@@ -181,7 +183,7 @@ def test_unsupported_indexes_do_not_satisfy_preflight(lookup):
     def scan(handler, snapshot, entry_filter=None):
         return [entry for entry in entries if entry_filter is None or entry_filter(entry)]
 
-    with patch.object(IndexFileHandler, "scan", scan):
+    with patch.object(IndexManifestFile, "read_snapshot", scan):
         with pytest.raises(ValueError, match="BTree or Bitmap"):
             _prepare_lookup(table, "col0")
 
@@ -235,6 +237,34 @@ def test_lookup_uses_only_rust_index_execution(lookup, kind):
 
 @pytest.mark.parametrize("lookup", [False, True], indirect=True, ids=["python", "native"])
 @pytest.mark.execution_defaults
+def test_lookup_uses_full_snapshot_for_windowed_table(lookup):
+    table, _ = lookup
+    table.create_global_index("col0", "btree")
+    table = table.copy({"scan.file-creation-time-millis": "4102444800000"})
+    prepared = pickle.loads(pickle.dumps(_prepare_lookup(table, "col0")))
+    with closing(_LookupBatch(prepared, SOURCE_SCHEMA, "col00", "col0", SCHEMA.names, None, 2)) as actor:
+        assert sum(records(actor(SOURCE)).values()) == 5
+
+
+@pytest.mark.parametrize("lookup", [True], indirect=True)
+@pytest.mark.execution_defaults
+def test_worker_reuses_captured_index_after_pickle(lookup):
+    table, _ = lookup
+    table.create_global_index("col0", "btree")
+    import pypaimon_rust
+    prepared = _prepare_lookup(table, "col0")
+    assert isinstance(prepared[1], pypaimon_rust.IndexedLookup)
+    captured = pickle.dumps(prepared)
+    write_rows(table, [{"col0": 1, "value": "later"}])
+    with patch("pypaimon_rust.ReadBuilder.new_indexed_lookup", side_effect=AssertionError("Worker replanned")):
+        with closing(_LookupBatch(pickle.loads(captured), SOURCE_SCHEMA, "col00", "col0",
+                                  SCHEMA.names, None, 2)) as actor:
+            assert records(actor(SOURCE)) == Counter({
+                (1, "x", "a"): 1, (1, "y", "a"): 1, (1, "x", "b"): 1, (1, "y", "b"): 1, (2, "z", "c"): 1})
+
+
+@pytest.mark.parametrize("lookup", [False, True], indirect=True, ids=["python", "native"])
+@pytest.mark.execution_defaults
 def test_snapshot_and_original_filter(lookup):
     table, _ = lookup
     table.create_global_index("col0", "btree")
@@ -257,7 +287,7 @@ def test_existing_time_travel_view_is_preserved(lookup):
     historical = table.copy({"scan.snapshot-id": str(snapshot.id)})
     write_rows(table, [{"col0": 1, "value": "later"}])
     pinned = _prepare_lookup(historical, "col0")
-    assert pinned._read_snapshot.id == snapshot.id
+    assert pinned[0].resolve_snapshot().id == snapshot.id
     lookup_batch = _LookupBatch(pinned, SOURCE_SCHEMA, "col00", "col0", SCHEMA.names, None, 2)
     try:
         assert sum(records(lookup_batch(SOURCE)).values()) == 5

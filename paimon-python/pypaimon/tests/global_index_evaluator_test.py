@@ -70,6 +70,14 @@ def _result_of(*row_ids):
 
 class GlobalIndexEvaluatorTest(unittest.TestCase):
 
+    def test_integer_index_requires_representable_literals(self):
+        for name, bits in [('TINYINT', 8), ('SMALLINT', 16), ('INT', 32), ('INTEGER', 32), ('BIGINT', 64)]:
+            field = DataField(0, 'v', AtomicType(name))
+            evaluator = GlobalIndexEvaluator([field], lambda field: self.fail('Unsafe index lookup'))
+            for value in (2.5, Decimal('-1.5'), True, 1 << (bits - 1), -(1 << (bits - 1)) - 1):
+                for method in ('in', 'notIn', 'between'):
+                    self.assertIsNone(evaluator.evaluate(Predicate(method, 0, 'v', [1, value])))
+
     def test_decimal_literals_cannot_round_to_an_index_key(self):
         for precision in [10, 38]:
             field = DataField(0, 'amount', AtomicType('DECIMAL(%d,2)' % precision))

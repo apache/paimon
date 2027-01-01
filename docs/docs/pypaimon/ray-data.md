@@ -304,9 +304,11 @@ append-only partitions should use the default mode or
 For non-HASH_FIXED append-only tables, the dataset is written as-is.
 Postpone-bucket tables (`bucket = -2`) follow
 `postpone.batch-write-fixed-bucket` (default: `true`). Existing partitions
-reuse their bucket count; new partitions infer one from the configured target
-row count or size. Ray materializes the input for this global plan, then groups
-by partition and bucket. Each complete group is written by one writer inside
+reuse their bucket count on append. For new or overwritten partitions, the
+writer uses `postpone.default-bucket-num` when set or estimates a count from
+the target rows or size per bucket. When the writer needs partition statistics,
+Ray materializes the input before grouping by partition and bucket. Each
+complete group is written by one writer inside
 `map_groups()`, including when its input spans multiple Ray blocks. Each group
 must fit in memory on one node. Set
 `hash_fixed_precluster="off"` to retain `bucket-postpone` writes. Fixed-bucket
@@ -315,12 +317,6 @@ CROSS_PARTITION primary-key Ray writes are not supported and fail fast,
 including the default dynamic-bucket primary-key table (`bucket = -1`).
 Ray write tasks create independent Paimon writers, which can assign
 overlapping buckets or sequence numbers for those modes.
-
-With `native.enabled=true` on the catalog, fixed and postpone input bucket routing runs
-in Rust, including POSTPONE per-partition input statistics and bucket-count
-inference. Ray still materializes, groups, and schedules the input; workers
-reconstruct native routing state from the shared plan. The grouping and
-single-writer ownership rules above remain the same.
 
 **Parameters:**
 - `dataset`: the Ray Dataset to write.
@@ -378,8 +374,13 @@ table_write.write_ray(
 table_write.close()
 ```
 
-An explicit `new_postpone_fixed_bucket_write_builder()` also enables the
-real-bucket path without setting `hash_fixed_precluster`.
+Calling `new_postpone_fixed_bucket_write_builder()` also enables the
+real-bucket path without setting `hash_fixed_precluster`. Pass a dictionary
+to the builder's `with_bucket_plan()` method to skip the Ray statistics pass.
+For example, `builder.with_bucket_plan({("a",): 3, ("b",): 5})` assigns three
+buckets to partition `a` and five to `b`. Use tuples in partition key order,
+or `()` for an unpartitioned table. If an input partition is missing from
+the dictionary, the write fails before commit.
 
 ### Overwrite
 

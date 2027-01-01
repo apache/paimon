@@ -18,13 +18,13 @@
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.common.external_path_provider import global_index_external_paths
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
-from pypaimon.index.index_file_handler import IndexFileHandler
 
 
 pytestmark = pytest.mark.execution_defaults
@@ -137,7 +137,7 @@ def test_python_external_bucket_index_writes_and_reads(tmp_path, dynamic, use_pa
             commit.commit(builder.new_update().delete_by_row_id(rows))
         finally:
             commit.close()
-    entries = IndexFileHandler(table).scan(table.snapshot_manager().get_latest_snapshot())
+    entries = IndexManifestFile(table).read_snapshot(table.latest_snapshot())
     assert len(entries) == len(roots)
     paths = [entry.index_file.external_path for entry in entries]
     assert {path.rsplit('/', 1)[0] for path in paths} == roots
@@ -166,7 +166,7 @@ def test_bucket_index_in_data_directory_uses_data_roots(tmp_path, dynamic):
             commit.commit(messages)
         finally:
             commit.close()
-    entries = IndexFileHandler(table).scan(table.snapshot_manager().get_latest_snapshot())
+    entries = IndexManifestFile(table).read_snapshot(table.latest_snapshot())
     assert entries
     for entry in entries:
         path = entry.index_file.external_path
@@ -190,7 +190,7 @@ def test_external_paths_option_allows_append_and_column_update(tmp_path):
     reader = table.new_read_builder()
     rows = reader.new_read().to_arrow(reader.new_scan().plan().splits()).sort_by('id').to_pylist()
     assert rows == [{'id': 1, 'value': 11}, {'id': 2, 'value': 20}]
-    assert not IndexFileHandler(table).scan(table.snapshot_manager().get_latest_snapshot())
+    assert not IndexManifestFile(table).read_snapshot(table.latest_snapshot())
 
 
 def test_external_paths_option_does_not_block_reading_or_aborting_existing_dv(tmp_path):

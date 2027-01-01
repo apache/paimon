@@ -33,12 +33,15 @@ import pyarrow as pa
 
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.tests.catalog_errors import raises_catalog_error
+from pypaimon.tests.table_utils import schema_file_path
 from pypaimon import CatalogFactory, Schema
+from pypaimon.branch.branch_manager import BranchManager
 from pypaimon.catalog.catalog_exception import (BranchAlreadyExistException,
                                                 BranchNotExistException,
                                                 TableNotExistException,
                                                 TagNotExistException)
 from pypaimon.common.identifier import Identifier
+from pypaimon.consumer import Consumer
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
 
@@ -175,6 +178,17 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
                 self.identifier, "b1", tag_name="absent_tag")
         self.assertIn("absent_tag", str(cm.value))
 
+    def test_pinned_view_only_creates_branch_from_explicit_tag(self):
+        table = self.catalog.get_table(self.identifier)
+        table.create_tag('saved')
+        for view in (table.pin_read_view(), table.copy({'scan.tag-name': 'saved'})):
+            with self.assertRaisesRegex(ValueError, 'branch head'):
+                view.create_branch('invalid')
+            with self.assertRaisesRegex(ValueError, 'branch head'):
+                view.branch_manager().fast_forward('invalid')
+        table.pin_read_view().create_branch('from_tag', tag_name='saved')
+        self.assertIn('from_tag', table.branch_manager().branches())
+
     def test_create_branch_from_existing_tag(self):
         # The from-tag happy path: create_tag then create_branch(tag_name=...)
         # must land the branch files under ``branch/branch-<name>/`` and not
@@ -187,6 +201,26 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
             table.table_path.rstrip('/'))
         self.assertTrue(os.path.isdir(branch_root))
         self.assertTrue(os.path.isfile("{}/tag/tag-t1".format(branch_root)))
+
+    def test_metadata_managers_follow_the_table_branch(self):
+        table = self.catalog.get_table(self.identifier)
+        table.create_tag("saved")
+        self.catalog.create_branch(self.identifier, "dev", tag_name="saved")
+        branch = self.catalog.get_table(Identifier(
+            self.identifier.get_database_name(), self.identifier.get_table_name(), branch="dev"))
+
+        tags = branch.tag_manager()
+        self.assertEqual(tags.tag_path("saved"), table.table_path.rstrip('/') + "/branch/branch-dev/tag/tag-saved")
+        self.assertEqual(tags.get_or_throw("saved").id, table.tag_manager().get_or_throw("saved").id)
+        with self.assertRaisesRegex(ValueError, "missing"):
+            tags.get_or_throw("missing")
+
+        table.consumer_manager().reset_consumer("job", Consumer(1))
+        consumers = branch.consumer_manager()
+        self.assertIsNone(consumers.consumer("job"))
+        consumers.reset_consumer("job", Consumer(2))
+        self.assertEqual(table.consumer_manager().with_branch("dev").consumer("job").next_snapshot, 2)
+        self.assertEqual(consumers.with_branch(None).consumer("job").next_snapshot, 1)
 
     def test_create_branch_from_tag_after_snapshot_expired(self):
         table = self.catalog.get_table(self.identifier)
@@ -526,7 +560,7 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
         self._write(branch, pa.table(branch_row))
         self._write(table, pa.table(main_row))
         expected = self._read(branch).sort_by("id").to_pydict()
-        schema_path = table.schema_manager._to_schema_path(schema_id)
+        schema_path = schema_file_path(table, schema_id)
         copy_file = self.catalog.file_io.copy_file
 
         def fail_copy(source, target, overwrite=False):
@@ -620,12 +654,12 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
         table = self.catalog.get_table(self.identifier)
         table.create_tag("base")
         self.catalog.create_branch(self.identifier, "b1", tag_name="base")
-        branch = self._fresh_table("b1")
+        branch_root = BranchManager.branch_path(table.table_path, "b1")
         self._write(table, pa.table({"id": [4], "value": ["main"]}))
         expected_snapshot = table.snapshot_manager().get_latest_snapshot()
         list_status = table.file_io.list_status
 
-        for directory in (branch.snapshot_manager().snapshot_dir, branch.schema_manager.schema_path):
+        for directory in (f"{branch_root}/snapshot", f"{branch_root}/schema"):
             with self.subTest(directory=directory):
                 def incomplete_listing(path):
                     return [] if path == directory else list_status(path)
@@ -634,7 +668,7 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
                     with self.assertRaises(RuntimeError) as cm:
                         self.catalog.fast_forward(self.identifier, "b1")
                 self.assertIn("Incomplete snapshot or schema metadata", str(cm.exception.__cause__))
-                main = self._fresh_table()
+                main = self._python_file_io_catalog().get_table(self.identifier)
                 self.assertEqual(main.snapshot_manager().get_latest_snapshot(), expected_snapshot)
                 self.assertEqual(
                     self._read(main).sort_by("id").to_pydict(),
@@ -724,7 +758,7 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
         catalog, options, expected = self._prepare_cached_fast_forward(disk)
         main = catalog.get_table(self.identifier)
         target_path = (main.snapshot_manager().get_snapshot_path(2) if metadata == "snapshot"
-                       else main.schema_manager._to_schema_path(1))
+                       else schema_file_path(main, 1))
         copy_file = catalog.file_io.copy_file
 
         def fail_copy(source, target, overwrite=False):

@@ -28,14 +28,14 @@ import pyarrow.compute as pc
 import pytest
 
 from pypaimon import Schema
-from pypaimon.write.row_id_conflict import message_snapshot
+from pypaimon.execution.common.row_id import message_snapshot
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, ErrorResponse
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.execution.native.write.native_update import NativeShardTableUpdator, create_native_update
+from pypaimon_rust import ShardTableUpdator as RustShardTableUpdator
 
 
 native = pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
@@ -88,7 +88,7 @@ def _native_only(stack, table):
                 'PythonTableUpdateByRowId._load_existing_files_info',
                 'pypaimon.execution.python.write.table_upsert_by_key.PythonTableUpsert._upsert_partition',
                 'pypaimon.execution.python.write.table_delete.PythonTableDeleteByRowId._scan_anchor_ranges',
-                'pypaimon.write.table_update.ShardTableUpdator',
+                'pypaimon.execution.python.write.table_update.ShardTableUpdator',
                 'pypaimon.execution.python.write.merge_into._build_tables',
                 'pypaimon.read.table_read.TableRead.to_arrow'):
             stack.enter_context(patch(method, side_effect=AssertionError('Python mutation fallback')))
@@ -130,7 +130,7 @@ def _operate(update, operation, stream=False, assignment=None):
                     updater.update_by_arrow_batch(pa.record_batch([pc.multiply(batch['id'], 100)], names=['value']))
             return updater.prepare_commit()
         finally:
-            if isinstance(updater, NativeShardTableUpdator):
+            if isinstance(updater, RustShardTableUpdator):
                 updater.close()
     if operation == 'merge':
         source = pa.Table.from_pylist([dict(id=1, value=11, name='A'), dict(id=4, value=40, name='d')],
@@ -252,17 +252,15 @@ def _restricted(server, table, policy):
 
 def _new_update_executor(table, entrypoint):
     from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-    from pypaimon.write.table_delete import TableDeleteByRowId
-    from pypaimon.write.table_update import ShardTableUpdator
-    from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+    from pypaimon.execution.common.row_id import create_shard_update_execution
 
     builder = table.new_stream_write_builder() if entrypoint == 'stream' else table.new_batch_write_builder()
     if entrypoint == 'direct-update':
-        return TableUpdateByRowId(table, builder.commit_user, BATCH_COMMIT_IDENTIFIER)
+        return table._write.create_row_id_update(table, builder.commit_user, BATCH_COMMIT_IDENTIFIER, None)
     if entrypoint == 'direct-delete':
-        return TableDeleteByRowId(table)
+        return builder.new_update().delete_by_row_id([0])
     if entrypoint == 'direct-shard':
-        return ShardTableUpdator(table, ['id'], ['value'], builder.commit_user, 0, 1)
+        return create_shard_update_execution(table, ['id'], ['value'], builder.commit_user, 0, 1)
     update = builder.new_update().with_update_type(['value'])
     update.with_read_projection(['id'])
     return update.new_shard_updator(0, 1)
@@ -292,9 +290,9 @@ def test_update_authorization_precedes_io(rest_catalog, entrypoint, policy):
 
 
 @pytest.mark.parametrize('entrypoint,native_factory', [
-    ('batch', 'create_native_shard_updator'), ('stream', 'create_native_shard_updator'),
-    ('direct-shard', 'create_native_shard_updator'), ('direct-update', 'create_native_update_by_row_id'),
-    ('direct-delete', 'create_native_row_id_delete')])
+    ('batch', 'shard_updator'), ('stream', 'shard_updator'),
+    ('direct-shard', 'shard_updator'), ('direct-update', 'worker_update'),
+    ('direct-delete', 'delete_by_row_id')])
 @pytest.mark.execution_defaults
 def test_preparation_permission_refusal_is_not_retried_in_python(rest_catalog, entrypoint, native_factory):
     catalog, server = rest_catalog
@@ -305,7 +303,8 @@ def test_preparation_permission_refusal_is_not_retried_in_python(rest_catalog, e
         authorize = stack.enter_context(patch.object(
             server, '_table_query_auth_handle', wraps=server._table_query_auth_handle))
         native = stack.enter_context(patch(
-            'pypaimon.execution.native.write.native_update.' + native_factory, side_effect=failure))
+            ('pypaimon_rust.BatchTableUpdate.' if entrypoint == 'direct-delete' else
+             'pypaimon.execution.native.write.native_update.') + native_factory, side_effect=failure))
         python = [stack.enter_context(patch(
             'pypaimon.execution.python.write.' + name,
             side_effect=AssertionError('Permission refusal selected Python')))
@@ -359,9 +358,10 @@ def test_authorized_delete_still_requires_deletion_vectors(rest_catalog, operati
 def test_guarded_native_update_resolves_the_rest_table_instead_of_switching_to_python(rest_catalog):
     catalog, _ = rest_catalog
     table = _table(catalog)
-    with patch('pypaimon.execution.native.write.native_update._native_table') as create:
-        create_native_update(table, 'test', ['value'])
-    create.assert_called_once_with(table)
+    with patch('pypaimon.execution.native.table._native_table') as create:
+        update = table.new_batch_write_builder().with_commit_user('test').new_update().with_update_type(['value'])
+    create.assert_called_with(table)
+    update._update.with_update_type.assert_called_once_with(['value'])
 
 
 @pytest.mark.parametrize('policy', ['whole', 'denied', 'filter', 'mask'])
@@ -416,8 +416,10 @@ def test_native_update_uses_only_rust_authorization(rest_catalog):
     table = _table(catalog)
     with patch('pypaimon.execution.python.catalog.catalog_environment.CatalogEnvironment.table_query_auth',
                side_effect=AssertionError('Python authorization')):
-        from pypaimon_rust import BatchTableUpdate
-        assert isinstance(create_native_update(table, 'test', ['value']), BatchTableUpdate)
+        from pypaimon_rust import BatchTableUpdate as RustBatchTableUpdate
+        update = table.new_batch_write_builder().with_commit_user('test').new_update().with_update_type(['value'])
+        assert isinstance(update._update, RustBatchTableUpdate)
+        assert update.update_by_arrow_with_row_id(pa.table({'_ROW_ID': [0], 'value': [11]}))
 
 
 def test_unrestricted_empty_target_merge_evaluates_insert_in_rust_or_python(rest_catalog):
