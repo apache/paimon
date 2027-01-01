@@ -23,6 +23,7 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.consumer.ConsumerManager;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.io.cache.FileReadCache;
@@ -171,6 +172,15 @@ public interface FileStoreTable extends DataTable {
 
     /** Doesn't change table schema even when there exists time travel scan options. */
     FileStoreTable copyWithoutTimeTravel(Map<String, String> dynamicOptions);
+
+    /** Use a job-specific FileIO for all branches, or retain their own FileIO if null. */
+    default FileStoreTable copyWithoutTimeTravel(
+            Map<String, String> dynamicOptions, @Nullable FileIO jobIO) {
+        if (jobIO == null || jobIO == fileIO()) {
+            return copyWithoutTimeTravel(dynamicOptions);
+        }
+        throw new UnsupportedOperationException("Cannot replace FileIO for " + getClass());
+    }
 
     /** TODO: this method is weird, old options will overwrite new options. */
     FileStoreTable copyWithLatestSchema();

@@ -26,6 +26,7 @@ import org.apache.paimon.options.Options;
 import java.io.IOException;
 import java.io.Serializable;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
@@ -43,6 +44,34 @@ public class ResolvingFileIO implements FileIO {
     private final Map<CacheKey, FileIO> fileIOMap = new ConcurrentHashMap<>();
 
     private CatalogContext context;
+    private Map<String, String> overrides;
+
+    @Override
+    public FileIO withRuntimeContext(Map<String, String> context) {
+        Map<String, String> settings = new HashMap<>();
+        context.forEach(
+                (key, value) -> {
+                    if (key.startsWith(HadoopJobOptions.PREFIX)) {
+                        settings.put(key, value);
+                    }
+                });
+        if (settings.isEmpty() ? overrides == null : settings.equals(overrides)) {
+            return this;
+        }
+        ResolvingFileIO copy = new ResolvingFileIO();
+        copy.context = this.context;
+        copy.overrides = settings.isEmpty() ? null : settings;
+        return copy;
+    }
+
+    @Override
+    public void close() {
+        if (overrides != null
+                || context.options().getBoolean(HadoopJobOptions.ISOLATE_CLIENT, false)) {
+            org.apache.paimon.utils.IOUtils.closeAllQuietly(fileIOMap.values());
+            fileIOMap.clear();
+        }
+    }
 
     // TODO, how to decide the real fileio is object store or not?
     @Override
@@ -170,7 +199,8 @@ public class ResolvingFileIO implements FileIO {
                 cacheKey,
                 k -> {
                     try {
-                        return FileIO.get(path, context);
+                        FileIO io = FileIO.get(path, context);
+                        return overrides == null ? io : io.withRuntimeContext(overrides);
                     } catch (IOException e) {
                         throw new RuntimeException(e);
                     }

@@ -438,8 +438,14 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
 
     @Override
     public FileStoreTable copyWithoutTimeTravel(Map<String, String> dynamicOptions) {
+        return copyWithoutTimeTravel(dynamicOptions, null);
+    }
+
+    @Override
+    public FileStoreTable copyWithoutTimeTravel(
+            Map<String, String> dynamicOptions, @Nullable FileIO jobIO) {
         checkImmutability(dynamicOptions);
-        return copyInternal(dynamicOptions, false);
+        return copyInternal(dynamicOptions, false, jobIO);
     }
 
     private void checkImmutability(Map<String, String> dynamicOptions) {
@@ -477,6 +483,11 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
 
     protected FileStoreTable copyInternal(
             Map<String, String> dynamicOptions, boolean tryTimeTravel) {
+        return copyInternal(dynamicOptions, tryTimeTravel, null);
+    }
+
+    private FileStoreTable copyInternal(
+            Map<String, String> dynamicOptions, boolean tryTimeTravel, @Nullable FileIO jobIO) {
         Map<String, String> options = new HashMap<>(tableSchema.options());
 
         // merge dynamic options into schema.options
@@ -526,7 +537,7 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
                     () -> schemaManager().listAll(), new CoreOptions(newTableSchema.options()));
         }
 
-        FileStoreTable copied = copy(newTableSchema);
+        FileStoreTable copied = jobIO == null ? copy(newTableSchema) : copy(newTableSchema, jobIO);
         if (copied instanceof AbstractFileStoreTable) {
             ((AbstractFileStoreTable) copied).appliedDynamicOptionKeys = mergedDynamicOptionKeys;
         }
@@ -556,6 +567,10 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
 
     @Override
     public FileStoreTable copy(TableSchema newTableSchema) {
+        return copy(newTableSchema, fileIO);
+    }
+
+    private FileStoreTable copy(TableSchema newTableSchema, FileIO fileIO) {
         AbstractFileStoreTable copied =
                 newTableSchema.primaryKeys().isEmpty()
                         ? new AppendOnlyFileStoreTable(

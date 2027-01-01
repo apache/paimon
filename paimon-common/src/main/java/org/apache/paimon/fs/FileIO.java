@@ -77,6 +77,16 @@ public interface FileIO extends Serializable, Closeable {
     /** Configure by {@link CatalogContext}. */
     void configure(CatalogContext context);
 
+    /**
+     * Return the FileIO to use for this job. Implementations with job-specific state should return
+     * a separate instance so other plans can keep using the catalog FileIO. The default delegates
+     * to the legacy setter for compatibility with existing implementations.
+     */
+    default FileIO withRuntimeContext(Map<String, String> options) {
+        setRuntimeContext(options);
+        return this;
+    }
+
     /** Set filesystem options at runtime. Usually used for job-level settings. */
     default void setRuntimeContext(Map<String, String> options) {}
 

@@ -90,11 +90,17 @@ The first approach is recommended.
 
 If you do not want to include the value of the environment variable, you can configure `hadoop-conf-loader` to `option`.
 
+To tune Paimon reads and writes for a Flink job, see
+[Hadoop read and write options](../flink/configuration#hadoop-read-and-write-options).
+
 </TabItem>
 
 <TabItem value="hive-spark" label="Hive/Spark">
 
 HDFS Configuration is available directly through the computation cluster, see cluster configuration of Hive and Spark for details.
+
+For Spark, use `--conf spark.hadoop.<key>=<value>` at startup. See
+[Application-wide Hadoop settings](../spark/configuration#application-wide-hadoop-settings).
 
 </TabItem>
 

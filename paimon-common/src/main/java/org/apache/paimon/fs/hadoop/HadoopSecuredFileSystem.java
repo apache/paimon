@@ -214,6 +214,30 @@ public class HadoopSecuredFileSystem extends FileSystem {
     public static FileSystem trySecureFileSystem(
             FileSystem fileSystem, Options options, Configuration configuration)
             throws IOException {
+        UserGroupInformation login = loginUser(options, configuration);
+        return login == null ? fileSystem : new HadoopSecuredFileSystem(fileSystem, login);
+    }
+
+    static FileSystem newInstance(URI uri, Options options, Configuration base, Configuration conf)
+            throws IOException {
+        UserGroupInformation login = loginUser(options, base);
+        if (login == null) {
+            return FileSystem.newInstance(uri, conf);
+        }
+        try {
+            FileSystem fs =
+                    login.doAs(
+                            (PrivilegedExceptionAction<FileSystem>)
+                                    () -> FileSystem.newInstance(uri, conf));
+            return new HadoopSecuredFileSystem(fs, login);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException(e);
+        }
+    }
+
+    private static UserGroupInformation loginUser(Options options, Configuration configuration)
+            throws IOException {
         SecurityConfiguration config = new SecurityConfiguration(options);
         if (config.isLegal()) {
             if (StringUtils.isNullOrWhitespaceOnly(config.getKeytab())
@@ -222,16 +246,15 @@ public class HadoopSecuredFileSystem extends FileSystem {
                         "No paimon Kerberos credentials configured "
                                 + "(security.kerberos.login.keytab/principal); "
                                 + "skip HadoopModule.install() to preserve externally-established UGI.");
-                return fileSystem;
+                return null;
             }
             LOG.info("Hadoop security configuration is legal, use the secured FileSystem.");
             HadoopModule module = new HadoopModule(config, configuration);
             module.install();
-            UserGroupInformation ugi = UserGroupInformation.getLoginUser();
-            return new HadoopSecuredFileSystem(fileSystem, ugi);
+            return UserGroupInformation.getLoginUser();
         } else {
             LOG.info("Hadoop security configuration is illegal, use the original FileSystem.");
-            return fileSystem;
+            return null;
         }
     }
 }
