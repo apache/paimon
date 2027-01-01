@@ -170,23 +170,18 @@ class RESTPermissionManagementTest(unittest.TestCase):
                          (original.get_resource_type(), original.get_database(), original.get_table(),
                           original.get_function(), original.get_view()))
 
-    def test_list_query_keys_are_independent_of_resource_json_fields(self):
-        class Resource(PermissionResource):
-            FIELD_TYPE = "kind"
-            FIELD_DATABASE = "dbName"
-            FIELD_TABLE = "tableName"
-
+    def test_list_uses_validated_fields_on_every_page(self):
         class Request(ListPermissionsRequest):
             def resource(self):
-                return Resource(self.get_resource_type(), self.get_database(), self.get_table(),
-                                self.get_function(), self.get_view())
+                raise AssertionError("The request target was already validated")
+
+            def get_access(self):
+                raise AssertionError("Access was already canonicalized")
 
         request = Request(ResourceType.TABLE, "sales", table="orders", access="select")
-        self.assertEqual({"kind": "TABLE", "dbName": "sales", "tableName": "orders"},
-                         request.resource().to_dict())
-        self.management.list_permissions(request)
-        self.assertEqual({"resourceType": "TABLE", "database": "sales", "table": "orders", "access": "SELECT"},
-                         self.recorded["list_query"])
+        self.management.list_permissions(request.with_page_token("next"))
+        self.assertEqual({"resourceType": "TABLE", "database": "sales", "table": "orders",
+                          "access": "SELECT", "pageToken": "next"}, self.recorded["list_query"])
 
     def test_list_sends_a_whitespace_page_token_verbatim(self):
         request = ListPermissionsRequest(ResourceType.CATALOG, page_token=" \t")

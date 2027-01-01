@@ -48,7 +48,7 @@ def test_preparation_failure_does_not_retry_python_planning():
     native.with_index_type.return_value = native
     native.build.side_effect = OSError('metadata read failed')
     factory = SimpleNamespace(supports_index_type=lambda kind: True)
-    with patch('pypaimon.execution.native.table._native_table') as native_table, \
+    with patch('pypaimon.execution.native.write.native_index_build._native_table') as native_table, \
             patch('pypaimon_rust.datafusion.GlobalIndexDropBuilder', factory, create=True), \
             patch.object(IndexManifestFile, 'read_snapshot', side_effect=AssertionError('Python fallback')):
         native_table.return_value.new_global_index_drop_builder.return_value = native
@@ -165,14 +165,14 @@ def test_lost_drop_commit_response_preserves_index_files(rest_catalog):
     table.create_global_index('name')
     files = indexes._files(table)
     before = table.snapshot_manager().get_latest_snapshot().id
-    from pypaimon.execution.native.write import native_index_drop
-    original = native_index_drop.build_native_global_index_drop
+    from pypaimon.execution.native.write import native_index_build
+    original = native_index_build.build_native_global_index_drop
 
     def publish_then_raise(*args, **kwargs):
         original(*args, **kwargs)
         raise OSError('commit response lost')
 
-    with patch.object(native_index_drop, 'build_native_global_index_drop', publish_then_raise):
+    with patch.object(native_index_build, 'build_native_global_index_drop', publish_then_raise):
         with pytest.raises(OSError, match='commit response lost'):
             table.drop_global_index('name')
     assert table.snapshot_manager().get_latest_snapshot().id == before + 1

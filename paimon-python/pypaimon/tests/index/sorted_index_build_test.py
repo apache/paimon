@@ -585,7 +585,6 @@ def test_authorized_index_operations_keep_empty_native_results(rest_catalog):
         native.build.return_value = []
         assert GlobalIndexBuilder(table, 'name').build() == []
         native.build.assert_called_once_with()
-    with patch('pypaimon.execution.native.table._native_table') as resolve:
         native = resolve.return_value.new_global_index_drop_builder.return_value
         native.build.return_value = []
         assert GlobalIndexDropper(table, 'name').build() == []

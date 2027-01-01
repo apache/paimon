@@ -855,11 +855,11 @@ class RESTApi:
         )
 
     def list_permissions(self, request: ListPermissionsRequest) -> ListPermissionsResponse:
-        resource, access = request._resolve_target()
+        resource = request._resource
         query_params = self._management_query(
             request, resourceType=resource.get_type().name, database=resource.get_database(),
             table=resource.get_table(), function=resource.get_function(), view=resource.get_view(),
-            access=access)
+            access=request._access)
         return self.client.get_with_params(
             self.resource_paths.permissions(),
             query_params,

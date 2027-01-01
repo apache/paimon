@@ -475,6 +475,21 @@ to it through the Native adapters.
 
 ## Migrating index implementations
 
+* Use `table.create_global_index(...)` and `table.drop_global_index(...)` for
+  committed changes. Use `GlobalIndexBuilder.build()` or
+  `GlobalIndexDropper.build()` to stage messages for a later commit. Both
+  paths apply the same branch-head and partition checks. Pass `partitions`
+  or `partition_filter` to the public entry point instead of overriding
+  private request methods.
+* Native search splits expose the SDK's `IndexFileMeta` directly. Read the
+  name with `file.file_name()`. Python manifests use `file.file_name`.
+  Keep importing `IndexFileMeta` from `pypaimon.index.index_file_meta` and
+  `DeletionVectorMeta` from `pypaimon.index.deletion_vector_meta`. Both
+  records retain their original pickle paths in both directions between
+  drivers and workers.
+* Custom readers can implement `visit_vector_search` and inherit
+  `GlobalIndexReader.visit_batch_vector_search`. The default collects
+  futures in query order without importing either execution backend.
 * Import shared identifiers such as `VINDEX_IDENTIFIERS` and
   `FULL_TEXT_IDENTIFIER` from `pypaimon.globalindex.index_types`. The
   `pypaimon.globalindex.vindex_options` and `pypaimon.globalindex.full_text_options`
@@ -566,14 +581,25 @@ to it through the Native adapters.
 
 ## Migrating management code
 
-REST and Native call `request.resource()` once when listing permissions and
-validate the access filter against that target. The constructor validates
-the original resource without calling the override. Subclasses can set up
-their target after `super().__init__()` or build it from the five getters
-for the original resource type, database, table, function and view.
-Custom JSON field names on a `PermissionResource` subclass affect its JSON
-representation only. The REST query uses `resourceType`, `database`, `table`,
-`function` and `view` for the target.
+For both catalog backends, construct listing requests with
+`pypaimon.management.list_permissions_request.ListPermissionsRequest` or
+`pypaimon.management.list_policies_request.ListPoliciesRequest`. If you used
+SDK request objects with a PyPaimon catalog, switch to these Python requests.
+Native converts each validated request to the SDK type when listing.
+Use `request.with_page_token(page.next_page_token)` for the next page.
+This preserves the filters and the validated integer page size (1–1000).
+
+Pass the target and access filter to `ListPermissionsRequest`. Both backends
+use those validated values on every page. `resource()` remains available for
+inspection. If a subclass previously redirected it, construct a new request
+for the desired target.
+
+Permission and policy JSON use the REST protocol field names. Remove
+`FIELD_*` overrides and translate any application-specific keys before
+calling `from_dict()` or after calling `to_dict()`. For example, use `type`
+inside a resource JSON object and `resourceType` in a permission list query.
+The catalog still returns `PagedList` with `PermissionAssignment` or
+`DataPolicy` records and the server's next page token.
 
 The nested values below no longer have standalone `to_dict()` or `from_dict()`
 methods. Use the enclosing record for REST JSON. Each example assumes the
@@ -588,7 +614,9 @@ corresponding field is present and `payload` contains the full record.
 For a standalone value, use its constructor and getters. For example,
 `RowFilter(data["predicate"])` reads a filter and `get_predicate()` returns
 the predicate string. To submit a new grant, construct a `PermissionAssignment`
-so the client validates the access and expiration time.
+with a UTC expiration time of at most millisecond precision, if supplied.
+Listed grants retain the server's original expiration string, including any
+finer precision.
 
 ## Corresponding execution APIs
 

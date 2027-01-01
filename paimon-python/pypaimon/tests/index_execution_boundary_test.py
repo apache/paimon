@@ -50,6 +50,12 @@ from pypaimon.schema.data_types import ArrayType, AtomicType, DataField
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.execution.native.rust_table import RustTable
 
+for module, record in [('index_file_meta', IndexFileMeta), ('deletion_vector_meta', DeletionVectorMeta)]:
+    reference = ('cpypaimon.index.%s\n%s\n.' % (module, record.__name__)).encode('ascii')
+    assert pickle.loads(reference) is record
+    # Older workers can only resolve the original module names.
+    assert record.__module__ == 'pypaimon.index.' + module
+
 metadata = IndexFileMeta('btree', 'index', 17, 3,
                          {'data.parquet': DeletionVectorMeta('data.parquet', 4, 9, 1)},
                          global_index_meta=GlobalIndexMeta(0, 2, 0))

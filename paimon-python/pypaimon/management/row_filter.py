@@ -20,8 +20,6 @@ from pypaimon.common.java_string import is_blank, utf8_length
 class RowFilter:
     MAX_PREDICATE_BYTES = 60 * 1024
 
-    FIELD_PREDICATE = "predicate"
-
     def __init__(self, predicate: str):
         if is_blank(predicate):
             raise ValueError("predicate cannot be empty.")
