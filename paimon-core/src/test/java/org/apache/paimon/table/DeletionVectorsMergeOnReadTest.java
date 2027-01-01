@@ -55,7 +55,9 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -223,6 +225,68 @@ public class DeletionVectorsMergeOnReadTest {
                         IntStream.range(0, numKeys).boxed().collect(Collectors.toList()));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"aggregation", "partial-update", "deduplicate"})
+    public void testFilterAuditLogDiff(String mergeEngine) throws Exception {
+        FileStoreTable table = createMergeEngineTable(mergeEngine);
+        boolean sum = mergeEngine.equals("aggregation");
+        writeCommit(table, GenericRow.of(1, 60, 1), GenericRow.of(2, 120, 1));
+        writeCommit(table, GenericRow.of(1, sum ? 50 : 110, 1));
+        overwrite(table, GenericRow.of(1, 90, 3));
+
+        Map<String, String> options = new HashMap<>();
+        options.put("incremental-between", "2,3");
+        options.put("incremental-between-scan-mode", "diff");
+        Table auditLog = catalog.getTable(new Identifier("my_db", "T$audit_log")).copy(options);
+        assertThat(queryAuditLog(auditLog, null)).containsExactlyInAnyOrder("+I 1 90", "-D 2 120");
+
+        // key 1 was 110 and is 90 now, it is not deleted
+        PredicateBuilder builder = new PredicateBuilder(auditLog.rowType());
+        Predicate valueFilter = builder.greaterThan(2, 100);
+        assertThat(queryAuditLog(auditLog, valueFilter)).containsExactly("-D 2 120");
+        assertThat(queryAuditLog(auditLog, PredicateBuilder.and(builder.equal(1, 1), valueFilter)))
+                .isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testShardedDiffKeepsVersionsTogether(boolean mergeOnRead) throws Exception {
+        FileStoreTable table = withMergeOnRead(createTable(false), mergeOnRead);
+        int numKeys = 12;
+        for (int i = 0; i < numKeys; i++) {
+            writeCommit(table, GenericRow.of(i, i));
+        }
+        // rewrite all keys to new files, and only change the last one
+        overwrite(table, GenericRow.of(0, 0));
+        for (int i = 1; i < numKeys; i++) {
+            writeCommit(table, GenericRow.of(i, i == numKeys - 1 ? 100 : i));
+        }
+
+        Map<String, String> options = new HashMap<>();
+        options.put("incremental-between", numKeys + "," + 2 * numKeys);
+        options.put("incremental-between-scan-mode", "diff");
+        List<Integer> keys = new ArrayList<>();
+        readShards(table.copy(options)).forEach(keys::addAll);
+        assertThat(keys).containsExactly(numKeys - 1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"changelog", "delta"})
+    public void testBatchChangelogShardUnaffectedByMergeOnRead(String scanMode) throws Exception {
+        FileStoreTable table =
+                createTable(false).copy(Collections.singletonMap("changelog-producer", "input"));
+        for (int i = 0; i < 12; i++) {
+            writeCommit(table, GenericRow.of(i, i));
+        }
+
+        Map<String, String> options = new HashMap<>();
+        options.put("incremental-between", "0,12");
+        options.put("incremental-between-scan-mode", scanMode);
+        table = table.copy(options);
+        assertThat(readShards(withMergeOnRead(table, true)))
+                .isEqualTo(readShards(withMergeOnRead(table, false)));
+    }
+
     @Test
     public void testChainTableStreamingShardStartsAtDifferentSnapshots() throws Exception {
         Schema.Builder schemaBuilder = Schema.newBuilder();
@@ -282,6 +346,49 @@ public class DeletionVectorsMergeOnReadTest {
             }
         }
         assertThat(files).hasSize(numFiles).doesNotHaveDuplicates();
+    }
+
+    /** Returns the sorted keys read by each of 3 shards. */
+    private List<List<Integer>> readShards(FileStoreTable table) throws Exception {
+        List<List<Integer>> result = new ArrayList<>();
+        for (int shard = 0; shard < 3; shard++) {
+            ReadBuilder readBuilder = table.newReadBuilder().withShard(shard, 3);
+            List<Integer> keys = new ArrayList<>();
+            readBuilder
+                    .newRead()
+                    .createReader(readBuilder.newScan().plan())
+                    .forEachRemaining(row -> keys.add(row.getInt(0)));
+            Collections.sort(keys);
+            result.add(keys);
+        }
+        return result;
+    }
+
+    private List<String> queryAuditLog(Table auditLog, Predicate filter) throws Exception {
+        ReadBuilder readBuilder = auditLog.newReadBuilder().withFilter(filter);
+        List<String> result = new ArrayList<>();
+        readBuilder
+                .newRead()
+                .executeFilter()
+                .createReader(readBuilder.newScan().plan())
+                .forEachRemaining(
+                        row ->
+                                result.add(
+                                        row.getString(0)
+                                                + " "
+                                                + row.getInt(1)
+                                                + " "
+                                                + row.getInt(2)));
+        return result;
+    }
+
+    private void overwrite(FileStoreTable table, GenericRow row) throws Exception {
+        BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder().withOverwrite();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            write.write(row);
+            commit.commit(write.prepareCommit());
+        }
     }
 
     private FileStoreTable withMergeOnRead(FileStoreTable table, boolean mergeOnRead) {

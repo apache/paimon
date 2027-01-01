@@ -42,6 +42,7 @@ import org.apache.paimon.manifest.PartitionEntry;
 import org.apache.paimon.metrics.MetricRegistry;
 import org.apache.paimon.operation.DataEvolutionFileStoreScan;
 import org.apache.paimon.operation.FileStoreScan;
+import org.apache.paimon.operation.KeyValueFileStoreScan;
 import org.apache.paimon.operation.ManifestsReader;
 import org.apache.paimon.operation.metrics.CacheMetrics;
 import org.apache.paimon.operation.metrics.ScanMetrics;
@@ -118,6 +119,7 @@ public class SnapshotReaderImpl implements SnapshotReader {
     @Nullable private Snapshot specifiedSnapshot;
     private boolean hasNonPartitionFilter;
     private boolean hasBucketOrShardFilter;
+    @Nullable private Filter<Integer> bucketFilter;
     @Nullable private RowRangeIndex rowRangeIndex;
     private RecordComparator lazyPartitionComparator;
     private RecordComparator lazyKeyComparator;
@@ -342,6 +344,7 @@ public class SnapshotReaderImpl implements SnapshotReader {
     @Override
     public SnapshotReader withBucketFilter(Filter<Integer> bucketFilter) {
         hasBucketOrShardFilter = true;
+        this.bucketFilter = bucketFilter;
         scan.withBucketFilter(bucketFilter);
         return this;
     }
@@ -752,8 +755,11 @@ public class SnapshotReaderImpl implements SnapshotReader {
     }
 
     @Override
-    public Plan readIncrementalDiff(Snapshot before) {
+    public Plan readIncrementalDiff(Snapshot before, boolean keepDelete) {
         withMode(ScanMode.ALL);
+        if (keepDelete && !tableSchema.primaryKeys().isEmpty()) {
+            ((KeyValueFileStoreScan) scan).withValueFilter(null);
+        }
         FileStoreScan.Plan plan = planForIncrementalDiff(true);
         Map<BinaryRow, Map<Integer, List<ManifestEntry>>> afterFiles =
                 groupByPartFiles(plan.files(FileKind.ADD));
@@ -773,6 +779,9 @@ public class SnapshotReaderImpl implements SnapshotReader {
                         plan.snapshot(),
                         afterFiles,
                         allowRescale);
+        if (!tableSchema.primaryKeys().isEmpty() && bucketFilter != null) {
+            checkFilteredBucketNumbers(before, beforeFiles, plan.snapshot(), afterFiles);
+        }
         if (options.dataEvolutionEnabled()) {
             return toDataEvolutionIncrementalPlan(before, beforeFiles, plan, afterFiles);
         }
@@ -784,6 +793,48 @@ public class SnapshotReaderImpl implements SnapshotReader {
                 plan.watermark(),
                 afterFiles,
                 rescaled);
+    }
+
+    /**
+     * After a rescale, the bucket filter may keep the files of a partition for one snapshot only.
+     * Check the bucket number of such a partition against all its buckets in the other snapshot.
+     */
+    private void checkFilteredBucketNumbers(
+            Snapshot before,
+            Map<BinaryRow, Map<Integer, List<ManifestEntry>>> beforeFiles,
+            Snapshot after,
+            Map<BinaryRow, Map<Integer, List<ManifestEntry>>> afterFiles) {
+        List<BinaryRow> onlyBefore = new ArrayList<>(beforeFiles.keySet());
+        onlyBefore.removeAll(afterFiles.keySet());
+        List<BinaryRow> onlyAfter = new ArrayList<>(afterFiles.keySet());
+        onlyAfter.removeAll(beforeFiles.keySet());
+        if (tableSchema.numBuckets() == -1 || (onlyBefore.isEmpty() && onlyAfter.isEmpty())) {
+            return;
+        }
+
+        PartitionPredicate partitionFilter = scan.manifestsReader().partitionFilter();
+        try {
+            scan.withBucketFilter(null);
+            if (!onlyBefore.isEmpty()) {
+                TimeTravelUtil.checkRescaleBucketForIncrementalDiffQuery(
+                        tableSchema, before, beforeFiles, after, readPartitions(after, onlyBefore));
+            }
+            if (!onlyAfter.isEmpty()) {
+                TimeTravelUtil.checkRescaleBucketForIncrementalDiffQuery(
+                        tableSchema, before, readPartitions(before, onlyAfter), after, afterFiles);
+            }
+        } finally {
+            scan.withBucketFilter(bucketFilter).withPartitionFilter(partitionFilter);
+        }
+    }
+
+    private Map<BinaryRow, Map<Integer, List<ManifestEntry>>> readPartitions(
+            Snapshot snapshot, List<BinaryRow> partitions) {
+        return groupByPartFiles(
+                scan.withSnapshot(snapshot)
+                        .withPartitionFilter(partitions)
+                        .plan()
+                        .files(FileKind.ADD));
     }
 
     private FileStoreScan.Plan planForIncrementalDiff(boolean reportMetrics) {

@@ -29,6 +29,7 @@ import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.source.snapshot.FullStartingScanner;
+import org.apache.paimon.table.source.snapshot.IncrementalDeltaStartingScanner;
 import org.apache.paimon.table.source.snapshot.IncrementalDiffStartingScanner;
 import org.apache.paimon.table.source.snapshot.ReadPlanStartingScanner;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
@@ -37,6 +38,7 @@ import org.apache.paimon.table.source.snapshot.StartingScanner.ScannedResult;
 import org.apache.paimon.table.source.snapshot.StaticFromSnapshotStartingScanner;
 import org.apache.paimon.tag.BatchReadTagCreator;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.utils.TagManager;
 
@@ -63,6 +65,9 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
 
     private Long pushDownLimit;
     private TopN topN;
+
+    /** Shard index and count which are not pushed down yet. */
+    @Nullable private Pair<Integer, Integer> pendingShard;
 
     @Nullable private String readProtectionTagName;
     @Nullable private String startReadProtectionTag;
@@ -228,7 +233,31 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
         if (startingScanner == null) {
             startingScanner = createStartingScanner(false);
         }
+        if (pendingShard != null) {
+            applyShard(pendingShard.getLeft(), pendingShard.getRight());
+            pendingShard = null;
+        }
         return startingScanner;
+    }
+
+    private void applyShard(int shard, int numShards) {
+        if (needsAllVersions(startingScanner)) {
+            // all versions of a key are in the same bucket
+            snapshotReader.withBucketFilter(bucket -> Math.floorMod(bucket, numShards) == shard);
+        } else {
+            snapshotReader.withShard(shard, numShards);
+        }
+    }
+
+    /** Whether the reader has to merge or compare the versions of a key in different files. */
+    private boolean needsAllVersions(StartingScanner scanner) {
+        if (scanner instanceof IncrementalDiffStartingScanner) {
+            return true;
+        }
+        // records in delta and changelog files are returned as they are
+        return options().deletionVectorsEnabled()
+                && options().deletionVectorsMergeOnRead()
+                && !(scanner instanceof IncrementalDeltaStartingScanner);
     }
 
     private Optional<StartingScanner.Result> applyPushDownLimit() {
@@ -330,13 +359,9 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
 
     @Override
     public DataTableScan withShard(int indexOfThisSubtask, int numberOfParallelSubtasks) {
-        if (!schema.primaryKeys().isEmpty()
-                && options().deletionVectorsEnabled()
-                && options().deletionVectorsMergeOnRead()) {
-            // Level 0 files are read too and have to be merged, so keep each bucket together.
-            snapshotReader.withBucketFilter(
-                    bucket ->
-                            Math.floorMod(bucket, numberOfParallelSubtasks) == indexOfThisSubtask);
+        if (!schema.primaryKeys().isEmpty()) {
+            // how to assign files depends on the starting scanner
+            pendingShard = Pair.of(indexOfThisSubtask, numberOfParallelSubtasks);
             return this;
         }
         return withStreamingShard(indexOfThisSubtask, numberOfParallelSubtasks);

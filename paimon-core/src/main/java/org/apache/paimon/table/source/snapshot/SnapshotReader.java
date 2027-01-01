@@ -149,7 +149,18 @@ public interface SnapshotReader {
     /** Get splits plan from file changes. */
     Plan readChanges();
 
-    Plan readIncrementalDiff(Snapshot before);
+    default Plan readIncrementalDiff(Snapshot before) {
+        return readIncrementalDiff(before, false);
+    }
+
+    /**
+     * Get splits plan from the difference of two snapshots.
+     *
+     * @param keepDelete whether the reader returns a key which is only in {@code before} as a
+     *     delete. Files are not skipped by value filters then, because a key whose new value does
+     *     not match the filter would look deleted.
+     */
+    Plan readIncrementalDiff(Snapshot before, boolean keepDelete);
 
     /** List partitions. */
     List<BinaryRow> partitions();
