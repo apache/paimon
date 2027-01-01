@@ -17,16 +17,35 @@
 
 """Shared reader ownership, row selection and read options."""
 
-from dataclasses import fields
-from typing import Optional
+from dataclasses import dataclass, fields
+from typing import List, Optional, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from pypaimon.common.predicate import Predicate
+    from pypaimon.common.read_projection import OutputProjection
+    from pypaimon.schema.data_types import DataField
+    from pypaimon.table.table import Table
 
 
 MAX_TOTAL_BLOB_WORKERS = 64
 
 
+@dataclass(eq=False, repr=False, frozen=True)
+class ReadOptions:
+    """Portable inputs for worker reads. Runtime handles stay in the creating process."""
+
+    table: "Table"
+    predicate: Optional["Predicate"]
+    read_type: List["DataField"]
+    include_row_kind: bool = False
+    output_projection: Optional["OutputProjection"] = None
+    limit: Optional[int] = None
+    update_read: bool = False
+
+
 def read_options(read):
     """Capture constructor fields without copying the table or any process-local handles."""
-    return {field.name: getattr(read, field.name) for field in fields(read)}
+    return {field.name: getattr(read, field.name) for field in fields(ReadOptions)}
 
 
 def close_read_source(source, primary_error=None):
@@ -40,6 +59,12 @@ def close_read_source(source, primary_error=None):
         # failure: an explicit close must still surface its own cleanup error.
         if primary_error is None or isinstance(primary_error, GeneratorExit):
             raise
+
+
+def copy_reader(read, **changes):
+    options = read_options(read)
+    options.update(changes)
+    return read.table._read.reader_type(**options)
 
 
 def close_read_sources(*sources, primary_error=None):

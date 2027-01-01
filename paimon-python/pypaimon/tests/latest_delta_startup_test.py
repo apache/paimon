@@ -78,7 +78,7 @@ def _read(catalog):
     plan = scan.plan()
     if is_rust_table(table):
         from pypaimon_rust import TableScan as RustTableScan
-        assert isinstance(scan._execution, RustTableScan)
+        assert isinstance(scan, RustTableScan)
     rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
     return plan, sorted(rows, key=lambda row: row['id'])
 
@@ -179,7 +179,7 @@ def test_latest_delta_keeps_only_updated_data_evolution_columns(tmp_path):
     plan = scan.plan()
     if isinstance(table, RustTable):
         from pypaimon_rust import TableScan as RustTableScan
-        assert isinstance(scan._execution, RustTableScan)
+        assert isinstance(scan, RustTableScan)
     assert plan_snapshot_id(plan) == 2
     assert all(split_streaming(s) for s in plan.splits())
     assert reader.new_read().to_arrow(plan.splits()).to_pydict() == {

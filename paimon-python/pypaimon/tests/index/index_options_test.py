@@ -144,7 +144,7 @@ def test_index_field_options_do_not_disable_native_physical_reads(tmp_path, glob
     })
     with patch('pypaimon.execution.native.table._native_table') as bridge:
         builder = bridge.return_value.new_read_builder.return_value
-        assert table.new_read_builder().new_scan()._execution is builder.new_scan.return_value
+        assert table.new_read_builder().new_scan() is builder.new_scan.return_value
     bridge.assert_called_once_with(table)
 
 

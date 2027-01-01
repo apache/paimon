@@ -19,7 +19,6 @@
 
 from copy import copy
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
 
 import pyarrow as pa
 import pytest
@@ -28,7 +27,7 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.read.scan_request import ScanRequest
 from pypaimon.execution.python.read.scanner.file_scanner import FileScanner, apply_push_down_limit
-from pypaimon.execution.native.read import NativeReadBuilder as ReadBuilder
+from pypaimon.execution.python.read.builder import PythonReadBuilder as ReadBuilder
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.utils.range import Range
 
@@ -73,8 +72,7 @@ def test_scan_copy_and_empty_selection_are_independent_of_input_edits():
     assert scan.shard is None
     assert copied.row_ranges == ()
     assert copied.shard == (1, 2)
-    with patch('pypaimon.execution.native.read.plan.create_scan', side_effect=[object(), object()]):
-        assert copied._execution is not scan._execution
+    assert copied._request() != scan._request()
 
 
 def test_scan_keeps_arrow_chunks_until_execution():
@@ -98,18 +96,9 @@ def test_invalid_changes_do_not_replace_a_configured_request():
 
 def test_planner_receives_limit_and_selection_once_per_plan():
     scan = _builder().new_scan().with_shard(1, 3).with_row_ranges([Range(1, 3)])
-    requests = []
-
-    def capture(scan):
-        requests.append(copy(scan))
-        return Mock()
-
-    with patch('pypaimon.execution.native.read.plan.create_scan', side_effect=capture) as native:
-        scan.plan()
-        scan.with_row_ranges([]).with_shard(0, 2)
-        scan.plan()
-    assert native.call_count == 2
-    before, after = requests
+    before = scan._request()
+    scan.with_row_ranges([]).with_shard(0, 2)
+    after = scan._request()
     assert before.row_ranges == ((1, 3),) and before.shard == (1, 3)
     assert after.row_ranges == () and after.shard == (0, 2)
     assert before.read_limit == after.read_limit == 10
@@ -157,8 +146,8 @@ def test_chunk_validation_keeps_the_original_filter_and_empty_range_selection():
         FileScanner._validate_chunk_shuffle_compat(scanner)
 
 
-def test_scan_request_does_not_parse_table_options():
-    scan = ReadBuilder(SimpleNamespace()).new_scan()
+def test_scan_request_does_not_create_file_scanner():
+    scan = _builder().new_scan()
     assert scan.read_predicate is None
     assert scan.row_ranges is None
     assert '_execution' not in vars(scan)

@@ -103,7 +103,7 @@ def test_overlapping_queries_read_each_file_once(table, projection):
 @pytest.mark.parametrize("table", [3], indirect=True)
 def test_disjoint_queries_keep_multi_file_lookup(table, tmp_path):
     from shutil import copyfile
-    from pypaimon.execution.common.reader import TableRead
+    from pypaimon.execution.python.read.table_read import PythonReader as TableRead
 
     plan = source_plan(table)
     source = plan.splits()[0].data_split

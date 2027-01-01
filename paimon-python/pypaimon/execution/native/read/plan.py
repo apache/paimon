@@ -17,76 +17,20 @@
 
 """Native batch scans and frame lookups backed by the Rust SDK."""
 
-from pypaimon.common import cached_property
-from pypaimon.execution.common.scan import TableScan
-from pypaimon.diagnostics.scan_stats import ScanStats
-from pypaimon.execution.native.table import new_read_builder
 
-
-class NativeTableScan(TableScan):
-    """Apply PyPaimon selectors once and reuse the SDK scan until they change."""
-
-    @cached_property
-    def _execution(self):
-        return create_scan(self)
-
-    def _configure(self, **options):
-        vars(self).pop('_execution', None)
-        return super()._configure(**options)
-
-    def _plan(self, *, all_files):
-        return self._execution.plan(all_files=all_files)
-
-    def group_by_bucket(self):
-        return self.plan().group_by_bucket()
-
-    def group_by_range(self, other, key, other_key, count, maximum):
-        left, right = self.plan(), other.plan()
-        if not left or not right:
-            return []
-        return left.group_by_range(right, key, other_key, min(maximum, count or max(len(left), len(right))))
-
-    def scan_with_stats(self):
-        plan = self.plan()
-        return plan, ScanStats.from_native(plan.stats())
-
-    def explain(self):
-        plan = self.plan()
-        summary = plan.summary().to_dict()
-        summary.update(native_planned=True, planning_counters=plan.stats().to_dict())
-        return plan, summary
-
-
-def create_scan(request):
-    """Apply the captured request directly to the Rust builder and scan."""
-    table = request.table
-    builder = new_read_builder(
-        table, predicate=request.read_predicate, limit=request.read_limit, update_read=request.update_read)
-    if request.read_type is not None and request.chunk_shuffle is None:
-        builder.with_projection([field.name for field in request.read_type])
-    selection = request.partition_filter
-    if isinstance(selection, dict):
-        builder.with_partition_filter(spec=selection)
-    elif selection is not None:
-        builder.with_partition_filter(selection)
-    if request.row_ranges is not None:
-        builder.with_row_ranges(request.row_ranges)
+def restore_scan(builder, ranges, result, shuffle, shard, row_slice):
+    """Recreate a worker-local SDK scan with the captured selectors."""
     scan = builder.new_scan()
-    global_index_result = request.global_index_result
-    if global_index_result is not None:
-        from pypaimon.execution.native.read.search_result import to_native_index_result
-        scan = scan.with_global_index_result(to_native_index_result(table, global_index_result))
-    if request.chunk_shuffle is not None:
-        seed, chunk_size = request.chunk_shuffle
-        try:
-            scan = scan.with_chunk_shuffle(str(seed), chunk_size)
-        except NotImplementedError as error:
-            # Keep the public argument error while Core checks the scan configuration.
-            raise ValueError(str(error)) from error
-    if request.shard is not None:
-        scan = scan.with_shard(*request.shard, balanced=True)
-    elif request.row_slice is not None:
-        scan = scan.with_row_position_slice(*request.row_slice)
+    if ranges is not None:
+        scan.with_row_ranges(ranges)
+    if result is not None:
+        scan.with_global_index_result(result)
+    if shuffle is not None:
+        scan.with_chunk_shuffle(int(shuffle[0]), shuffle[1])
+    if shard is not None:
+        scan.with_shard(*shard)
+    if row_slice is not None:
+        scan.with_slice(*row_slice)
     return scan
 
 

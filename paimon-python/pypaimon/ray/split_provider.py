@@ -31,7 +31,7 @@ from collections.abc import Iterator
 from copy import copy
 from functools import partial
 from operator import itemgetter
-from typing import Dict, Iterable, List, Optional, Union
+from typing import Any, Dict, Iterable, List, Optional, Union
 
 from pypaimon.common.read_projection import _add_row_kind_to_schema
 from pypaimon.common.read_support import read_options
@@ -395,3 +395,20 @@ class PreResolvedSplitProvider(SplitProvider):
         if hasattr(identifier, 'get_full_name'):
             return identifier.get_full_name()
         return str(identifier)
+
+
+def to_ray(
+    read,
+    splits: Union[ScanPlan, List[PlannedSplit]],
+    *,
+    ray_remote_args: Optional[Dict[str, Any]] = None,
+    concurrency: Optional[int] = None,
+    override_num_blocks: Optional[int] = None,
+    **read_args,
+) -> "ray.data.dataset.Dataset":
+    """Read a plan or explicit splits as a Ray Dataset using the captured options."""
+    from pypaimon.ray.datasource import create_ray_dataset
+    return create_ray_dataset(
+        PreResolvedSplitProvider.from_read(read, splits),
+        ray_remote_args=ray_remote_args, concurrency=concurrency,
+        override_num_blocks=override_num_blocks, read_args=read_args)

@@ -218,11 +218,12 @@ def test_merge_rejects_invalid_chunk_size_before_creation(tmp_path, chunk_size):
 
 
 def test_merge_discards_unselected_episode_rows(tmp_path):
-    from pypaimon.execution.common.reader import TableRead
 
     conn, ids, _ = stored(tmp_path)
     episodes = rows(conn, "stored_episodes")
-    episode_id = conn.get_table("stored_episodes").raw_table.identifier
+    episode_table = conn.get_table("stored_episodes").raw_table
+    episode_id = episode_table.identifier
+    TableRead = type(episode_table.new_read_builder().new_read())
     stream = TableRead._to_managed_arrow_batch_reader
 
     @contextmanager
@@ -349,7 +350,6 @@ def test_merge_empty_subtask_vocabulary(tmp_path, all_null):
 
 def test_merge_subset_filters_and_batches_episode_metadata(tmp_path):
     from pypaimon.multimodal.lerobot.aggregate import _batch_stats
-    from pypaimon.execution.common.reader import TableRead
 
     large = source(tmp_path / "large", frames=1200)
     root = Path(large[7:])
@@ -382,7 +382,9 @@ def test_merge_subset_filters_and_batches_episode_metadata(tmp_path):
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
     conn.load_from_lerobot("stored", [large, source(tmp_path / "small")])
     target = rows(conn, "stored_datasets").sort_by("id")["id"][1].as_py()
-    episode_id = conn.get_table("stored_episodes").raw_table.identifier
+    episode_table = conn.get_table("stored_episodes").raw_table
+    episode_id = episode_table.identifier
+    TableRead = type(episode_table.new_read_builder().new_read())
     read_all, stream = merge_module._read_arrow, TableRead._to_managed_arrow_batch_reader
     observed = []
 

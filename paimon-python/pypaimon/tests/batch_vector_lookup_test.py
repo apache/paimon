@@ -23,7 +23,7 @@ import pytest
 import pypaimon.multimodal as pm
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.multimodal.query import ScanQuery
-from pypaimon.execution.common.reader import TableRead
+from pypaimon.tests.split_utils import observe_reads
 
 
 @pytest.fixture(params=[1, 3])
@@ -66,14 +66,8 @@ def test_batch_lookup_matches_individual_queries(docs, projection, with_row_id):
     vectors = [[1.0, 0.0], [9.0, 0.0], [1.0, 0.0]]
     expected = [configure(docs.search(vector), projection, with_row_id).to_arrow() for vector in vectors]
     query = configure(docs.search_vectors(vectors), projection, with_row_id)
-    original = TableRead.to_arrow
-    reads = []
-
-    def read(table_read, splits, *args, **kwargs):
-        reads.append(splits)
-        return original(table_read, splits, *args, **kwargs)
-
-    with patch.object(TableRead, "to_arrow", read):
+    reader = docs.raw_table.new_read_builder().new_read()
+    with observe_reads(type(reader), ['to_arrow']) as reads:
         actual = query.to_arrow()
     assert len(actual) == len(expected)
     for left, right in zip(expected, actual):
@@ -85,7 +79,7 @@ def test_batch_lookup_matches_individual_queries(docs, projection, with_row_id):
             assert right.num_columns == 0
             assert right.num_rows == 3
     # Preserve the existing zero-column behavior of invalid projections.
-    assert len(reads) == (3 if projection == ["missing"] and not with_row_id else 1)
+    assert reads.call_count == (3 if projection == ["missing"] and not with_row_id else 1)
 
 
 def test_shared_lookup_keeps_pre_and_post_filters_and_per_query_limits(docs):

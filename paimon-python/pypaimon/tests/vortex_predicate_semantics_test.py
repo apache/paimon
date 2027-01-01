@@ -106,8 +106,8 @@ class VortexPredicateSemanticsTest(unittest.TestCase):
             'read.batch-size': '2'})
         reader = table.new_read_builder().with_projection(['id'])
         splits = reader.new_scan().plan().splits()
-        from pypaimon.execution.native.read.table_read import native_read
-        with mock.patch('pypaimon.execution.native.read.table_read.native_read', wraps=native_read) as native, \
+        from pypaimon.tests.split_utils import observe_reads
+        with observe_reads() as native, \
                 reader.new_read().to_arrow_batch_reader(splits, parallelism=1) as batches:
             self.assertEqual([[1, 2], [3, 4]], [batch.column(0).to_pylist() for batch in batches])
         native.assert_called_once()

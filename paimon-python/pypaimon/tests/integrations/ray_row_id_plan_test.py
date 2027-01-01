@@ -27,6 +27,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.split_utils import no_replanning
 from pypaimon.execution.common.row_id import message_snapshot
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
@@ -81,7 +82,7 @@ def test_planned_worker_preserves_snapshot_and_cross_backend_commit(tmp_path, na
     worker_table = table
     captured = capture_row_id_plan(worker_table)
     _append(table, [3])
-    with patch('pypaimon.execution.common.scan.TableScan.plan', side_effect=AssertionError('worker replanned')):
+    with no_replanning():
         worker = worker_table._write.create_row_id_update(worker_table, 'planned', BATCH_COMMIT_IDENTIFIER, captured)
         assert isinstance(worker, RustTableUpdateByRowId) == native
         updates = worker.update_columns(pa.table({'_ROW_ID': [1], 'value': [9]}), ['value'])
@@ -134,7 +135,7 @@ def _run_transported(function, data):
     """Execute a serialized Ray callback in-process with the registered SDK."""
     cloudpickle = pytest.importorskip('cloudpickle')
     restored = cloudpickle.loads(cloudpickle.dumps(function))
-    with patch('pypaimon.execution.common.scan.TableScan.plan', side_effect=AssertionError('worker replanned')):
+    with no_replanning():
         return restored(data)
 
 

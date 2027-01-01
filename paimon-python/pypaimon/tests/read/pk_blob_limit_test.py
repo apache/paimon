@@ -269,7 +269,6 @@ def test_streaming_pk_blob_row_kinds_resolve_only_selected_payload(tmp_path, pay
 
 
 def test_pk_row_kind_limit_is_global_across_snapshot_and_delta_splits(tmp_path):
-    from pypaimon.execution.native.read.table_read import (native_read)
 
     table = _table(tmp_path, partitioned=True)
     payload = _descriptor(tmp_path, 'payload', b'selected')
@@ -288,7 +287,7 @@ def test_pk_row_kind_limit_is_global_across_snapshot_and_delta_splits(tmp_path):
     # conceal extra rows or payload reads in the core row-kind path.
     fields = [field for field in table.fields if field.name in ('id', 'payload')]
     read = table._read.reader_type(table, None, fields, include_row_kind=True, limit=1)
-    reader = native_read(read, splits)
+    reader = read.read_arrow(splits)
     try:
         rows = [row for batch in reader for row in batch.to_pylist()]
     finally:

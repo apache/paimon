@@ -194,7 +194,7 @@ def test_hybrid_applies_data_filter_to_both_routes(docs):
 
 def test_data_filter_does_not_project_vectors_or_text(python_docs):
     docs = python_docs
-    from pypaimon.execution.common.reader import TableRead
+    from pypaimon.execution.python.read.table_read import PythonReader as TableRead
     original = TableRead._to_managed_arrow_batch_reader
     projections = []
 

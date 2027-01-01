@@ -28,9 +28,9 @@ pytest.importorskip('torch')
 from torch.utils.data import DataLoader
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.execution.native.read.table_read import native_read
+from pypaimon.tests.split_utils import observe_reads
 from pypaimon.execution.native.runtime import native_runtime_available
-from pypaimon.execution.common.reader import TableRead
+from pypaimon_rust import TableRead
 from pypaimon.tests.read import variant_iterator_test
 
 
@@ -124,9 +124,9 @@ def test_streaming_variant_requires_native(variant_builder, row_options, failure
     builder, _ = variant_builder
     splits = builder.new_scan().plan().splits()
     with variant_iterator_test.variant_read_failure(failure):
-        dataset = builder.new_read().to_torch(splits, streaming=True, **row_options)
         message = 'Native setup failed' if failure == 'setup' else 'Unsupported native split'
         with pytest.raises(RuntimeError, match=message):
+            dataset = builder.new_read().to_torch(splits, streaming=True, **row_options)
             list(dataset)
 
 
@@ -169,6 +169,8 @@ def test_streaming_variant_closes_native_streams(variant_builder, row_options, s
     opened, closed = [], []
     failure = OSError('Native stream failed')
 
+    native_read = TableRead._row_batches
+
     def tracked_native(*args, **kwargs):
         batches = native_read(*args, **kwargs)
         token = object()
@@ -185,7 +187,7 @@ def test_streaming_variant_closes_native_streams(variant_builder, row_options, s
                 closed.append(token)
         return tracked_batches()
 
-    with patch('pypaimon.execution.native.read.table_read.native_read', side_effect=tracked_native):
+    with patch.object(TableRead, '_row_batches', new=tracked_native):
         dataset = builder.new_read().to_torch(splits, streaming=True, **row_options)
         rows = iter(dataset)
         try:
@@ -208,7 +210,7 @@ def _assert_map_indexing(read, splits):
     arrow = read.to_arrow(splits, parallelism=1)
     expected = arrow.to_pylist()
     lazy = read.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
-    with patch.object(TableRead, 'to_arrow', autospec=True, side_effect=TableRead.to_arrow) as fetch:
+    with observe_reads(methods=['to_arrow']) as fetch:
         dataset = read.to_torch(splits, streaming=False, batch_format='row')
         assert len(dataset) == len(expected)
         if lazy:

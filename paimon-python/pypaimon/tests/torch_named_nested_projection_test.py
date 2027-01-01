@@ -29,7 +29,7 @@ from torch.utils.data import DataLoader
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-from pypaimon.execution.common.reader import TableRead
+from pypaimon.tests.split_utils import observe_reads
 from pypaimon.tests import torch_named_projection_test
 
 
@@ -88,14 +88,14 @@ def projected_table(tmp_path, request):
 
 def _assert_materialized_indexing(read, splits):
     expected = read.to_arrow(splits, parallelism=1).to_pylist()
-    with patch.object(TableRead, 'to_arrow', autospec=True, side_effect=TableRead.to_arrow) as fetch:
+    with observe_reads(type(read), ['to_arrow']) as fetch:
         dataset = read.to_torch(splits, streaming=False, batch_format='row')
     fetch.assert_called_once()
     assert dataset._data is not None and dataset._row_ids is None
     assert len(dataset) == len(expected) == 5
     assert all(list(row) == [alias for alias, _ in read.output_projection.columns] for row in expected)
     indices = [3, 1, 3, -1, -len(dataset)]
-    with patch.object(TableRead, 'to_arrow', side_effect=AssertionError('Read after materialization')):
+    with patch.object(type(read), 'to_arrow', side_effect=AssertionError('Read after materialization')):
         assert dataset[0] == expected[0]
         assert dataset[-1] == expected[-1]
         assert dataset[1:5:2] == expected[1:5:2]
@@ -132,7 +132,7 @@ def test_named_paths_match_arrow(projected_table, projection, positions):
 
 def _assert_row_id_indexing(read, splits):
     expected = read.to_arrow(splits, parallelism=1).to_pylist()
-    with patch.object(TableRead, 'to_arrow', side_effect=AssertionError('Eager table read')):
+    with patch.object(type(read), 'to_arrow', side_effect=AssertionError('Eager table read')):
         dataset = read.to_torch(splits, streaming=False)
     assert dataset._data is None
     assert len(dataset) == len(expected)

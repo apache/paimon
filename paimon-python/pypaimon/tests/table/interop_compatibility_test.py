@@ -29,7 +29,7 @@ from pypaimon.tests.commit_utils import is_native_writer, message_files
 from pypaimon.tests.split_utils import mock_native_split
 from pypaimon.execution.python.schema.map_shared_shredding import is_shared_shredding
 from pypaimon.data.generic_variant import GenericVariant
-from pypaimon.execution.native.read.table_read import native_read
+from pypaimon.tests.split_utils import observe_reads
 from pypaimon.execution.native.read import table_read as native_read_api
 from pypaimon.execution.native.runtime import native_runtime_available
 
@@ -75,7 +75,7 @@ def test_defaults_read_python_physical_map_files(tmp_path, layout, selected):
     builder = table.new_read_builder()
     if selected:
         builder.with_projection(['id', "metrics['hot']", "metrics['overflow']"])
-    with patch('pypaimon.execution.native.read.table_read.native_read', wraps=native_read) as native:
+    with observe_reads() as native:
         result = builder.new_read().to_arrow(builder.new_scan().plan().splits(), parallelism=1).sort_by('id')
     native.assert_called_once()
     if selected:
@@ -119,12 +119,12 @@ def test_default_update_preserves_shared_shredding_map_layout(tmp_path):
 @pytest.mark.parametrize('overrides', [
     {}, {'file.format': 'parquet'}, {'fields.metrics.map.storage-layout': 'default'}])
 def test_read_accepts_orc_map_files_after_option_changes(tmp_path, layout, overrides):
-    table = _table(tmp_path, layout, **{'file.format': 'orc'}).copy(overrides)
-    split = mock_native_split('data.orc')
-    with patch('pypaimon.execution.native.read.table_read.native_read', return_value=[]) as native:
-        result = native_read_api.read_batches(table.new_read_builder().new_read(), [split])
-        assert list(result) == []
-        native.assert_called_once()
+    # Older ORC files predate the Parquet-only shared-shredding layout.
+    table = _table(tmp_path, 'default', **{'file.format': 'orc'})
+    _write(CatalogFactory.create(
+        {'warehouse': str(tmp_path), 'native.enabled': False}).get_table('default.t'))
+    builder = table.copy({'fields.metrics.map.storage-layout': layout, **overrides}).new_read_builder()
+    assert builder.new_read().to_arrow(builder.new_scan().plan()).sort_by('id').to_pylist() == _ROWS
 
 
 @pytest.mark.parametrize('stream', [False, True])
@@ -168,14 +168,14 @@ def test_orc_native_read_propagates_errors(tmp_path, kind):
             error.__cause__ = fork
         else:
             error.__context__ = fork
-    with patch('pypaimon.execution.native.read.table_read.native_read', side_effect=error) as native:
+    with patch.object(native_read_api, 'read_splits', side_effect=error) as native:
         read = table.new_read_builder().new_read()
         if kind == 'ordinary':
             with pytest.raises(OSError, match='native read failed'):
-                native_read_api.read_batches(read, [split])
+                read.to_arrow([split])
         else:
             with pytest.raises(ForkSafetyError):
-                native_read_api.read_batches(read, [split])
+                read.to_arrow([split])
     native.assert_called_once()
 
 

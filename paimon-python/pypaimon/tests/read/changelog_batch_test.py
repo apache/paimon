@@ -17,7 +17,7 @@
 
 """Java batch changelog packing and sharding through the Native planner."""
 
-from dataclasses import replace
+from pypaimon.common.read_support import copy_reader
 import json
 from contextlib import ExitStack
 from unittest.mock import patch
@@ -115,7 +115,7 @@ def _read(table, window=(0, 300), shard=None, predicate=None,
                     side_effect=AssertionError('batch changelog planning used Python')))
         plan = scan.scan_with_stats()[0] if with_stats else scan.plan()
     read = builder.new_read()
-    read = replace(read, include_row_kind=True)
+    read = copy_reader(read, include_row_kind=True)
     with ExitStack() as stack:
         if isinstance(table, RustTable):
             assert all(is_native_split(split) for split in plan.splits())

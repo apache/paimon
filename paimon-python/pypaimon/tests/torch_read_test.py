@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from dataclasses import replace
+from pypaimon.common.read_support import copy_reader
 import json
 import multiprocessing
 import os
@@ -48,7 +48,7 @@ from pypaimon.torch.dataset import (
     TorchShuffledIterDataset,
     _resolve_distributed_context,
 )
-from pypaimon.execution.common.reader import TableRead
+from pypaimon.execution.python.read.table_read import PythonReader as TableRead
 from pypaimon.execution.python.file_store_table import FileStoreTable
 from pypaimon.utils.range import Range
 
@@ -1439,8 +1439,8 @@ class TorchReadTest(unittest.TestCase):
         table_read = read_builder.new_read()
         expected = table_read.to_arrow(
             splits, parallelism=1).to_pylist()
-        with patch.object(
-                table_read, 'to_arrow', wraps=table_read.to_arrow) as read:
+        from pypaimon.tests.split_utils import observe_reads
+        with observe_reads(type(table_read), ['to_arrow']) as read:
             dataset = table_read.to_torch(splits, streaming=False)
             from pypaimon.table.source.split import is_native_split
             if is_native_split(splits[0]):
@@ -1449,7 +1449,7 @@ class TorchReadTest(unittest.TestCase):
                 self.assertEqual(expected, dataset[:])
                 self.assertEqual([expected[1], expected[0], expected[1]], dataset.get_by_row_ids([1, 0, 1]))
                 return
-            read.assert_called_once_with(splits)
+            read.assert_called_once_with(table_read, splits)
 
         self.assertIsInstance(dataset._data, pa.Table)
         self.assertIsNone(dataset.table_read)
@@ -2698,7 +2698,7 @@ class TorchReadTest(unittest.TestCase):
         for size in [1, 2, 3, 4, 16]:
             self.assertEqual(collect(size), actual)
         for limit in [0, 9]:
-            read = replace(read, limit=limit)
+            read = copy_reader(read, limit=limit)
             empty = read.to_torch([], streaming=True, shuffle=True, batch_format='pyarrow', buffer_size=3)
             self.assertEqual(list(empty), [])
 

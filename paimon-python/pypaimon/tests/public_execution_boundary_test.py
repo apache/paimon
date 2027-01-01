@@ -46,7 +46,7 @@ for name in (
     'pypaimon.data.map_shared_shredding', 'pypaimon.ray.compute_columns',
     'pypaimon.schema.arrow_schema', 'pypaimon.schema.column_directive_utils',
     'pypaimon.globalindex.index_types', 'pypaimon.execution.common.full_text_options',
-    'pypaimon.execution.common.scan', 'pypaimon.execution.common.reader', 'pypaimon.execution.common.read',
+    'pypaimon.execution.common.read',
     'pypaimon.common.predicate_utils', 'pypaimon.common.projection_parser', 'pypaimon.common.split_serializer',
     'pypaimon.schema.variant_read_type', 'pypaimon.diagnostics.read_explain', 'pypaimon.diagnostics.scan_stats',
     'pypaimon.ray.compute_columns', 'pypaimon.execution.common.merge_arrow',

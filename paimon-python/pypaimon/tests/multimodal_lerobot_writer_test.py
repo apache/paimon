@@ -36,7 +36,6 @@ from pypaimon.multimodal.lerobot.metadata import _append_arrow, _overwrite_arrow
 from pypaimon.multimodal.lerobot.writer import _aggregate_stats, _read_arrow
 from pypaimon.multimodal.table import _target_schema
 from pypaimon.table.source.plan import SplitPlan, plan_snapshot_id
-from pypaimon.execution.common.scan import TableScan
 from pypaimon.execution.common.commit import BatchCommit
 
 try:
@@ -857,6 +856,7 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
         datasets = self.connection.get_table("split_order_datasets").raw_table
         _overwrite_arrow(datasets, _read_arrow(datasets).cast(_target_schema(datasets)))
         get_table = self.connection.catalog.get_table
+        TableScan = type(datasets.new_read_builder().new_scan())
         plan_scan = TableScan.plan
         observed = []
 

@@ -1647,7 +1647,7 @@ class MultimodalTableTest(unittest.TestCase):
             return sentinel
 
         with patch(
-            "pypaimon.execution.common.reader.TableRead.to_torch",
+            "pypaimon.execution.python.read.table_read.PythonReader.to_torch",
             autospec=True,
             side_effect=fake_to_torch,
         ):
@@ -1930,7 +1930,7 @@ class MultimodalTableTest(unittest.TestCase):
 
     @pytest.mark.python_only
     def test_blob_store_list_reads_batches_and_stops_at_limit(self):
-        from pypaimon.execution.common.reader import TableRead
+        from pypaimon.execution.python.read.table_read import PythonReader as TableRead
 
         table = self.conn.create_table(
             "list_batches", schema=_schema({
@@ -2534,8 +2534,7 @@ class MultimodalTableTest(unittest.TestCase):
         users = self.conn.create_table(
             "serial_blob_users", data=[{"id": 1}],
             schema=_schema({"id": pa.int32()}), options=_PARQUET_OPTIONS)
-        from pypaimon.execution.common.reader import TableRead
-
+        TableRead = type(users.raw_table.new_read_builder().new_read())
         read = TableRead.to_arrow
         observed = []
 

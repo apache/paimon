@@ -36,7 +36,7 @@ from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.torch.dataset import TorchDataset
-from pypaimon.execution.common.reader import TableRead
+from pypaimon.tests.split_utils import observe_reads
 from pypaimon.utils.range import Range
 
 
@@ -142,13 +142,13 @@ def test_lazy_named_columns_preserve_output_projection(projected_table):
     })
     read, splits = builder.new_read(), builder.new_scan().plan().splits()
     expected = read.to_arrow(splits, parallelism=1).to_pylist()
-    with patch.object(TableRead, 'to_arrow', side_effect=AssertionError('unexpected materialization')):
+    with patch.object(type(read), 'to_arrow', side_effect=AssertionError('unexpected materialization')):
         dataset = TorchDataset(read, splits)
 
     assert dataset._data is None
-    with patch.object(TableRead, 'to_arrow', autospec=True, side_effect=TableRead.to_arrow) as fetch:
+    with observe_reads(type(read), ['to_arrow']) as fetch:
         assert dataset.__getitems__([3, 1, 3]) == [expected[i] for i in [3, 1, 3]]
-    if isinstance(read._execution, PythonTableRead):
+    if isinstance(getattr(read, '_execution', None), PythonTableRead):
         fetch.assert_called_once()
         selected = fetch.call_args[0][1]
         assert all(isinstance(split, IndexedSplit) for split in selected)
@@ -198,7 +198,7 @@ def test_named_columns_limit_without_filter(projected_table, limit, plan_before_
     read = builder.new_read()
     expected = read.to_arrow(splits, parallelism=1).to_pylist()
 
-    with patch.object(TableRead, 'to_arrow', autospec=True, side_effect=TableRead.to_arrow) as fetch:
+    with observe_reads(type(read), ['to_arrow']) as fetch:
         dataset = read.to_torch(splits, streaming=False)
     if _uses_row_ids(table, mode):
         fetch.assert_not_called()

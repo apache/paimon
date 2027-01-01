@@ -4866,7 +4866,7 @@ class LeRobotImportTest(unittest.TestCase):
         )
 
         from pypaimon.multimodal.blob_read import fetch_blob_bodies
-        from pypaimon.execution.common.scan import TableScan
+        TableScan = type(table.raw_table.new_read_builder().new_scan())
         original_plan = TableScan.plan
         scan_calls = []
 

@@ -81,7 +81,7 @@ def test_default_execution_roundtrip(request, monkeypatch, tmp_path, source, mod
     splits = scan.plan().splits()
     if native:
         from pypaimon_rust import TableScan as RustTableScan
-        assert isinstance(scan._execution, RustTableScan)
+        assert isinstance(scan, RustTableScan)
 
         def reject_python_read(*args, **kwargs):
             raise AssertionError('Default Native read fell back to Python')
@@ -95,7 +95,7 @@ def test_default_execution_roundtrip(request, monkeypatch, tmp_path, source, mod
         def reject_native_read(*args, **kwargs):
             raise AssertionError('Explicit Python read used Rust')
 
-        monkeypatch.setattr('pypaimon.execution.native.read.table_read.read_batches',
+        monkeypatch.setattr('pypaimon_rust.TableRead.to_arrow',
                             reject_native_read)
     actual = read_builder.new_read().to_arrow(splits).to_pylist()
     assert sorted(actual, key=lambda row: row['id']) == data.to_pylist()

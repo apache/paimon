@@ -24,7 +24,6 @@ import pytest
 
 from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
 from pypaimon.execution.python.read.table_read import PythonTableRead
-from pypaimon.execution.common.reader import TableRead
 from pypaimon.execution.python.read.search.vector_search_read import BatchVectorSearchReadImpl
 from pypaimon.tests.data_evolution_test_helpers import BatchModeMixin, DataEvolutionTestBase
 from pypaimon.utils.range import Range
@@ -63,13 +62,14 @@ class BatchVectorRawScanTest(BatchModeMixin, DataEvolutionTestBase, unittest.Tes
         ]))
         queries = [[1, 0], [0, 1], [0, 0], [1, 0]]
         ranges = [Range(0, 4), Range(3, 6)]
+        reader_type = type(table.new_read_builder().new_read())
         for metric in ('l2', 'cosine', 'inner_product'):
             with self.subTest(metric=metric):
                 reader = self._reader(table, queries, metric)
                 expected = [_scores(reader._read_raw_search(
                     ranges, None, query, 'ivf-flat')) for query in queries]
                 with patch.object(reader, '_plan_raw_read', wraps=reader._plan_raw_read) as plan, \
-                        patch.object(TableRead, 'to_arrow', side_effect=AssertionError(
+                        patch.object(reader_type, 'to_arrow', side_effect=AssertionError(
                             'Batch fallback must not materialize the full table')):
                     actual = reader._read_raw_batch_search(ranges, None, 'ivf-flat')
                 plan.assert_called_once()
@@ -156,6 +156,7 @@ class BatchVectorRawScanTest(BatchModeMixin, DataEvolutionTestBase, unittest.Tes
         table = self._create_table()
         self._write_arrow(table, self._data([[1, 0], [0, 1]]))
         schema = pa.schema([('embedding', pa.list_(pa.float32())), ('_ROW_ID', pa.int64())])
+        reader_type = type(table.new_read_builder().new_read())
         for failure in ('dimension', 'read'):
             with self.subTest(failure=failure):
                 closed = []
@@ -175,7 +176,7 @@ class BatchVectorRawScanTest(BatchModeMixin, DataEvolutionTestBase, unittest.Tes
                 reader = self._reader(table, [[1]] if failure == 'dimension' else [[1, 0]])
                 exception = ValueError if failure == 'dimension' else RuntimeError
                 message = 'dimension mismatch' if failure == 'dimension' else 'injected read failure'
-                with patch.object(TableRead, '_to_managed_arrow_batch_reader', return_value=arrow):
+                with patch.object(reader_type, '_to_managed_arrow_batch_reader', return_value=arrow):
                     with self.assertRaisesRegex(exception, message):
                         reader._read_raw_batch_search([Range(0, 1)], None, 'ivf-flat')
                 self.assertEqual([True], closed)

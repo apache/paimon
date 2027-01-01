@@ -28,7 +28,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from pypaimon.schema.arrow_schema import read_arrow_schema
-from pypaimon.execution.common.reader import TableRead
+from pypaimon.execution.python.read.table_read import PythonReader as TableRead
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.execution.python.write.table_update_by_row_id import (
     _RowIdUpdateFileWriter,

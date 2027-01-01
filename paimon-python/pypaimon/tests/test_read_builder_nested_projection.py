@@ -116,8 +116,10 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
         stream = StreamReadBuilder(table).with_projection(expressions)
         expected = batch.read_type()
 
-        self.assertEqual(expected, batch.new_read().read_type)
-        self.assertEqual(expected, stream.new_read().read_type)
+        for builder in (batch, stream):
+            with patch('pypaimon.execution.native.read.table_read.new_read_builder') as sdk:
+                builder.new_read()
+                sdk.return_value.with_read_type.assert_called_once_with(expected)
         with patch('pypaimon.execution.native.read.new_read_builder') as create:
             stream.new_streaming_scan()
         create.return_value.with_read_type.assert_called_once_with(tuple(expected))
@@ -127,7 +129,7 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
         table.new_read_builder.reset_mock()
         catalog = CatalogSplitProvider('default.t', {}, projection=expressions)
         with patch.object(catalog, '_ensure_table', return_value=table), \
-                patch('pypaimon.execution.common.read.ReadBuilder.new_scan') as scan:
+                patch.object(ReadBuilder, 'new_scan') as scan:
             scan.return_value.plan.return_value.splits.return_value = []
             self.assertEqual(expected, catalog.read_type())
             table.new_read_builder.assert_called_once_with()
@@ -233,9 +235,11 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
                 self.assertEqual(
                     sources, [field.name for field in stream.read_type()])
                 for builder in (batch, stream):
-                    read = builder.new_read()
-                    self.assertIn(column, [field.name for field in read.read_type])
-                    self.assertEqual(builder._output_projection, read.output_projection)
+                    with patch('pypaimon.execution.native.read.table_read.new_read_builder') as sdk:
+                        builder.new_read()
+                        context = sdk.return_value.new_read.call_args.kwargs['context']
+                        self.assertIn(column, [field.name for field in context.read_type])
+                        self.assertEqual(builder._output_projection, context.output_projection)
 
     def test_mapping_rejects_other_expressions(self):
         table = Mock()
@@ -372,7 +376,7 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
             rb.new_read()._output_arrow_schema().names,
         )
         self.assertEqual(
-            ['attrs'], [field.name for field in rb.new_scan().read_type])
+            ['attrs'], [field.name for field in rb.read_type()])
 
     def test_dot_does_not_select_map_key(self):
         rb = self.table.new_read_builder().with_projection(

@@ -121,7 +121,7 @@ def test_selected_python_writer_keeps_dynamic_metadata_in_python(tmp_path, selec
                       wraps=native_builder.prepare_native) as native_preparation, \
             patch('pypaimon.execution.native.write.builder.create_native_write',
                   side_effect=NotImplementedError) as native_writer, \
-            patch('pypaimon.execution.native.read.plan.create_scan',
+            patch('pypaimon_rust.TableScan.plan',
                   side_effect=AssertionError('Selected Python writer entered Native')) as native_scan:
         if selection == 'explicit-python':
             writer = table_write.new_writer(table, 'selected-python')

@@ -118,7 +118,6 @@ class _ReadOptions:
 class ReadBuilder(_ReadOptions, source.ReadBuilder):
     """Configure a batch read and its scan."""
 
-    scan_type: type
     _partition_filter: Optional[Union[Predicate, dict]] = None
     _row_ranges = None
 
@@ -144,12 +143,6 @@ class ReadBuilder(_ReadOptions, source.ReadBuilder):
     def _with_row_ids(self, ids):
         self._row_ranges = ids
         return self
-
-    def new_scan(self) -> source.TableScan:
-        self._validate_map_key_filter()
-        return self.scan_type(
-            self.table, read_predicate=self._predicate, read_limit=self._limit, update_read=self._update_read,
-            partition_filter=self._partition_filter, row_ranges=self._row_ranges, read_type=self._read_type)
 
     def _output_name_paths(self):
         return self._output_projection.nested_name_paths() if self._output_projection else None

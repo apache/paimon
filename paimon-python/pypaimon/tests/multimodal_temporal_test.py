@@ -34,7 +34,7 @@ from pypaimon.execution.native.read import temporal as native_temporal
 from pypaimon.execution.python.read import temporal as python_temporal
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.execution.python.read.reader.format_pyarrow_reader import (FormatPyArrowReader)
-from pypaimon.execution.common.scan import TableScan
+from pypaimon.tests.split_utils import observe_reads
 
 
 def test_asof_empty_authorized_right_table(rest_catalog):
@@ -2751,11 +2751,8 @@ class MultimodalTemporalTest(unittest.TestCase):
             on="event_time", by="episode_id",
             direction="nearest", tolerance=0,
         )
-        original_plan = TableScan.plan
-
-        with mock.patch.object(
-                TableScan, "plan", autospec=True,
-                side_effect=original_plan) as plan:
+        scan_type = type(anchors.raw_table.new_read_builder().new_scan())
+        with observe_reads(scan_type, ['plan']) as plan:
             reader = aligned.to_arrow_batch_reader(batch_size=1)
             self.assertEqual(8, sum(batch.num_rows for batch in reader))
 

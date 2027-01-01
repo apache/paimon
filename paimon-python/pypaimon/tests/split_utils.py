@@ -17,6 +17,9 @@
 
 """Compare split metadata across execution backends in parity tests."""
 
+from contextlib import contextmanager
+from unittest.mock import Mock, patch
+
 import pytest
 
 from pypaimon.table.source.split import is_native_split
@@ -84,3 +87,32 @@ def python_split(split):
     return deserialize_split_v1(split.serialize(),
                                 [DataField.from_dict(f) for f in split.partition_fields()],
                                 [DataField.from_dict(f) for f in keys or ()])
+
+
+@contextmanager
+def observe_reads(reader_type=None, methods=None):
+    """Count real SDK reads without substituting a planner or reader."""
+    from pypaimon_rust import TableRead
+    from contextlib import ExitStack
+    calls = Mock()
+    reader_type = reader_type or TableRead
+
+    def observe(method):
+        def counted(reader, *args, **kwargs):
+            calls(reader, *args, **kwargs)
+            return method(reader, *args, **kwargs)
+        return counted
+
+    with ExitStack() as stack:
+        for name in methods or ('to_arrow', 'to_arrow_batch_reader', '_row_batches', '_to_managed_arrow_batch_reader'):
+            stack.enter_context(patch.object(reader_type, name, observe(getattr(reader_type, name))))
+        yield calls
+
+
+@contextmanager
+def no_replanning():
+    from pypaimon.execution.python.read.table_scan import PythonTableScan
+    from pypaimon_rust import TableScan
+    with patch.object(PythonTableScan, 'plan', side_effect=AssertionError('worker replanned')), \
+            patch.object(TableScan, 'plan', side_effect=AssertionError('worker replanned')):
+        yield

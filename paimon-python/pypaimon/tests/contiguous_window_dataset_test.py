@@ -35,7 +35,7 @@ from pypaimon.multimodal.query import ScanQuery
 from pypaimon.multimodal.window_dataset import ContiguousWindowDataset
 from pypaimon.execution.python.read.reader.filter_record_batch_reader import (FilterRecordBatchReader)
 from pypaimon.execution.python.read.reader.format_pyarrow_reader import (FormatPyArrowReader)
-from pypaimon.execution.common.scan import TableScan
+from pypaimon.tests.split_utils import no_replanning
 
 
 _TABLE_OPTIONS = {
@@ -904,14 +904,11 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
     def test_reuses_context_plan_across_projections_and_pickle(self):
         dataset = self._dataset(self._table(), anchor_columns=["payload"])
 
-        with patch.object(
-                TableScan, "plan", autospec=True,
-                side_effect=TableScan.plan) as plan:
+        with no_replanning():
             samples = [dataset[index] for index in range(len(dataset))]
             restored = pickle.loads(pickle.dumps(dataset))
             samples.extend(restored.__getitems__(list(range(len(dataset)))))
 
-        self.assertEqual(0, plan.call_count)
         self.assertEqual(
             [[100, 101, 102], [101, 102, 103]] * 2,
             [sample["value"] for sample in samples])

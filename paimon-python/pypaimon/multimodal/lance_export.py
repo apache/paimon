@@ -106,8 +106,8 @@ def export_lance(query, uri, *, mode, blob_mode, storage_options, blob_paralleli
         blob_columns, descriptor_columns, unresolved_views = _blob_reference_columns(
             query._table, fields, policies, read_payloads)
     read = builder.new_read()
-    if read_payloads and descriptor_columns and hasattr(read._execution, 'configure_lance_export'):
-        read._execution.configure_lance_export(descriptor_columns, _check_descriptor_column)
+    if read_payloads and descriptor_columns and hasattr(read, 'configure_lance_export'):
+        read.configure_lance_export(descriptor_columns, _check_descriptor_column)
     reader = read._to_managed_arrow_batch_reader(
         plan, blob_parallelism=blob_parallelism if read_payloads else None)
     batches = None

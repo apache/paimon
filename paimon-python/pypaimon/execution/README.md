@@ -31,8 +31,9 @@ Keep this boundary when adding or moving code:
 * `execution/native` adapts the corresponding operations to `pypaimon_rust`.
   General Native execution algorithms belong in Rust Core.
 * Public read contracts live in `table/source`. The table selects the backend
-  when it creates a builder. Shared validation and result conversions live
-  in `execution/common` alongside the shared write builder options.
+  when it creates a builder. Only builder options and validation are shared
+  in `execution/common`. Native builders return the SDK's `TableScan` and
+  `TableRead` directly. Python scans and readers live in `execution/python/read`.
 * Ray and Torch worker scheduling, dataset/sink adapters, prefetch and shuffle
   stay with their framework integrations. They call the public table APIs and
   do not need duplicate Paimon backend implementations.
@@ -93,8 +94,6 @@ pypaimon/
   execution/
     common/
       read.py                   Batch and stream filter, projection and reader options
-      scan.py                   Batch selector validation and capture
-      reader.py                 Reader options and Python result conversions
       write.py                  Shared builder options and distributed write methods
       catalog.py                Load data and system tables on the selected branch
       commit.py                 Batch and stream lifecycle and callbacks
@@ -128,6 +127,8 @@ pypaimon/
       variant_shredding.py      VARIANT value encoders shared by Python readers
       manifest/                 Manifest entries, Avro codecs, manifest I/O, sidecars and partition listing
       read/                     File scanners, readers, predicate evaluation and merge execution
+        table_scan.py           Python scan selectors, planning and statistics
+        table_read.py           Python row readers and result conversions
         explain.py              Split summaries and pruning counts from Python scans
         projection.py           Flat file-reader fields and nested Arrow extraction
         raw_files.py            Physical file coverage for external readers
@@ -260,10 +261,10 @@ and list names alongside the `$manifests` columns. `table manifest` reads a name
 file directly and decodes statistics with each file's schema, preserving ADD
 and DELETE entries in file order.
 
-Scans retain Arrow row-ID chunks until execution. Rust compacts the IDs in each
-chunk and merges the ranges during planning.
+Native scans compact Arrow row IDs into ranges when the selection is set.
+Python scans retain the Arrow chunks until execution.
 
-`NativeReader` opens one SDK reader per process on first use. Ray workers
+Native builders return an SDK reader directly. Ray workers
 and Torch row-ID readers reconstruct the selected backend's reader from its
 options, including update mode. They do not copy runtime handles. `PythonReader`
 prepares the file layout and caches once. Each Arrow stream captures its limit
@@ -627,8 +628,8 @@ Native adapters convert between PyPaimon values and Rust SDK types.
 | Operation | Python execution | Native execution / Rust Core |
 | --- | --- | --- |
 | Batch builder | `PythonReadBuilder` | `NativeReadBuilder` |
-| Batch scan | `PythonTableScan` | `NativeTableScan` / `TableScan` |
-| Split read | `PythonReader` / `PythonTableRead` | `NativeReader` / `TableRead` |
+| Batch scan | `PythonTableScan` | `TableScan` |
+| Split read | `PythonReader` / `PythonTableRead` | `TableRead` |
 | Stream builder | `PythonStreamReadBuilder` | `NativeStreamReadBuilder` |
 | Stream scan | `AsyncStreamingTableScan` | `StreamTableScan` |
 | Write | `PythonTableWrite` | `NativeTableWrite` |
@@ -640,7 +641,7 @@ Native adapters convert between PyPaimon values and Rust SDK types.
 | Dynamic bucket assignment | `PythonDynamicBucketAssigner` | `DynamicBucketAssigner` |
 | Index build, drop and search | Python index/search executors | Native index/search adapters / Core index builders and readers |
 
-The public scan and reader hold Rust SDK objects directly. Each scan binds
+Native scans and readers are Rust SDK objects. Each scan binds
 its current filters, projection and distribution settings. Metadata scans
 use the filters before projection and limit. Reads can override BLOB worker
 counts and request row kinds independently on each Arrow stream. The SDK
@@ -663,9 +664,9 @@ index rows to Rust, avoiding a round trip through a version 14 message body.
 The batch scan forwards `plan(all_files=True)` to the selected backend for
 that call only. Ordinary reads on the same scan keep their projection.
 Each backend obtains the authorization for its own scan. Both readers expose
-`read_rows(splits)`, `to_arrow_batch_reader(splits, parallelism=None,
-blob_parallelism=None)` and `managed_arrow_batch_reader` with the same
-batch arguments. Restoring or closing either stream scan invalidates any
+`to_iterator(splits)`, `to_arrow(splits, parallelism=None, blob_parallelism=None)`
+and `to_arrow_batch_reader(splits, blob_parallelism=None, parallelism=None)`.
+Restoring or closing either stream scan invalidates any
 in-flight plan. A closed scan cannot be reopened.
 
 Writer executors take an explicit identifier in `prepare_commit(identifier)`.

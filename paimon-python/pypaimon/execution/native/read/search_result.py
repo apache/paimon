@@ -86,15 +86,16 @@ def score_rows(result, ids, *, sort_by_score, vector):
 
 
 def read_split_batch(query, results):
-    from pypaimon.execution.native.read.table_read import project_reader
     import pyarrow as pa
 
     builder = query._configured_read_builder()
     read = builder.new_read()
     plans = [builder.new_scan().with_global_index_result(result).plan() for result in results]
     tables = []
-    for reader in read._execution.read_plans(plans):
-        with pa.RecordBatchReader.from_stream(project_reader(reader, read)) as batches:
+    for reader in read.read_plans(plans):
+        if read.output_projection is not None:
+            reader.project(read.output_projection.columns)
+        with pa.RecordBatchReader.from_stream(reader) as batches:
             tables.append(batches.read_all())
     return tables
 

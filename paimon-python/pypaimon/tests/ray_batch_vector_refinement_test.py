@@ -29,7 +29,7 @@ from pypaimon.tests.search_execution_test_helpers import task_parts
 
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.execution.python.read.search import distributed_vector_search as search_module
-from pypaimon.execution.common.reader import TableRead
+from pypaimon.execution.python.read.table_read import PythonReader as TableRead
 from pypaimon.tests import ray_vector_search_test as fixtures
 from pypaimon.tests.ray_vector_search_test import VECTORS, add_rows, build_index
 

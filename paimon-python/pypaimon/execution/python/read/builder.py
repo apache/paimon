@@ -32,7 +32,6 @@ blob_as_descriptor = True
 
 class PythonReadBuilder(ReadBuilder):
     reader_type = PythonReader
-    scan_type = PythonTableScan
 
     def _with_row_ids(self, ids):
         if self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
@@ -48,7 +47,10 @@ class PythonReadBuilder(ReadBuilder):
     def new_scan(self):
         from pypaimon.execution.python.read.scan_config import validate_scan_options
         validate_scan_options(self.table)
-        return super().new_scan()
+        self._validate_map_key_filter()
+        return PythonTableScan(
+            self.table, read_predicate=self._predicate, read_limit=self._limit, update_read=self._update_read,
+            partition_filter=self._partition_filter, row_ranges=self._row_ranges, read_type=self._read_type)
 
 
 class PythonStreamReadBuilder(StreamReadBuilder):

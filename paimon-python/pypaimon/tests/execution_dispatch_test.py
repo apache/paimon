@@ -171,18 +171,15 @@ class BlockExecution(importlib.abc.MetaPathFinder):
             raise AssertionError('Shared request loaded an executor: ' + fullname)
 
 sys.meta_path.insert(0, BlockExecution())
-from pypaimon.execution.common.scan import TableScan
+from pypaimon.utils.sharding import validate_shard
 
-scan = TableScan(SimpleNamespace())
-assert scan.with_shard(1, 3) is scan
-assert scan.shard == (1, 3)
+validate_shard(1, 3)
 try:
-    scan.with_shard(3, 3)
+    validate_shard(3, 3)
 except ValueError:
     pass
 else:
     raise AssertionError('Invalid shard request was accepted')
-assert scan.shard == (1, 3)
 from pypaimon.multimodal.columns import _validate_update
 checked = []
 table = SimpleNamespace(options=dict, is_snapshot_pinned=lambda: False,

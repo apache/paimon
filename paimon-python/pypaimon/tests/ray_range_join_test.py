@@ -38,7 +38,7 @@ rjmod = importlib.import_module("pypaimon.execution.python.read.range_distributi
 
 
 def _bounds(planner, key):
-    from pypaimon.execution.native.read.plan import NativeTableScan
+    from pypaimon_rust import TableScan as NativeTableScan
     if isinstance(planner, NativeTableScan):
         plan = planner.plan()
         return [(s, *(pair or (None, None))) for s, pair in zip(plan.splits(), plan.split_min_max(key))]

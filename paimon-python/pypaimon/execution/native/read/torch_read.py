@@ -17,15 +17,12 @@
 
 """Native row selection and BLOB descriptor caching for Torch datasets."""
 
-from dataclasses import replace
-
-from pypaimon.common.read_support import MAX_TOTAL_BLOB_WORKERS
+from pypaimon.common.read_support import MAX_TOTAL_BLOB_WORKERS, copy_reader
 
 
 def prefetch_rows(dataset, splits):
-    from pypaimon.execution.native.read.table_read import read_rows
     # One ordered stream shares the row quota across all splits.
-    return dataset._row_dicts(read_rows(dataset.table_read, splits, dataset.prefetch_concurrency))
+    return dataset._row_dicts(dataset.table_read.to_iterator(splits, parallelism=dataset.prefetch_concurrency))
 
 
 def supports_row_id_projection(read):
@@ -39,7 +36,7 @@ def preload_torch_descriptors(dataset, max_bytes):
     projection = read.output_projection
     if projection and (projection.named or projection.columns != [(f.name, [f.name]) for f in read.read_type]):
         raise ValueError("cache_blob_descriptors requires a flat projection")
-    data = read._execution.preload_blob_descriptors(dataset._row_id_index, max_bytes)
+    data = read.preload_blob_descriptors(dataset._row_id_index, max_bytes)
     name = next(field.name for field in read.read_type if is_blob_type(field.type))
     return data.combine_chunks(), name, data.nbytes
 
@@ -55,7 +52,7 @@ def read_torch_rows(dataset, row_ids):
     if read.limit is not None:
         # The dataset already applied the positional limit. Reuse one unlimited reader.
         if not hasattr(dataset, '_row_id_read'):
-            dataset._row_id_read = replace(read, limit=None)
+            dataset._row_id_read = copy_reader(read, limit=None)
         read = dataset._row_id_read
     return read._read_row_ids(
         plan, row_ids, blob_parallelism=dataset._blob_parallelism).to_pylist()

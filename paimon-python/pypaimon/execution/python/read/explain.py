@@ -23,7 +23,7 @@ from pypaimon.diagnostics.explain import PruningStat
 from pypaimon.table.source.query_auth_split import QueryAuthSplit
 from pypaimon.diagnostics.scan_stats import ScanStats
 from pypaimon.table.source.split import Split
-from pypaimon.execution.common.scan import TableScan
+from pypaimon.execution.python.read.table_scan import PythonTableScan as TableScan
 
 
 def explain(planner):

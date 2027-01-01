@@ -25,7 +25,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.tests.commit_utils import is_native_writer
 from pypaimon.data.generic_variant import GenericVariant
-from pypaimon.execution.native.read.table_read import native_read
+from pypaimon_rust import TableRead as RustReader
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.common.read_projection import _add_row_kind_to_schema
@@ -147,8 +147,9 @@ def variant_read_failure(failure):
     if failure == 'unsupported_split':
         # Native split lists reach the SDK directly, including Torch row-ID reads.
         return patch.multiple('pypaimon_rust.TableRead',
-                              read_arrow=Mock(side_effect=RuntimeError('Unsupported native split')),
-                              read_row_ids=Mock(side_effect=RuntimeError('Unsupported native split')))
+                              to_arrow=Mock(side_effect=RuntimeError('Unsupported native split')),
+                              _row_batches=Mock(side_effect=RuntimeError('Unsupported native split')),
+                              _read_row_ids=Mock(side_effect=RuntimeError('Unsupported native split')))
     raise ValueError(failure)
 
 
@@ -166,6 +167,8 @@ def test_variant_iterator_never_falls_back_to_python(variant_builder, failure):
 def test_variant_iterator_batch_lifetime(variant_builder, stop):
     fetched, closed = [], []
     failure = OSError('Native stream failed')
+
+    native_read = RustReader._row_batches
 
     def tracked_native(*args, **kwargs):
         batches = native_read(*args, **kwargs)
@@ -185,9 +188,9 @@ def test_variant_iterator_batch_lifetime(variant_builder, stop):
 
     builder, _ = variant_builder
     splits = builder.new_scan().plan().splits()
-    with patch('pypaimon.execution.native.read.table_read.native_read', side_effect=tracked_native) as native:
+    with patch.object(RustReader, '_row_batches', new=tracked_native):
         iterator = builder.new_read().to_iterator(splits)
-        native.assert_not_called()
+        assert not fetched and not closed
         try:
             if stop != 'unstarted':
                 assert next(iterator).get_field(0) == 1.25
@@ -201,7 +204,6 @@ def test_variant_iterator_batch_lifetime(variant_builder, stop):
                     assert len(list(iterator)) == 5
         finally:
             iterator.close()
-    assert native.call_count == int(stop != 'unstarted')
     assert closed == ([] if stop == 'unstarted' else [True])
     if stop in ('close', 'failure'):
         assert len(fetched) == 1
@@ -220,7 +222,7 @@ def test_variant_iterator_preserves_row_kinds(variant_builder):
         for index, kind in enumerate(kinds)
     ], schema=schema)
     splits = builder.new_scan().plan().splits()
-    with patch('pypaimon.execution.native.read.table_read.native_read', return_value=iter([batch])):
+    with patch.object(RustReader, '_row_batches', return_value=(b for b in [batch])):
         actual = [(tuple(row.get_field(index) for index in range(len(row))), row.get_row_kind())
                   for row in read.to_iterator(splits)]
     assert actual == [((1.25, index + 1, 1.25, 2.5, index + 1), RowKind.from_string(kind))

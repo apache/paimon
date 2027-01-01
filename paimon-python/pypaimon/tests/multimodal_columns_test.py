@@ -764,7 +764,7 @@ def test_scan_accepts_flat_and_chunked_row_ids(frames):
     assert not read.new_scan().with_row_ranges(ids[:0]).plan(all_files=True).splits()
     with pytest.raises(ValueError, match="null"):
         read.new_scan().with_row_ranges(pa.array([1, None]))
-    with pytest.raises(TypeError, match="int64"):
+    with pytest.raises(TypeError, match="int64|Int64Array"):
         read.new_scan().with_row_ranges(ids.cast(pa.int32()))
 
 
@@ -1365,7 +1365,7 @@ def test_update_columns_by_row_id_late_write_failure_does_not_publish(frames):
 @pytest.mark.execution_defaults
 def test_update_columns_by_row_id_uses_native_update(frames):
     from pypaimon.execution.python.write.table_update import PythonTableUpdate
-    from pypaimon.execution.common.reader import TableRead
+    from pypaimon_rust import TableRead
 
     frames.delete("id = 4")
     table = frames
@@ -1391,7 +1391,7 @@ def test_update_columns_by_row_id_uses_native_update(frames):
 
 @pytest.mark.python_only
 def test_update_columns_by_row_id_validation_read_failure_never_writes(frames):
-    from pypaimon.execution.common.reader import TableRead
+    from pypaimon.execution.python.read.table_read import PythonReader as TableRead
     BatchTableUpdate = type(frames.raw_table.new_batch_write_builder().new_update())
 
     snapshot, files = _snapshot(frames), set(_files(frames))

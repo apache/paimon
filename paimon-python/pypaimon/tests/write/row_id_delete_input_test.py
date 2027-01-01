@@ -25,6 +25,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.split_utils import no_replanning
 from pypaimon.execution.common.row_id import message_snapshot
 from pypaimon.execution.common.row_id import capture_row_id_plan
 
@@ -116,7 +117,7 @@ def test_captured_arrow_delete_preserves_other_anchors_and_new_appends(table):
     captured = capture_row_id_plan(worker_table)
     captured = captured.for_split(next(split for start, _, split in captured.groups() if start == 4))
     _append(table, [6])
-    with patch('pypaimon.execution.common.scan.TableScan.plan', side_effect=AssertionError('worker replanned')):
+    with no_replanning():
         messages = worker_table._write.delete_planned_rows(
             worker_table, captured, pa.chunked_array([[4], [], [4]], type=pa.int32()))
     assert all(message_snapshot(message) == 3 for message in messages)

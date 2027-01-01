@@ -23,7 +23,7 @@ import os
 import sys
 import warnings
 from collections import deque
-from dataclasses import replace
+from pypaimon.common.read_support import copy_reader
 from typing import Any, Callable, Iterator, List, Optional
 
 import numpy as np
@@ -204,7 +204,7 @@ class TorchDataset(Dataset):
                     table_read.table._read.torch.preload_torch_descriptors(
                         self, descriptor_cache_max_bytes or 64 * 1024 * 1024))
             elif self._row_ids is None:
-                row_id_read = replace(
+                row_id_read = copy_reader(
                     table_read, read_type=[SpecialFields.ROW_ID], include_row_kind=False, output_projection=None)
                 row_id_table = row_id_read.to_arrow(splits)
                 self._row_ids = as_array(row_id_table.column(SpecialFields.ROW_ID.name))
@@ -241,6 +241,8 @@ class TorchDataset(Dataset):
         # and name-mangled slots. object.__getstate__ requires Python 3.11.
         from copyreg import _slotnames
         state = dict(self.__dict__, _io_session=None, _scalar_cache=None)
+        # Reopen the unlimited point reader only if a worker requests rows.
+        state.pop('_row_id_read', None)
         if state.get('_shared_metadata') is not None:
             state['_data'] = _ReopenSharedMetadata(state['_shared_metadata'])
         slots = {name: getattr(self, name) for name in _slotnames(type(self))
