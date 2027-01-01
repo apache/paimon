@@ -25,7 +25,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.tests.split_utils import split_raw
+from pypaimon.tests.split_utils import python_split, split_raw
 from pypaimon.execution.native.runtime import native_runtime_available
 
 
@@ -113,9 +113,9 @@ def test_merge_setup_failure_does_not_dispatch_raw_splits(tmp_path, api, paralle
     assert splits and all(split_raw(split) for split in splits)
     # Even raw-convertible splits must not be retried with the Python reader.
     read = table.copy(_ADVANCED).new_read_builder().new_read()
-    splits = splits * parallelism
+    splits = [python_split(split) for split in splits] * parallelism
     read = pickle.loads(pickle.dumps(read))
-    with patch('pypaimon.execution.native.read.table_read.read_splits',
+    with patch('pypaimon.execution.native.read.read_split',
                side_effect=RuntimeError('native setup failed')), patch(
             'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read') as dispatch:
         with pytest.raises(RuntimeError, match='native setup failed'):

@@ -23,7 +23,6 @@ import os
 import sys
 import warnings
 from collections import deque
-from pypaimon.common.read_support import copy_reader
 from typing import Any, Callable, Iterator, List, Optional
 
 import numpy as np
@@ -33,7 +32,7 @@ import torch
 from torch.utils.data import Dataset, IterableDataset
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.common.read_support import close_read_source
+from pypaimon.common.read_support import close_read_source, copy_reader
 from pypaimon.utils.sharding import shard_range
 from pypaimon.table.source.split import PlannedSplit
 from pypaimon.table.source import TableRead

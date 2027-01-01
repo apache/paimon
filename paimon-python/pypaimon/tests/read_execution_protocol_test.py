@@ -55,6 +55,30 @@ def test_explicit_read_type_binds_renamed_field_by_id(tmp_path, native):
     assert builder.new_read().to_arrow(plan).to_pydict() == {'id': [2, 3]}
 
 
+@pytest.mark.parametrize('native', [False, True])
+@pytest.mark.parametrize('streaming', [False, True])
+@pytest.mark.parametrize('explicit_output', [False, True])
+def test_renamed_field_binds_before_output_projection(tmp_path, native, streaming, explicit_output):
+    from dataclasses import replace
+    from pypaimon.common.read_projection import OutputProjection
+
+    table = _table(tmp_path, native)
+    renamed = replace(table.fields[0], name='renamed')
+    builder = table.new_stream_read_builder() if streaming else table.new_read_builder()
+    output = OutputProjection([('alias', ['renamed'])], named=True) if explicit_output else None
+    builder.with_read_type([renamed], output)
+    assert builder.read_type() == table.fields
+    if explicit_output:
+        assert output.columns == [('alias', ['renamed'])]
+    scan = builder.new_streaming_scan() if streaming else builder.new_scan()
+    try:
+        result = builder.new_read().to_arrow(scan.plan())
+        assert result.to_pydict() == {'alias' if explicit_output else 'renamed': [1, 2, 3]}
+    finally:
+        if streaming:
+            scan.close()
+
+
 def test_native_read_and_scan_reuse_sdk_handles(tmp_path):
     import pypaimon_rust as sdk
     builder = _table(tmp_path, native=True).new_read_builder()
@@ -68,6 +92,29 @@ def test_native_read_and_scan_reuse_sdk_handles(tmp_path):
     assert type(short) is sdk.TableRead
     assert short.to_arrow(scan.plan()).num_rows == 1
     assert read.to_arrow(scan.plan()).num_rows == 2
+
+
+def test_native_worker_captures_planning_inputs_without_the_builder(tmp_path):
+    import pypaimon_rust as sdk
+
+    table = _table(tmp_path, native=True)
+    builder = table.new_read_builder().with_filter('id > 1').with_projection({'output_only_alias': 'id'})
+    scan, reader = builder.new_scan(), builder.new_read()
+    builder.with_filter('id = 1').with_projection(['id'])
+    state = pickle.dumps(scan)
+    assert b'NativeReadBuilder' not in state and b'output_only_alias' not in state
+    plan = pickle.loads(state).plan()
+    for read in (reader, pickle.loads(pickle.dumps(reader))):
+        assert type(read) is sdk.TableRead
+        assert read.to_arrow(plan).to_pydict() == {'output_only_alias': [2, 3]}
+        assert read.to_torch.__self__ is read
+        with patch('pypaimon.ray.split_provider.to_ray') as to_ray:
+            read.to_ray(plan, concurrency=2)
+            to_ray.assert_called_once_with(read, plan, concurrency=2)
+
+    standalone = table._native_table().new_read_builder().new_read()
+    assert not hasattr(standalone, 'to_torch')
+    assert not hasattr(standalone, 'to_ray')
 
 
 @pytest.mark.parametrize("balanced,counts", [(True, [1, 2]), (False, [0, 3])])
@@ -149,7 +196,6 @@ def test_backend_builders_and_balanced_shards(tmp_path, native):
         assert type(stream.new_read()) is PythonReader
 
     # Split a single file between workers. The SDK default assigns whole files.
-    batch.with_limit(1)
     for index in range(3):
         plan = scan.with_shard(index, 3).plan()
         assert reader.to_arrow(plan.splits()).to_pydict() == {'id': [index + 1]}

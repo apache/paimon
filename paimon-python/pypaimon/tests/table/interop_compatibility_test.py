@@ -30,7 +30,7 @@ from pypaimon.tests.split_utils import mock_native_split
 from pypaimon.execution.python.schema.map_shared_shredding import is_shared_shredding
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.tests.split_utils import observe_reads
-from pypaimon.execution.native.read import table_read as native_read_api
+from pypaimon.execution.native import read as native_read_api
 from pypaimon.execution.native.runtime import native_runtime_available
 
 
@@ -168,7 +168,7 @@ def test_orc_native_read_propagates_errors(tmp_path, kind):
             error.__cause__ = fork
         else:
             error.__context__ = fork
-    with patch.object(native_read_api, 'read_splits', side_effect=error) as native:
+    with patch.object(native_read_api, 'read_split', side_effect=error) as native:
         read = table.new_read_builder().new_read()
         if kind == 'ordinary':
             with pytest.raises(OSError, match='native read failed'):

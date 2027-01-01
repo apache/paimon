@@ -375,7 +375,6 @@ class SchemaEvolutionReadTest(unittest.TestCase):
                     schema=new_schema)
                 self.assertEqual(expected, actual)
 
-    @pytest.mark.usefixtures("python_catalog")
     def test_schema_evolution_with_scan_filter(self):
         # schema 0
         pa_schema = pa.schema([

@@ -77,7 +77,7 @@ def bind_read_type(table, fields, projection):
     if fields is None:
         return None, projection
     fields = tuple(fields)
-    if projection is not None or not fields:
+    if not fields:
         return fields, projection
     names = {f.id: f.name for f in table.fields}
     sources = {}
@@ -89,7 +89,14 @@ def bind_read_type(table, fields, projection):
             raise ValueError("Conflicting read types for field %r" % name)
         columns.append((field.name, [name]))
     sources = tuple(sources.values())
-    return sources, None if sources == fields else OutputProjection(columns, named=True)
+    if sources == fields:
+        return sources, projection
+    if projection is None:
+        return sources, OutputProjection(columns, named=True)
+    # Resolve only the root by field ID. Nested names and MAP keys are literal.
+    roots = {alias: path[0] for alias, path in columns}
+    bound = [(alias, [roots.get(root, root), *tail]) for alias, (root, *tail) in projection.columns]
+    return sources, projection._replace(columns=bound)
 
 
 def project_columns(fields, columns):

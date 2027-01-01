@@ -17,17 +17,23 @@
 
 """Native read operations used by the shared PyPaimon read API."""
 
-from copy import copy
+from dataclasses import dataclass
+from typing import Optional, Tuple, TYPE_CHECKING, Union
 
 from pypaimon.execution.common.read import ReadBuilder, StreamReadBuilder
 from pypaimon.execution.native.read import torch_read as torch
-from pypaimon.execution.native.read.plan import FrameReader as frame_reader, restore_scan
+from pypaimon.execution.native.read.plan import FrameReader as frame_reader
 from pypaimon.execution.native.read.split_adapter import read_split
 from pypaimon.execution.native.read.system_table import (
     RustSystemTable as load_system_table, read_system_table, system_table_type)
 from pypaimon.execution.native.read.table_read import new_reader
 from pypaimon.execution.native.schema import arrow_schema as schema_for_fields
 from pypaimon.execution.native.table import new_read_builder
+
+if TYPE_CHECKING:
+    from pypaimon.common.predicate import Predicate
+    from pypaimon.execution.native.rust_table import RustTable
+    from pypaimon.schema.data_types import DataField
 
 __all__ = ['NativeReadBuilder', 'NativeStreamReadBuilder', 'torch', 'frame_reader', 'read_split',
            'load_system_table', 'read_system_table', 'system_table_type', 'schema_for_fields']
@@ -36,29 +42,49 @@ reader_type = new_reader
 blob_as_descriptor = False
 
 
-class NativeReadBuilder(ReadBuilder):
-    def new_scan(self):
-        builder = new_read_builder(
-            self.table, predicate=self._validated_filter(), limit=self._limit, update_read=self._update_read)
-        if self._read_type is not None:
-            builder.with_read_type(self._read_type)
-        if isinstance(self._partition_filter, dict):
-            builder.with_partition_filter(spec=self._partition_filter)
-        elif self._partition_filter is not None:
-            builder.with_partition_filter(self._partition_filter)
+@dataclass(frozen=True)
+class _ScanContext:
+    """Capture only the planning inputs. The SDK owns the mutable scan selectors."""
+
+    table: "RustTable"
+    predicate: Optional[Union["Predicate", dict]]
+    read_type: Optional[Tuple["DataField", ...]]
+    partition_filter: Optional[Union["Predicate", dict]]
+    limit: Optional[int]
+    update_read: bool
+
+    def __call__(self, ranges=None, result=None, shuffle=None, shard=None, row_slice=None):
+        builder = new_read_builder(self.table, predicate=self.predicate, limit=self.limit, update_read=self.update_read)
+        if self.read_type is not None:
+            builder.with_read_type(self.read_type)
+        if isinstance(self.partition_filter, dict):
+            builder.with_partition_filter(spec=self.partition_filter)
+        elif self.partition_filter is not None:
+            builder.with_partition_filter(self.partition_filter)
         # Internal point lookups also support row-tracked append tables.
-        if self._row_ranges is not None:
-            builder.with_row_ranges(self._row_ranges)
-        context = copy(self)
-        context._row_ranges = None
-        return builder.new_scan(context=context, balanced_shards=True)
+        if ranges is not None:
+            builder.with_row_ranges(ranges)
+        scan = builder.new_scan(context=self, balanced_shards=True)
+        if result is not None:
+            scan.with_global_index_result(result)
+        if shuffle is not None:
+            scan.with_chunk_shuffle(*shuffle)
+        if shard is not None:
+            scan.with_shard(*shard[:2], balanced=shard[2])
+        if row_slice is not None:
+            scan.with_row_position_slice(*row_slice)
+        return scan
 
     def index_result(self, result):
         from pypaimon.execution.native.read.search_result import to_native_index_result
         return to_native_index_result(self.table, result)
 
-    def reduce_scan(self, *selectors):
-        return restore_scan, (self, *selectors)
+
+class NativeReadBuilder(ReadBuilder):
+    def new_scan(self):
+        context = _ScanContext(self.table, self._validated_filter(), self._read_type, self._partition_filter,
+                               self._limit, self._update_read)
+        return context(self._row_ranges)
 
     def with_filter(self, predicate):
         # Ray can send an already translated SDK filter for a self-MERGE.

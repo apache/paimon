@@ -15,23 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Native batch scans and frame lookups backed by the Rust SDK."""
-
-
-def restore_scan(builder, ranges, result, shuffle, shard, row_slice):
-    """Recreate a worker-local SDK scan with the captured selectors."""
-    if ranges is not None:
-        builder._with_row_ids(ranges)
-    scan = builder.new_scan()
-    if result is not None:
-        scan.with_global_index_result(result)
-    if shuffle is not None:
-        scan.with_chunk_shuffle(*shuffle)
-    if shard is not None:
-        scan.with_shard(*shard[:2], balanced=shard[2])
-    if row_slice is not None:
-        scan.with_row_position_slice(*row_slice)
-    return scan
+"""Frame lookups backed by the Rust SDK."""
 
 
 class FrameReader:

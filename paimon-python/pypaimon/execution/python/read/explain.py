@@ -23,7 +23,7 @@ from pypaimon.diagnostics.explain import PruningStat
 from pypaimon.table.source.query_auth_split import QueryAuthSplit
 from pypaimon.execution.python.read.scanner.file_scanner import ScanStats
 from pypaimon.table.source.split import Split
-from pypaimon.execution.python.read.table_scan import PythonTableScan as TableScan
+from pypaimon.execution.python.read.table_scan import PythonTableScan
 
 
 def explain(planner):
@@ -104,7 +104,7 @@ def summarize_splits(splits: List[Split]):
     )
 
 
-def _partition_pruning(stats: ScanStats, scan: TableScan) -> Optional[PruningStat]:
+def _partition_pruning(stats: ScanStats, scan: PythonTableScan) -> Optional[PruningStat]:
     if scan.read_predicate is None:
         return None
     table_partition_keys = scan.table.partition_keys or []
@@ -130,7 +130,7 @@ def _bucket_pruning(stats: ScanStats, scanner) -> Optional[PruningStat]:
     return PruningStat(before=stats.entries_after_partition, after=stats.entries_after_bucket)
 
 
-def _file_skipping(stats: ScanStats, scan: TableScan) -> Optional[PruningStat]:
+def _file_skipping(stats: ScanStats, scan: PythonTableScan) -> Optional[PruningStat]:
     # Captures the funnel between bucket-stage survivors and the entries
     # that actually feed the split generator. The drop here includes both
     # predicate-driven file-stats pruning AND structural skips that fire

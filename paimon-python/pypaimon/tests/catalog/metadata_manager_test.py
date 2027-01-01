@@ -128,20 +128,36 @@ def test_default_reader_does_not_serialize_a_full_projection(table):
 
 
 def test_native_plan_and_split_list_go_straight_to_rust(table):
-    from pypaimon.execution.native.read.split_adapter import read_splits
-
     snapshot = table.snapshot_manager().get_snapshot_by_id(1)
     view = table.copy_with_snapshot(snapshot)
     builder = view.new_read_builder().with_filter("id = 1").with_projection({"identifier": "id"})
     plan = builder.new_scan().plan()
     splits = plan.splits()[:1]
-    with patch('pypaimon.execution.native.read.split_adapter.read_split',
-               side_effect=AssertionError('adapted a native split')):
-        assert read_splits(view, plan) is plan
-        assert read_splits(view, splits) is splits
-        reader = builder.new_read()
-        assert reader.to_arrow(plan).to_pydict() == {"identifier": [1]}
+    reader = builder.new_read()
+    with patch.object(type(view), 'read_split', side_effect=AssertionError('adapted a native split')):
+        for source in (plan, splits, tuple(splits), iter(splits)):
+            assert reader.to_arrow(source).to_pydict() == {"identifier": [1]}
         assert reader.to_pandas(splits).to_dict('list') == {"identifier": [1]}
+        view._row_id_index(iter(splits))
+
+
+def test_native_reader_and_row_id_index_only_convert_selected_split(tmp_path):
+    from pypaimon.table.source.indexed_split import IndexedSplit
+    from pypaimon.utils.range import Range
+
+    table = _write_table(tmp_path, pa.table({"id": [1, 2, 3]}), options={
+        "row-tracking.enabled": "true", "data-evolution.enabled": "true"})
+    builder = table.new_read_builder()
+    split, = builder.new_scan().plan().splits()
+    selected = IndexedSplit(split, [Range(1, 1)])
+    reader = builder.new_read()
+    with patch.object(table, 'read_split', wraps=table.read_split) as adapt:
+        assert reader.to_arrow(iter([split, selected]))['id'].to_pylist() == [1, 2, 3, 2]
+        adapt.assert_called_once_with(selected)
+        adapt.reset_mock()
+        index = table._row_id_index(iter([selected]))
+        assert 1 in index and 0 not in index and 2 not in index
+        adapt.assert_called_once_with(selected)
 
 
 def test_split_preserves_readable_key_stats(tmp_path):

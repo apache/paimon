@@ -66,7 +66,9 @@ class _ReadOptions:
         A mapping assigns output aliases to columns or to native float32
         ``variant_get`` and ``try_variant_get`` expressions.
         """
-        return self.with_read_type(*parse_projection(self.table, projection))
+        fields, self._output_projection = parse_projection(self.table, projection)
+        self._read_type = tuple(fields)
+        return self
 
     def with_read_type(self: _Builder, read_type: List[DataField],
                        output_projection: Optional[OutputProjection] = None) -> _Builder:
@@ -93,6 +95,7 @@ class _ReadOptions:
         return self.table._read.reader_type(
             table=self.table,
             predicate=self._validated_filter(reading=True),
+            # Native readers recognize the default projection by the identity of table.fields.
             read_type=self.table.fields if self._read_type is None else self.read_type(),
             output_projection=self._output_projection,
             include_row_kind=self._include_row_kind,
@@ -123,7 +126,7 @@ class ReadBuilder(_ReadOptions, source.ReadBuilder):
         return self
 
     def for_update(self) -> 'ReadBuilder':
-        """Use the same update read semantics for planning and worker reads."""
+        """Request original rows for native update planning and worker reads. Python ignores this flag."""
         self._update_read = True
         return self
 

@@ -20,7 +20,6 @@
 
 from copy import copy
 
-from pypaimon.execution.native.read.split_adapter import read_splits
 from pypaimon.execution.native.table import new_read_builder
 from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.execution.common.schema_table import SchemaTable
@@ -178,9 +177,17 @@ class RustTable(SchemaTable):
     def inspect_manifest(self, name):
         return self._native_table().inspect_manifest(name)
 
+    def read_split(self, split):
+        try:
+            return self._read.read_split(self, split)
+        except Exception as error:
+            from pypaimon.execution.native.runtime import propagate_fork_safety_error
+            propagate_fork_safety_error(error)
+            raise
+
     def _row_id_index(self, splits):
         from pypaimon_rust import RowIdReadIndex
-        return RowIdReadIndex(read_splits(self, splits))
+        return RowIdReadIndex(splits, _context=self)
 
     def new_read_builder(self):
         from pypaimon_rust import TableType

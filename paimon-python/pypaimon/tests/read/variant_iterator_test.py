@@ -165,12 +165,13 @@ def test_variant_iterator_never_falls_back_to_python(variant_builder, failure):
 
 @pytest.mark.parametrize('stop', ['unstarted', 'close', 'failure', 'exhaust'])
 def test_variant_iterator_batch_lifetime(variant_builder, stop):
-    fetched, closed = [], []
+    opened, fetched, closed = [], [], []
     failure = OSError('Native stream failed')
 
     native_read = RustReader._row_batches
 
     def tracked_native(*args, **kwargs):
+        opened.append(True)
         batches = native_read(*args, **kwargs)
 
         def tracked_batches():
@@ -190,7 +191,7 @@ def test_variant_iterator_batch_lifetime(variant_builder, stop):
     splits = builder.new_scan().plan().splits()
     with patch.object(RustReader, '_row_batches', new=tracked_native):
         iterator = builder.new_read().to_iterator(splits)
-        assert not fetched and not closed
+        assert not opened and not fetched and not closed
         try:
             if stop != 'unstarted':
                 assert next(iterator).get_field(0) == 1.25
@@ -204,7 +205,7 @@ def test_variant_iterator_batch_lifetime(variant_builder, stop):
                     assert len(list(iterator)) == 5
         finally:
             iterator.close()
-    assert closed == ([] if stop == 'unstarted' else [True])
+    assert opened == closed == ([] if stop == 'unstarted' else [True])
     if stop in ('close', 'failure'):
         assert len(fetched) == 1
     if stop == 'exhaust':

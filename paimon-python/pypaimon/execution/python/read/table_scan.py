@@ -66,7 +66,7 @@ class PythonTableScan(source.TableScan):
     """Validate PyPaimon selectors before changing a batch scan."""
 
     table: "Table"
-    read_predicate: Optional[Union[Predicate, dict]] = None
+    read_predicate: Optional[Predicate] = None
     read_limit: Optional[int] = None
     partition_filter: Optional[Union[Predicate, dict]] = None
     read_type: Optional[Tuple[DataField, ...]] = None

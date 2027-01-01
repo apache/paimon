@@ -57,7 +57,7 @@ pypaimon/
     predicate_utils.py          Literal normalization and predicate binding
     projection_parser.py        Column paths, aliases and projection expressions
     read_projection.py          Reader fields, projected names and Arrow result schemas
-    read_support.py             Reader cleanup and BLOB parallelism
+    read_support.py             Reader options and copies, managed Arrow streams, cleanup and BLOB parallelism
     uri_reader.py               HTTP and file readers for BLOB references
   diagnostics/                  EXPLAIN results, rendering and scan counters
   schema/
