@@ -125,7 +125,7 @@ def test_partition_metadata_ignores_result_transforms_and_never_loads_the_other_
     builder = table.new_read_builder().with_projection(['id']).with_limit(0)
     scan = builder.new_scan().with_shard(0, 2)
     target = ('pypaimon.execution.python.read.table_scan.FileScanner' if isinstance(table, RustTable)
-              else 'pypaimon.execution.native.rust_table.RustTable._native_table')
+              else 'pypaimon.execution.native.rust_table.RustTable.__init__')
     with patch(target, side_effect=AssertionError('Entered the other execution backend')):
         assert sorted(row['partition'] for row in partition_rows(table)) == ['pt=a', 'pt=b']
         assert builder.new_read().to_arrow(scan.plan()).num_rows == 0

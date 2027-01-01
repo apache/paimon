@@ -17,7 +17,7 @@
 
 """Global-index changes delegated to Rust, retaining Python's commit API."""
 
-from pypaimon.execution.native.table import _native_table, _options_to_native
+from pypaimon.execution.native.catalog.rust_catalog import _options_to_native
 
 
 def _configure(native, request, partition_filter):
@@ -27,7 +27,7 @@ def _configure(native, request, partition_filter):
 
 
 def build_native_global_index_drop(request, partition_filter, *, execute, dry_run=False):
-    native = _native_table(request._table).new_global_index_drop_builder()
+    native = request._table._native.new_global_index_drop_builder()
     _configure(native, request, partition_filter)
     return native.with_dry_run(dry_run).execute() if execute else native.build()
 
@@ -41,7 +41,7 @@ def build_native_global_index(builder, partition_filter, *, execute, execution="
     options = _options_to_native(builder._user_options)
     table_overrides = {key: None for key, value in builder._user_options.items() if value is None}
     native_table = table.copy_without_time_travel(table_overrides) if table_overrides else table
-    native = _native_table(native_table).new_global_index_build_builder()
+    native = native_table._native.new_global_index_build_builder()
     _configure(native, builder, partition_filter)
     native.with_options(options)
     if execution == "ray":
@@ -58,5 +58,5 @@ def build_native_global_index(builder, partition_filter, *, execute, execution="
 
 def build_native_index_shard(table, shard):
     """Execute captured metadata in Core; workers never replan or publish."""
-    native = _native_table(table).new_global_index_build_builder()
+    native = table._native.new_global_index_build_builder()
     return native.build_shard(shard)

@@ -18,7 +18,7 @@
 """Transport hybrid queries, captured routes and weighted results to Rust Core."""
 
 from pypaimon.execution.native.read.search_result import to_native_scored_result
-from pypaimon.execution.native.table import _native_table, _options_to_native
+from pypaimon.execution.native.catalog.rust_catalog import _options_to_native
 from pypaimon.execution.native.read.native_search_plan import configure_search
 
 
@@ -27,7 +27,7 @@ def _native_builder(builder):
     builder._validate_search()
     if builder._execution is not None:
         return builder._execution
-    native = _native_table(table).new_hybrid_search_builder()
+    native = table._native.new_hybrid_search_builder()
     native.with_limit(builder._limit).with_ranker(builder._ranker)
     for route in builder._routes:
         options = _options_to_native(route.options)

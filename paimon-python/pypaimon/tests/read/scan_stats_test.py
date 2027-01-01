@@ -30,7 +30,6 @@ from pypaimon.tests.commit_utils import python_messages
 from pypaimon.tests.table_utils import python_table
 from pypaimon import Schema
 from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
-from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.tests.read import query_auth_test
 
@@ -280,7 +279,7 @@ def test_stats_are_readonly_and_normal_planning_stays_lightweight(rest_catalog):
     catalog, _ = rest_catalog
     table, schema = _create(catalog)
     _append(table, [{'id': i, 'value': i} for i in range(3)], schema)
-    scan = _native_table(table).new_read_builder().new_scan()
+    scan = table._native.new_read_builder().new_scan()
     plan = scan.plan()
     stats = plan.stats()
     assert stats.manifest_entries_read == stats.manifest_entries_after_manifest_filters == 1

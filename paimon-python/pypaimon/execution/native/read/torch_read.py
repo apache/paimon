@@ -44,7 +44,7 @@ def preload_torch_descriptors(dataset, max_bytes):
 
 def read_cached_blobs(dataset, refs):
     limit = min(MAX_TOTAL_BLOB_WORKERS, dataset._blob_parallelism or 1)
-    return dataset.table_read.table._native_table().file_io().read_blobs(refs, parallelism=limit)
+    return dataset.table_read.table._native.file_io().read_blobs(refs, parallelism=limit)
 
 
 def read_torch_rows(dataset, row_ids):

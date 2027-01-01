@@ -17,13 +17,13 @@
 
 """Local vector search through the Rust core Scan -> Plan -> Read path."""
 
-from pypaimon.execution.native.table import _native_table, _options_to_native
+from pypaimon.execution.native.catalog.rust_catalog import _options_to_native
 from pypaimon.execution.native.read.native_search_plan import configure_search
 
 
 def _native_vector_builder(builder, batch=False):
     table = builder._table
-    native_table = _native_table(table)
+    native_table = table._native
     native = (native_table.new_batch_vector_search_builder() if batch else
               native_table.new_vector_search_builder())
     if builder._vector_column is not None:

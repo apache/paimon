@@ -29,7 +29,6 @@ class SchemaTable(Table):
         self._set_schema(schema)
 
     def _set_schema(self, schema):
-        self.table_schema = schema
         self._field_dict = None
         self.field_names = schema.field_names
         self.primary_keys = schema.primary_keys

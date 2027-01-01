@@ -240,7 +240,7 @@ def test_full_merge_uses_typed_branches_without_evaluating_callbacks(tmp_path, n
     writer.merge_from.return_value = []
     callback = Mock(return_value=pa.array([11], pa.int32()))
     source = pa.table({'source_id': pa.array([1], pa.int32()), 'value': pa.array([11], pa.int32())})
-    with patch('pypaimon.execution.native.table._native_table', return_value=native_table):
+    with patch.object(table, '_native', native_table, create=True):
         public_builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
         assert public_builder.new_update().merge_into(
             source, on={'id': 'source_id'}, when_matched=[

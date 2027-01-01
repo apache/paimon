@@ -31,7 +31,6 @@ from pypaimon.execution.python.globalindex.vindex.vindex_input import (
 from pypaimon.globalindex.index_types import VINDEX_IDENTIFIERS
 from pypaimon.tests.index import generic_index_build_test as generic
 from pypaimon.tests.index import sorted_index_build_test as indexes
-from pypaimon.execution.native.table import (_native_table)
 
 pytestmark = generic.pytestmark
 SCHEMA = pa.schema([('id', pa.int32()), ('embedding', pa.list_(pa.float32())), ('pt', pa.int32())])
@@ -78,7 +77,7 @@ def _assert_ids(table, expected, kind):
     result = (classic.new_vector_search_builder().with_vector_column('embedding')
               .with_query_vector([1., 1.]).with_limit(64).with_options(search_options).execute_local())
     assert sorted(result.results()) == expected
-    result = (_native_table(table).new_vector_search_builder().with_vector_column('embedding')
+    result = (table._native.new_vector_search_builder().with_vector_column('embedding')
               .with_query_vector([1., 1.]).with_limit(64).with_options(search_options).execute())
     assert sorted(result.row_ids()) == expected
 
@@ -132,7 +131,7 @@ def test_search_filters_live_null_vectors_with_deletion_vectors(rest_catalog, ki
     indexes._delete(table, [0, 3])
     indexes._commit(table, _build(table, kind, generic._options(kind)))
     options = {'diskann.l_search': '64'} if kind == 'diskann' else {'ivf.nprobe': '64'}
-    result = (_native_table(table).new_vector_search_builder().with_vector_column('embedding')
+    result = (table._native.new_vector_search_builder().with_vector_column('embedding')
               .with_query_vector([1., 1.]).with_limit(64).with_options(options).execute())
     assert sorted(result.row_ids()) == [1, 4]
     # Python table-level reads use the batch ABI for short filtered results.

@@ -16,15 +16,13 @@
 # under the License.
 
 import json
-from types import ModuleType
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.runtime import native_runtime_available
-from pypaimon.execution.native.table import _resolved_schema_json, _options_to_native
-from pypaimon.execution.native.table import _native_table
+from pypaimon.execution.native.catalog.rust_catalog import schema_json, _options_to_native
 from pypaimon.schema.data_types import AtomicType, DataField, VectorType
 
 native_required = pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
@@ -69,19 +67,9 @@ def test_schemas_preserve_index_configuration_verbatim(tmp_path, primary_key, de
                        'global-index.full-text.' + declaration: 'body'})
     table = _table(tmp_path, primary_key, values)
     original = dict(table.table_schema.options)
-    read = json.loads(_resolved_schema_json(table))['options']
-    from pypaimon.execution.native.rust_table import RustTable
-    if isinstance(table, RustTable):
-        write = json.loads(_native_table(table).schema_json())['options']
-    else:
-        with pytest.raises(TypeError, match='RustTable'):
-            _native_table(table)
-        table = RustTable(table.file_io, table.identifier, table.table_path, table.table_schema)
-        module = ModuleType('pypaimon_rust.datafusion')
-        module.Table = Mock()
-        with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}):
-            assert _native_table(table) is module.Table.from_resolved_schema.return_value
-        write = json.loads(module.Table.from_resolved_schema.call_args[0][1])['options']
+    read = json.loads(schema_json(table.table_schema))['options']
+    from pypaimon.tests.table_utils import rust_table
+    write = rust_table(table).schema().options
     for actual in (read, write):
         for key, value in values.items():
             assert actual[key] == value
@@ -94,7 +82,7 @@ def test_schema_keeps_uninterpreted_options(tmp_path, primary_key, key):
     values = {'global-index.ivf-pq.index-columns': 'embedding', key: 'diskann',
               'fields.embedding.index-options': '{"index-type":"other","nlist":64}'}
     table = _table(tmp_path, primary_key, values)
-    actual = json.loads(_resolved_schema_json(table))['options']
+    actual = json.loads(schema_json(table.table_schema))['options']
     for name, value in values.items():
         assert actual[name] == value
     assert 'ivf-pq.nlist' not in actual
@@ -104,7 +92,7 @@ def test_schema_keeps_uninterpreted_options(tmp_path, primary_key, key):
 @pytest.mark.parametrize('field_options', ['{"nlist":64}', '[1,2]'])
 def test_defers_field_option_parsing_to_rust(tmp_path, field_options):
     table = _table(tmp_path, False, {'fields.embedding.index-options': field_options})
-    actual = json.loads(_resolved_schema_json(table))['options']
+    actual = json.loads(schema_json(table.table_schema))['options']
     assert actual['fields.embedding.index-options'] == field_options
 
 
@@ -117,8 +105,8 @@ def test_distinct_scalar_field_options_reach_native_scan(tmp_path, streaming):
         'fields.other.index-options': '{"fallback-scan-max-size":"2 kb"}',
     })
     predicate = table.new_read_builder().new_predicate_builder().equal('amount', 1)
-    with patch.object(table, '_native_table') as bridge:
-        sdk = bridge.return_value.new_read_builder.return_value
+    with patch.object(table, '_native') as native:
+        sdk = native.new_read_builder.return_value
         sdk.with_read_type.return_value = sdk
         if streaming:
             scan = table.new_stream_read_builder().with_filter(predicate).new_streaming_scan()
@@ -127,8 +115,8 @@ def test_distinct_scalar_field_options_reach_native_scan(tmp_path, streaming):
             scan = table.new_read_builder().with_filter(predicate).new_scan()
             assert scan.plan() is sdk.new_scan.return_value.plan.return_value
         sdk.with_filter.assert_called_once_with(predicate)
-        bridge.return_value.new_read_builder.assert_called_once_with()
-    options = table._native_table().schema().options
+        native.new_read_builder.assert_called_once_with()
+    options = table._native.schema().options
     assert 'scalar-index.search-mode' not in table.table_schema.options
     assert options['fields.amount.index-options'] != options['fields.other.index-options']
 
@@ -141,10 +129,10 @@ def test_index_field_options_do_not_disable_native_physical_reads(tmp_path, glob
         'global-index.enabled': str(global_index).lower(),
         'fields.embedding.index-options': '{"nlist":64}',
     })
-    with patch('pypaimon.execution.native.table._native_table') as bridge:
-        builder = bridge.return_value.new_read_builder.return_value
+    with patch.object(table, '_native') as native:
+        builder = native.new_read_builder.return_value
         assert table.new_read_builder().new_scan()._execution is builder.new_scan.return_value
-    bridge.assert_called_once_with(table)
+    native.new_read_builder.assert_called_once_with()
 
 
 def test_options_only_encode_values_and_leave_input_untouched():

@@ -26,13 +26,8 @@ import pytest
 from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.source.split import is_native_split
-from pypaimon.common.identifier import Identifier
-from pypaimon.common.options import Options
 from pypaimon.execution.native.runtime import native_runtime_available
-from pypaimon.execution.native.table import _native_table
-from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
-from pypaimon.schema.table_schema import TableSchema
 from pypaimon.execution.native.rust_table import RustTable
 
 
@@ -51,7 +46,7 @@ def test_filesystem_uses_configured_disk_cache(tmp_path, shared):
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())])), False)
     table = catalog.get_table('default.t')
-    native = _native_table(table)
+    native = table._native
     assert native is not None
     prefix = 'paimon-shared-local-cache-' if shared == 'true' else 'paimon-local-cache-'
     native_directory, = directory.glob(prefix + '*')
@@ -112,10 +107,10 @@ def test_reads_use_the_owned_table_and_keep_split_files_lazy(source):
 
     loader = source.catalog_loader
     with patch.object(loader, 'native_catalog', side_effect=AssertionError('Rebound the Rust table')):
-        assert source._native_table() is source._native
+        assert source._native is not None
         copied = source.copy({})
         assert copied.file_io is source.file_io
-        assert copied._native_table() is copied._native
+        assert copied._native is not None
         snapshot = source.resolve_snapshot()
         split = source.new_read_builder().new_scan().plan().splits()[0]
     assert isinstance(snapshot, Snapshot)
@@ -151,38 +146,14 @@ def test_ordinary_read_copies_reuse_one_resolved_native_table(source, predicate)
 
 
 @native_required
-def test_manual_table_binds_once_for_chained_copies(source):
-    from pypaimon_rust.datafusion import Table
-    from pypaimon.tests.table_utils import python_schema
-
-    table = RustTable(source.file_io, source.identifier, source.location(), python_schema(source))
-    create = Mock(wraps=Table.from_resolved_schema)
-    with patch('pypaimon_rust.datafusion.Table', SimpleNamespace(from_resolved_schema=create)):
-        view = table.copy({'read.batch-size': 7}).copy({'scan.snapshot-id': '1'})
-        assert view.options()['read.batch-size'] == '7'
-        assert view.resolve_snapshot().id == 1
-        assert view._native_table() is view._native
-    create.assert_called_once()
-
-
-@pytest.mark.parametrize('path', ['file:///tmp/native-cache-table', 'oss://bucket/native-cache-table'])
-@pytest.mark.parametrize('impl', ['legacy', 'cpp', 'jindo'])
-def test_manual_schema_uses_current_file_io_credentials(path, impl):
-    options = Options({'fs.oss.endpoint': 'https://oss.example.invalid',
-                       'fs.oss.accessKeyId': 'test-ak', 'fs.oss.accessKeySecret': 'test-sk',
-                       'fs.oss.securityToken': 'test-token', 'fs.oss.impl': impl})
-    table = RustTable(LocalFileIO(catalog_options=options), Identifier('d', 't'), path, TableSchema())
-    create = Mock(side_effect=lambda *args, **kwargs: object())
-    with patch('pypaimon_rust.datafusion.Table', SimpleNamespace(from_resolved_schema=create)):
-        first = _native_table(table)
-        assert create.call_args.kwargs['options']['fs.oss.securityToken'] == 'test-token'
-        for key in ('fs.oss.accessKeyId', 'fs.oss.accessKeySecret', 'fs.oss.securityToken'):
-            options.to_map()[key] = 'rotated-' + key
-            changed = _native_table(table)
-            assert changed is not first
-            assert create.call_args.kwargs['options'][key] == 'rotated-' + key
-            first = changed
-    assert create.call_count == 4
+def test_catalogless_table_keeps_its_resolved_schema_for_chained_copies(source):
+    from pypaimon_rust import Table
+    native = Table.from_resolved_schema(source.location(), source._native.schema_json())
+    table = RustTable(source.file_io, source.identifier, native)
+    view = table.copy({'read.batch-size': 7}).copy({'scan.snapshot-id': '1'})
+    assert table._native is native
+    assert view.options()['read.batch-size'] == '7'
+    assert view.resolve_snapshot().id == 1
 
 
 @native_required
@@ -232,17 +203,3 @@ def test_warm_table_does_not_authorize_caller_supplied_query_auth(source):
     # a native table constructed without query authorization.
     with pytest.raises(Exception, match='(?i)authoriz|query.auth'):
         source.copy({'query-auth.enabled': 'true'}).new_read_builder().new_scan().plan()
-
-
-@pytest.mark.parametrize('path, options', [
-    ('relative/table', {}), ('file://remote/share', {}), ('s3://bucket/table', {}),
-    ('oss://bucket/table', {}),
-    ('oss://bucket/table', {'fs.oss.endpoint': 'endpoint', 'fs.oss.accessKeyId': 'ak'}),
-])
-def test_implicit_or_unbound_storage_is_not_cached(path, options):
-    table = RustTable(LocalFileIO(catalog_options=Options(options)), Identifier('d', 't'),
-                      path, TableSchema())
-    create = Mock(side_effect=lambda *args, **kwargs: object())
-    with patch('pypaimon_rust.datafusion.Table', SimpleNamespace(from_resolved_schema=create)):
-        assert _native_table(table) is not _native_table(table)
-    assert create.call_count == 2

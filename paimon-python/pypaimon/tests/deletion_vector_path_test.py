@@ -104,7 +104,7 @@ def _read(table, planner, snapshot_id, expected):
     table = table.copy({'scan.snapshot-id': str(snapshot_id)})
     builder = table.new_read_builder()
     # Direct invocation makes a native planning error fail rather than fall back.
-    planner_builder = table._native_table().new_read_builder() if planner == 'native' else builder
+    planner_builder = table._native.new_read_builder() if planner == 'native' else builder
     plan = planner_builder.new_scan().plan()
     assert plan_snapshot_id(plan) == snapshot_id
     assert sorted(builder.new_read().to_arrow(plan.splits()).column('k').to_pylist()) == expected

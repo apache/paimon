@@ -30,7 +30,6 @@ from pypaimon.tests.table_utils import python_table
 from pypaimon import Schema
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.schema.schema_change import SchemaChange
 
@@ -210,7 +209,7 @@ def test_authorization_includes_scan_only_partition_operands(source):
 
 def test_reader_rechecks_partition_filter_on_independently_planned_splits(source):
     table, _, _ = source
-    native = _native_table(table)
+    native = table._native
     plan = native.new_read_builder().new_scan().plan()
     builder = native.new_read_builder().with_projection(['id']).with_filter(
         {'method': 'equal', 'field': 'region', 'literals': ['west']})

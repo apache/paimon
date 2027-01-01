@@ -15,7 +15,6 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import json
 import unittest
 from contextlib import closing
 from datetime import date, datetime
@@ -497,34 +496,20 @@ class GlobalIndexBuildTest(
 
     @pytest.mark.usefixtures("index_catalog")
     def test_build_preserves_option_sources(self):
-        from pypaimon.execution.native.write import native_index_build
-        from pypaimon.execution.native.table import _resolved_schema_json
-        from unittest.mock import Mock
-
         schema = pa.schema([('id', pa.int32()), ('embedding', pa.list_(pa.float32()))])
         table = self._create_table(pa_schema=schema, options=dict(self.table_options, **{
             'ivf-pq.metric': 'l2'}))
-        sdk = types.ModuleType('pypaimon_rust.datafusion')
-        sdk.GlobalIndexBuildBuilder = types.SimpleNamespace(supports_index_type=lambda kind: True)
         for metric in ('cosine', None):
             with self.subTest(metric=metric):
                 request = GlobalIndexBuilder(table, 'embedding', 'ivf-pq', options={'ivf-pq.metric': metric})
-                native = Mock()
-                native.build.return_value = []
-                proxy = types.SimpleNamespace(new_global_index_build_builder=lambda: native)
-                with patch.dict(sys.modules, {'pypaimon_rust.datafusion': sdk}), \
-                        patch.object(native_index_build, '_native_table', return_value=proxy) as bridge:
-                    self.assertEqual([], request.build())
-                captured = bridge.call_args[0][0]
-                self.assertFalse(captured.is_snapshot_pinned())
-                schema = json.loads(_resolved_schema_json(captured))
-                actual = native.with_options.call_args[0][0]
+                captured, actual = self._native_build_request(request)
+                options = captured.schema().options
                 if metric is None:
-                    self.assertNotIn('ivf-pq.metric', schema['options'])
+                    self.assertNotIn('ivf-pq.metric', options)
                     self.assertNotIn('ivf-pq.metric', actual)
                 else:
-                    self.assertIs(table, captured)
-                    self.assertEqual('l2', schema['options']['ivf-pq.metric'])
+                    self.assertIs(table._native, captured)
+                    self.assertEqual('l2', options['ivf-pq.metric'])
                     self.assertEqual({'ivf-pq.metric': metric}, actual)
                 self.assertEqual('l2', table.table_schema.options['ivf-pq.metric'])
 
@@ -533,10 +518,11 @@ class GlobalIndexBuildTest(
         schema = pa.schema([('id', pa.int32()), ('embedding', pa.list_(pa.float32()))])
         table = self._create_table(pa_schema=schema, options=dict(self.table_options, **{
             'ivf-flat.dimension': '4'}))
-        self._native_build_options(GlobalIndexBuilder(
+        captured, _ = self._native_build_request(GlobalIndexBuilder(
             table, 'embedding', 'ivf-flat', options={'ivf-flat.index.dimension': '2'}))
-        self.assertEqual('4', self._captured_native_table.table_schema.options['ivf-flat.dimension'])
-        self.assertNotIn('ivf-flat.index.dimension', self._captured_native_table.table_schema.options)
+        options = captured.schema().options
+        self.assertEqual('4', options['ivf-flat.dimension'])
+        self.assertNotIn('ivf-flat.index.dimension', options)
 
     @pytest.mark.usefixtures("index_catalog")
     def test_build_preserves_typed_parallelism(self):
@@ -565,23 +551,19 @@ class GlobalIndexBuildTest(
                     table, 'embedding', 'ivf-flat', options={key: '2'}))
                 self.assertEqual('2', actual[key])
 
-    def _native_build_options(self, request):
+    def _native_build_request(self, request):
         from unittest.mock import Mock
-        from pypaimon.execution.native.write import native_index_build
 
         native = Mock()
         native.build.return_value = []
-        sdk = types.ModuleType('pypaimon_rust.datafusion')
-        sdk.GlobalIndexBuildBuilder = types.SimpleNamespace(supports_index_type=lambda kind: True)
-        proxy = types.SimpleNamespace(new_global_index_build_builder=lambda: native)
-        with patch.dict(sys.modules, {'pypaimon_rust.datafusion': sdk}), \
-                patch.object(native_index_build, '_native_table', return_value=proxy) as bridge:
+        factory = Mock(return_value=native)
+        with patch('pypaimon_rust.Table.new_global_index_build_builder', lambda handle: factory(handle)):
             self.assertEqual([], request.build())
-        self._captured_native_table = bridge.call_args[0][0]
-        from pypaimon.execution.native.table import _resolved_schema_json
-        options = json.loads(_resolved_schema_json(self._captured_native_table))['options']
-        options.update(native.with_options.call_args[0][0])
-        return options
+        return factory.call_args.args[0], native.with_options.call_args.args[0]
+
+    def _native_build_options(self, request):
+        table, overrides = self._native_build_request(request)
+        return {**table.schema().options, **overrides}
 
     def test_full_text_build_and_raw_fallback_share_field_options(self):
         from pypaimon.execution.python.read.search.full_text_read import DataEvolutionFullTextRead

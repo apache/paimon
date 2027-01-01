@@ -31,7 +31,6 @@ from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, ErrorResponse
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.execution.native.table import _native_table
 from pypaimon.execution.native.write.builder import (
     NativeBatchTableWrite, NativePostponeFixedBucketTableWrite, NativeTableWrite,
 )
@@ -125,7 +124,7 @@ def test_oss_write_and_commit_reuse_the_read_table(rest_catalog, guarded, impl, 
         table = CatalogFactory.create(options).get_table(original.identifier).copy({'write-only': 'true'})
         if guarded:
             table = table.copy_with_snapshot(None, full_scan=True)
-        handle = _native_table(table)
+        handle = table._native
         assert handle is table._native
         thread = Thread(target=store.serve_forever, args=(0.01,), daemon=True)
         thread.start()
@@ -145,7 +144,7 @@ def test_oss_write_and_commit_reuse_the_read_table(rest_catalog, guarded, impl, 
             store.shutdown()
             thread.join()
         assert table.catalog_loader.context().options.to_map().get('fs.oss.impl') == impl
-        assert _native_table(table) is handle
+        assert table._native is handle
         if missing:
             assert not uploads
             return
@@ -326,7 +325,7 @@ def test_standard_rest_query_auth_write_table_keeps_native_publication(rest_cata
     catalog.alter_table('default.t', [SchemaChange.add_column('extra', AtomicType('INT'))])
     assert table.table_schema.id != catalog.get_table('default.t').table_schema.id
     with patch.object(table.catalog_loader, 'native_catalog', side_effect=AssertionError('reopen')):
-        assert _native_table(table) is table._native
+        assert table._native is not None
         assert table._native.schema().options['query-auth.enabled'] == 'true'
 
 
@@ -335,9 +334,9 @@ def test_read_based_updates_delegate_standard_rest_authorization_to_core(rest_ca
 
     catalog, _ = rest_catalog
     table = _table(catalog, 'data-evolution', guarded=True)
-    with patch('pypaimon.execution.native.table._native_table') as create:
+    with patch.object(table, '_native') as native:
         update = table.new_batch_write_builder().with_commit_user('test').new_update().with_update_type(['value'])
-    create.assert_called_with(table)
+    native.new_batch_write_builder.return_value.with_commit_user.assert_called_once_with('test')
     update._update.with_update_type.assert_called_once_with(['value'])
 
 

@@ -55,10 +55,10 @@ def native_clauses(matched, inserts):
 
 def resolve_merge(table, on, matched, inserts, *, source_table=None, read_columns=()):
     from pypaimon_rust.datafusion import MergePlan
-    from pypaimon.execution.native.table import _native_table, new_read_builder
+    from pypaimon.execution.native.table import new_read_builder
 
     source_read = new_read_builder(source_table) if source_table is not None else None
-    return MergePlan.resolve(_native_table(table), on, source_read=source_read, read_columns=read_columns,
+    return MergePlan.resolve(table._native, on, source_read=source_read, read_columns=read_columns,
                              **native_clauses(matched, inserts))
 
 

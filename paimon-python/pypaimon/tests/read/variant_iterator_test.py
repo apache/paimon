@@ -142,7 +142,7 @@ def test_variant_iterator_propagates_strict_cast_errors(variant_builder):
 
 def variant_read_failure(failure):
     if failure == 'setup':
-        return patch('pypaimon.execution.native.rust_table.RustTable._native_table',
+        return patch('pypaimon_rust.Table.new_read_builder',
                      side_effect=RuntimeError('Native setup failed'))
     if failure == 'unsupported_split':
         # Native split lists reach the SDK directly, including Torch row-ID reads.

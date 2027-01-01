@@ -141,11 +141,11 @@ def test_condition_transport_does_not_load_python_datafusion(rest_client, monkey
     monkeypatch.setitem(sys.modules, 'pypaimon_rust.datafusion', merge_sdk_module())
     source_key = '_ROW_ID' if table_source else 'key'
     native_table = Mock()
-    native_source = native_table.new_read_builder.return_value
+    if table_source:
+        monkeypatch.setattr(source, '_native', Mock())
     core = native_table.new_batch_write_builder.return_value.new_update.return_value
     core.merge_from.return_value = []
-    with patch('pypaimon.execution.native.table._native_table',
-               return_value=native_table), \
+    with patch.object(target, '_native', native_table, create=True), \
             patch('pypaimon.execution.python.write.merge_condition._load_datafusion',
                   side_effect=AssertionError('Loaded optional Python execution engine')) as python_engine:
         messages = target.new_batch_write_builder().new_update().merge_into(
@@ -155,7 +155,11 @@ def test_condition_transport_does_not_load_python_datafusion(rest_client, monkey
     python_engine.assert_not_called()
     core.merge_from.assert_called_once()
     args, kwargs = core.merge_from.call_args
-    assert args[0] is (native_source if table_source else source)
+    if table_source:
+        source._native.new_read_builder.assert_called_once_with()
+        assert args[0] is source._native.new_read_builder.return_value
+    else:
+        assert args[0] is source
     assert kwargs['when_matched'][0][0] == 's.{} = 0'.format(source_key)
 
 

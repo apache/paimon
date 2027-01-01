@@ -61,7 +61,7 @@ def test_callback_preserves_escaped_file_path_after_commit_close(tmp_path):
     table = _write_table(tmp_path.as_uri(), pa.table({"pt": ["a/b"], "id": [1]}),
                          callback=callback, partition_keys=["pt"])
     context, = callback.call.call_args.args
-    with patch.object(table, "_native_table", side_effect=AssertionError("callback reopened the table")):
+    with patch.object(table, '_native', None):
         entry, = context.commit_entries
     assert entry.partition_spec == {"pt": "a/b"}
     assert entry.file.file_path.startswith(str(tmp_path))
@@ -100,7 +100,7 @@ def test_native_prefilters_follow_raw_splits_after_edits(table):
     from pypaimon_rust import RawVectorSearchSplit, VectorScanPlan
     import pickle
 
-    native = VectorScanPlan([RawVectorSearchSplit([(0, 9)])], table._native_table().latest_snapshot(),
+    native = VectorScanPlan([RawVectorSearchSplit([(0, 9)])], table._native.latest_snapshot(),
                             scalar_prefilter_ranges=[(2, 7)])
     raw, = native.splits()
     selected = RawVectorSearchSplit([(3, 9)], scalar_only_ranges=raw.scalar_only_ranges())
@@ -180,7 +180,7 @@ def test_native_split_decodes_partition_and_key_bounds_without_a_table(tmp_path)
     with patch.object(type(table), '__reduce_ex__', side_effect=AssertionError("serialized split table")):
         split, = pickle.loads(pickle.dumps(plan)).splits()
     wire = split.serialize()
-    restored = Split.deserialize(wire, schema=table._native_table().schema())
+    restored = Split.deserialize(wire, schema=table._native.schema())
     for current in (split, pickle.loads(pickle.dumps(split)), restored):
         assert isinstance(current, Split)
         assert split_partition(current).to_dict() == {"pt": 2}

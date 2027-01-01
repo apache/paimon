@@ -120,6 +120,10 @@ class FileStoreTable(SchemaTable):
         self._init_from_schema(file_io, identifier, table_path, table_schema)
         self.schema_manager = SchemaManager(file_io, table_path, branch=self.current_branch())
 
+    def _set_schema(self, schema):
+        self.table_schema = schema
+        super()._set_schema(schema)
+
     @classmethod
     def from_path(cls, table_path: str, file_io_options: Optional[dict] = None) -> 'FileStoreTable':
         """

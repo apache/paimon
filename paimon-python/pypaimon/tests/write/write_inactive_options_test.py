@@ -57,16 +57,13 @@ def test_inactive_changelog_format_qualifies_for_native_write(
     builder = (native_table.new_stream_write_builder.return_value.with_commit_user.return_value if stream
                else native_table.new_batch_write_builder.return_value.with_commit_user.return_value)
     builder.with_overwrite.return_value = builder
-    with patch(
-            'pypaimon.execution.native.table._native_table',
-            return_value=native_table) as create:
+    with patch.object(table, '_native', native_table, create=True):
         selected = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
         if partition is not None:
             selected.overwrite(partition)
         writer = selected.with_commit_user('job').new_write()
     from pypaimon.execution.native.write.builder import NativeTableWrite as NativeWrite
     assert isinstance(writer, NativeWrite)
-    create.assert_called_with(table)
     if partition is not None:
         builder.with_overwrite.assert_called_once_with(partition)
     assert writer._execution is builder.new_write.return_value
@@ -77,13 +74,14 @@ def test_inactive_changelog_format_qualifies_for_native_write(
 def test_active_avro_input_changelog_uses_native_writer(
         rest_client, stream, partition):
     table = _table(rest_client, True, 'input')
-    with patch('pypaimon.execution.native.table._native_table') as create:
+    with patch.object(table, '_native') as native:
         selected = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
         if partition is not None:
             selected.overwrite(partition)
         writer = selected.with_commit_user('job').new_write()
         assert writer is not None
-    create.assert_called_with(table)
+    factory = native.new_stream_write_builder if stream else native.new_batch_write_builder
+    factory.return_value.with_commit_user.assert_called_once_with('job')
 
 
 def _write(table, rows, stream=False, overwrite=None):

@@ -28,7 +28,6 @@ from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.rest.api_response import ErrorResponse, GetTableSnapshotResponse
 from pypaimon.multimodal.table import MultimodalTable, text_route, vector_route
-from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.catalog.metadata import TableSnapshot
 from pypaimon.execution.common.search_builders import HybridSearchBuilderImpl
@@ -319,7 +318,7 @@ def test_missing_index_errors_propagate_without_python_retry(rest_catalog):
 def test_core_binding_rejects_invalid_configuration_before_empty_search(rest_catalog):
     catalog, _ = rest_catalog
     table = indexes._create(catalog, schema=SCHEMA, partitioned=True)
-    native = _native_table(table)
+    native = table._native
     with pytest.raises(Exception, match='Routes cannot be empty'):
         native.new_hybrid_search_builder().with_limit(2).execute()
     with pytest.raises(Exception, match='Limit must be positive'):
@@ -373,7 +372,7 @@ def test_rank_external_results_does_not_access_table_or_validate_unused_queries(
     results = [builder.to_route_result(routes[0], DictBasedScoredIndexResult({1: 10., 2: None, 3: 5.})),
                builder.to_route_result(routes[1], DictBasedScoredIndexResult({2: 50., 3: 50.}))]
     classic = _builder(table, ranker=ranker, limit=1)
-    with patch('pypaimon.execution.native.read.native_hybrid_search._native_table',
+    with patch('pypaimon_rust.Table.new_hybrid_search_builder',
                side_effect=AssertionError('Rank accessed table metadata')), \
             patch('pypaimon.execution.python.read.search.hybrid_search.rank',
                   side_effect=AssertionError('Native rank used Python fusion')):
@@ -450,7 +449,7 @@ def test_sdk_route_mutations_affect_route_execute_and_keep_the_captured_view(res
     catalog, _ = rest_catalog
     table = _table(catalog, indexed=False)
     table.create_global_index('content', index_type='full-text')
-    native = _native_table(table).new_hybrid_search_builder()
+    native = table._native.new_hybrid_search_builder()
     native.add_vector_route('embedding', [0., 0.], 16)
     native.add_full_text_route('content', match_query('paimon'), 16).with_limit(16)
     vector_route, text_route = native.route_builders()
@@ -582,9 +581,9 @@ def test_query_auth_hybrid_uses_selected_backend(rest_catalog):
     catalog, _ = rest_catalog
     raw_table = _table(catalog)
     table = raw_table.copy({'query-auth.enabled': 'true'})
-    with patch('pypaimon.execution.native.read.native_hybrid_search._native_table',
-               wraps=_native_table) as native_table:
+    from pypaimon.execution.native.read import native_hybrid_search
+    with patch.object(native_hybrid_search, '_native_builder', wraps=native_hybrid_search._native_builder) as native:
         with pytest.raises(Exception, match='query-auth'):
             _builder(table).execute_local()
-        assert native_table.called is isinstance(table, RustTable)
+        assert native.called is isinstance(table, RustTable)
     assert indexes._ids(raw_table) == list(range(8))

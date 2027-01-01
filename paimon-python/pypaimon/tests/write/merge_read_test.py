@@ -115,9 +115,9 @@ def test_merge_setup_failure_does_not_dispatch_raw_splits(tmp_path, api, paralle
     read = table.copy(_ADVANCED).new_read_builder().new_read()
     splits = splits * parallelism
     read = pickle.loads(pickle.dumps(read))
-    with patch('pypaimon.execution.native.rust_table.RustTable._native_table',
-               side_effect=RuntimeError('native setup failed')), patch(
+    with patch.object(read.table, '_native') as native, patch(
             'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read') as dispatch:
+        native.new_read_builder.side_effect = RuntimeError('native setup failed')
         with pytest.raises(RuntimeError, match='native setup failed'):
             if api == 'arrow':
                 read.to_arrow(splits, parallelism=parallelism)

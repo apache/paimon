@@ -34,7 +34,6 @@ from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import DataEvolutionGlobalIndexScanner
 from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
-from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.catalog.metadata import TableSnapshot
 from pypaimon.schema.schema_change import SchemaChange
@@ -351,7 +350,7 @@ def test_binding_partition_conjunction_and_rejection_are_core_semantics(rest_cat
     table = _create(catalog, partitioned=True)
     _append(table, ROWS)
     predicates = table.new_read_builder().new_predicate_builder()
-    native = _native_table(table).new_global_index_build_builder().with_index_column('id').with_index_type(kind)
+    native = table._native.new_global_index_build_builder().with_index_column('id').with_index_type(kind)
     # Python partition predicates carry partition-row indices; bindings resolve by field name.
     native.with_partition_filter(predicates.equal('pt', 0))
     native.with_partition_filter(predicates.equal('pt', 1))
@@ -368,7 +367,7 @@ def test_empty_table_build_is_a_noop(rest_catalog, kind):
     table = _create(catalog)
     assert _build(table, kind) == []
     assert table.create_global_index('name', index_type=kind) == 0
-    assert _native_table(table).new_global_index_build_builder().with_index_column('name').execute() == 0
+    assert table._native.new_global_index_build_builder().with_index_column('name').execute() == 0
     assert table.snapshot_manager().get_latest_snapshot() is None
 
 
@@ -376,7 +375,7 @@ def test_binding_can_build_and_execute_separate_indexes(rest_catalog):
     catalog, _ = rest_catalog
     table = _create(catalog)
     _append(table, ROWS)
-    native = _native_table(table)
+    native = table._native
     builder = native.new_global_index_build_builder().with_index_column('name')
     prepared = builder.build()
     assert all(message.serialize() for message in prepared)
@@ -580,15 +579,14 @@ def test_authorized_index_operations_keep_empty_native_results(rest_catalog):
 
     catalog, _ = rest_catalog
     table = _create(catalog).copy({'query-auth.enabled': 'true'})
-    with patch('pypaimon.execution.native.write.native_index_build._native_table') as resolve:
-        native = resolve.return_value.new_global_index_build_builder.return_value
-        native.build.return_value = []
+    with patch('pypaimon_rust.Table.new_global_index_build_builder') as build, \
+            patch('pypaimon_rust.Table.new_global_index_drop_builder') as drop:
+        build.return_value.build.return_value = []
+        drop.return_value.build.return_value = []
         assert GlobalIndexBuilder(table, 'name').build() == []
-        native.build.assert_called_once_with()
-        native = resolve.return_value.new_global_index_drop_builder.return_value
-        native.build.return_value = []
         assert GlobalIndexDropper(table, 'name').build() == []
-        native.build.assert_called_once_with()
+        build.return_value.build.assert_called_once_with()
+        drop.return_value.build.assert_called_once_with()
 
 
 @pytest.mark.execution_defaults
@@ -635,7 +633,7 @@ def test_build_error_does_not_retry_python_authorization(rest_catalog, restricte
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
         column_masking={'name': '{"name":"NULL"}'} if restricted else None)
     original = PythonGlobalIndexBuilder._build_sorted_index
-    with patch('pypaimon.execution.native.write.native_index_build._native_table',
+    with patch('pypaimon_rust.Table.new_global_index_build_builder',
                side_effect=NotImplementedError('unsupported index authorization')) as native, \
             patch.object(PythonGlobalIndexBuilder, '_build_sorted_index', autospec=True, side_effect=original) as build:
         with pytest.raises(NotImplementedError, match='native.enabled=false'):

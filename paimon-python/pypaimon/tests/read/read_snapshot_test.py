@@ -250,9 +250,9 @@ def test_snapshot_selection_is_local_to_each_read(rest_catalog):
     empty = table.copy_with_snapshot(None)
     hybrid.indexes._append(table, hybrid._rows(8, 4), schema=hybrid.SCHEMA)
 
-    native = table._native_table()
+    native = table._native
     assert fixed.is_snapshot_pinned() and empty.is_snapshot_pinned()
-    assert fixed._native_table() is empty._native_table() is native
+    assert fixed._native is empty._native is native
     assert fixed.resolve_snapshot() is head
     assert not table.is_snapshot_pinned()
     for view in (fixed, pickle.loads(pickle.dumps(fixed))):

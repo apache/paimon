@@ -49,9 +49,7 @@ def test_enabled_selects_the_table_and_all_operations(tmp_path, enabled):
         assert isinstance(table, RustTable) == enabled
         assert "native.enabled" not in table.options()
         if not enabled:
-            from pypaimon.execution.native.table import _native_table
-            with pytest.raises(TypeError, match="RustTable"):
-                _native_table(table)
+            assert not hasattr(table, "_native")
 
 
 @pytest.mark.execution_defaults

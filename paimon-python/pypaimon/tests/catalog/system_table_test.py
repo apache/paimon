@@ -26,7 +26,6 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
@@ -203,7 +202,7 @@ def test_stats_follow_readded_column_ids(source):
 def test_error_is_not_retried_in_python(source):
     _, table, _ = source
     system = _system(table, 'files', True)
-    with patch('pypaimon.execution.native.read.system_table._native_table', side_effect=RuntimeError('denied')):
+    with patch('pypaimon_rust.Table.new_system_read', side_effect=RuntimeError('denied')):
         with patch('pypaimon.execution.python.read.system.reader.read_system_table') as fallback:
             with pytest.raises(RuntimeError, match='denied'):
                 _read(system)
@@ -212,7 +211,7 @@ def test_error_is_not_retried_in_python(source):
 
 def test_reader_preserves_schema_on_empty_and_rejects_catalog_tables(source):
     _, table, _ = source
-    native = _native_table(table)
+    native = table._native
     read = native.new_system_read('files')
     result = read.read()
     assert result.schema.names[16] == 'deleteRowCount'
@@ -322,7 +321,7 @@ def test_nonempty_table_indexes(rest_catalog):
 
 def test_metadata_auth_guard(source):
     _, table, _ = source
-    denied = _native_table(table.copy({'query-auth.enabled': 'true'}))
+    denied = table.copy({'query-auth.enabled': 'true'})._native
     with pytest.raises(Exception, match='query-auth.enabled'):
         denied.new_system_read('options')
 
@@ -381,7 +380,7 @@ def test_system_read_filters_before_projection_without_python_arrow_filter(sourc
     _append(table, [{'id': 2, 'value': 'b', 'pt': 'b'}])
     system = _system(table, 'snapshots', True)
     predicate = PredicateBuilder(system.row_type().fields).greater_than('snapshot_id', 1)
-    read = _native_table(table).new_system_read('snapshots').with_projection(['commit_user'])
+    read = table._native.new_system_read('snapshots').with_projection(['commit_user'])
     read.with_filter(predicate).with_limit(1)
     with patch('pypaimon.execution.python.read.system.reader.predicate_to_arrow',
                side_effect=AssertionError('Python Arrow filter ran')):
@@ -410,7 +409,7 @@ def test_system_scan_defers_metadata_access_until_read(source):
     _, table, _ = source
     system = _system(table, 'snapshots', True)
     builder = system.new_read_builder().with_projection(['snapshot_id'])
-    with patch('pypaimon.execution.native.read.system_table._native_table',
+    with patch('pypaimon_rust.Table.new_system_read',
                side_effect=AssertionError('metadata accessed before read')):
         splits = pickle.loads(pickle.dumps(builder.new_scan().plan().splits()))
         reader = builder.new_read()
@@ -421,7 +420,7 @@ def test_system_scan_defers_metadata_access_until_read(source):
 
 def test_system_read_repeated_and_empty_projections(source):
     _, table, _ = source
-    read = _native_table(table).new_system_read('options')
+    read = table._native.new_system_read('options')
     read.with_projection(['value', 'key', 'value'])
     result = read.read()
     assert result.num_rows > 0
@@ -439,7 +438,7 @@ def test_system_tables_use_core_schema_and_projection(source, name):
     catalog, table, _ = source
     _append(table, [{'id': 1, 'value': 'a', 'pt': 'first'}])
     system = catalog.get_table('default.metadata$' + name)
-    native = _native_table(table).new_system_read(name)
+    native = table._native.new_system_read(name)
     assert not system.primary_keys()
     assert system.field_names == [f.name for f in native.read_type()]
     assert _read(system).to_pylist() == native.read().to_pylist()

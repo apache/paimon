@@ -158,9 +158,7 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
         from pypaimon.execution.native.rust_table import RustTable
 
         identifier = identifier or Identifier.create(*native.identifier_parts())
-        return RustTable(RustFileIO(native, self.catalog_options), identifier, native.location(),
-                         native.schema(), catalog_loader=self._loader,
-                         table_type=native.table_type(), native=native)
+        return RustTable(RustFileIO(native, self.catalog_options), identifier, native, catalog_loader=self._loader)
 
     def get_table_schema(self, identifier: Identifier):
         return self._native.get_table(native_identifier(identifier)).schema()

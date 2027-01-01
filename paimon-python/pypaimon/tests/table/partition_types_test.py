@@ -261,10 +261,10 @@ def test_commit_binary_partition_capability_precedes_execution(tmp_path, legacy)
 
     table, _ = _table(tmp_path, pa.binary(), native=False,
                       extra_options={'partition.legacy-name': str(legacy).lower()})
-    with patch('pypaimon.execution.native.table._native_table') as native:
+    with patch.object(table, '_native', create=True) as native:
         committer = create_native_commit(table, 'user')
         assert committer is not None
-        native.assert_called_once_with(table)
+        native.new_stream_write_builder.assert_called_once_with()
 
 
 @pytest.mark.python_only

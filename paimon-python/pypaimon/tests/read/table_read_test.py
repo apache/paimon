@@ -142,7 +142,7 @@ def _read_projected(read, split, batch):
     if kind:
         batch = batch.rename_columns([kind, *batch.schema.names[1:]])
     stream.project.return_value = _stream(batch)
-    read.table._native_table.return_value.new_read_builder.return_value = builder
+    read.table._native.new_read_builder.return_value = builder
     builder.with_include_row_kind.return_value = builder
     result = read.to_arrow([split])
     stream.project.assert_called_once_with(read.output_projection.columns, row_kind_name=kind)
@@ -430,7 +430,7 @@ def test_read_bridge_transports_current_ordered_api(ordered, nullable):
     builder.with_read_type.return_value = builder
     builder.with_limit.return_value = builder
     kwargs = {} if ordered is None else {'ordered': ordered}
-    read.table._native_table.return_value.new_read_builder.return_value = builder
+    read.table._native.new_read_builder.return_value = builder
     builder.with_include_row_kind.return_value = builder
     result = native_read_api.native_read(read, splits, parallelism=2, **kwargs)
     assert result is reader.read_arrow.return_value
@@ -526,7 +526,7 @@ def test_blob_parallelism_only_overrides_explicit_values(requested):
     read = _table_read()
     builder = Mock()
     builder.with_blob_parallelism.return_value = builder
-    read.table._native_table.return_value.new_read_builder.return_value = builder
+    read.table._native.new_read_builder.return_value = builder
     builder.with_include_row_kind.return_value = builder
     native_read_api.native_read(read, [], blob_parallelism=requested)
     builder.with_blob_parallelism.assert_not_called()

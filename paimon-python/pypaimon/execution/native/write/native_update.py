@@ -27,8 +27,7 @@ from pypaimon.snapshot.snapshot import validate_commit_identifier
 
 def worker_update(table, commit_user, plan, *, columns=None, stream=False):
     """A distributed plan carries its own snapshot, independent of the table view."""
-    from pypaimon.execution.native.table import _native_table
-    native = _native_table(table)
+    native = table._native
     builder = native.new_stream_write_builder() if stream else native.new_batch_write_builder()
     if commit_user is not None:
         builder.with_commit_user(commit_user)

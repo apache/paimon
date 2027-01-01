@@ -27,7 +27,6 @@ from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.globalindex.drop_global_index import GlobalIndexDropper
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
-from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.tests.index import sorted_index_build_test as indexes
 from pypaimon.execution.common.commit import BatchCommit as BatchTableCommit
@@ -48,10 +47,10 @@ def test_preparation_failure_does_not_retry_python_planning():
     native.with_index_type.return_value = native
     native.build.side_effect = OSError('metadata read failed')
     factory = SimpleNamespace(supports_index_type=lambda kind: True)
-    with patch('pypaimon.execution.native.write.native_index_build._native_table') as native_table, \
+    with patch.object(table, '_native', create=True) as native_table, \
             patch('pypaimon_rust.datafusion.GlobalIndexDropBuilder', factory, create=True), \
             patch.object(IndexManifestFile, 'read_snapshot', side_effect=AssertionError('Python fallback')):
-        native_table.return_value.new_global_index_drop_builder.return_value = native
+        native_table.new_global_index_drop_builder.return_value = native
         with pytest.raises(OSError, match='metadata read failed'):
             GlobalIndexDropper(table, 'id').build()
     native.build.assert_called_once_with()
@@ -138,7 +137,7 @@ def test_drop_binding_conjunction_and_execute_dry_run(rest_catalog):
     table.create_global_index('name')
     before = table.snapshot_manager().get_latest_snapshot().id
     predicates = table.new_read_builder().new_predicate_builder()
-    native = _native_table(table).new_global_index_drop_builder().with_index_column('name')
+    native = table._native.new_global_index_drop_builder().with_index_column('name')
     native.with_partition_filter(predicates.equal('pt', 0))
     native.with_partition_filter(predicates.equal('pt', 1))
     assert native.build() == []
@@ -146,7 +145,7 @@ def test_drop_binding_conjunction_and_execute_dry_run(rest_catalog):
     assert table.snapshot_manager().get_latest_snapshot().id == before
     with pytest.raises(Exception, match='only partition keys'):
         native.with_partition_filter(predicates.equal('id', 1))
-    native = _native_table(table).new_global_index_drop_builder().with_index_column('name')
+    native = table._native.new_global_index_drop_builder().with_index_column('name')
     files = indexes._files(table)
     assert native.with_dry_run(True).execute() == len(files)
     assert table.snapshot_manager().get_latest_snapshot().id == before
@@ -189,6 +188,6 @@ def test_empty_drop_validates_columns_and_publishes_nothing(rest_catalog):
     assert table.drop_global_index('name') == 0
     assert table.drop_global_index('name', dry_run=True) == 0
     assert table.snapshot_manager().get_latest_snapshot() is None
-    native = _native_table(table).new_global_index_drop_builder()
+    native = table._native.new_global_index_drop_builder()
     with pytest.raises(Exception, match='column is required'):
         native.build()

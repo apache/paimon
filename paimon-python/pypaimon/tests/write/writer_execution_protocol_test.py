@@ -88,8 +88,7 @@ def test_writer_factory_selects_a_concrete_mode_without_python_execution(tmp_pat
     core = Mock()
     with patch('pypaimon.execution.python.write.table_write.PythonTableWrite.__init__',
                side_effect=AssertionError('Native constructed Python execution')):
-        with patch('pypaimon.execution.native.table._native_table') as load:
-            handle = load.return_value
+        with patch.object(table, '_native') as handle:
             builder = handle.new_stream_write_builder if stream else handle.new_batch_write_builder
             builder.return_value.with_commit_user.return_value.new_write.return_value = core
             factory = table.new_stream_write_builder if stream else table.new_batch_write_builder

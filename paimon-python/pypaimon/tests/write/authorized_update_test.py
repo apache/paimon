@@ -358,9 +358,9 @@ def test_authorized_delete_still_requires_deletion_vectors(rest_catalog, operati
 def test_guarded_native_update_resolves_the_rest_table_instead_of_switching_to_python(rest_catalog):
     catalog, _ = rest_catalog
     table = _table(catalog)
-    with patch('pypaimon.execution.native.table._native_table') as create:
+    with patch.object(table, '_native') as native:
         update = table.new_batch_write_builder().with_commit_user('test').new_update().with_update_type(['value'])
-    create.assert_called_with(table)
+    native.new_batch_write_builder.return_value.with_commit_user.assert_called_once_with('test')
     update._update.with_update_type.assert_called_once_with(['value'])
 
 

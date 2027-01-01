@@ -37,7 +37,8 @@ from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.globalindex.vector_search_result import ScoredGlobalIndexResult
 from pypaimon.execution.native.runtime import native_runtime_available
-from pypaimon.execution.native.table import _native_table, _resolved_schema_json, new_read_builder
+from pypaimon.execution.native.catalog.rust_catalog import schema_json
+from pypaimon.execution.native.table import new_read_builder
 from pypaimon.read.table_scan import TableScan
 from pypaimon.schema.variant_read_type import with_variant_extractions
 from pypaimon.schema.data_types import AtomicType, DataField, MapType, MultisetType, RowType
@@ -61,14 +62,6 @@ def _mock_scan(splits, snapshot_id=None):
 
 def _rust_loader(options=None):
     return RustCatalogLoader(Mock(options=lambda: dict(options or {})))
-
-
-def _rust_plan_table():
-    from pypaimon.execution.native.rust_table import RustTable
-    loader = _rust_loader()
-    table = RustTable(Mock(), Mock(), '/native/table', TableSchema(0, []), catalog_loader=loader)
-    table.current_branch = Mock(return_value='main')
-    return table
 
 
 def _scan(planner=None, predicate=None, limit=None, **kwargs):
@@ -174,7 +167,7 @@ class PlanTest(unittest.TestCase):
         ]
 
         scan = _scan()
-        scan.table._native_table.return_value.new_read_builder.return_value = builder
+        scan.table._native.new_read_builder.return_value = builder
         projection = with_variant_extractions(read_type, variant_fields)
         from pypaimon.read.table_read import TableRead
         read = TableRead(scan.table, None, projection)
@@ -220,7 +213,7 @@ class PlanTest(unittest.TestCase):
             ])))
         ])
         table = SimpleNamespace(table_schema=schema)
-        self.assertEqual(json.loads(_resolved_schema_json(table)), {
+        self.assertEqual(json.loads(schema_json(table.table_schema)), {
             'version': 3, 'id': 7, 'highestFieldId': 3, 'timeMillis': 0,
             'partitionKeys': [], 'primaryKeys': [], 'comment': None,
             'options': {},
@@ -245,21 +238,18 @@ class PlanTest(unittest.TestCase):
         self.assertFalse(Options({"native.enabled": "false"}).get(CatalogOptions.NATIVE_ENABLED))
 
     def test_catalogless_standard_file_io_options_are_preserved(self):
-        from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
-        from pypaimon.execution.python.filesystem.resolving_file_io import ResolvingFileIO
-
-        properties = Options({'s3.path-style-access': True, 's3.endpoint': 'http://localhost:9000'})
-        # No storage connection is needed to check the resolved context transfer.
-        arrow = PyArrowFileIO.__new__(PyArrowFileIO)
-        arrow.properties = properties
-        for file_io in (arrow, ResolvingFileIO(properties)):
-            table = _rust_plan_table()
-            table.catalog_loader = None
-            table.file_io = file_io
-            with patch('pypaimon_rust.datafusion.Table', create=True) as sdk:
-                _native_table(table)
-            self.assertEqual(sdk.from_resolved_schema.call_args[1]['options'], {
-                's3.path-style-access': 'true', 's3.endpoint': 'http://localhost:9000'})
+        from pypaimon.execution.native.rust_table import RustTable
+        with patch('pypaimon_rust.datafusion.Table', create=True) as sdk:
+            handle = sdk.from_path.return_value
+            handle.schema.return_value = TableSchema()
+            handle.identifier_parts.return_value = ('db', 't')
+            handle.branch.return_value = 'main'
+            handle.location.return_value = 's3://bucket/t'
+            table = RustTable.from_path('s3://bucket/t/', {
+                's3.path-style-access': True, 's3.endpoint': 'http://localhost:9000'})
+        self.assertIs(table._native, handle)
+        sdk.from_path.assert_called_once_with('s3://bucket/t', options={
+            's3.path-style-access': 'true', 's3.endpoint': 'http://localhost:9000'})
 
     def test_plan_uses_file_scanner_when_switch_off(self):
         fs = Mock()
@@ -349,7 +339,7 @@ class PlanTest(unittest.TestCase):
             to_native_index_result(Mock(), object())
 
     def _assert_native_scan(self, scan):
-        builder = scan.table._native_table.return_value.new_read_builder.return_value
+        builder = scan.table._native.new_read_builder.return_value
         self.assertIs(scan._execution, builder.new_scan.return_value)
 
     def test_native_scan_does_not_load_catalog_context(self):
@@ -518,7 +508,7 @@ class PlanTest(unittest.TestCase):
                 table = SimpleNamespace(
                     table_schema=TableSchema(0, [], options=options))
                 self.assertEqual(
-                    json.loads(_resolved_schema_json(table))['options']['blob-as-descriptor'],
+                    json.loads(schema_json(table.table_schema))['options']['blob-as-descriptor'],
                     str(value).lower())
 
     def test_predicate_is_passed_directly_to_rust(self):
@@ -528,7 +518,7 @@ class PlanTest(unittest.TestCase):
         ])
         scan = _scan(predicate=predicate)
         scan.plan()
-        builder = scan.table._native_table.return_value.new_read_builder.return_value
+        builder = scan.table._native.new_read_builder.return_value
         builder.with_filter.assert_called_once_with(predicate)
 
     def test_resolved_schema_preserves_options_and_stringifies_values(self):
@@ -548,7 +538,7 @@ class PlanTest(unittest.TestCase):
         }
         table = SimpleNamespace(
             table_schema=TableSchema(0, [], options=options))
-        self.assertEqual(json.loads(_resolved_schema_json(table))['options'], {
+        self.assertEqual(json.loads(schema_json(table.table_schema))['options'], {
             'source.split.target-size': '1 kb',
             'source.split.open-file-cost': '128 b',
             'deletion-vectors.merge-on-read': 'true',
@@ -571,7 +561,7 @@ class PlanTest(unittest.TestCase):
             with self.subTest(value=value):
                 options = {'query-auth.enabled': value}
                 table = SimpleNamespace(table_schema=TableSchema(0, [], options=options))
-                resolved = json.loads(_resolved_schema_json(table))['options']
+                resolved = json.loads(schema_json(table.table_schema))['options']
                 self.assertEqual(resolved, {'query-auth.enabled': expected})
                 self.assertEqual(table.table_schema.options, options)
 
@@ -582,7 +572,7 @@ class PlanTest(unittest.TestCase):
                 options = {key: value}
                 table = SimpleNamespace(
                     table_schema=TableSchema(0, [], options=options))
-                resolved = json.loads(_resolved_schema_json(table))['options']
+                resolved = json.loads(schema_json(table.table_schema))['options']
                 self.assertEqual(resolved, {key: str(value)})
                 self.assertEqual(table.table_schema.options, options)
 
@@ -621,17 +611,20 @@ class PlanTest(unittest.TestCase):
         from pypaimon.execution.native.file_io import RustFileIO
         native = Mock()
         native.branch.return_value = 'dev'
-        table = RustTable(RustFileIO(native, Options({})), identifier, 'oss://bucket/t',
-                          TableSchema(), catalog_loader=loader, native=native)
+        from pypaimon_rust import TableType
+        native.table_type.return_value = TableType.TABLE
+        native.location.return_value = 'oss://bucket/t'
+        native.schema.return_value = TableSchema()
+        table = RustTable(RustFileIO(native, Options({})), identifier, native, catalog_loader=loader)
         builder = native.new_read_builder.return_value
         with patch.object(loader, 'native_catalog', side_effect=AssertionError('reopened catalog')), \
-                patch('pypaimon.execution.native.table._resolved_schema_json',
+                patch('pypaimon.execution.native.catalog.rust_catalog.schema_json',
                       side_effect=AssertionError('rebuilt schema')):
             for _ in range(3):
                 self.assertIs(new_read_builder(table), builder)
             pinned = table.copy_with_snapshot(None)
-            self.assertIs(pinned._native_table(), native)
-            self.assertIs(table._native_table(), native)
+            self.assertIs(pinned._native, native)
+            self.assertIs(table._native, native)
             builder.reset_mock()
             self.assertIs(new_read_builder(pinned), builder)
             builder.with_snapshot.assert_called_once_with(None)
@@ -653,7 +646,7 @@ class PlanTest(unittest.TestCase):
         builder.new_scan.return_value.plan.return_value.splits.return_value = [split]
         builder.new_scan.return_value.plan.return_value.snapshot_id.return_value = 3
 
-        table._native_table.return_value.new_read_builder.return_value = builder
+        table._native.new_read_builder.return_value = builder
         result = native_builder.create_scan(TableScan(table, ScanRequest(row_ranges=((1, 2),)))).plan()
 
         decoded, = result.splits()
@@ -676,47 +669,28 @@ class PlanTest(unittest.TestCase):
                 scan = SimpleNamespace(plan=lambda: rust_plan)
                 builder = Mock()
                 builder.new_scan.return_value = scan
-                table._native_table.return_value.new_read_builder.return_value = builder
+                table._native.new_read_builder.return_value = builder
                 plan = native_builder.create_scan(TableScan(table, ScanRequest())).plan()
                 self.assertIs(plan, rust_plan)
                 self.assertEqual(plan.snapshot_id(), snapshot_id)
                 self.assertEqual(plan.splits(), [])
 
     def test_plan_branch_resolution(self):
-        table = _rust_plan_table()
-        table.table_path = '/native/branch-table'
-        table.table_schema = TableSchema(0, [])
-        table.options = CoreOptions(Options({}))
-        table.current_branch.return_value = 'b1'
-        rust_plan = SimpleNamespace(splits=lambda: [], stats=lambda: None, snapshot_id=lambda: 7)
-        scan = Mock()
-        scan.plan.return_value = rust_plan
-        rt = Mock()
-        rt.branch.return_value = 'b1'
-        rt.new_read_builder.return_value.new_scan.return_value = scan
-        from_schema = table.catalog_loader.native_catalog().table_from_resolved_schema
-        from_schema.return_value = rt
+        from pypaimon.common.identifier import Identifier
+        from pypaimon.execution.native.rust_table import RustTable
+        native = Mock()
+        native.location.return_value = '/native/branch-table'
+        native.schema.return_value = TableSchema()
+        native.branch.return_value = 'b1'
+        table = RustTable(Mock(), Identifier('db', 't', branch='b1'), native)
+        builder = native.new_read_builder.return_value
+        scan = builder.new_scan.return_value
+        scan.plan.return_value = _mock_plan([], snapshot_id=7)
         plan = new_read_builder(table).new_scan().plan()
         self.assertEqual(plan.snapshot_id(), 7)
+        self.assertEqual(table.current_branch(), 'b1')
         scan.plan.assert_called_once_with()
-        rt.new_read_builder.return_value.with_snapshot.assert_not_called()
-        self.assertEqual(from_schema.call_args.kwargs['branch'], 'b1')
-
-    def test_read_builder_requires_resolved_schema(self):
-        for metastore in ('filesystem', 'rest'):
-            with self.subTest(metastore=metastore):
-                table = _rust_plan_table()
-                table.table_path = '/native/resolved-table'
-                table.table_schema = TableSchema(0, [], options={'read.batch-size': 32})
-                table.options = CoreOptions(Options(table.table_schema.options))
-                incomplete_table = SimpleNamespace(
-                    location=lambda: table.table_path, new_read_builder=Mock())
-                catalog = SimpleNamespace(options=lambda: {'metastore': metastore},
-                                          get_table=lambda _: incomplete_table)
-                table.catalog_loader = RustCatalogLoader(catalog)
-                with self.assertRaises(AttributeError):
-                    new_read_builder(table)
-                incomplete_table.new_read_builder.assert_not_called()
+        builder.with_snapshot.assert_not_called()
 
     def test_explicit_row_ranges_are_forwarded(self):
         for ranges in ([], [Range(1, 2), Range(5, 8)]):

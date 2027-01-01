@@ -27,15 +27,17 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.native.rust_table import RustTable
+from pypaimon.tests.table_utils import rust_table
 
 
 pytestmark = pytest.mark.execution_defaults
 
-
-def _adapter_table(table):
-    # Exercise the adapter against a stub SDK even in the pure Python test job.
-    return RustTable(table.file_io, table.identifier, table.table_path, table.table_schema)
+SEARCH_BUILDERS = {
+    'vector': 'new_vector_search_builder',
+    'batch': 'new_batch_vector_search_builder',
+    'hybrid': 'new_hybrid_search_builder',
+    'text': 'new_full_text_search_builder',
+}
 
 
 @pytest.fixture
@@ -45,7 +47,7 @@ def search_table(tmp_path):
     catalog.create_table('default.search', Schema.from_pyarrow_schema(
         pa.schema([('embedding', pa.list_(pa.float32())), ('body', pa.string())]),
         options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}), False)
-    return _adapter_table(catalog.get_table('default.search'))
+    return rust_table(catalog.get_table('default.search'))
 
 
 def _builder(table, family):
@@ -76,20 +78,15 @@ def test_search_routes_use_shared_index_options(search_table, tmp_path, family, 
     })
     if legacy:
         from pypaimon.tests.index.index_options_test import _table
-        table = _adapter_table(_table(tmp_path / 'pk', True, options))
+        table = rust_table(_table(tmp_path / 'pk', True, options))
     else:
         table = search_table.copy(options)
     core = Mock()
     core.with_limit.return_value = core
     core.add_full_text_route.side_effect = HybridSearchRoute.full_text_route
-    proxy = SimpleNamespace(new_vector_search_builder=lambda: core,
-                            new_batch_vector_search_builder=lambda: core,
-                            new_full_text_search_builder=lambda: core,
-                            new_hybrid_search_builder=lambda: core)
     module = native_hybrid_search if family == 'hybrid' else (
         native_full_text_search if family == 'text' else native_vector_search)
-    with ExitStack() as stack:
-        bridge = stack.enter_context(patch.object(module, '_native_table', return_value=proxy))
+    with patch.object(type(table._native), SEARCH_BUILDERS[family], return_value=core):
         if family in ('vector', 'batch'):
             module._native_vector_builder(_builder(table, family), family == 'batch')
         else:
@@ -100,9 +97,7 @@ def test_search_routes_use_shared_index_options(search_table, tmp_path, family, 
                            .add_vector_route('embedding', [1.0, 0.0], 2)
                            .add_full_text_route('body', '{}', 2))
                 module._native_builder(builder)
-        assert bridge.call_args[0][0] is table
-        from pypaimon.execution.native.table import _resolved_schema_json
-        wire = json.loads(_resolved_schema_json(table))['options']
+        wire = table.schema().options
         for key, value in options.items():
             assert wire[key] == value
         if family == 'hybrid':
@@ -130,13 +125,9 @@ def test_vector_query_options_preserve_explicit_metric_scope(search_table, famil
                                'fields.embedding.refine_factor': '3'})
     core = Mock()
     core.with_limit.return_value = core
-    proxy = SimpleNamespace(new_vector_search_builder=lambda: core,
-                            new_batch_vector_search_builder=lambda: core,
-                            new_hybrid_search_builder=lambda: core)
     module = native_hybrid_search if family == 'hybrid' else native_vector_search
     original = dict(query_options)
-    with ExitStack() as stack:
-        bridge = stack.enter_context(patch.object(module, '_native_table', return_value=proxy))
+    with patch.object(type(table._native), SEARCH_BUILDERS[family], return_value=core):
         if family == 'hybrid':
             builder = (table.new_hybrid_search_builder().with_limit(2)
                        .add_vector_route('embedding', [1., 0.], 2, options=query_options))
@@ -147,7 +138,6 @@ def test_vector_query_options_preserve_explicit_metric_scope(search_table, famil
             assert module._native_vector_builder(builder, family == 'batch') is core
             actual = core.with_options.call_args[0][0]
     assert actual == original
-    assert bridge.call_args[0][0] is table
     assert table.options.to_map()['fields.embedding.distance.metric'] == 'l2'
     assert query_options == original
 
@@ -163,18 +153,14 @@ def test_configuration_needs_only_standard_builder_api(search_table, tmp_path, f
                    if legacy else {'global-index.ivf-flat.index-columns': 'embedding'})
     if legacy:
         from pypaimon.tests.index.index_options_test import _table
-        table = _adapter_table(_table(tmp_path / 'pk', True, declaration if configured else {}))
+        table = rust_table(_table(tmp_path / 'pk', True, declaration if configured else {}))
     else:
         table = search_table.copy(declaration if configured else {})
     core = Mock(spec=['with_limit', 'with_ranker', 'with_options', 'with_vector_column',
                       'add_vector_route', 'execute', 'route_builders'])
     core.with_limit.return_value = core
-    proxy = SimpleNamespace(new_vector_search_builder=lambda: core,
-                            new_batch_vector_search_builder=lambda: core,
-                            new_hybrid_search_builder=lambda: core)
     module = native_hybrid_search if family == 'hybrid' else native_vector_search
-    with ExitStack() as stack:
-        stack.enter_context(patch.object(module, '_native_table', return_value=proxy))
+    with patch.object(type(table._native), SEARCH_BUILDERS[family], return_value=core):
         if family == 'hybrid':
             builder = table.new_hybrid_search_builder().with_limit(2).add_vector_route('embedding', [1., 0.], 2)
             result = module._native_builder(builder)
@@ -192,20 +178,14 @@ def test_configuration_needs_only_standard_builder_api(search_table, tmp_path, f
     ('hybrid', 'execute'), ('hybrid', 'routes'),
 ])
 def test_option_errors_never_select_python(search_table, family, entry):
-    from pypaimon.execution.native.read import native_vector_search, native_hybrid_search
-
     table = search_table.copy({'global-index.ivf-flat.index-columns': 'embedding'})
     core = Mock()
     core.with_limit.return_value = core
     core.with_options.side_effect = ValueError('invalid native options')
     core.add_vector_route.side_effect = ValueError('invalid native options')
-    proxy = SimpleNamespace(new_vector_search_builder=lambda: core,
-                            new_batch_vector_search_builder=lambda: core,
-                            new_hybrid_search_builder=lambda: core)
-    module = native_hybrid_search if family == 'hybrid' else native_vector_search
     with ExitStack() as stack:
         stack.enter_context(_forbid_python_execution())
-        stack.enter_context(patch.object(module, '_native_table', return_value=proxy))
+        stack.enter_context(patch.object(type(table._native), SEARCH_BUILDERS[family], return_value=core))
         if family == 'hybrid':
             builder = table.new_hybrid_search_builder().with_limit(2).add_vector_route('embedding', [1., 0.], 2)
             invoke = builder.execute_local if entry == 'execute' else builder.route_builders
@@ -229,12 +209,8 @@ def test_search_keeps_uninterpreted_options(search_table, family, key):
     table = search_table.copy({key: 'diskann'})
     core = Mock()
     core.with_limit.return_value = core
-    proxy = SimpleNamespace(new_vector_search_builder=lambda: core,
-                            new_batch_vector_search_builder=lambda: core,
-                            new_hybrid_search_builder=lambda: core)
     module = native_hybrid_search if family == 'hybrid' else native_vector_search
-    with ExitStack() as stack:
-        stack.enter_context(patch.object(module, '_native_table', return_value=proxy))
+    with patch.object(type(table._native), SEARCH_BUILDERS[family], return_value=core):
         if family == 'hybrid':
             builder = (table.new_hybrid_search_builder().with_limit(2)
                        .add_vector_route('embedding', [1., 0.], 2, options={key: 'ivf-pq'}))
@@ -251,19 +227,16 @@ def test_table_configuration_errors_propagate(search_table, family):
     from pypaimon.execution.native.read import native_vector_search, native_hybrid_search
 
     table = search_table.copy({'global-index.ivf-flat.index-columns': 'embedding'})
-    core = Mock()
     module = native_hybrid_search if family == 'hybrid' else native_vector_search
-    with ExitStack() as stack:
-        stack.enter_context(patch.object(
-            module, '_native_table', side_effect=ValueError('unsupported native index configuration')))
-        stack.enter_context(pytest.raises(ValueError, match='unsupported native index configuration'))
+    error = ValueError('unsupported native index configuration')
+    with patch.object(type(table._native), SEARCH_BUILDERS[family], side_effect=error) as factory, \
+            pytest.raises(ValueError, match='unsupported native index configuration'):
         if family == 'hybrid':
             builder = table.new_hybrid_search_builder().with_limit(2).add_vector_route('embedding', [1., 0.], 2)
             module._native_builder(builder)
         else:
             module._native_vector_builder(_builder(table, family), family == 'batch')
-    core.execute.assert_not_called()
-    core.route_builders.assert_not_called()
+    factory.assert_called_once_with()
 
 
 def test_hybrid_vector_columns_keep_independent_types(tmp_path):
@@ -276,15 +249,13 @@ def test_hybrid_vector_columns_keep_independent_types(tmp_path):
         options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
                  'global-index.ivf-pq.index-columns': 'embedding',
                  'global-index.diskann.index-column': 'other'}), False)
-    table = _adapter_table(catalog.get_table('default.search'))
+    table = rust_table(catalog.get_table('default.search'))
     builder = (table.new_hybrid_search_builder().with_limit(2)
                .add_vector_route('other', [0., 1.], 2).add_vector_route('embedding', [1., 0.], 2))
     core = Mock()
     core.with_limit.return_value = core
-    proxy = SimpleNamespace(new_hybrid_search_builder=lambda: core)
-    with patch.object(native_hybrid_search, '_native_table', return_value=proxy) as bridge:
+    with patch('pypaimon_rust.Table.new_hybrid_search_builder', return_value=core):
         assert native_hybrid_search._native_builder(builder) is not None
-    assert bridge.call_args[0][0] is table
     assert table.table_schema.options['global-index.ivf-pq.index-columns'] == 'embedding'
     assert table.table_schema.options['global-index.diskann.index-column'] == 'other'
     assert [call[0][0] for call in core.add_vector_route.call_args_list] == ['other', 'embedding']
@@ -303,17 +274,15 @@ def test_hybrid_full_text_routes_preserve_each_field_analyzer(tmp_path, same_ana
                  'fields.body.index-options': '{"tokenizer":"raw"}',
                  'fields.title.index-options': '{"tokenizer":"%s"}' % ('raw' if same_analyzer else 'jieba')}),
         False)
-    table = _adapter_table(catalog.get_table('default.search'))
+    table = rust_table(catalog.get_table('default.search'))
     builder = (table.new_hybrid_search_builder().with_limit(2)
                .add_full_text_route('body', '{}', 2).add_full_text_route('title', '{}', 2))
     core = Mock()
     core.with_limit.return_value = core
     core.add_full_text_route.side_effect = HybridSearchRoute.full_text_route
-    proxy = SimpleNamespace(new_hybrid_search_builder=lambda: core)
-    with patch.object(native_hybrid_search, '_native_table', return_value=proxy) as bridge:
+    with patch('pypaimon_rust.Table.new_hybrid_search_builder', return_value=core):
         configured = native_hybrid_search._native_builder(builder)
     assert configured is not None
-    assert bridge.call_args[0][0] is table
     assert table.table_schema.options['fields.body.index-options'] == '{"tokenizer":"raw"}'
     assert table.table_schema.options['fields.title.index-options'] == (
         '{"tokenizer":"%s"}' % ('raw' if same_analyzer else 'jieba'))
@@ -327,10 +296,8 @@ def test_vector_passes_field_options_without_knowing_type(search_table):
     table = search_table.copy({'fields.embedding.index-options': '{"nlist":64}'})
     core = Mock(spec=['with_limit', 'with_options', 'with_vector_column'])
     core.with_limit.return_value = core
-    proxy = SimpleNamespace(new_vector_search_builder=lambda: core)
-    with patch.object(native_vector_search, '_native_table', return_value=proxy) as bridge:
+    with patch('pypaimon_rust.Table.new_vector_search_builder', return_value=core):
         assert native_vector_search._native_vector_builder(_builder(table, 'vector')) is core
-    bridge.assert_called_once_with(table)
     assert table.table_schema.options['fields.embedding.index-options'] == '{"nlist":64}'
 
 
@@ -455,8 +422,7 @@ def test_search_adapters_use_only_sdk_execute(search_table, family, failure):
             stack.enter_context(patch.object(native_full_text_search, '_native_full_text_builder', return_value=core))
             operation = _builder(search_table, 'text').execute_local
         else:
-            stack.enter_context(patch.object(native_hybrid_search, '_native_table', return_value=SimpleNamespace(
-                new_hybrid_search_builder=Mock(return_value=core))))
+            stack.enter_context(patch('pypaimon_rust.Table.new_hybrid_search_builder', return_value=core))
             builder = search_table.new_hybrid_search_builder().with_limit(2)
             builder.add_vector_route('embedding', [1.0, 0.0], 2)
             builder.add_full_text_route('body', '{"match":{"query":"needle"}}', 2)

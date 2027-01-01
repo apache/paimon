@@ -159,8 +159,8 @@ def test_stream_scan_does_not_construct_python_executors(table):
                 'pypaimon.execution.python.read.streaming_table_scan.ManifestListManager',
                 'pypaimon.execution.python.read.streaming_table_scan.ManifestFileManager'):
             stack.enter_context(patch(target, side_effect=AssertionError(target)))
-        sdk = stack.enter_context(patch.object(table, '_native_table'))
-        core = sdk.return_value.new_read_builder.return_value.with_read_type.return_value.new_stream_scan.return_value
+        sdk = stack.enter_context(patch.object(table, '_native'))
+        core = sdk.new_read_builder.return_value.with_read_type.return_value.new_stream_scan.return_value
         expected = _empty_plan()
         core.plan.return_value = expected
         scan = table.new_stream_read_builder().new_streaming_scan()
@@ -170,7 +170,7 @@ def test_stream_scan_does_not_construct_python_executors(table):
 
 
 def test_stream_propagates_setup_failure(table):
-    with patch('pypaimon.execution.native.rust_table.RustTable._native_table',
+    with patch('pypaimon_rust.Table.new_read_builder',
                side_effect=RuntimeError('prepare')) as native:
         with pytest.raises(RuntimeError, match='prepare'):
             table.new_stream_read_builder().new_streaming_scan()

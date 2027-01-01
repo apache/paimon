@@ -26,12 +26,10 @@ def data_fields(fields):
                       f.description, f.default_value) for f in fields]
 
 
-def public_schema(schema):
-    if isinstance(schema, TableSchema):
-        return schema
+def public_schema(schema, options):
     return TableSchema(version=schema.version, id=schema.id, fields=data_fields(schema.fields),
                        highest_field_id=schema.highest_field_id, partition_keys=schema.partition_keys,
-                       primary_keys=schema.primary_keys, options=schema.options, comment=schema.comment,
+                       primary_keys=schema.primary_keys, options=options, comment=schema.comment,
                        time_millis=schema.time_millis)
 
 

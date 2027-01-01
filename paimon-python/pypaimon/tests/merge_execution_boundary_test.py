@@ -85,7 +85,7 @@ else:
     def assignment(batch):
         raise AssertionError('the Python adapter must not invoke callbacks')
     matched = [WhenMatched.update({'value': assignment}, condition='s.value > t.value')]
-    with patch('pypaimon.execution.native.table._native_table', return_value=core):
+    with patch.object(table, '_native', core, create=True):
         assert table.new_batch_write_builder().new_update().merge_into(data, on=['id'], when_matched=matched) == []
     writer.merge_from.assert_called_once()
     callback = writer.merge_from.call_args.kwargs['when_matched'][0][1]['value'].value
