@@ -17,11 +17,89 @@
 
 """Prepare individual rows for Python file writers and bucket planning."""
 
+from collections.abc import Mapping
+from typing import Any, Dict, Iterable, List
+
 import pyarrow as pa
 
-from pypaimon.schema.data_types import PyarrowFieldParser
+from pypaimon.schema.data_types import DataField, PyarrowFieldParser, is_blob_file_field
+from pypaimon.table.row.internal_row import InternalRow
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.execution.common.row_input import inline_blob_value, value_for_arrow
+from pypaimon.table.row.blob import Blob, BlobView
+from pypaimon.table.row.vector import Vector
+
+
+def require_columns(
+        values_by_name: Dict[str, Any],
+        column_names: Iterable[str],
+        context: str) -> None:
+    missing = [
+        column_name
+        for column_name in column_names
+        if column_name not in values_by_name
+    ]
+    if missing:
+        raise ValueError(
+            f"{context} requires row field(s) {missing}, "
+            f"but row only contains {list(values_by_name.keys())}."
+        )
+
+
+def inline_blob_value(value: Any, descriptor: bool, view: bool) -> Any:
+    """Serialize row objects to inline references without opening payloads."""
+    if descriptor and isinstance(value, Blob):
+        try:
+            return value.to_descriptor().serialize()
+        except Exception as error:
+            raise ValueError(
+                "blob-descriptor-field row values must be serialized "
+                "BlobDescriptor bytes or a Blob with a descriptor."
+            ) from error
+    if view and isinstance(value, BlobView):
+        return value.view_struct.serialize()
+    return value
+
+
+def value_for_arrow(value: Any, field: DataField) -> Any:
+    if isinstance(value, Vector):
+        return value.to_list()
+    if isinstance(value, Blob) or (
+        is_blob_file_field(field)
+        and _contains_blob_value(value)
+    ):
+        raise ValueError(
+            "Blob values cannot be converted to Arrow without materializing "
+            "the stream. Use a Row-aware blob write path."
+        )
+    return value
+
+
+def _contains_blob_value(value: Any) -> bool:
+    if isinstance(value, Blob):
+        return True
+    if isinstance(value, Mapping):
+        return any(_contains_blob_value(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_blob_value(item) for item in value)
+    return False
+
+
+def row_to_named_values(row: InternalRow, table_fields: List[DataField], selected=None) -> Dict[str, Any]:
+    fields = getattr(row, 'fields', None)
+    if fields is None:
+        if len(row) != len(table_fields):
+            raise ValueError(
+                "Rows without field metadata must have the same arity as the "
+                f"table schema: {len(row)} != {len(table_fields)}.")
+        fields = table_fields
+    values = {}
+    for i, field in enumerate(fields):
+        if selected is not None and field.name not in selected:
+            continue
+        if field.name in values:
+            raise ValueError(f"duplicate row field: {field.name}")
+        values[field.name] = row.get_field(i)
+    return values
 
 
 def normalize_inline_blob_row(table, row, values, columns, descriptors, views):

@@ -25,10 +25,11 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.write.commit_identifier import validate_commit_identifier
-from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.table_commit import StreamTableCommit
-from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite
+from pypaimon.snapshot.snapshot import validate_commit_identifier
+from pypaimon.execution.common.commit_message import CommitMessage
+from pypaimon.execution.python.write.table_commit import PythonStreamTableCommit
+from pypaimon.execution.python.write.table_write import PythonStreamTableWrite
+from pypaimon.execution.native.write.builder import NativeBatchTableWrite, NativeStreamTableWrite
 
 pytestmark = pytest.mark.python_only
 
@@ -70,23 +71,23 @@ _INVALID = [
 
 @pytest.mark.parametrize('value, error', _INVALID)
 def test_stream_prepare_rejects_invalid_identifiers_before_preparing_files(value, error):
-    writer = object.__new__(StreamTableWrite)
-    writer._prepare_commit = Mock(side_effect=AssertionError('files were prepared'))
+    writer = object.__new__(PythonStreamTableWrite)
+    writer.file_store_write = Mock()
     with pytest.raises(error):
         writer.prepare_commit(value)
-    writer._prepare_commit.assert_not_called()
+    writer.file_store_write._prepare_commit_messages.assert_not_called()
 
 
 @pytest.mark.parametrize('value, error', _INVALID)
 def test_stream_commit_rejects_invalid_identifiers_before_selecting_a_backend(value, error):
     table = Mock()
     table.options.get.return_value = False
-    commit = StreamTableCommit(table, 'user')
-    commit._prepare = Mock(side_effect=AssertionError('Native preparation started'))
+    commit = PythonStreamTableCommit(table, 'user')
+    table._write.prepare_commit = Mock(side_effect=AssertionError('Native preparation started'))
     messages = [CommitMessage((), 0, [], deleted_files=[Mock()])]
     with pytest.raises(error):
         commit.commit(messages, value)
-    commit._prepare.assert_not_called()
+    table._write.prepare_commit.assert_not_called()
     table.new_snapshot_commit.assert_not_called()
     assert commit._execution is None
     commit.close()
@@ -94,7 +95,7 @@ def test_stream_commit_rejects_invalid_identifiers_before_selecting_a_backend(va
 
 @pytest.mark.parametrize('value, error', _INVALID)
 def test_stream_prepare_validates_before_crossing_ffi(value, error):
-    writer = object.__new__(StreamTableWrite)
+    writer = object.__new__(NativeStreamTableWrite)
     writer._execution = Mock()
     with pytest.raises(error):
         writer.prepare_commit(value)
@@ -102,10 +103,9 @@ def test_stream_prepare_validates_before_crossing_ffi(value, error):
 
 
 def test_stream_prepare_transports_the_normalized_index_value():
-    writer = object.__new__(StreamTableWrite)
+    writer = object.__new__(NativeStreamTableWrite)
     writer._execution = Mock()
-    from pypaimon.execution.native.write import builder
-    writer.table = Mock(_write=builder)
+    writer.table = object()
     identifier = IndexIdentifier(42)
     expected = writer._execution.prepare_commit.return_value
     assert writer.prepare_commit(identifier) is expected
@@ -114,7 +114,7 @@ def test_stream_prepare_transports_the_normalized_index_value():
 
 
 def test_batch_writer_keeps_its_signature():
-    writer = object.__new__(BatchTableWrite)
+    writer = object.__new__(NativeBatchTableWrite)
     writer._execution = Mock()
     with pytest.raises(TypeError):
         writer.prepare_commit(42)

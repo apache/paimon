@@ -29,9 +29,6 @@ from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.python.write.input_routing import (
     PythonDynamicBucketAssigner, PythonDynamicBucketAssignerRouter,
 )
-from pypaimon.write.input_adapter import (
-    create_dynamic_bucket_assigner, create_dynamic_bucket_assigner_router, create_input_router,
-)
 
 
 @pytest.mark.parametrize('row_count', [0, 3])
@@ -40,7 +37,8 @@ def test_prehashed_assignment_preserves_zero_column_rows(tmp_path, row_count):
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int64())]), primary_keys=['id'], options={'bucket': '-1'}), False)
-    assigner = create_dynamic_bucket_assigner(catalog.get_table('default.t'), 1, 1, 0)
+    table = catalog.get_table('default.t')
+    assigner = table._write.create_dynamic_bucket_assigner(table, 1, 1, 0)
     data = pa.table({'id': list(range(row_count))}).select([])
     hashes = pa.array(list(range(row_count)), type=pa.int32())
     assert len(assigner.assign(data, hashes)) == row_count
@@ -56,7 +54,7 @@ def test_empty_arrow_transport_preserves_union_payload_columns(tmp_path, mode):
     # pa.array([], type=union_type) is unsupported by Arrow.
     data = pa.table({'p': pa.array([], type=pa.string()), 'id': pa.array([], type=pa.int64()), 'payload': payload})
     table = _table(tmp_path)
-    router = create_dynamic_bucket_assigner_router(table, 1, 1)
+    router = table._write.create_dynamic_bucket_assigner_router(table, 1, 1)
     assert router.route(data).num_rows == 0
 
 
@@ -64,11 +62,11 @@ def test_empty_arrow_transport_preserves_union_payload_columns(tmp_path, mode):
 def test_empty_input_is_still_validated_by_the_sdk(tmp_path, operation):
     table = _table(tmp_path, bucket='4' if operation == 'fixed' else '-1')
     if operation == 'fixed':
-        route = create_input_router(table).route
+        route = table._write.create_input_router(table).route
     elif operation == 'dynamic':
-        route = create_dynamic_bucket_assigner_router(table, 1, 1).route
+        route = table._write.create_dynamic_bucket_assigner_router(table, 1, 1).route
     else:
-        route = create_dynamic_bucket_assigner(table, 1, 1, 0).assign
+        route = table._write.create_dynamic_bucket_assigner(table, 1, 1, 0).assign
     schema = pa.schema([('value', pa.string())], metadata={b'input': b'empty'})
     with pytest.raises(ValueError):
         route(pa.Table.from_batches([], schema=schema))
@@ -101,12 +99,12 @@ def sdk(monkeypatch):
 def test_python_dynamic_router_and_assigner_share_arrow_contract(tmp_path):
     table = python_table(_table(tmp_path))
     batch = pa.table({'p': ['west', 'west', 'east'], 'id': [1, 2, 1]})
-    router = create_dynamic_bucket_assigner_router(table, 1, 1)
+    router = table._write.create_dynamic_bucket_assigner_router(table, 1, 1)
     assert isinstance(router, PythonDynamicBucketAssignerRouter)
     routed = router.route(batch)
     assert routed.schema == pa.schema([('assigner', pa.int32()), ('key_hash', pa.int32())])
     assert routed.column(0).to_pylist() == [0, 0, 0]
-    assigner = create_dynamic_bucket_assigner(table, 1, 1, 0, base_snapshot_id=0)
+    assigner = table._write.create_dynamic_bucket_assigner(table, 1, 1, 0, base_snapshot_id=0)
     assert isinstance(assigner, PythonDynamicBucketAssigner)
     assert assigner.restore_snapshot_id == 0
     assert assigner.assign(batch, routed.column(1)).to_pylist() == [0, 1, 0]
@@ -119,20 +117,22 @@ def test_python_dynamic_router_and_assigner_share_arrow_contract(tmp_path):
     (pa.array([1, 2], type=pa.int64()), TypeError),
 ])
 def test_python_dynamic_hash_transport_rejects_invalid_arrays(tmp_path, hashes, error):
-    assigner = create_dynamic_bucket_assigner(python_table(_table(tmp_path)), 1, 1, 0, base_snapshot_id=0)
+    table = python_table(_table(tmp_path))
+    assigner = table._write.create_dynamic_bucket_assigner(table, 1, 1, 0, base_snapshot_id=0)
     with pytest.raises(error):
         assigner.assign(pa.table({'id': [1, 2], 'p': ['west', 'west']}), hashes)
 
 
 def test_dynamic_router_uses_sdk_without_python_hashing(tmp_path, sdk):
     table = _table(tmp_path)
-    router = create_dynamic_bucket_assigner_router(table, 2, 2)
+    router = table._write.create_dynamic_bucket_assigner_router(table, 2, 2)
     assert router is sdk.DynamicBucketAssignerRouter.return_value
     sdk.DynamicBucketAssignerRouter.assert_called_once()
 
 
 def test_dynamic_routing_preserves_all_batches_and_sdk_output_schema(tmp_path, sdk):
-    router = create_dynamic_bucket_assigner_router(_table(tmp_path), 2, 2)
+    table = _table(tmp_path)
+    router = table._write.create_dynamic_bucket_assigner_router(table, 2, 2)
     schema = pa.schema([
         pa.field('assigner', pa.int32(), nullable=False),
         pa.field('key_hash', pa.int32(), nullable=False),
@@ -147,7 +147,8 @@ def test_dynamic_routing_preserves_all_batches_and_sdk_output_schema(tmp_path, s
 
 @pytest.mark.parametrize('precomputed', [False, True])
 def test_assignment_keeps_state_and_slices_hashes_across_input_batches(tmp_path, precomputed):
-    assigner = create_dynamic_bucket_assigner(_table(tmp_path), 1, 1, 0)
+    table = _table(tmp_path)
+    assigner = table._write.create_dynamic_bucket_assigner(table, 1, 1, 0)
     batch = pa.record_batch([['west', 'west', 'west'], [1, 2, 1]], names=['p', 'id'])
     data = _uncombined_table(batch)
     hashes = pa.chunked_array([pa.array([42, -3], type=pa.int32()), pa.array([42], type=pa.int32())])
@@ -162,7 +163,8 @@ def test_assignment_keeps_state_and_slices_hashes_across_input_batches(tmp_path,
     ([1, 2, 3], TypeError),
 ])
 def test_assignment_validates_all_hashes_before_accepting_any_input(tmp_path, hashes, error):
-    assigner = create_dynamic_bucket_assigner(_table(tmp_path), 1, 1, 0)
+    table = _table(tmp_path)
+    assigner = table._write.create_dynamic_bucket_assigner(table, 1, 1, 0)
     data = _uncombined_table(pa.record_batch([[1, 2, 3], ['west'] * 3], names=['id', 'p']))
     with pytest.raises(error):
         assigner.assign(data, hashes)
@@ -186,7 +188,7 @@ def test_assignment_uses_dedicated_constructor_and_precomputed_arrow_hashes(
             patch.object(table, 'new_batch_write_builder', side_effect=AssertionError('Python write builder')), \
             patch('pypaimon.execution.python.write.dynamic_bucket.DynamicBucketAssigner.__init__',
                   side_effect=AssertionError('Python index restoration')):
-        assigner = create_dynamic_bucket_assigner(table, 2, 2, 1, overwrite, base_snapshot_id)
+        assigner = table._write.create_dynamic_bucket_assigner(table, 2, 2, 1, overwrite, base_snapshot_id)
         assert assigner is core
         assert assigner.restore_snapshot_id == core.restore_snapshot_id
         assert assigner.assign(batch, hashes) is core.assign.return_value
@@ -220,8 +222,8 @@ def test_dynamic_errors_never_replay_python(tmp_path, sdk, operation, phase):
             patch('pypaimon.execution.python.write.input_routing.PythonDynamicBucketAssigner.__init__',
                   side_effect=AssertionError('Python replay')):
         with pytest.raises(TableNoPermissionException) as raised:
-            execution = (create_dynamic_bucket_assigner_router(table, 1, 1) if operation == 'route' else
-                         create_dynamic_bucket_assigner(table, 1, 1, 0))
+            execution = (table._write.create_dynamic_bucket_assigner_router(table, 1, 1) if operation == 'route' else
+                         table._write.create_dynamic_bucket_assigner(table, 1, 1, 0))
             getattr(execution, operation)(pa.record_batch([[1], ['west']], names=['id', 'p']))
     assert raised.value is failure
 
@@ -231,8 +233,8 @@ def test_routing_uses_the_selected_backend(tmp_path, operation):
     table = _table(tmp_path)
 
     def create(table):
-        return (create_dynamic_bucket_assigner_router(table, 1, 1) if operation == 'route' else
-                create_dynamic_bucket_assigner(table, 1, 1, 0, base_snapshot_id=0))
+        return (table._write.create_dynamic_bucket_assigner_router(table, 1, 1) if operation == 'route' else
+                table._write.create_dynamic_bucket_assigner(table, 1, 1, 0, base_snapshot_id=0))
 
     expected_type = PythonDynamicBucketAssignerRouter if operation == 'route' else PythonDynamicBucketAssigner
     assert not isinstance(create(table), expected_type)

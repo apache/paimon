@@ -15,10 +15,11 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import os
+import asyncio
 import operator
+import os
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Callable, List, Optional
+from typing import AsyncGenerator, Callable, Iterator, List, Optional
 
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
@@ -28,7 +29,6 @@ from pypaimon.consumer.consumer import Consumer
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.execution.python.read.plan import Plan
-from pypaimon.execution.common.stream_cursor import StreamCursor
 from pypaimon.execution.python.read.auth_support import authorize, prune_scanner_by_auth, wrap_plan_with_auth
 from pypaimon.execution.python.read.scanner.append_table_split_generator import \
     AppendTableSplitGenerator
@@ -43,7 +43,7 @@ from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.table.bucket_mode import BucketMode
 
 
-class AsyncStreamingTableScan(StreamCursor):
+class AsyncStreamingTableScan:
     """
     Async streaming table scan for continuous reads from Paimon tables.
 
@@ -77,7 +77,7 @@ class AsyncStreamingTableScan(StreamCursor):
         """Initialize the streaming table scan."""
         self.table = table
         self.predicate = predicate
-        super().__init__(poll_interval_ms)
+        self.poll_interval = poll_interval_ms / 1000.0
 
         # Bucket filter for parallel consumption
         self._bucket_filter = bucket_filter
@@ -109,6 +109,9 @@ class AsyncStreamingTableScan(StreamCursor):
         self.follow_up_scanner = follow_up_scanner or self._create_follow_up_scanner()
 
         # State tracking
+        self._closed = False
+        self._generation = 0
+        self._pending = None
         self._next_snapshot_id: Optional[int] = None
         self._consumer_restored = False
         self._watermark: Optional[int] = None
@@ -119,6 +122,83 @@ class AsyncStreamingTableScan(StreamCursor):
 
     def watermark(self):
         return self._watermark
+
+    @property
+    def next_snapshot_id(self):
+        return self.checkpoint()
+
+    @next_snapshot_id.setter
+    def next_snapshot_id(self, next_snapshot_id):
+        self.restore(next_snapshot_id)
+
+    def _flush_pending_consumer(self, owner):
+        if self._pending is None:
+            return
+        pending_owner, checkpoint = self._pending
+        if pending_owner is None or pending_owner is owner:
+            # Once the caller resumes, any iterator can retry a failed write.
+            self._pending = (None, checkpoint)
+            self.notify_checkpoint_complete(checkpoint)
+        self._pending = None
+
+    async def stream(self) -> AsyncGenerator[Plan, None]:
+        """Poll public controls and acknowledge a yielded frame on resume."""
+        owner = object()
+        try:
+            while True:
+                self._flush_pending_consumer(owner)
+                checkpoint = self.checkpoint()
+                plan = self.plan()
+                if plan is None:
+                    next_snapshot = self.checkpoint()
+                    if next_snapshot is not None and next_snapshot != checkpoint:
+                        self._pending = (None, next_snapshot)
+                        self._flush_pending_consumer(owner)
+                    await asyncio.sleep(self.poll_interval)
+                    continue
+                self._pending = (owner, self.checkpoint())
+                yield plan
+        except (GeneratorExit, asyncio.CancelledError):
+            if self._pending is not None and self._pending[0] is owner:
+                self._pending = None
+                self._discard_prefetch()
+            raise
+
+    def stream_sync(self) -> Iterator[Plan]:
+        """Synchronously poll this scan and close its asynchronous iterator."""
+        loop = asyncio.new_event_loop()
+        iterator = self.stream()
+        try:
+            while True:
+                yield loop.run_until_complete(iterator.__anext__())
+        finally:
+            try:
+                loop.run_until_complete(iterator.aclose())
+            finally:
+                loop.close()
+
+    def _require_open(self):
+        if self._closed:
+            raise RuntimeError("stream scan is closed")
+
+    def _check_generation(self, generation):
+        self._require_open()
+        if self._generation != generation:
+            raise RuntimeError("stream scan was restored during planning")
+
+    def plan(self) -> Optional[Plan]:
+        """Plan one available frame without waiting for data or acknowledging it."""
+        self._require_open()
+        generation = self._generation
+        plan = self._plan(generation)
+        self._check_generation(generation)
+        return plan
+
+    def restore(self, next_snapshot_id=None):
+        self._require_open()
+        self._restore(next_snapshot_id)
+        self._generation += 1
+        self._pending = None
 
     def _restore(self, next_snapshot_id):
         """Restore a checkpoint, or reset to the initial/consumer position."""
@@ -131,8 +211,9 @@ class AsyncStreamingTableScan(StreamCursor):
         self._lookahead_skips = 0
         self._missing_snapshot_polls = 0
 
-    def _notify_checkpoint_complete(self, next_snapshot):
+    def notify_checkpoint_complete(self, next_snapshot):
         """Persist progress only after the caller has processed its plan."""
+        self._require_open()
         next_snapshot = self._snapshot_id(next_snapshot)
         if self._consumer_manager and self._consumer_id and next_snapshot is not None:
             if next_snapshot < 1:
@@ -222,16 +303,12 @@ class AsyncStreamingTableScan(StreamCursor):
         if future is not None:
             future.cancel()
 
-    def cancel_prefetch(self):
-        """Discard speculative work when a public polling iterator stops."""
-        self._discard_prefetch()
-
-    def _close(self):
-        """Discard speculative work without acknowledging pending rows.
-
-        Running Python I/O cannot be interrupted. Its detached result cannot
-        advance the checkpoint or be reused after close/restore.
-        """
+    def close(self):
+        """Discard speculative work and pending progress without acknowledging it."""
+        if self._closed:
+            return
+        self._closed = True
+        self._pending = None
         self._discard_prefetch()
         if self._prefetch_executor is not None:
             self._prefetch_executor.shutdown(wait=False)

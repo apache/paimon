@@ -439,6 +439,7 @@ def test_temporal_padding_preserves_custom_reader_methods(tmp_path, padding_form
     key = padding_format.format("action")
     expected = torch.tensor([.001, .002])
     with closing(pm.PaimonLeRobotDataset(reader)) as dataset:
+        assert dataset.get_raw_item(1)["action"].tolist() == [1., -1.]
         for sample in (dataset[1], dataset.get_item(1), dataset[1:2][0]):
             assert sample["single"]
             torch.testing.assert_close(sample["action"][:, 0], expected)
@@ -467,6 +468,60 @@ def test_temporal_padding_key_conflict(tmp_path, padding_format):
         assert dataset[0][mask].item() == 99
     with pytest.raises(ValueError, match=mask):
         pm.PaimonLeRobotDataset(table, delta_timestamps={"action": [0]})
+
+
+@pytest.mark.parametrize("video", [False, True])
+def test_official_raw_item_reads_selected_frames_without_windows(tmp_path, video):
+    from lerobot.scripts.lerobot_train_tokenizer import process_episode
+
+    uri = source(tmp_path / "input", frames=8, video=video)
+    window = {"action": [0., .1]}
+    reference = LeRobotDataset("local/input", root=tmp_path / "input", episodes=[1],
+                               delta_timestamps=window, video_backend="pyav")
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", uri, tag_name="s1")
+    with closing(pm.PaimonLeRobotDataset(
+            conn.get_table("robot_frames"), tag_name="s1", episodes=[1],
+            delta_timestamps=window, video_backend="pyav")) as dataset:
+        assert dataset[0]["action"].shape == (2, 2)
+        frames = dataset.reader._frame_rows
+        with patch.object(frames, "read_indices", wraps=frames.read_indices) as read:
+            batch = dataset.get_raw_item([3, 0, 3])
+            torch.testing.assert_close(batch, reference.get_raw_item([3, 0, 3]))
+            batch["action"][0].zero_()
+            assert batch["action"][2].tolist() == [7., -7.]
+            read.assert_called_once()
+            indices, columns = read.call_args.args
+            assert indices == (4, 7)
+            assert "camera" not in columns
+        for index in (0, -1, slice(1, 3)):
+            torch.testing.assert_close(dataset.get_raw_item(index), reference.get_raw_item(index))
+        for index in (4, -5):
+            with pytest.raises(IndexError):
+                dataset.get_raw_item(index)
+
+        def chunks(ds):
+            return process_episode((ds, 1, 2, None, 1., "observation.state", False))
+
+        result = chunks(dataset)
+        assert result.shape == (3, 2, 2)
+        np.testing.assert_array_equal(result, chunks(reference))
+
+    with closing(pm.PaimonLeRobotDataset(conn.get_table("robot_frames"), episodes=[])) as empty:
+        with pytest.raises(IndexError):
+            empty.get_raw_item(0)
+
+
+@pytest.mark.parametrize("depth", [False, True])
+def test_official_raw_item_skips_transforms_and_depth_conversion(tmp_path, depth):
+    uri = _depth_source(tmp_path / "input", "m", depth=depth)
+    reference = LeRobotDataset("local/input", root=tmp_path / "input", video_backend="pyav")
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("robot", uri)
+    with closing(pm.PaimonLeRobotDataset(conn.get_table("robot_frames"),
+                                         image_transforms=torch.zeros_like)) as dataset:
+        assert dataset[0]["depth"][0, 0, 0].item() == (1000. if depth else 0.)
+        torch.testing.assert_close(dataset.get_raw_item(0), reference.get_raw_item(0))
 
 
 def test_official_multi_selects_local_episodes_and_uses_source_fps(tmp_path):
@@ -505,6 +560,51 @@ def test_official_multi_reads_without_statistics(tmp_path, missing):
         else:
             with pytest.raises(ValueError, match="no statistics"):
                 _ = dataset.stats
+
+
+def test_normalization_from_training_episodes(tmp_path):
+    from pypaimon.data.generic_variant import GenericVariant
+
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    train_ids = [2, 0]
+    keys = ("observation.state", "action")
+    for group, offset in (("original", 0), ("shifted", 1000)):
+        # Change only the held-out Episode. Unequal lengths make weighting by frame count observable.
+        root = tmp_path / group
+        features = {key: {"dtype": "float32", "shape": (2,), "names": ["x", "y"]} for key in keys}
+        writer = LeRobotDataset.create("local/" + group, root=root, fps=10, features=features, use_videos=False)
+        for start, length in [(0, 2), (10 + offset, 3), (20, 4)]:
+            for x in range(start, start + length):
+                state = torch.tensor([x, -x], dtype=torch.float32)
+                writer.add_frame({"observation.state": state, "action": state * 2, "task": "pick"})
+            writer.save_episode()
+        writer.finalize()
+        conn.load_from_lerobot(group, root.as_uri(), tag_name="s1")
+        table = conn.get_table(group + "_frames")
+        with closing(pm.PaimonLeRobotDataset(table, tag_name="s1", episodes=train_ids)) as train:
+            assert train.episodes == train_ids
+            # Like LeRobot's Parquet filter, the reader returns frames in storage order.
+            batch = next(iter(DataLoader(train, batch_size=len(train))))
+            assert batch["index"].tolist() == [0, 1, 5, 6, 7, 8]
+            # Selecting Episodes still exposes the full source statistics.
+            assert train.meta.stats["observation.state"]["mean"][0] == pytest.approx((120 + 3 * offset) / 9)
+
+        scan = conn.scan_lerobot_episodes(group, tag_name="s1", episodes=train_ids)
+        summaries = []
+        for row in scan.select(["length", "stats"]).to_arrow().to_pylist():
+            raw = GenericVariant.from_arrow_struct(row["stats"]).to_python()
+            summary = {}
+            for key in keys:
+                summary[key] = {k: np.atleast_1d(raw[key][k]) for k in ("min", "max", "mean", "std", "count")}
+                assert summary[key]["count"].item() == row["length"]
+            summaries.append(summary)
+        stats = aggregate_stats(summaries)
+
+        for key in keys:
+            frames = batch[key].numpy()
+            np.testing.assert_array_equal(stats[key]["count"], [6])
+            np.testing.assert_allclose(stats[key]["mean"], frames.mean(axis=0))
+            np.testing.assert_allclose(stats[key]["std"], frames.std(axis=0), rtol=1e-6)
 
 
 def test_merged_quantiles_for_act_training(tmp_path):

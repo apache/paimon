@@ -434,6 +434,30 @@ class PaimonDatasetReader(ABC):
                 relative += 1
         return result
 
+    def get_raw_item(self, idx):
+        """Read the stored frame columns, using relative positions like get_item."""
+        if isinstance(idx, slice):
+            idx = range(*idx.indices(len(self)))
+        batch = isinstance(idx, (list, tuple, range))
+        positions = idx if batch else [idx]
+        indices = [self._global_index(_normalize_index(i, len(self))) for i in positions]
+        # LeRobot keeps videos outside the raw tabular data.
+        columns = [key for key in self._projection if key not in self._video_keys]
+        rows = self._read_rows(sorted(set(indices)), columns)
+        self._load_images([rows], return_uint8=False)
+        if not batch:
+            return _torch_row(rows[indices[0]], self._features)
+
+        duplicates = _duplicate_indices(indices)
+        result = {key: [] for key in columns}
+        for index in indices:
+            item = _torch_row(rows[index], self._features)
+            if index in duplicates:
+                item = _clone_tensors(item)
+            for key in columns:
+                result[key].append(item[key])
+        return result
+
     def get_item(self, index):
         """Return one fully assembled frame."""
         return self.get_items([index])[0]
@@ -488,37 +512,7 @@ class PaimonDatasetReader(ABC):
         _attach_task_labels(
             base_rows, self._task_names, self._subtask_names)
         row_groups = [base_rows, delta_rows]
-        if self._file_io is not None:
-            image_sources = _image_blob_sources(
-                row_groups, self._image_keys)
-            for attempt in range(_IMAGE_READ_ATTEMPTS):
-                if attempt:
-                    _restore_image_blob_sources(image_sources)
-                try:
-                    _resolve_image_blobs(
-                        self._file_io,
-                        row_groups,
-                        self._image_keys,
-                        self.blob_parallelism,
-                        self._descriptor_fields,
-                    )
-                    _decode_image_rows(
-                        row_groups,
-                        self._image_keys,
-                        self._features,
-                        self.return_uint8,
-                    )
-                    break
-                except OSError:
-                    if attempt + 1 == _IMAGE_READ_ATTEMPTS:
-                        raise
-        else:
-            _decode_image_rows(
-                row_groups,
-                self._image_keys,
-                self._features,
-                self.return_uint8,
-            )
+        self._load_images(row_groups, self.return_uint8)
 
         # Transforms may shrink frames; assemble those windows one sample at a time.
         video_windows = {} if self.image_transforms is not None else _decode_video_windows(
@@ -562,7 +556,7 @@ class PaimonDatasetReader(ABC):
                                if key not in video_windows]
         ) if self.image_transforms is None and plans[0]["windows"] else {}
         visual_windows.update(video_windows)
-        duplicates = _duplicate_indices(plans)
+        duplicates = _duplicate_indices(frame_indices)
         depth_units = getattr(self, "_image_depth_units", {})
         if depth_units:
             from lerobot.datasets.video_utils import convert_image_depth_units
@@ -570,10 +564,7 @@ class PaimonDatasetReader(ABC):
         for offset, plan in enumerate(plans):
             item = dict(converted[plan["index"]])
             if plan["index"] in duplicates:
-                item = {
-                    key: value.clone() if torch.is_tensor(value) else value
-                    for key, value in item.items()
-                }
+                item = _clone_tensors(item)
             for key, positions in plan["windows"].items():
                 if key in visual_windows:
                     item[key] = visual_windows[key][offset]
@@ -658,6 +649,25 @@ class PaimonDatasetReader(ABC):
             self.tolerance_s,
             self._features,
         )
+
+    def _load_images(self, row_groups, return_uint8):
+        if self._file_io is None:
+            _decode_image_rows(row_groups, self._image_keys, self._features, return_uint8)
+            return
+
+        image_sources = _image_blob_sources(row_groups, self._image_keys)
+        for attempt in range(_IMAGE_READ_ATTEMPTS):
+            if attempt:
+                _restore_image_blob_sources(image_sources)
+            try:
+                _resolve_image_blobs(
+                    self._file_io, row_groups, self._image_keys,
+                    self.blob_parallelism, self._descriptor_fields)
+                _decode_image_rows(row_groups, self._image_keys, self._features, return_uint8)
+                return
+            except OSError:
+                if attempt + 1 == _IMAGE_READ_ATTEMPTS:
+                    raise
 
     def set_image_transforms(self, image_transforms):
         if image_transforms is not None and not callable(image_transforms):
@@ -1385,7 +1395,7 @@ def _resolve_group_tables(catalog, frames, tag_name, *, snapshot_ids=None, prefi
         # Time travel retains current runtime options. Resolve only the companion
         # links from the stored schema, including their absence in legacy groups.
         snapshot = frames.resolve_snapshot()
-        schema = frames.metadata_reader().schema(snapshot.schema_id)
+        schema = frames.schema_manager.get_schema(snapshot.schema_id)
         if schema is None:
             raise ValueError(f"Missing schema {snapshot.schema_id} for LeRobot frames snapshot {snapshot.id}.")
         frames = frames.copy_without_time_travel({
@@ -2377,11 +2387,17 @@ def _control_index(row, name, index):
             % (name, index)) from error
 
 
-def _duplicate_indices(plans):
+def _clone_tensors(item):
+    import torch
+
+    return {key: value.clone() if torch.is_tensor(value) else value
+            for key, value in item.items()}
+
+
+def _duplicate_indices(indices):
     seen = set()
     duplicates = set()
-    for plan in plans:
-        index = plan["index"]
+    for index in indices:
         if index in seen:
             duplicates.add(index)
         seen.add(index)

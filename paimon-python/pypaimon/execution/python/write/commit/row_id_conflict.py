@@ -19,7 +19,7 @@
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
 from pypaimon.execution.python.write.commit.commit_scanner import CommitScanner
 from pypaimon.execution.python.write.commit.conflict_detection import ConflictDetection
 from pypaimon.table.row.generic_row import GenericRow

@@ -47,7 +47,7 @@ def _commit(table, messages):
     try:
         forbidden = ('pypaimon.execution.python.write.file_store_commit.FileStoreCommit.commit'
                      if isinstance(table, RustTable) else
-                     'pypaimon.execution.native.write.builder.publish')
+                     'pypaimon.execution.native.write.native_commit.create_native_commit')
         with patch(forbidden, side_effect=AssertionError('Unexpected publication backend')):
             commit.commit(messages)
         assert is_native_commit(commit._execution) == isinstance(table, RustTable)

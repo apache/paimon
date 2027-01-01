@@ -19,37 +19,7 @@
 
 from typing import List
 
-from pypaimon.schema.data_types import (ArrayType, AtomicType, DataField,
-                                        RowType)
 from pypaimon.table.system.system_table import SystemTable
-
-
-_DV_RANGE_ROW_TYPE = RowType(True, [
-    DataField(0, "f0", AtomicType("STRING", nullable=False)),
-    DataField(1, "f1", AtomicType("INT", nullable=False)),
-    DataField(2, "f2", AtomicType("INT", nullable=False)),
-    DataField(3, "_CARDINALITY", AtomicType("BIGINT", nullable=True)),
-])
-
-
-TABLE_TYPE = RowType(False, [
-    DataField(0, "partition", AtomicType("STRING", nullable=True)),
-    DataField(1, "bucket", AtomicType("INT", nullable=False)),
-    DataField(2, "index_type", AtomicType("STRING", nullable=False)),
-    DataField(3, "file_name", AtomicType("STRING", nullable=False)),
-    DataField(4, "file_size", AtomicType("BIGINT", nullable=False)),
-    DataField(5, "row_count", AtomicType("BIGINT", nullable=False)),
-    DataField(
-        6,
-        "dv_ranges",
-        ArrayType(nullable=True,
-                  element_type=_DV_RANGE_ROW_TYPE)),
-    DataField(7, "row_range_start", AtomicType("BIGINT", nullable=True)),
-    DataField(8, "row_range_end", AtomicType("BIGINT", nullable=True)),
-    DataField(9, "index_field_id", AtomicType("INT", nullable=True)),
-    DataField(10, "index_field_name", AtomicType("STRING", nullable=True)),
-    DataField(11, "scan_snapshot_id", AtomicType("BIGINT", nullable=True)),
-])
 
 
 class TableIndexesTable(SystemTable):
@@ -57,8 +27,6 @@ class TableIndexesTable(SystemTable):
 
     def system_table_name(self) -> str:
         return "table_indexes"
-
-    _schema = TABLE_TYPE
 
     def _primary_keys(self) -> List[str]:
         return ["file_name"]

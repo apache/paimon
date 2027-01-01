@@ -21,11 +21,15 @@ from concurrent.futures import ThreadPoolExecutor
 import threading
 from typing import Collection, List, Optional
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.execution.python.common.index_options import IndexOptions
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.globalindex.global_index_evaluator import (
     GlobalIndexEvaluation,
     GlobalIndexEvaluator,
+)
+from pypaimon.execution.python.globalindex.sorted_index_schema import (
+    SORTED_INDEX_IDENTIFIERS, incompatible_sorted_runs, sorted_run,
 )
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
@@ -37,9 +41,6 @@ from pypaimon.execution.python.globalindex.data_evolution_global_index_coverage 
 from pypaimon.common.predicate_utils import predicate_field_names
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.utils.range import Range
-
-
-_SUPPORTED_SCALAR_INDEX_TYPES = frozenset(('btree', 'bitmap'))
 
 
 class CompositeIndexReadError(RuntimeError):
@@ -62,7 +63,12 @@ class DataEvolutionGlobalIndexScanner:
         partition_filter=None,
         composite_files=None,
     ):
-        index_files = _supported_scalar_index_files(index_files)
+        index_files = [file for file in index_files if is_supported_scalar_index(file)]
+        composite_files = list(composite_files or [])
+        excluded = incompatible_sorted_runs(table, index_files + composite_files, fields)
+        if excluded:
+            index_files = [file for file in index_files if sorted_run(file) not in excluded]
+            composite_files = [file for file in composite_files if sorted_run(file) not in excluded]
         self._options = options or CoreOptions.from_none()
         self._executor = ThreadPoolExecutor(
             max_workers=thread_num or 32
@@ -70,7 +76,7 @@ class DataEvolutionGlobalIndexScanner:
         self._fields = fields
         self._file_io = file_io
         self._index_path = index_path
-        self._composite_groups = _group_composite_files(composite_files or [])
+        self._composite_groups = _group_composite_files(composite_files)
         self._composite_readers = {}
         self._composite_reader_lock = threading.Lock()
         self._composite_reader_locks = {}
@@ -147,7 +153,7 @@ class DataEvolutionGlobalIndexScanner:
 
         if index_files is not None:
             index_files = list(index_files)
-            scalar_files = _supported_scalar_index_files(index_files)
+            scalar_files = [file for file in index_files if is_supported_scalar_index(file)]
             composite_files = [file for file in index_files
                                if allow_composite and _is_composite_btree(file)]
             if not scalar_files and not composite_files:
@@ -187,7 +193,7 @@ class DataEvolutionGlobalIndexScanner:
             return global_index_meta.index_field_id in filter_field_ids
 
         snapshot = _resolve_snapshot(table, snapshot)
-        entries = table.metadata_reader().index_entries(snapshot, index_file_filter)
+        entries = IndexManifestFile(table).read_snapshot(snapshot, index_file_filter)
         scanned_index_files = [entry.index_file for entry in entries]
 
         if len(scanned_index_files) == 0:
@@ -515,15 +521,10 @@ def is_supported_scalar_index(index_file):
     meta = index_file.global_index_meta
     return (
         meta is not None
-        and index_file.index_type in _SUPPORTED_SCALAR_INDEX_TYPES
+        and index_file.index_type in SORTED_INDEX_IDENTIFIERS
         # Composite BTree keys cannot use scalar readers or their coverage.
         and not (index_file.index_type == 'btree' and meta.extra_field_ids)
     )
-
-
-def _supported_scalar_index_files(index_files):
-    return [index_file for index_file in index_files
-            if is_supported_scalar_index(index_file)]
 
 
 def _is_composite_btree(index_file):

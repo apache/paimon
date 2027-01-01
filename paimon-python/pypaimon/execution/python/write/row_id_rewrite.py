@@ -21,7 +21,7 @@
 
 from bisect import bisect_left
 from dataclasses import dataclass, replace
-from typing import Dict, List, Tuple
+from typing import Dict, List, NamedTuple, Tuple
 
 from pypaimon.execution.python.schema.data_file import partial_file_write_cols
 from pypaimon.common.options.core_options import CoreOptions
@@ -34,10 +34,21 @@ from pypaimon.schema.data_types import RowType, collect_field_ids
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.range import Range
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 from pypaimon.execution.python.write.commit.row_id_fields import validate_row_id_update_fields
-from pypaimon.write.row_id_conflict import (
-    RowIdRewriteGroup, RowIdRewritePlan, check_row_id_conflicts)
+from pypaimon.execution.common.row_id import check_row_id_conflicts
+
+
+class RowIdRewriteGroup(NamedTuple):
+    columns: List[str]
+    staged: Plan
+    current: Plan
+
+
+class RowIdRewritePlan(NamedTuple):
+    remaining_messages: List[CommitMessage]
+    rewritten_file_count: int
+    groups: List[RowIdRewriteGroup]
 
 
 @dataclass(frozen=True)
@@ -54,7 +65,7 @@ def plan_row_id_rewrite(table, update_messages, latest_snapshot):
         return None
     baseline = next(message.check_from_snapshot for message in update_messages
                     if message.check_from_snapshot is not None and message.check_from_snapshot >= 0)
-    base_snapshot = table.metadata_reader().snapshot(baseline)
+    base_snapshot = table.snapshot_manager().get_snapshot_by_id(baseline)
     if base_snapshot is None:
         return None
     _validate_update_fields(table, update_messages)
@@ -63,7 +74,7 @@ def plan_row_id_rewrite(table, update_messages, latest_snapshot):
     })
     scan_plan = (scan_table.new_read_builder()
                  .with_partition_filter(_update_partition_filter(table, update_messages))
-                 .new_scan().plan_all())
+                 .new_scan().plan(all_files=True))
     if scan_plan.snapshot_id != latest_snapshot.id:
         return None
     current_splits = scan_plan.splits()
@@ -175,7 +186,7 @@ def _update_partition_filter(table, update_messages):
 
 def _validate_update_fields(table, update_messages):
     validate_row_id_update_fields(
-        table.schema(), table.metadata_reader().schema,
+        table.schema(), table.schema_manager.get_schema,
         (file for message in update_messages for file in message.new_files))
 
 
@@ -214,7 +225,7 @@ def _partial_file_write_cols(table, file: DataFileMeta):
     schema = (
         table.schema()
         if file.schema_id == table.schema().id
-        else table.metadata_reader().schema(file.schema_id)
+        else table.schema_manager.get_schema(file.schema_id)
     )
     if schema is None:
         raise RuntimeError(f"Schema {file.schema_id} not found")
@@ -228,7 +239,7 @@ def _partial_file_write_cols(table, file: DataFileMeta):
         if name not in file_fields:
             raise RuntimeError("Column '{}' not found in schema {}".format(name, file.schema_id))
         fields.append(file_fields[name])
-    validate_row_id_update_fields(table.schema(), table.metadata_reader().schema, [file])
+    validate_row_id_update_fields(table.schema(), table.schema_manager.get_schema, [file])
     if columns is not None:
         for field in fields:
             if isinstance(field.type, RowType):

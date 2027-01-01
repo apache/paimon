@@ -103,8 +103,9 @@ Each sample uses the specified aliases in projection order. Indexing preserves
 the requested order and duplicate indices. Values and supported reads follow
 `to_arrow`, including its table, format, and authorization restrictions.
 
-On Data Evolution tables with row tracking, the reader can load nested
-fields on demand by row ID. Filters may require scanning the matching IDs
+With row tracking enabled, the native reader loads rows on demand on both
+ordinary append and Data Evolution tables. The Python reader supports lazy
+lookup on Data Evolution tables. Filters may require scanning the matching IDs
 during construction. If row ID lookup is unavailable, the dataset loads the
 Arrow result into memory during construction.
 
@@ -144,8 +145,8 @@ including repeats. Empty input returns `[]`. An ID outside the selected
 ranges raises `KeyError` before reading the batch. Negative IDs do not
 count backwards from the end.
 
-This method requires a lazy Data Evolution Dataset with row tracking
-and disjoint row ID ranges. Materialized datasets, limits, row filters,
+This method requires a lazy dataset with row tracking and disjoint row ID
+ranges. Ordinary append tables require native execution for lazy lookup. Materialized datasets, limits, row filters,
 deletion vectors and authorization wrappers raise `ValueError`.
 For an Arrow table or an explicit snapshot or tag, use
 [`MultimodalTable.take_batch`](./multimodal-reading#row-ids).
@@ -178,6 +179,14 @@ during construction. The limit counts Arrow data and encoded paths, excluding
 temporary buffers and Python object overhead. Each spawned worker may hold
 its own copy. For short jobs or large snapshots, keep the default on-demand
 behavior.
+
+To reuse the same Arrow buffers across spawned DataLoader workers, call
+`dataset.share_memory_()` **before** creating workers. This requires
+`cache_blob_descriptors=True` and moves the compact metadata to a shared
+CPU tensor using Arrow IPC. Allow room for both buffers during the move.
+Each worker keeps its own file handles and fetches its own payloads.
+Sharing applies to PyTorch multiprocessing. A separate, ordinary pickle
+round trip restores a readable Dataset but may copy the tensor.
 
 ### Distributed Sharding
 

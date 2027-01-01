@@ -68,28 +68,8 @@ class WhenNotMatched:
         assert all(isinstance(value, MergeAssignment) for value in self.assignments.values())
 
 
-class MergePlan:
-    @staticmethod
-    def normalize_on(on):
-        return list(on), list(on.values()) if isinstance(on, dict) else list(on)
-
-    @staticmethod
-    def validate_source_columns(names, keys, required, *, table_source=False):
-        assert required.issubset(set(names).union(keys if table_source else ()))
-
-    @staticmethod
-    def prepare_clauses(names, on, matched, inserts, *, partition_keys, self_merge):
-        return (
-            [WhenMatched.delete(condition) if spec is None else WhenMatched.update(spec, condition)
-             for condition, spec in matched],
-            [WhenNotMatched(spec, condition) for condition, spec in inserts],
-            set(),
-        )
-
-
 def merge_sdk_module():
     module = ModuleType('pypaimon_rust.datafusion')
-    module.MergePlan = MergePlan
     module.MergeAssignment = MergeAssignment
     module.WhenMatched = WhenMatched
     module.WhenNotMatched = WhenNotMatched

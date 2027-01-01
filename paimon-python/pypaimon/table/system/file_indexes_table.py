@@ -19,25 +19,7 @@
 
 from typing import List
 
-from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.table.system.system_table import SystemTable
-
-
-TABLE_TYPE = RowType(False, [
-    DataField(0, "partition", AtomicType("STRING", nullable=True)),
-    DataField(1, "bucket", AtomicType("INT", nullable=False)),
-    DataField(2, "file_path", AtomicType("STRING", nullable=False)),
-    DataField(3, "file_size_in_bytes", AtomicType("BIGINT", nullable=False)),
-    DataField(4, "record_count", AtomicType("BIGINT", nullable=False)),
-    DataField(5, "schema_id", AtomicType("BIGINT", nullable=False)),
-    DataField(6, "column_name", AtomicType("STRING", nullable=False)),
-    DataField(7, "index_type", AtomicType("STRING", nullable=False)),
-    DataField(8, "storage_type", AtomicType("STRING", nullable=False)),
-    DataField(9, "index_file_path", AtomicType("STRING", nullable=True)),
-    DataField(10, "index_size_in_bytes", AtomicType("BIGINT", nullable=False)),
-    DataField(11, "index_container_size_in_bytes", AtomicType("BIGINT", nullable=False)),
-    DataField(12, "is_empty", AtomicType("BOOLEAN", nullable=False)),
-])
 
 
 class FileIndexesTable(SystemTable):
@@ -45,8 +27,6 @@ class FileIndexesTable(SystemTable):
 
     def system_table_name(self) -> str:
         return "file_indexes"
-
-    _schema = TABLE_TYPE
 
     def _primary_keys(self) -> List[str]:
         return ["file_path", "column_name", "index_type"]

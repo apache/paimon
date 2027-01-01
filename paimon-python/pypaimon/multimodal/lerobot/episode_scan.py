@@ -34,7 +34,6 @@ from pypaimon.multimodal.lerobot.metadata import _companion_identifier, _validat
 from pypaimon.table.source.query_auth_split import column_masking
 from pypaimon.common.read_projection import output_schema
 from pypaimon.schema.arrow_schema import cast_arrow_read_table
-from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.multimodal.arrow_utils import reader_from_generator
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 
@@ -145,7 +144,7 @@ class _EpisodePlan:
                 raise ValueError("Duplicate or unexpected Episode key.")
         self.read = builder.new_read()
         # Keep declared nullability except where query authorization can produce nulls.
-        schema = PyarrowFieldParser.from_paimon_schema(self.read.read_type)
+        schema = builder.arrow_schema()
         policies = policy_splits(self.metadata_plan, table) if self.split_count else ()
         masks = {name for split in policies for name in column_masking(split)}
         if not self.split_count and table.options.query_auth_enabled:
@@ -196,7 +195,7 @@ class _EpisodePlan:
 
 
 def _episode_videos(frames, dataset_id, names, columns, schema):
-    reader = frames._read_builder_type.episode_reader()
+    reader = frames._episode_reader
     return reader(frames, dataset_id, names, columns, schema)
 
 

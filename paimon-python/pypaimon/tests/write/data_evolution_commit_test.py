@@ -23,18 +23,20 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.tests.commit_utils import is_native_commit, is_native_writer, message_files, python_message
-from pypaimon.write.row_id_conflict import message_snapshot
+from pypaimon.tests.commit_utils import message_files, python_message
+from pypaimon.execution.common.row_id import message_snapshot
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.tests.table_utils import python_table
 from pypaimon import Schema
 from pypaimon.execution.native.rust_table import RustTable
+from pypaimon.tests.commit_utils import is_native_commit
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.execution.python.manifest.manifest_sidecar import read_sidecar, SUFFIX
 from pypaimon.utils.range import Range
 from pypaimon.execution.native.write.native_commit import validate_file_store_messages
+from pypaimon.execution.native.write.builder import NativeTableWrite
 
 pytestmark = pytest.mark.execution_defaults
 
@@ -53,7 +55,7 @@ def _table(catalog, options=None):
 def _prepare(builder, ids, partition='a', identifier=None):
     writer = builder.new_write()
     try:
-        assert is_native_writer(writer) == is_rust_table(builder.table)
+        assert isinstance(writer, NativeTableWrite) == is_rust_table(builder.table)
         writer.write_arrow(pa.table({'id': ids, 'v': ids, 'w': ids,
                                     'p': [partition] * len(ids)}, schema=_SCHEMA))
         return writer.prepare_commit() if identifier is None else writer.prepare_commit(identifier)
@@ -275,7 +277,7 @@ def test_blob_files_align_with_normal_files_after_native_rest_commit(
     expected = []
     for identifier, partition in [(1, 'a/b'), (2, 'c')]:
         writer = builder.new_write()
-        assert is_native_writer(writer)
+        assert isinstance(writer, NativeTableWrite)
         rows = [{'id': identifier * 10, 'p': partition, 'left': b'x' * 80, 'right': b''},
                 {'id': identifier * 10 + 1, 'p': partition, 'left': None, 'right': b'y' * 16}]
         try:
@@ -309,7 +311,7 @@ def test_blob_update_rejects_stale_range_before_publication(rest_client, rewrite
     from dataclasses import replace
 
     from pypaimon.schema.data_types import AtomicType, DataField
-    from pypaimon.write.commit_message import CommitMessage
+    from pypaimon.execution.common.commit_message import CommitMessage
 
     fields = [DataField(0, 'id', AtomicType('BIGINT')), DataField(1, 'payload', AtomicType('BLOB'))]
     options = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}

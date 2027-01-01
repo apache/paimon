@@ -25,10 +25,10 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.source.batch_vector_search_builder import BatchVectorSearchBuilderImpl
-from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
+from pypaimon.execution.common.search_builders import BatchVectorSearchBuilderImpl
+from pypaimon.execution.common.search_builders import FullTextSearchBuilderImpl
 from pypaimon.execution.native.rust_table import RustTable
-from pypaimon.table.source.vector_search_builder import VectorSearchBuilderImpl
+from pypaimon.execution.common.search_builders import VectorSearchBuilderImpl
 
 
 def _search_table(path):
@@ -57,7 +57,7 @@ def test_search_factories_keep_captured_configuration(tmp_path, kind, phase):
     family = 'full_text' if kind == 'full-text' else 'vector'
     python_name = ('new_batch_vector_read' if kind == 'batch-vector' and phase == 'read'
                    else 'new_' + family + '_' + phase)
-    native_name = 'native_' + family + '_' + phase
+    native_name = python_name
     from copy import copy
     from pypaimon.execution.python.read.search import factories
     copies = []
@@ -122,9 +122,9 @@ class RejectPythonExecution(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, RejectPythonExecution())
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.source.vector_search_builder import VectorSearchBuilderImpl
-from pypaimon.table.source.batch_vector_search_builder import BatchVectorSearchBuilderImpl
-from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
+from pypaimon.execution.common.search_builders import VectorSearchBuilderImpl
+from pypaimon.execution.common.search_builders import BatchVectorSearchBuilderImpl
+from pypaimon.execution.common.search_builders import FullTextSearchBuilderImpl
 from pypaimon.execution.native.read import native_search_plan
 from pypaimon.execution.native.rust_table import RustTable
 
@@ -145,7 +145,7 @@ expected = object()
 for name in ['scan', 'read_plan', 'read_batch_plan']:
     getattr(native, name).return_value = expected
 constructors = {name: Mock(return_value=native) for name in [
-    'native_vector_scan', 'native_vector_read', 'native_full_text_scan', 'native_full_text_read']}
+    'new_vector_scan', 'new_vector_read', 'new_batch_vector_read', 'new_full_text_scan', 'new_full_text_read']}
 with patch.multiple(native_search_plan, **constructors):
     operations = [
         lambda: vector.new_vector_search_scan().scan(),
@@ -175,6 +175,7 @@ assert not any(name.startswith('pypaimon.execution.python') for name in sys.modu
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.python_only
 @pytest.mark.parametrize('bucket,primary_keys,expected', [
     ('2', ['id', 'p'], 'FixedBucketRowKeyExtractor'),
     ('-1', [], 'UnawareBucketRowKeyExtractor'),

@@ -44,7 +44,7 @@ class FileSystemBranchManager(BranchManager):
         snapshot_manager: 'SnapshotManager',
         tag_manager: 'PythonTagManager',
         schema_manager: 'SchemaManager',
-        current_branch: str = "main"
+        current_branch: str = "main", *, historical=False
     ):
         """
         Initialize FileSystemBranchManager.
@@ -57,6 +57,7 @@ class FileSystemBranchManager(BranchManager):
             schema_manager: SchemaManager instance
             current_branch: Current branch name
         """
+        super().__init__(historical=historical)
         self.file_io = file_io
         self.table_path = table_path.rstrip('/')
         self.snapshot_manager = snapshot_manager
@@ -108,6 +109,8 @@ class FileSystemBranchManager(BranchManager):
             tag_name: Optional tag name to create branch from, None for current state
             ignore_if_exists: If true, do nothing when branch already exists
         """
+        if tag_name is None:
+            self._require_branch_head()
         if ignore_if_exists and self.branch_exists(branch_name):
             return
 
@@ -248,6 +251,7 @@ class FileSystemBranchManager(BranchManager):
             ValueError: If fast-forward parameters are invalid
             RuntimeError: If fast-forward operation fails
         """
+        self._require_branch_head()
         BranchManager.fast_forward_validate(branch_name, self.current_branch)
 
         if not self.branch_exists(branch_name):
@@ -286,7 +290,7 @@ class FileSystemBranchManager(BranchManager):
             main_schema_ids = set(self.schema_manager._list_versioned_files())
             removed_schema_ids = {schema_id for schema_id in main_schema_ids - branch_schema_ids
                                   if schema_id >= earliest_snapshot.schema_id}
-            delete_paths.extend(self.schema_manager._to_schema_path(schema_id)
+            delete_paths.extend(self.schema_manager.get_schema_path(schema_id)
                                 for schema_id in removed_schema_ids)
             max_tag_schema_id = -1
             if self.file_io.exists(self.tag_manager.tag_directory()):
@@ -307,7 +311,7 @@ class FileSystemBranchManager(BranchManager):
                 # Clear replaced and removed paths, including IDs a later commit may reuse.
                 # Fail before changing metadata if persistent cache entries cannot be removed.
                 invalidate_paths = set(delete_paths)
-                invalidate_paths.update(self.schema_manager._to_schema_path(schema_id)
+                invalidate_paths.update(self.schema_manager.get_schema_path(schema_id)
                                         for schema_id in branch_schema_ids)
                 invalidate_paths.update(self.snapshot_manager.get_snapshot_path(snapshot_id)
                                         for snapshot_id in branch_snapshots)
@@ -318,8 +322,8 @@ class FileSystemBranchManager(BranchManager):
             self.schema_manager.schema_cache.clear()
             for schema_id in sorted(branch_schema_ids - protected_schemas):
                 self.file_io.copy_file(
-                    branch_schema_manager._to_schema_path(schema_id),
-                    self.schema_manager._to_schema_path(schema_id), overwrite=True)
+                    branch_schema_manager.get_schema_path(schema_id),
+                    self.schema_manager.get_schema_path(schema_id), overwrite=True)
             if branch_tags:
                 self.file_io.copy_files(
                     branch_tag_directory, self.tag_manager.tag_directory(), overwrite=True)
@@ -365,8 +369,8 @@ class FileSystemBranchManager(BranchManager):
             if schema_id > max_schema_id:
                 break
             if schema_id in shared_ids:
-                main = file_io.read_file_utf8(self.schema_manager._to_schema_path(schema_id))
-                branch = file_io.read_file_utf8(branch_schemas._to_schema_path(schema_id))
+                main = file_io.read_file_utf8(self.schema_manager.get_schema_path(schema_id))
+                branch = file_io.read_file_utf8(branch_schemas.get_schema_path(schema_id))
                 if main == branch or json.loads(main) == json.loads(branch):
                     protected.add(schema_id)
                     continue
@@ -461,6 +465,6 @@ class FileSystemBranchManager(BranchManager):
         for i in range(schema_id + 1):
             schema = self.schema_manager.get_schema(i)
             if schema is not None:
-                schema_path = self.schema_manager._to_schema_path(i)
-                branch_schema_path = branch_schema_manager._to_schema_path(i)
+                schema_path = self.schema_manager.get_schema_path(i)
+                branch_schema_path = branch_schema_manager.get_schema_path(i)
                 self.file_io.copy_file(schema_path, branch_schema_path, overwrite=True)

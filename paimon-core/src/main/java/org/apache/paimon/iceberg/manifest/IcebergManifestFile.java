@@ -126,7 +126,7 @@ public class IcebergManifestFile extends ObjectsFile<IcebergManifestEntry> {
                 table.fileIO(),
                 partitionType,
                 withFirstRowId,
-                manifestFileAvro.createReaderFactory(entryType, entryType, new ArrayList<>()),
+                manifestFileAvro.createReaderFactory(() -> entryType, entryType, new ArrayList<>()),
                 manifestFileAvro.createWriterFactory(entryType),
                 avroOptions.get(IcebergOptions.MANIFEST_COMPRESSION),
                 pathFactory.manifestFileFactory(),

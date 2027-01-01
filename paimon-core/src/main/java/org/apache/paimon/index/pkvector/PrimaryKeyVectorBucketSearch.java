@@ -366,7 +366,7 @@ public class PrimaryKeyVectorBucketSearch {
                 }
                 DeletionVector dv = deletionVectors.get(file.fileName());
                 List<Range> rowRanges = rowRangesByFile.get(file.fileName());
-                if (rowRanges != null && rowRanges.isEmpty()) {
+                if (!hasLiveRows(file.rowCount(), dv, rowRanges)) {
                     continue;
                 }
                 LongPredicate excluded =
@@ -377,6 +377,23 @@ public class PrimaryKeyVectorBucketSearch {
             }
         }
         return sources;
+    }
+
+    /** Whether at least one selected physical row survives the file's deletion vector. */
+    public static boolean hasLiveRows(
+            long rowCount, @Nullable DeletionVector dv, @Nullable List<Range> rowRanges) {
+        if (rowRanges == null) {
+            return rowCount > 0 && (dv == null || !dv.isRangeDeleted(0, rowCount));
+        }
+        for (Range range : rowRanges) {
+            // Row ranges include both endpoints, while the DV uses an exclusive upper bound.
+            long start = Math.max(0, range.from);
+            long end = Math.min(rowCount - 1, range.to) + 1;
+            if (start < end && (dv == null || !dv.isRangeDeleted(start, end))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static class Sources {

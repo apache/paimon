@@ -18,15 +18,10 @@
 """Publish native messages and import explicitly constructed Python messages."""
 
 from contextlib import contextmanager
-from functools import cached_property
 
-from pypaimon.write.commit_callback import CommitCallbackContext
-from pypaimon.execution.common.commit import conflict_baseline
-from pypaimon.common.json_util import JSON
+from pypaimon.execution.common.commit import BatchCommit, StreamCommit
 from pypaimon.execution.native.runtime import unsupported_native
-from pypaimon.execution.native.table import _native_table
 from pypaimon.utils.path import to_file_io_path
-from pypaimon.write.commit_message_serializer import VERSION, serialize_commit_message
 
 
 def _check_compaction(message):
@@ -65,51 +60,85 @@ def commit_errors():
         raise converted from error
 
 
-def prepare_native_commit(owner, messages):
-    """Prepare the wire bridge before any snapshot mutation starts."""
-    from pypaimon.table.sink import BatchTableCommit
+class _NativeCommit:
+    _callbacks_registered = False
 
-    if owner._execution is None:
-        batch = isinstance(owner, BatchTableCommit)
-        owner._execution = create_native_commit(
-            owner.table, owner.commit_user, owner.overwrite_partition, batch=batch,
-            context=vars(owner).get('_write_context'))
-        owner._callbacks_registered = False
-    native_messages = to_native_commit_messages(owner.table, messages)
-    # Callbacks may be registered after the native committer is created.
-    # The public commit lifecycle owns callback closure in either execution path.
-    if owner._commit_callbacks and not owner._callbacks_registered:
-        owner._execution.add_commit_callback(native_commit_callback(owner.table, owner._commit_callbacks))
-        owner._callbacks_registered = True
-    return owner._execution, native_messages
+    def __init__(self, table, commit_user, *args, context=None):
+        super().__init__(table, commit_user, *args)
+        self._context = context
+
+    def publisher(self):
+        from pypaimon.execution.native.write.builder import prepare_native
+        if self._execution is None:
+            self._execution = prepare_native(
+                create_native_commit, self.table, self.commit_user, self.overwrite_partition,
+                batch=isinstance(self, BatchCommit), context=self._context)
+        if self._commit_callbacks and not self._callbacks_registered:
+            self._execution.add_commit_callback(native_commit_callback(self._commit_callbacks))
+            self._callbacks_registered = True
+        return self._execution
+
+    def _messages(self, messages, *, abort=False):
+        from pypaimon.execution.native.write.builder import prepare_native
+        if not abort and isinstance(messages, (list, tuple)) and not messages:
+            return []
+        return prepare_native(to_native_commit_messages, self.table, messages, publication=not abort)
+
+
+class NativeBatchTableCommit(_NativeCommit, BatchCommit):
+    def _publish(self, messages, identifier, snapshot_properties):
+        kwargs = {} if snapshot_properties is None else dict(snapshot_properties=snapshot_properties)
+        with commit_errors():
+            self.publisher().commit(messages, **kwargs)
+
+    def truncate_table(self):
+        self._claim_batch()
+        return self.publisher().truncate_table()
+
+    def truncate_partitions(self, partitions):
+        return self.publisher().truncate_partitions(partitions)
+
+
+class NativeStreamTableCommit(_NativeCommit, StreamCommit):
+    def _publish(self, messages, identifier, snapshot_properties):
+        kwargs = {} if snapshot_properties is None else dict(snapshot_properties=snapshot_properties)
+        with commit_errors():
+            self.publisher().commit(identifier, messages, **kwargs)
 
 
 def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=False, context=None):
     """Use the same table and snapshot publisher as the native writer."""
     if context is None:
-        from pypaimon.execution.native.write.builder import _WriteContext
-        context = _WriteContext(_native_table(table), not batch and overwrite_partition is None,
-                                commit_user, overwrite_partition)
-    return context.builder.new_commit()
+        from pypaimon.execution.native.write.builder import new_builder
+        context = new_builder(table, not batch and overwrite_partition is None, commit_user, overwrite_partition)
+    return context.new_commit()
 
 
-def to_native_commit_messages(table, messages, *, conflict_check=False):
+def to_native_commit_messages(table, messages, *, publication=False):
     from pypaimon_rust import CommitMessage as NativeCommitMessage, TableType
 
     if table.table_type is TableType.FORMAT_TABLE:
-        from pypaimon.execution.native.file_table import staged_files
-        return staged_files(messages)
-
-    from pypaimon.execution.common.commit import NativeIncrements
-    if isinstance(messages, NativeIncrements):
+        from pypaimon_rust import TwoPhaseCommitMessage
+        if not all(isinstance(message, TwoPhaseCommitMessage) for message in messages):
+            raise ValueError("Native format commit requires native messages")
         return messages
+
+    if publication:
+        # Keep original SDK objects and their origin. Materialize a one-shot
+        # iterator only once in case it also contains Python messages.
+        if not isinstance(messages, (list, tuple)):
+            messages = list(messages)
+        retained = NativeCommitMessage.non_empty(messages)
+        if retained is not None:
+            return retained
+        messages = (message for message in messages if not message.is_empty())
 
     def convert(message):
         if isinstance(message, NativeCommitMessage):
             return message
-        if conflict_check:
-            conflict_baseline(message)
         validate_file_store_messages(table, [message])
+        from pypaimon.execution.common.commit_message import VERSION
+        from pypaimon.execution.common.commit_rows import serialize_commit_message
         payload = serialize_commit_message(message, table.partition_keys_fields)
         return NativeCommitMessage.deserialize(payload, version=VERSION)
 
@@ -122,11 +151,11 @@ def native_commit_error(error):
         import pypaimon_rust
     except ImportError:
         return error
-    from pypaimon.write.row_id_conflict import RowIdExistenceConflict
+    from pypaimon.execution.common.row_id import RowIdExistenceConflict
 
     if not isinstance(error, pypaimon_rust.RowIdExistenceConflict):
         return error
-    return RowIdExistenceConflict._from_fields(
+    return RowIdExistenceConflict(
         file_name=error.file_name, first_row_id=error.first_row_id,
         row_count=error.row_count, bucket=error.bucket,
         current_first_row_id=error.current_first_row_id,
@@ -135,37 +164,13 @@ def native_commit_error(error):
 
 def prepare_native_row_id_conflict_check(table, messages):
     """Prepare a check without creating Python publication or conflict state."""
-    converted = to_native_commit_messages(table, messages, conflict_check=True)
+    converted = to_native_commit_messages(table, messages)
     native = create_native_commit(table, 'row-id-conflict-check', batch=True)
     return native, converted
 
 
-class _NativeCommitContext(CommitCallbackContext):
-    """All listeners share the same lazily converted notification."""
-
-    def __init__(self, table, context):
-        self._table = table
-        self._context = context
-        self.identifier = context.identifier
-
-    @property
-    def snapshot_id(self):
-        return self._context.snapshot_id
-
-    @cached_property
-    def snapshot(self):
-        from pypaimon.snapshot.snapshot import Snapshot
-        return JSON.from_json(self._context._snapshot_json(), Snapshot)
-
-    @cached_property
-    def commit_entries(self):
-        from pypaimon.execution.native.read.file_scan import manifest_entries
-        return manifest_entries(self._table, self._context.commit_entries)
-
-
-def native_commit_callback(table, callbacks):
-    def notify(native_context):
-        context = _NativeCommitContext(table, native_context)
+def native_commit_callback(callbacks):
+    def notify(context):
         for callback in callbacks:
             callback.call(context)
 

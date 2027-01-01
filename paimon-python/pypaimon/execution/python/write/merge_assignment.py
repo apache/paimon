@@ -23,8 +23,26 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 import pyarrow as pa
 
 from pypaimon.utils.arrow_utils import cast_arrow
-from pypaimon.write.merge_types import LiteralValue, SourceColumnRef, TargetColumnRef
-from pypaimon.execution.common.merge_arrow import _merge_callable_input
+from pypaimon.table.data_evolution_merge_into import LiteralValue, SourceColumnRef, TargetColumnRef
+
+
+def restore_join_keys(batch: pa.Table, on_pairs):
+    # Arrow joins coalesce ON keys; callbacks still expose both SQL aliases.
+    for source, target in on_pairs:
+        source_name, target_name = "s." + source, "t." + target
+        if target_name in batch.column_names:
+            if source_name in batch.column_names:
+                batch = batch.set_column(batch.schema.get_field_index(source_name),
+                                         source_name, batch.column(target_name))
+            else:
+                batch = batch.append_column(source_name, batch.column(target_name))
+    return batch
+
+
+def _merge_callable_input(batch: pa.Table, on_pairs):
+    batch = restore_join_keys(batch, on_pairs)
+    return batch.select(sorted(name for name in batch.column_names
+                               if name.startswith(("t.", "s."))))
 
 
 def vectorized_matched_transform(

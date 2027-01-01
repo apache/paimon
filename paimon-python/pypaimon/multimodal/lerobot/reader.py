@@ -35,7 +35,7 @@ class _PaimonTableFrameReader:
         self.snapshot_id = snapshot.id
         self.num_rows = snapshot.next_row_id
         self.file_io = self._table.file_io
-        self._locator = self._table._read_builder_type.frame_reader(self._table, snapshot, columns)
+        self._locator = self._table._read.frame_reader(self._table, snapshot, columns)
 
     def read_indices(self, indices, columns):
         return self._read_predicate(
@@ -82,4 +82,4 @@ def _indexed_read_table(raw_table):
 
 def _index_predicate(table, indices):
     return table.new_read_builder().new_predicate_builder().is_in(
-        "index", indices)
+        "index", list(indices))

@@ -18,7 +18,7 @@
 from typing import Dict, List, Optional, Union
 
 from pypaimon.execution.python.common import table_options as py_options
-from pypaimon.catalog.metadata import GetTagResponse, PagedList, Partition
+from pypaimon.catalog.metadata import GetTagResponse, PagedList, Partition, PartitionStatistics, TableSnapshot
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.execution.common.catalog import load_table
 from pypaimon.execution.python.catalog.catalog import PythonCatalog, list_partitions_from_file_system
@@ -48,8 +48,6 @@ from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.execution.python.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot import Snapshot
-from pypaimon.snapshot.snapshot_commit import PartitionStatistics
-from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.table.table import Table
 
 
@@ -154,7 +152,7 @@ class FileSystemCatalog(PythonCatalog):
         for status in self.file_io.list_status(db_path):
             if status.type == pafs.FileType.Directory and status.base_name:
                 schemas = SchemaManager(self.file_io, f"{db_path}/{status.base_name}")
-                if self.file_io.exists(schemas._to_schema_path(0)) or schemas._list_versioned_files():
+                if self.file_io.exists(schemas.get_schema_path(0)) or schemas._list_versioned_files():
                     tables.append(status.base_name)
         return sorted(tables)
 

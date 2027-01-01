@@ -25,7 +25,7 @@ from pypaimon.diagnostics.explain import ExplainResult
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.read.table_read import TableRead
 from pypaimon.read.table_scan import TableScan
-from pypaimon.common.read_projection import OutputProjection, output_fields
+from pypaimon.common.read_projection import OutputProjection, output_fields, table_arrow_schema
 from pypaimon.common.projection_parser import parse_projection
 from pypaimon.schema.data_types import DataField
 from pypaimon.table import source
@@ -59,7 +59,11 @@ class _ReadOptions:
         LIKE`` combined with ``AND``/``OR`` and parentheses; see
         :mod:`pypaimon.common.where_parser`. An empty string clears the filter.
         """
-        self._predicate = normalize_filter(predicate, self.table.fields)
+        # A self-MERGE read can already carry the SDK filter on a Ray worker.
+        if self._update_read and isinstance(predicate, dict):
+            self._predicate = predicate
+        else:
+            self._predicate = normalize_filter(predicate, self.table.fields)
         return self
 
     def with_projection(
@@ -97,12 +101,14 @@ class _ReadOptions:
         return ReadPredicateBuilder.for_projection(self.table, self._read_type, self._output_projection)
 
     def _validate_map_key_filter(self):
-        validate_map_key_filter(self.table, self._predicate, self._output_projection)
+        if isinstance(self._predicate, Predicate):
+            validate_map_key_filter(self.table, self._predicate, self._output_projection)
 
     def new_read(self) -> TableRead:
         """Create a reader with this builder's current settings."""
         self._validate_map_key_filter()
-        validate_predicate_paths(self._predicate, self._output_projection)
+        if isinstance(self._predicate, Predicate):
+            validate_predicate_paths(self._predicate, self._output_projection)
         return TableRead(
             table=self.table,
             predicate=self._predicate,
@@ -118,6 +124,9 @@ class ReadBuilder(_ReadOptions, source.ReadBuilder):
     """Configure a batch read and its scan."""
 
     _partition_filter: Optional[Union[Predicate, dict]] = None
+
+    def arrow_schema(self):
+        return table_arrow_schema(self.table, None if self._read_type is None else self.read_type())
 
     def with_partition_filter(self, partition_filter: Optional[Union[Predicate, dict]]) -> 'ReadBuilder':
         """Replace scan-only partition selection; None restores derived pruning.
@@ -138,11 +147,17 @@ class ReadBuilder(_ReadOptions, source.ReadBuilder):
         self._update_read = True
         return self
 
+    _row_ranges = None
+
+    def _with_row_ids(self, ids):
+        self._row_ranges = ids
+        return self
+
     def new_scan(self) -> TableScan:
         self._validate_map_key_filter()
         return TableScan(self.table, ScanRequest(
             read_predicate=self._predicate, read_limit=self._limit, update_read=self._update_read,
-            partition_filter=self._partition_filter, read_type=self._read_type))
+            partition_filter=self._partition_filter, row_ranges=self._row_ranges, read_type=self._read_type))
 
     def _output_name_paths(self):
         return self._output_projection.nested_name_paths() if self._output_projection else None

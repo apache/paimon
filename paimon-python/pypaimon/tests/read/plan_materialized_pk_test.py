@@ -34,7 +34,7 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 
 
 pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(

@@ -143,7 +143,7 @@ class PythonRowIdPlan:
     @classmethod
     def capture(cls, table, plan):
         if plan is None:
-            plan = table.new_read_builder().new_scan().plan_all()
+            plan = table.new_read_builder().new_scan().plan(all_files=True)
         return cls(_mutation_plan(plan), source=_table_identity(table))
 
     def check_table(self, table):
@@ -173,11 +173,9 @@ class PythonRowIdPlan:
     def _positions(self, row_ids):
         import numpy as np
 
-        from pypaimon.execution.common.row_input import normalize_row_ids
+        from pypaimon.execution.common.row_id import normalize_arrow_row_ids
 
-        if not isinstance(row_ids, (pa.Array, pa.ChunkedArray)):
-            raise TypeError('_ROW_ID input must be an integer Arrow array')
-        row_ids = normalize_row_ids(row_ids)
+        row_ids = normalize_arrow_row_ids(row_ids)
         if isinstance(row_ids, pa.ChunkedArray):
             row_ids = row_ids.combine_chunks()
         values = row_ids.to_numpy(zero_copy_only=False)

@@ -29,7 +29,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.write.ray_datasink import PaimonDatasink, PaimonWriteResult
+from pypaimon.ray.datasink import PaimonDatasink, PaimonWriteResult
+from pypaimon.table.source import ReadBuilder
 
 
 def test_ray_datasink_configuration_and_pickle_do_not_load_execution():
@@ -46,7 +47,7 @@ class BlockExecution(importlib.abc.MetaPathFinder):
             raise AssertionError('Ray configuration loaded execution: ' + fullname)
 
 sys.meta_path.insert(0, BlockExecution())
-from pypaimon.write.ray_datasink import PaimonDatasink, PaimonWriteResult
+from pypaimon.ray.datasink import PaimonDatasink, PaimonWriteResult
 
 class Identifier:
     def get_full_name(self):
@@ -57,12 +58,12 @@ sink = PaimonDatasink(table, static_partition={'p': 'value'})
 assert sink._is_overwrite()
 restored = pickle.loads(pickle.dumps(sink))
 assert type(restored) is PaimonDatasink
-assert PaimonDatasink.__module__ == 'pypaimon.write.ray_datasink'
-assert restored.__getstate__().keys() == sink.__getstate__().keys()
+assert PaimonDatasink.__module__ == 'pypaimon.ray.datasink'
+assert vars(restored).keys() == vars(sink).keys()
 assert restored.static_partition == {'p': 'value'}
 result = PaimonWriteResult(7, 11)
 assert pickle.loads(pickle.dumps(result)) == result
-assert type(result).__module__ == 'pypaimon.write.ray_datasink'
+assert type(result).__module__ == 'pypaimon.ray.datasink'
 '''
     result = subprocess.run(
         [sys.executable, '-c', source],
@@ -73,17 +74,10 @@ assert type(result).__module__ == 'pypaimon.write.ray_datasink'
 
 
 def test_format_table_write_without_snapshot_callback(tmp_path):
-    from pypaimon import CatalogFactory
-    from pypaimon.table.format import Format
-    from pypaimon.execution.python.table.format.format_table import FormatTable
-    from pypaimon.write.ray_datasink import write_paimon_dataset
+    from pypaimon.ray.write import write_paimon_dataset
+    from pypaimon.tests.format_write_execution_test import _table
 
-    catalog = CatalogFactory.create({"warehouse": str(tmp_path / "warehouse")})
-    catalog.create_database("db", False)
-    catalog.create_table("db.t", Schema.from_pyarrow_schema(pa.schema([("id", pa.int64())])), False)
-    base = catalog.get_table("db.t")
-    table = FormatTable(base.file_io, base.identifier, base.schema(), str(tmp_path / "format"),
-                        format=Format.PARQUET)
+    table = _table(tmp_path, schema=Schema.from_pyarrow_schema(pa.schema([("id", pa.int64())])))
     dataset = Mock()
 
     def run(sink, **kwargs):
@@ -119,28 +113,54 @@ def test_format_ray_attempts_publish_only_selected_files(tmp_path):
     assert sorted(rows["id"].to_pylist()) == [1, 2]
 
 
-def test_format_ray_empty_overwrite_validates_available_columns(tmp_path):
-    from pypaimon.tests.format_write_execution_test import _table
-    from pypaimon.write.ray_datasink import write_paimon_dataset
+def test_file_store_ray_overwrite_does_not_request_schema_for_format_checks(tmp_path):
+    from pypaimon import CatalogFactory
+    from pypaimon.ray.write import write_paimon_dataset
 
-    table = _table(tmp_path, schema=Schema.from_pyarrow_schema(pa.schema([("id", pa.int32())])))
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())])), False)
+    table = catalog.get_table('default.t')
+    dataset = Mock()
+    write_paimon_dataset(dataset, table, overwrite=True)
+    dataset.schema.assert_not_called()
+    dataset.write_datasink.assert_called_once()
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.parametrize("native", [False, True])
+def test_format_ray_empty_overwrite_validates_available_columns(tmp_path, native):
+    from pypaimon.table.table_factory import is_rust_table
+    from pypaimon.ray.write import write_paimon_dataset
+
+    schema = pa.schema([("id", pa.int32())])
+    if native:
+        pytest.importorskip("pypaimon_rust")
+        from pypaimon.tests.catalog.file_table_test import _format_table
+        table = _format_table(tmp_path, schema)
+    else:
+        from pypaimon.tests.format_write_execution_test import _table
+        table = _table(tmp_path, schema=Schema.from_pyarrow_schema(schema))
+    assert is_rust_table(table) == native
     sink = PaimonDatasink(table)
-    sink.on_write_complete([sink.write([pa.table({"id": [1]})], None)])
+    sink.on_write_start(schema)
+    sink.on_write_complete([sink.write([pa.table({"id": [1]}, schema=schema)], None)])
     dataset = Mock()
     dataset.write_datasink.side_effect = lambda sink, **kwargs: sink.on_write_complete([])
     invalid = pa.table({"typo": pa.array([], pa.int32())})
     dataset.schema.return_value = invalid.schema
-    with pytest.raises(ValueError, match="typo"):
-        write_paimon_dataset(dataset, table, overwrite=True)
+    with patch.object(table, 'new_batch_write_builder', side_effect=AssertionError('created a builder')):
+        with pytest.raises(ValueError, match="typo"):
+            write_paimon_dataset(dataset, table, overwrite=True)
+        with pytest.raises(ValueError, match="typo"):
+            PaimonDatasink(table, overwrite=True).on_write_start(invalid.schema)
     dataset.schema.assert_called_once_with(fetch_if_missing=False)
     dataset.write_datasink.assert_not_called()
-    with pytest.raises(ValueError, match="typo"):
-        PaimonDatasink(table, overwrite=True).on_write_start(invalid.schema)
     with pytest.raises(ValueError, match="typo"):
         PaimonDatasink(table, overwrite=True).write([invalid], None)
     reader = table.new_read_builder()
     assert reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pydict() == {"id": [1]}
-    dataset.schema.return_value = pa.schema([("id", pa.int32())])
+    dataset.schema.return_value = schema
     write_paimon_dataset(dataset, table, overwrite=True)
     assert not reader.new_scan().plan().splits()
 
@@ -225,9 +245,11 @@ def test_ray_worker_write_retains_public_hook_and_serializable_row_count():
             self.overwrite_checks += 1
             return True
 
-    table = Mock()
+    table = Mock(_read=ReadBuilder)
     table.identifier.get_full_name.return_value = 'default.data'
-    table.fields = Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())])).fields
+    schema = pa.schema([('id', pa.int64())])
+    table.fields = Schema.from_pyarrow_schema(schema).fields
+    table._read.schema_for_fields.return_value = schema
     builder = table.new_batch_write_builder.return_value
     builder.overwrite.return_value = builder
     writer = builder.new_write.return_value
@@ -274,7 +296,7 @@ def test_ray_filters_each_file_store_message_once(tmp_path, monkeypatch):
 
 def test_ray_skips_empty_increments_even_when_table_allows_empty_snapshots(tmp_path):
     from pypaimon import CatalogFactory
-    from pypaimon.write.commit_message import CommitMessage
+    from pypaimon.execution.common.commit_message import CommitMessage
 
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
@@ -306,7 +328,7 @@ def test_ray_commit_retains_public_hooks_and_reports_committed_snapshot():
 
     def publish(messages):
         for callback in callbacks:
-            callback.call(SimpleNamespace(snapshot=SimpleNamespace(id=7)))
+            callback.call(SimpleNamespace(snapshot_id=7))
 
     commit.commit.side_effect = publish
     message = Mock()
@@ -337,11 +359,14 @@ class BlockBackends(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, BlockBackends())
 import pyarrow as pa
 from pypaimon import Schema
-from pypaimon.write.ray_datasink import PaimonDatasink, PaimonWriteResult
+from pypaimon.ray.datasink import PaimonDatasink, PaimonWriteResult
+from pypaimon.table.source import ReadBuilder
 
-table = Mock()
+table = Mock(_read=ReadBuilder)
 table.identifier.get_full_name.return_value = 'default.data'
-table.fields = Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())])).fields
+schema = pa.schema([('id', pa.int64())])
+table.fields = Schema.from_pyarrow_schema(schema).fields
+table._read.schema_for_fields.return_value = schema
 builder = table.new_batch_write_builder.return_value
 writer = builder.new_write.return_value
 message = Mock()
@@ -352,7 +377,7 @@ callbacks = []
 commit.add_commit_callback.side_effect = callbacks.append
 def publish(messages):
     for callback in callbacks:
-        callback.call(SimpleNamespace(snapshot=SimpleNamespace(id=19)))
+        callback.call(SimpleNamespace(snapshot_id=19))
 commit.commit.side_effect = publish
 
 sink = PaimonDatasink(table)

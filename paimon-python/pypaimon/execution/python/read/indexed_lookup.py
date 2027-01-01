@@ -19,6 +19,7 @@
 
 import pyarrow as pa
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import GlobalIndexSearchMode
@@ -83,7 +84,7 @@ class LookupIndex:
         self.table.file_io = CachingFileIO(
             table.file_io, LocalMemoryCacheManager(_INDEX_CACHE_BYTES, 64 * 1024), set(FileType))
         field_id = table.field_dict[key].id
-        self.files = [entry.index_file for entry in table.metadata_reader().index_entries(
+        self.files = [entry.index_file for entry in IndexManifestFile(table).read_snapshot(
             self._snapshot, lambda entry: is_supported_scalar_index(entry.index_file)
             and entry.index_file.global_index_meta.index_field_id == field_id)]
 

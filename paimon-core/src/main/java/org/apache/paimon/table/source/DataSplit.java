@@ -115,6 +115,13 @@ public class DataSplit implements Split {
         return Optional.ofNullable(dataDeletionFiles);
     }
 
+    DataSplit copyWithoutDeletionFiles() {
+        DataSplit copy = new DataSplit();
+        copy.assign(this);
+        copy.dataDeletionFiles = null;
+        return copy;
+    }
+
     public boolean isStreaming() {
         return isStreaming;
     }

@@ -25,9 +25,8 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.common.time_utils import local_datetime_to_system_zone_millis
 from pypaimon.snapshot.snapshot import Snapshot
+from pypaimon.snapshot.time_travel_util import SCAN_KEYS
 from pypaimon.tag.tag_manager import TagManager
-
-from pypaimon.snapshot.time_travel_util import SCAN_KEYS, full_snapshot_options  # noqa: F401
 
 
 def resolve_creation_timestamp_snapshot(snapshot_manager, creation_time_millis):

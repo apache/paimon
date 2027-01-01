@@ -434,3 +434,25 @@ def test_size_uses_union_of_row_ids_across_column_files(catalog_options: Dict[st
     assert base.merged_row_count() == 16
     # Three selected rows out of sixteen, rounded up to the next whole byte.
     assert estimate_split_size(IndexedSplit(base, [Range(100, 100), Range(200, 201)])) == 31
+
+
+@pytest.mark.execution_defaults
+def test_explicit_native_split_list_uses_plan_for_ray_tasks(catalog_options):
+    from pypaimon.ray.split_provider import PreResolvedSplitProvider
+    from pypaimon_rust import Plan
+
+    provider = CatalogSplitProvider("default.data", dict(catalog_options, **{"native.enabled": True}))
+    splits = provider.splits() * 4
+    selected = PreResolvedSplitProvider(provider.table(), splits, provider.read_type())
+    assert isinstance(selected.read_input(), Plan)
+    assert len(selected.splits()) == len(splits)
+    with patch("pypaimon.ray.split_provider.estimate_split_size", side_effect=AssertionError("Python sizing")):
+        tasks = RayDatasource(selected).get_read_tasks(2)
+    assert len(tasks) == 2
+    assert sum(task.metadata.num_rows for task in tasks) == 20
+    assert sum(task.metadata.size_bytes for task in tasks) == sum(split.total_size() for split in splits)
+
+    selected.splits().clear()
+    assert not selected.read_input()
+    assert RayDatasource(selected).estimate_inmemory_data_size() == 0
+    assert RayDatasource(selected).get_read_tasks(2) == []

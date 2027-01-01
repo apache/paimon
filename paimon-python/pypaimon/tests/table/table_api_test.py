@@ -18,19 +18,22 @@
 """Exercise the public table contract without constructing a file-store table."""
 
 import pickle
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pyarrow as pa
+import pyarrow.fs as pafs
 import pytest
 
 from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.common.identifier import Identifier
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon import CatalogFactory, Schema, Table
 from pypaimon.table.table_factory import is_rust_table
-from pypaimon.manifest.reader import IndexManifestFileReader, ManifestFileReader, ManifestListReader
 from pypaimon.ray.split_provider import CatalogSplitProvider
 from pypaimon.schema.table_schema import TableSchema
+from pypaimon.tests.table_utils import python_schema
 from pypaimon.table.format import Format
 from pypaimon.execution.python.table.format.format_table import FormatTable
 from pypaimon.execution.python.table.iceberg.iceberg_table import IcebergTable
@@ -80,7 +83,7 @@ def _read(table: Table, projection):
 def test_table_metadata_and_copy(catalog, tmp_path, kind):
     table: Table = catalog.get_table("db.events")
     if kind != "paimon":
-        schema = TableSchema() if kind == "object" else table.schema()
+        schema = TableSchema() if kind == "object" else python_schema(table)
         cls = {"format": FormatTable, "object": ObjectTable, "iceberg": IcebergTable}[kind]
         extra = {"format": Format.PARQUET} if kind == "format" else {}
         table = cls(table.file_io, table.identifier, schema, str(tmp_path / kind),
@@ -268,7 +271,7 @@ def test_format_table_as_merge_source(catalog, tmp_path):
     catalog.create_table("db.target", schema, False)
     target = catalog.get_table("db.target")
     base = catalog.get_table("db.events")
-    source = FormatTable(base.file_io, base.identifier, base.schema(), str(tmp_path / "source"), Format.PARQUET)
+    source = FormatTable(base.file_io, base.identifier, python_schema(base), str(tmp_path / "source"), Format.PARQUET)
     _write(source)
     # A manually constructed FormatTable is a Python source.
     if is_rust_table(target):
@@ -290,6 +293,8 @@ def test_format_table_as_merge_source(catalog, tmp_path):
 
 
 def test_pinned_snapshot_and_history(catalog):
+    from pypaimon.table.system.system_table_loader import load
+
     table: Table = catalog.get_table("db.events")
     empty = table.copy_with_snapshot(None)
     _write(table)
@@ -298,11 +303,11 @@ def test_pinned_snapshot_and_history(catalog):
     latest = table.resolve_snapshot()
     assert empty.resolve_snapshot() is None
     assert first.resolve_snapshot().id < latest.id
-    reader = table.metadata_reader()
-    assert reader.schema(latest.schema_id).fields == table.fields
-    assert [snap.id for snap in reader.list_snapshots(limit=1)] == [first.resolve_snapshot().id]
-    assert len(table.manifest_file_reader().read_snapshot(first.resolve_snapshot())) == 1
-    assert len(table.manifest_file_reader().read_snapshot(latest)) == 2
+    assert table.schema_manager.get_schema(latest.schema_id).fields == table.schema().fields
+    assert [snap.id for snap in table.snapshot_manager().list_snapshots(limit=1)] == [first.resolve_snapshot().id]
+    for view, count in ((empty, 0), (first, 1), (table, 2)):
+        builder = load("files", view).new_read_builder()
+        assert builder.new_read().to_arrow(builder.new_scan().plan().splits()).num_rows == count
 
 
 def test_snapshot_and_version_operations(catalog):
@@ -313,14 +318,8 @@ def test_snapshot_and_version_operations(catalog):
     _write(table)
     snapshot = table.latest_snapshot()
     assert table.snapshot(snapshot.id).id == snapshot.id
-    assert isinstance(table.manifest_list_reader(), ManifestListReader)
-    assert isinstance(table.manifest_file_reader(), ManifestFileReader)
-    assert isinstance(table.index_manifest_file_reader(), IndexManifestFileReader)
-    assert len(table.manifest_file_reader().read_snapshot(snapshot)) == 1
-    assert table.index_manifest_file_reader().read_snapshot(snapshot) == []
-    manifests = table.manifest_list_reader().read(snapshot.delta_manifest_list)
-    assert len(table.manifest_file_reader().read(manifests[0].file_name)) == 1
-    assert table.index_manifest_file_reader().read("missing") == []
+    assert _read(catalog.get_table("db.events$table_indexes"), ["index_type"]) == {"index_type": []}
+    assert _read(catalog.get_table("db.events$manifests"), ["num_added_files"]) == {"num_added_files": [1]}
     assert _read(Table.from_path(table.location()), ["id"]) == {"id": [7]}
 
     table.create_tag("first", snapshot.id)
@@ -358,6 +357,30 @@ def test_system_table_uses_its_own_schema_and_builder(catalog):
         assert provider.reader_factory(1)().to_arrow(provider.splits()).to_pydict() == {"snapshot_id": [1]}
 
 
+@pytest.mark.parametrize("error_type", [OSError, FileNotFoundError])
+def test_object_table_listing_error(tmp_path, error_type):
+    (tmp_path / "child").mkdir()
+    (tmp_path / "visible.txt").write_text("data")
+    file_io = LocalFileIO.create()
+    table = ObjectTable(file_io, Identifier("db", "objects"), TableSchema(), str(tmp_path))
+    builder = table.new_read_builder()
+    splits = builder.new_scan().plan().splits()
+    list_status = file_io.list_status
+
+    def fail_on_child(path):
+        if path.endswith("/child"):
+            raise error_type("failed to list child")
+        return list_status(path)
+
+    with patch.object(file_io, "list_status", side_effect=fail_on_child):
+        if error_type is FileNotFoundError:
+            result = builder.new_read().to_arrow(splits)
+            assert result.column("path").to_pylist() == ["visible.txt"]
+        else:
+            with pytest.raises(OSError, match="failed to list child"):
+                builder.new_read().to_arrow(splits)
+
+
 @pytest.mark.parametrize("selection", [
     {"snapshot_id": 123456}, {"tag_name": "missing"},
     {"dynamic_options": {"scan.timestamp-millis": "123456"}},
@@ -369,7 +392,7 @@ def test_system_table_uses_its_own_schema_and_builder(catalog):
 def test_ray_provider_rejects_unsupported_time_travel(catalog, tmp_path, selection, kind):
     base = catalog.get_table("db.events")
     if kind == "format":
-        table = FormatTable(base.file_io, base.identifier, base.schema(), str(tmp_path / "fmt"), Format.PARQUET)
+        table = FormatTable(base.file_io, base.identifier, python_schema(base), str(tmp_path / "fmt"), Format.PARQUET)
         _write(table)
     else:
         table = ObjectTable(base.file_io, base.identifier, TableSchema(), str(tmp_path / "obj"))
@@ -380,12 +403,79 @@ def test_ray_provider_rejects_unsupported_time_travel(catalog, tmp_path, selecti
             provider.splits()
 
 
+@pytest.mark.parametrize("as_uri", [False, True])
+def test_object_table_relative_paths(tmp_path, as_uri):
+    root = tmp_path / "media set%20"
+    paths = ["a/frame.jpg", "b/frame.jpg", "b/frame%20.jpg"]
+    for path in paths:
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_bytes(b"data")
+
+    location = root.as_uri() if as_uri else str(root)
+    table = ObjectTable(LocalFileIO.create(), Identifier("db", "objects"), TableSchema(), location)
+    builder = table.new_read_builder().with_projection(["path", "name"])
+    rows = builder.new_read().to_arrow(builder.new_scan().plan().splits())
+    assert sorted(rows.column("path").to_pylist()) == sorted(paths)
+    assert sorted(rows.column("name").to_pylist()) == ["frame%20.jpg", "frame.jpg", "frame.jpg"]
+
+
+@pytest.mark.parametrize("location, directory", [
+    ("file:///", "/a"),
+    ("file://localhost/", "/a"),
+    ("file://storage-host/media", "/media/a"),
+    ("file:///media%20set", "/media%20set/a"),
+])
+def test_object_table_relative_paths_matching_prefix(location, directory):
+    file_io = Mock(spec=LocalFileIO)
+    file_io.list_status.side_effect = [
+        [pafs.FileInfo(directory, pafs.FileType.Directory)],
+        [pafs.FileInfo(directory + "/frame.jpg", pafs.FileType.File)],
+    ]
+    table = ObjectTable(file_io, Identifier("db", "objects"), TableSchema(), location)
+    builder = table.new_read_builder().with_projection(["path"])
+    rows = builder.new_read().to_arrow(builder.new_scan().plan().splits())
+    assert rows.column("path").to_pylist() == ["a/frame.jpg"]
+
+
+def test_object_table_relative_paths_without_extra_token_requests(tmp_path):
+    from pypaimon.execution.python.rest.rest_token_file_io import RESTTokenFileIO
+
+    root = tmp_path / "media set"
+    for directory in ("a", "b"):
+        (root / directory).mkdir(parents=True)
+        (root / directory / "frame.jpg").write_bytes(b"data")
+
+    identifier = Identifier("db", "images")
+    file_io = RESTTokenFileIO(identifier, root.as_uri())
+    table = ObjectTable(file_io, identifier, TableSchema(), root.as_uri())
+    builder = table.new_read_builder().with_projection(["path"])
+    # Resolving the delegate may refresh a token. Only the three directory listings need it.
+    with patch.object(file_io, "file_io", side_effect=[LocalFileIO.create()] * 3):
+        rows = builder.new_read().to_arrow(builder.new_scan().plan().splits())
+    assert sorted(rows.column("path").to_pylist()) == ["a/frame.jpg", "b/frame.jpg"]
+
+
+def test_object_table_relative_paths_under_mapped_root(tmp_path):
+    from pypaimon.execution.python.filesystem.local_file_io import FuseLocalFileIO
+
+    mount = tmp_path / "media set"
+    root = mount / "db" / "images"
+    root.mkdir(parents=True)
+    (root / "frame.jpg").write_bytes(b"data")
+    location = mount.as_uri().replace("file:///", "file:/")
+    file_io = FuseLocalFileIO(location, str(root))
+    table = ObjectTable(file_io, Identifier("db", "images"), TableSchema(), location)
+    builder = table.new_read_builder().with_projection(["path"])
+    rows = builder.new_read().to_arrow(builder.new_scan().plan().splits())
+    assert rows.column("path").to_pylist() == ["frame.jpg"]
+
+
 @pytest.mark.parametrize("kind", ["format", "object"])
 def test_read_checks_catalog_and_mutable_options(catalog, tmp_path, kind):
     base = catalog.get_table("db.events")
     options = {"scan.snapshot-id": "999999"}
     if kind == "format":
-        table = FormatTable(base.file_io, base.identifier, base.schema(), str(tmp_path / "fmt"),
+        table = FormatTable(base.file_io, base.identifier, python_schema(base), str(tmp_path / "fmt"),
                             Format.PARQUET, options=options)
     else:
         table = ObjectTable(base.file_io, base.identifier, TableSchema(), str(tmp_path / "obj"), options=options)

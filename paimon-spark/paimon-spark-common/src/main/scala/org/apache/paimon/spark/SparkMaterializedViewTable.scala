@@ -52,6 +52,9 @@ final case class SparkMaterializedViewTable(table: FileStoreTable) extends Table
   override def properties(): JMap[String, String] = {
     val properties = new JHashMap[String, String](table.options())
     properties.put(TableCatalog.PROP_PROVIDER, SparkSource.NAME)
+    if (table.comment().isPresent) {
+      properties.put(TableCatalog.PROP_COMMENT, table.comment().get())
+    }
     properties
   }
 

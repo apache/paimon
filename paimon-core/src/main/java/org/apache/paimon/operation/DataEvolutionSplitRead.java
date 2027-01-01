@@ -359,14 +359,21 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                                     readDeletionVector(needMergeFiles, deletionVectorFactory);
                             if (deletionVector != null
                                     && !deletionVector.deletionVector.isEmpty()) {
-                                fileIndexResults =
-                                        intersectFileIndexResults(
-                                                fileIndexResults, rowRanges, deletionVector);
-                                if (fileIndexResults == null) {
-                                    return new EmptyFileRecordReader<>();
+                                if (fileIndexResults.isEmpty()) {
+                                    if (isGroupDeletedByDeletionVector(
+                                            needMergeFiles, rowRanges, deletionVector)) {
+                                        return new EmptyFileRecordReader<>();
+                                    }
+                                } else {
+                                    fileIndexResults =
+                                            intersectFileIndexResults(
+                                                    fileIndexResults, rowRanges, deletionVector);
+                                    if (fileIndexResults == null) {
+                                        return new EmptyFileRecordReader<>();
+                                    }
+                                    groupSelection =
+                                            buildGroupSelection(needMergeFiles, fileIndexResults);
                                 }
-                                groupSelection =
-                                        buildGroupSelection(needMergeFiles, fileIndexResults);
                             }
                             // Without a catalog cache, keep footers only for this group's
                             // candidate pruning and subsequent data read.
@@ -874,7 +881,10 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
         // the format reader
         List<Predicate> fileFilters = fileFilters(filters, file);
         FileIndexResult fileIndexResult = precomputedFileIndexResult;
-        if (fileIndexResult == null && fileIndexReadEnabled) {
+        if (fileIndexResult == null
+                && fileIndexReadEnabled
+                && !isNullOrEmpty(fileFilters)
+                && FileIndexEvaluator.hasFileIndex(file)) {
             DeletionVector dv = deletionVector == null ? null : deletionVector.deletionVector;
             long fileOffset =
                     dv == null || dv.isEmpty()
@@ -1120,10 +1130,16 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
         if (!fileIndexReadEnabled) {
             return null;
         }
+        if (isNullOrEmpty(filters) || !FileIndexEvaluator.hasFileIndex(file)) {
+            return FileIndexResult.REMAIN;
+        }
 
         long schemaId = file.schemaId();
         TableSchema dataSchema = schemaId == schema.id() ? schema : schemaFetcher.apply(schemaId);
         List<Predicate> fileFilters = fileFilters(filters, file);
+        if (isNullOrEmpty(fileFilters)) {
+            return FileIndexResult.REMAIN;
+        }
         return FileIndexEvaluator.evaluate(
                 fileIO,
                 dataSchema,
@@ -1151,13 +1167,16 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             List<DataFileMeta> files,
             DataFilePathFactory pathFactory)
             throws IOException {
-        if (!fileIndexReadEnabled || isNullOrEmpty(filters)) {
+        if (!fileIndexReadEnabled || isNullOrEmpty(filters) || !hasAnyFileIndex(files)) {
             return Collections.emptyList();
         }
 
         List<FileIndexResultEntry> results = new ArrayList<>();
         for (Pair<DataFileMeta, Set<Integer>> winning : winningFieldIds(files)) {
             DataFileMeta file = winning.getKey();
+            if (!FileIndexEvaluator.hasFileIndex(file)) {
+                continue;
+            }
             TableSchema dataSchema =
                     schemaFetcher.apply(file.schemaId()).dataFileSchema(file.writeCols());
             // columns this file wrote but a newer file already won: their values here are stale
@@ -1193,6 +1212,18 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             }
         }
         return results;
+    }
+
+    private static boolean hasAnyFileIndex(List<DataFileMeta> files) {
+        for (int i = 0; i < files.size(); i++) {
+            DataFileMeta file = files.get(i);
+            if (!isBlobFile(file.fileName())
+                    && !isVectorStoreFile(file.fileName())
+                    && FileIndexEvaluator.hasFileIndex(file)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -1358,6 +1389,46 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             }
         }
         return true;
+    }
+
+    /**
+     * Checks whether the group's deletion vector deletes every live row in the requested ranges
+     * when no file-index results were produced for the merged group.
+     */
+    private boolean isGroupDeletedByDeletionVector(
+            List<DataFileMeta> files,
+            @Nullable List<Range> rowRanges,
+            DeletionVectorWithRange deletionVector) {
+        Range dvRange = deletionVector.range;
+        long anchorRowCount = dvRange.count();
+        if (anchorRowCount <= 0) {
+            return false;
+        }
+        // Keep the same safety precondition as deletionVectorOffset so out-of-range DVs fail
+        // downstream rather than being silently skipped.
+        for (DataFileMeta file : files) {
+            if (!selectedRangesContainedByDeletionVector(
+                    file.nonNullRowIdRange(), rowRanges, dvRange)) {
+                return false;
+            }
+        }
+        DeletionVector dv = deletionVector.deletionVector;
+        if (rowRanges == null) {
+            return dv.isRangeDeleted(0L, anchorRowCount);
+        }
+        boolean hasIntersection = false;
+        for (Range rowRange : rowRanges) {
+            Range selected = Range.intersection(dvRange, rowRange);
+            if (selected != null) {
+                hasIntersection = true;
+                long start = selected.from - dvRange.from;
+                long endExclusive = selected.to - dvRange.from + 1L;
+                if (!dv.isRangeDeleted(start, endExclusive)) {
+                    return false;
+                }
+            }
+        }
+        return hasIntersection;
     }
 
     /**

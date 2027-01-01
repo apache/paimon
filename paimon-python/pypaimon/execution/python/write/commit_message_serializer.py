@@ -24,14 +24,13 @@ from pypaimon.execution.common.commit_rows import _DV_FIELDS, _GLOBAL_FIELDS, _I
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
-from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+from pypaimon.execution.python.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.common.binary_io import BinaryReader, binary_array_header, round_to_word
 from pypaimon.common.data_file_meta_serializer import deserialize_data_file_meta
 from pypaimon.schema.data_types import DataField
 from pypaimon.table.row.binary_row import BinaryRow
 from pypaimon.table.row.generic_row import GenericRow, GenericRowDeserializer
-from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.commit_message_serializer import VERSION
+from pypaimon.execution.common.commit_message import VERSION, CommitMessage
 
 
 def _read_array_rows(data: bytes) -> List[bytes]:

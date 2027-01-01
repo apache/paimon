@@ -34,7 +34,9 @@ from pypaimon.execution.python.schema.variant_shredding import (
     VariantSchema,
     parse_metadata_dict,
 )
-from pypaimon.data.variant_shredding import _build_array_value, _build_object_value, _encode_scalar_to_value_bytes
+from pypaimon.execution.python.variant_shredding import (
+    _build_array_value, _build_object_value, _encode_scalar_to_value_bytes,
+)
 
 
 _NULL_TYPE_ID = 0

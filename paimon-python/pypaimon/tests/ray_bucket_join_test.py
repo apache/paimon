@@ -51,7 +51,7 @@ def test_projected_bucket_join_requires_unrestricted_layout(_convert, rest_catal
 
     def plan(columns):
         builder = table.new_read_builder().with_projection(columns)
-        return builder, builder.new_scan()._execution.group_by_bucket()
+        return builder, builder.new_scan().group_by_bucket()
 
     for columns in (['id'], auth._SCHEMA.names):
         builder, buckets = plan(columns)

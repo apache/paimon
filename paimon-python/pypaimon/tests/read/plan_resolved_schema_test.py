@@ -90,7 +90,7 @@ def _read(table, native, predicate=None, projection=None):
             stack.enter_context(patch(
                 'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                 side_effect=AssertionError('native fallback')))
-            stack.enter_context(patch.object(table.schema_manager, 'latest',
+            stack.enter_context(patch.object(type(table.schema_manager), 'latest',
                                              side_effect=AssertionError('schema reload')))
             stack.enter_context(patch('pypaimon_rust.datafusion.PaimonCatalog',
                                       side_effect=AssertionError('catalog reload')))
@@ -156,10 +156,11 @@ def test_catalogless_table_uses_resolved_schema(source, uri, resolving):
 
 def test_dotted_database_does_not_require_catalog_parsing(source):
     _, table = source
+    from pypaimon.tests.table_utils import python_schema
     from pypaimon.common.file_io import FileIO
     file_io = FileIO.get(table.table_path, table.file_io.properties)
     resolved = FileStoreTable(file_io, Identifier('namespace.database', 't'),
-                              table.table_path, table.table_schema)
+                              table.table_path, python_schema(table))
     _assert_parity(resolved, [{'id': 1, 'value': 'old'}], 1)
 
 

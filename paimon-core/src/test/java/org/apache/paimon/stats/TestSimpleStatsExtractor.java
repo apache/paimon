@@ -68,7 +68,7 @@ public class TestSimpleStatsExtractor implements SimpleStatsExtractor {
             FileIO fileIO, Path path, long length) throws IOException {
         IdentityObjectSerializer serializer = new IdentityObjectSerializer(rowType);
         FormatReaderFactory readerFactory =
-                format.createReaderFactory(rowType, rowType, new ArrayList<>());
+                format.createReaderFactory(() -> rowType, rowType, new ArrayList<>());
         List<InternalRow> records = readListFromFile(fileIO, path, serializer, readerFactory);
 
         SimpleStatsCollector statsCollector = new SimpleStatsCollector(rowType, stats);

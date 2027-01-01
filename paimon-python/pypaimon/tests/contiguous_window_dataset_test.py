@@ -237,26 +237,51 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
                 columns=["value"], group_key="episode", order_key="step",
                 frame_offsets={"value": [-1, 0]}, boundary="error")
 
-    def test_window_index_reused_across_groups_batches_and_rebuilt_after_pickle(self):
+    def test_shared_window_index_preserves_each_anchor_selection_after_pickle(self):
+        table = self._table()
+        ids = {row["step"]: row["_ROW_ID"] for row in
+               table.scan().where("episode = 'episode-b'").select(["step"]).with_row_id().to_list()}
+        selections = [pa.chunked_array([[ids[i] for i in steps]], type=pa.int64())
+                      for steps in ([0, 3], [1], [])]
+        datasets = ContiguousWindowDataset._from_anchor_selections(
+            table.scan(), selections, columns=["value"], group_key="episode", order_key="step",
+            frame_offsets={"value": [0]})
+        restored = pickle.loads(pickle.dumps(datasets))
+        self.assertEqual([[0, 3], [1], []],
+                         [[ds[i]["step"] for i in range(len(ds))] for ds in restored])
+
+    def test_window_index_reused_across_groups_batches_and_pickle(self):
         dataset = self._table().scan().to_contiguous_window_dataset(
             columns=["value", "payload"], group_key="episode", order_key="step",
             frame_offsets={"value": [-1, 0], "payload": [-1, 0]},
             boundary="pad", pad_values={"value": -7})
 
-        builder = dataset._table._read_builder_type
-        with patch.object(builder, "window_index", wraps=builder.window_index) as build:
+        with patch.object(dataset._table._data.WindowIndex, "plan", side_effect=AssertionError("replanned windows")):
             samples = dataset.__getitems__([2, 1, 0, 2])
             self.assertEqual([[-7, 100], [0, 1], [-7, 0], [-7, 100]],
                              [sample["value"] for sample in samples])
             self.assertEqual([b"episode-b-0", b"episode-b-0"], samples[0]["payload"])
             self.assertEqual([True, False], samples[0]["payload_is_pad"].tolist())
             self.assertEqual([102, 103], dataset[-1]["value"])
-            build.assert_called_once()
 
+            self.assertNotIn("_anchor_groups", dataset.__getstate__())
+            self.assertNotIn("_anchor_starts", dataset.__getstate__())
             restored = pickle.loads(pickle.dumps(dataset))
             self.assertEqual([-7, 100], restored[2]["value"])
             self.assertEqual([0, 1], restored[1]["value"])
-            self.assertEqual(2, build.call_count)
+
+    @pytest.mark.execution_defaults
+    def test_checkpoint_restore_across_backends_with_int32_order(self):
+        def connection(native):
+            return pmm.connect(options={"warehouse": os.path.join(self.temp_dir, "warehouse"),
+                                        "native.enabled": str(native).lower()})
+
+        original = self._dataset(self._table(connection=connection(False)))
+        native = self._dataset(connection(True).get_table("frames"))
+        self.assertEqual("int64", str(native._group_first_orders.dtype))
+        native.load_state_dict(original.state_dict())
+        original.load_state_dict(native.state_dict())
+        self.assertEqual(original[0]["value"], native[0]["value"])
 
     def test_sparse_repeated_offsets_preserve_batch_and_slice_order(self):
         dataset = self._table().scan().to_contiguous_window_dataset(
@@ -311,9 +336,9 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
             columns=["value", "payload"], group_key="episode", order_key="step",
             frame_offsets={"value": [-1, 0, 1], "payload": [0]}, boundary="pad")
 
-        builder = dataset._table._read_builder_type
+        table = dataset._table
         with patch.object(dataset, "_read_rows", wraps=dataset._read_rows) as read, \
-                patch.object(builder, "row_id_index", wraps=builder.row_id_index) as index:
+                patch.object(table, "_row_id_index", wraps=table._row_id_index) as index:
             samples = dataset.__getitems__([3, 4, 3])
 
         projections = {tuple(call.args[1]): len(call.args[0]) for call in read.call_args_list}
@@ -679,7 +704,7 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
 
     def test_error_tail_rejects_an_incomplete_scheduled_window(self):
         with self.assertRaisesRegex(
-                ValueError, "episode-a.*incomplete.*window_size=3"):
+                ValueError, r"episode-a.*incomplete.*offset bounds=\[0, 2\]"):
             self._dataset(self._table(), tail="error")
 
     def test_stride_controls_scheduled_window_anchors(self):

@@ -39,10 +39,15 @@ def test_read_same_metadata_with_different_filters(tmp_path):
         finally:
             writer.close()
             committer.close()
-    splits = builder.new_scan().plan().splits()
+    plan = builder.new_scan().plan()
+    splits = plan.splits()
     builder.with_projection(['snapshot_id']).with_limit(1)
     for version in range(1, 5):
         builder.with_filter(pb.and_predicates([pb.contains('commit_kind', 'APP'),
                                                pb.equal('snapshot_id', version)]))
-        assert builder.new_read().to_arrow(splits).to_pydict() == {
-            'snapshot_id': [version] if version <= 3 else []}
+        read = builder.new_read()
+        expected = {'snapshot_id': [version] if version <= 3 else []}
+        assert read.to_arrow(splits).to_pydict() == expected
+        assert read.to_arrow(plan).to_pydict() == expected
+        assert list(read.to_iterator(plan)) == read.to_arrow(splits).to_pylist()
+        assert list(read.to_arrow_batch_reader(plan)) == read.to_arrow(splits).to_batches()

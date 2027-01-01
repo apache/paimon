@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from contextlib import ExitStack
 from copy import copy
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -116,12 +117,16 @@ class ScanQuery:
             self, uri, mode=mode, blob_mode=blob_mode,
             storage_options=storage_options, blob_parallelism=blob_parallelism)
 
-    def _configured_read_builder(self, table=None):
-        read_builder = (
-            self._table if table is None else table
-        ).new_read_builder()
+    def _apply_filters(self, builder):
         if self._predicate is not None:
-            read_builder = read_builder.with_filter(self._predicate)
+            builder.with_filter(self._predicate)
+        if self._row_ids is not None:
+            from pypaimon.utils.arrow_utils import as_array
+            builder._with_row_ids(as_array(self._row_ids))
+        return builder
+
+    def _configured_read_builder(self, table=None):
+        read_builder = self._apply_filters((self._table if table is None else table).new_read_builder())
         projection = self._effective_projection()
         if projection is not None:
             read_builder = read_builder.with_projection(projection)
@@ -329,48 +334,65 @@ class ScanQuery:
 
         Unresolved blob-view columns are not supported and raise ``ValueError``.
         """
-        builder, materialize, limit = self._prepare_blob_read(columns, parallelism)
-        return materialize(builder.new_read().to_arrow(builder.new_scan().plan(), blob_parallelism=limit))
+        result, = self._iter_blobs(*self._blob_read_builder(columns), parallelism, streaming=False)
+        return result
 
     def stream_blobs(self, columns=None, *, parallelism: int = 64):
         """Memory-bounded streaming variant of :meth:`read_blobs`, with the same
         return shape per Arrow batch and one-batch peak memory.
         """
         # Validate eagerly so a bad column raises here, not on the first next().
-        builder, materialize, limit = self._prepare_blob_read(columns, parallelism)
-        return self._iter_blobs(builder, materialize, limit)
+        return self._iter_blobs(*self._blob_read_builder(columns), parallelism, streaming=True)
 
-    @staticmethod
-    def _iter_blobs(read_builder, materialize, parallelism):
-        with read_builder.new_read()._to_managed_arrow_batch_reader(
-                read_builder.new_scan().plan(), blob_parallelism=parallelism) as reader:
-            for batch in reader:
-                yield materialize(batch)
+    def _iter_blobs(self, builder, scalar, blobs, parallelism, *, streaming):
+        from pypaimon.multimodal.blob_read import fetch_blob_bodies, read_payloads
+        from pypaimon.utils.arrow_utils import as_array
+
+        table = builder.table
+        read = builder.new_read()
+        plan = builder.new_scan().plan()
+        descriptors = table._read.blob_as_descriptor
+        if descriptors:
+            maps, arrays = self._nested_blob_columns()
+            known = table.options.blob_descriptor_fields()
+        else:
+            # Native payload reads leave only video frames as descriptors.
+            videos = table.options.video_frame_fields().intersection(blobs)
+
+        with ExitStack() as stack:
+            if streaming:
+                batches = stack.enter_context(read._to_managed_arrow_batch_reader(plan, blob_parallelism=parallelism))
+            else:
+                batches = (read.to_arrow(plan, blob_parallelism=parallelism),)
+            for batch in batches:
+                columns = {name: batch.column(index) for name, index in blobs.items()}
+                if descriptors:
+                    bodies = fetch_blob_bodies(table.file_io, columns, list(columns), parallelism,
+                                               maps, arrays, descriptor_cols=known)
+                else:
+                    frames = {name: as_array(columns.pop(name)) for name in videos}
+                    bodies = {name: column.to_pylist() for name, column in columns.items()}
+                    if frames:
+                        bodies.update(read_payloads(table.file_io, frames, parallelism))
+                yield batch.select(scalar), bodies
 
     def _descriptor_scan(self):
         table = self._table.copy({CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true"})
         builder = self._configured_read_builder(table)
-        scan = builder.new_scan()
-        if self._row_ids is not None:
-            scan.with_row_ranges(self._row_ids)
-        return builder, scan
+        return builder, builder.new_scan()
 
-    def _prepare_blob_read(self, columns, parallelism):
+    def _blob_read_builder(self, columns):
         names = self._resolve_blob_columns(columns)
         if (not self._table.options.get(CoreOptions.BLOB_VIEW_RESOLVE_ENABLED)
                 and self._table.options.blob_view_fields().intersection(names)):
             raise ValueError("Cannot read unresolved blob-view columns")
-        return self._table._read_builder_type.prepare_blob_read(self, names, parallelism)
-
-    def _blob_read_builder(self, blob_cols, *, as_descriptor):
+        as_descriptor = self._table._read.blob_as_descriptor
         read_table = self._table.copy({
             CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true" if as_descriptor else "false"
         })
-        read_builder = read_table.new_read_builder()
-        if self._predicate is not None:
-            read_builder = read_builder.with_filter(self._predicate)
+        read_builder = self._apply_filters(read_table.new_read_builder())
         # TableRead adds any filter-only fields to the scan and removes them from the output.
-        scalar_indices, blob_indices = self._project_blob_columns(read_builder, blob_cols)
+        scalar_indices, blob_indices = self._project_blob_columns(read_builder, names)
         if self._limit is not None:
             read_builder = read_builder.with_limit(self._limit)
 
@@ -935,14 +957,10 @@ class BatchVectorQuery(_PreFilterQuery):
                 for result in results]
 
     def _read_batch_results(self, results):
-        from pypaimon.table.source.global_index_split_result import GlobalIndexSplitResult
-
         projection = self._effective_projection()
         if (len(results) <= 1 or self._metadata_only_result()
                 or (projection and not self._configured_read_builder()._output_fields())):
             return [self._read_global_index_result(result) for result in results]
-        if any(isinstance(result, GlobalIndexSplitResult) for result in results):
-            return self._table._search_result.read_split_batch(self, results)
         return self._table._search_result.read_batch(self, results)
 
     def _read_shared_rows(self, selection):

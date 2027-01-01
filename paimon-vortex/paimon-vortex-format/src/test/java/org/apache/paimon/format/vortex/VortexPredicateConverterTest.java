@@ -710,7 +710,7 @@ public class VortexPredicateConverterTest {
         List<Predicate> predicates =
                 predicate == null ? Collections.emptyList() : Collections.singletonList(predicate);
         RecordReader<InternalRow> reader =
-                format.createReaderFactory(rowType, rowType, predicates)
+                format.createReaderFactory(() -> rowType, rowType, predicates)
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, file, fileIO.getFileSize(file), null, null));
@@ -867,7 +867,7 @@ public class VortexPredicateConverterTest {
 
         InternalRowSerializer serializer = new InternalRowSerializer(rowType);
         FormatReaderFactory readerFactory =
-                format.createReaderFactory(rowType, rowType, predicates);
+                format.createReaderFactory(() -> rowType, rowType, predicates);
         try (RecordReader<InternalRow> reader =
                         readerFactory.createReader(
                                 new FormatReaderContext(

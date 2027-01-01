@@ -59,7 +59,7 @@ from pypaimon.data.generic_variant import (
     _check_variant_sizes,
     _variant_get_type,
 )
-from pypaimon.data.variant_shredding import (
+from pypaimon.execution.python.variant_shredding import (
     _build_array_value,
     _build_object_value,
     _encode_scalar_to_value_bytes,

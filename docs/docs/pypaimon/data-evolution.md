@@ -244,7 +244,8 @@ If you already have `_ROW_ID` values, use `delete_by_row_id` to write deletion
 vectors directly. This follow-up deletes the first row from the fresh table
 above; use row IDs obtained from your target table in an existing dataset.
 
-The same method accepts an integer PyArrow `Array` or `ChunkedArray`, so a
+Pass an iterable of integers. Strings, floats and booleans are rejected without
+conversion. The same method accepts an integer PyArrow `Array` or `ChunkedArray`, so a
 projected `_ROW_ID` column can be submitted without converting it to a Python
 list. NULL IDs and unsigned values outside the signed 64-bit range are rejected;
 duplicate IDs delete the row once.

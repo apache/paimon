@@ -23,7 +23,6 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
-from pypaimon.table.source.search_filters import SearchFilters
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.globalindex.vector_search_result import (
     ScoredGlobalIndexResult,
@@ -149,6 +148,8 @@ class HybridSearchRouteBuilder:
     def execute_local(self):
         return self.search_builder.execute_local()
 
+    execute = execute_local
+
 
 class HybridSearchBuilder(ABC):
     """Builder to build hybrid search."""
@@ -249,83 +250,3 @@ class HybridSearchBuilder(ABC):
             from pypaimon.execution.python.read.search import factories
             return factories
         return table._search
-
-
-class HybridSearchBuilderImpl(SearchFilters, HybridSearchBuilder):
-    """Implementation for HybridSearchBuilder."""
-
-    def __init__(self, table):
-        self._table = table
-        self._routes = []
-        self._limit = 0
-        self._ranker = RRF_RANKER
-        self._filter = None
-        self._partition_filter = None
-
-    def with_limit(self, limit: int) -> 'HybridSearchBuilder':
-        self._limit = limit
-        return self
-
-    def with_ranker(self, ranker: str) -> 'HybridSearchBuilder':
-        self._ranker = _normalize_ranker(ranker)
-        return self
-
-    def add_route(self, route: HybridSearchRoute) -> 'HybridSearchBuilder':
-        if route is None:
-            raise ValueError("Route cannot be None")
-        self._routes.append(route)
-        return self
-
-    def route_builders(self) -> List[HybridSearchRouteBuilder]:
-        return self._search().route_builders(self)
-
-    def to_route_result(
-            self, route_builder: HybridSearchRouteBuilder,
-            result: GlobalIndexResult) -> HybridSearchRouteResult:
-        # This is public result-type validation, independent of execution. Keep
-        # scored objects intact, including custom score getters and metadata.
-        if isinstance(result, ScoredGlobalIndexResult):
-            scored = result
-        elif result.results().is_empty():
-            scored = ScoredGlobalIndexResult.create_empty()
-        else:
-            raise ValueError(
-                "Hybrid search requires scored index results, but got: %s"
-                % result.__class__.__name__)
-        return HybridSearchRouteResult(route_builder.route, scored)
-
-    def rank(self, route_results: List[HybridSearchRouteResult]) -> ScoredGlobalIndexResult:
-        self._validate_search()
-        return self._search().rank(self, route_results)
-
-    def _validate_search(self):
-        if not self._routes:
-            raise ValueError("Routes cannot be empty")
-        if self._limit <= 0:
-            raise ValueError("Limit must be positive, got: %s" % self._limit)
-
-    def _new_vector_search_builder(self, route):
-        builder = (
-            self._table.new_vector_search_builder()
-            .with_vector_column(route.field_name)
-            .with_query_vector(route.vector)
-            .with_limit(route.limit)
-            .with_options(route.options)
-        )
-        if self._partition_filter is not None:
-            builder.with_partition_filter(self._partition_filter)
-        if self._filter is not None:
-            builder.with_filter(self._filter)
-        return builder
-
-    def _new_full_text_search_builder(self, route):
-        builder = (
-            self._table.new_full_text_search_builder()
-            .with_query(route.field_name, route.full_text_query)
-            .with_limit(route.limit)
-        )
-        if self._partition_filter is not None:
-            builder.with_partition_filter(self._partition_filter)
-        if self._filter is not None:
-            builder.with_filter(self._filter)
-        return builder

@@ -22,7 +22,7 @@ from pathlib import Path
 
 from pypaimon.execution.python.common.delta_varint_compressor import DeltaVarintCompressor
 from pypaimon.common.options import Options
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.execution.python.read.reader.format_blob_reader import FormatBlobReader
 from pypaimon.execution.python.read.reader.video_format_reader import VideoColumnIndex, VideoFileMeta
 from pypaimon.schema.data_types import AtomicType, DataField

@@ -66,7 +66,7 @@ class VortexNestedProjectionTest {
 
         try (RecordReaderIterator<InternalRow> rows =
                 new RecordReaderIterator<>(
-                        format.createReaderFactory(fileType, readType, null)
+                        format.createReaderFactory(() -> fileType, readType, null)
                                 .createReader(
                                         new FormatReaderContext(
                                                 fileIO,
@@ -131,7 +131,7 @@ class VortexNestedProjectionTest {
 
         try (RecordReaderIterator<InternalRow> rows =
                 new RecordReaderIterator<>(
-                        format.createReaderFactory(tableDataSchema, readType, null)
+                        format.createReaderFactory(() -> tableDataSchema, readType, null)
                                 .createReader(
                                         new FormatReaderContext(
                                                 fileIO,

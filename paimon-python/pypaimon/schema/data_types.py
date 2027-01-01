@@ -285,16 +285,15 @@ class MapType(DataType):
 
 
 def contains_decimal256(data_type: DataType) -> bool:
-    if isinstance(data_type, RowType):
-        return any(contains_decimal256(field.type) for field in data_type.fields)
-    if isinstance(data_type, (ArrayType, MultisetType, VectorType)):
-        return contains_decimal256(data_type.element)
-    if isinstance(data_type, MapType):
-        return contains_decimal256(data_type.key) or contains_decimal256(data_type.value)
-    if isinstance(data_type, AtomicType):
-        match = _DECIMAL_TYPE.fullmatch(data_type.type.upper())
-        return match is not None and int(match.group(1)) > MAX_DECIMAL128_PRECISION
-    return False
+    from pypaimon.execution.python.schema.nested_types import contains_type
+    return contains_type(data_type, is_decimal256)
+
+
+def is_decimal256(data_type: DataType) -> bool:
+    if not isinstance(data_type, AtomicType):
+        return False
+    match = _DECIMAL_TYPE.fullmatch(data_type.type.upper())
+    return match is not None and int(match.group(1)) > MAX_DECIMAL128_PRECISION
 
 
 def is_blob_type(data_type: DataType) -> bool:
@@ -334,20 +333,6 @@ class DataField:
     type: DataType
     description: Optional[str] = None
     default_value: Optional[str] = None
-
-    def __init__(
-            self,
-            id: int,
-            name: str,
-            type: DataType,
-            description: Optional[str] = None,
-            default_value: Optional[str] = None,
-    ):
-        self.id = id
-        self.name = name
-        self.type = type
-        self.description = description
-        self.default_value = default_value
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "DataField":
@@ -486,13 +471,8 @@ def current_highest_field_id(fields: List[DataField]) -> int:
     dropped field may have carried a higher id than any survivor).
     """
     field_ids = set()
-    for field in fields:
-        if field.id in field_ids:
-            raise ValueError("Broken schema, field id {} is duplicated.".format(field.id))
-        field_ids.add(field.id)
-        collect_field_ids(field.type, field_ids)
-    user_ids = [fid for fid in field_ids if not is_system_field_id(fid)]
-    return max(user_ids) if user_ids else -1
+    collect_field_ids(RowType(False, fields), field_ids)
+    return max((fid for fid in field_ids if not is_system_field_id(fid)), default=-1)
 
 
 class Keyword(Enum):
@@ -525,12 +505,7 @@ class DataTypeParser:
 
     @staticmethod
     def parse_nullability(type_string: str) -> bool:
-        type_upper = type_string.upper()
-        if "NOT NULL" in type_upper:
-            return False
-        elif "NULL" in type_upper:
-            return True
-        return True
+        return "NOT NULL" not in type_string.upper()
 
     @staticmethod
     def parse_atomic_type_sql_string(type_string: str) -> DataType:
@@ -748,7 +723,10 @@ class PyarrowFieldParser:
                 )
             )
         elif isinstance(data_type, VectorType):
-            return pyarrow.list_(PyarrowFieldParser.from_paimon_type(data_type.element), data_type.length)
+            element_type = PyarrowFieldParser.from_paimon_type(data_type.element)
+            # Keep Arrow's default child name so Avro vectors also match the read schema on Arrow 6.
+            element = pyarrow.field("item", element_type, nullable=data_type.element.nullable)
+            return pyarrow.list_(element, data_type.length)
         elif isinstance(data_type, MapType):
             key_type = PyarrowFieldParser.from_paimon_type(data_type.key, array_element_name)
             value_type = PyarrowFieldParser.from_paimon_type(data_type.value, array_element_name)
@@ -761,16 +739,15 @@ class PyarrowFieldParser:
                 ),
             )
         elif isinstance(data_type, RowType):
-            pa_fields = []
-            for field in data_type.fields:
-                pa_field_type = PyarrowFieldParser.from_paimon_type(field.type, array_element_name)
-                pa_fields.append(pyarrow.field(field.name, pa_field_type, nullable=field.type.nullable))
-            return pyarrow.struct(pa_fields)
+            return pyarrow.struct([
+                PyarrowFieldParser.from_paimon_field(field, array_element_name)
+                for field in data_type.fields
+            ])
         raise ValueError("Unsupported data type: {}".format(data_type))
 
     @staticmethod
-    def from_paimon_field(data_field: DataField) -> pyarrow.Field:
-        pa_field_type = PyarrowFieldParser.from_paimon_type(data_field.type)
+    def from_paimon_field(data_field: DataField, array_element_name: str = "item") -> pyarrow.Field:
+        pa_field_type = PyarrowFieldParser.from_paimon_type(data_field.type, array_element_name)
         metadata = {}
         if data_field.description:
             metadata[b'description'] = data_field.description.encode('utf-8')
@@ -778,10 +755,7 @@ class PyarrowFieldParser:
 
     @staticmethod
     def from_paimon_schema(data_fields: List[DataField]):
-        pa_fields = []
-        for field in data_fields:
-            pa_fields.append(PyarrowFieldParser.from_paimon_field(field))
-        return pyarrow.schema(pa_fields)
+        return pyarrow.schema([PyarrowFieldParser.from_paimon_field(field) for field in data_fields])
 
     @staticmethod
     def to_paimon_type(pa_type: pyarrow.DataType, nullable: bool) -> DataType:
@@ -843,14 +817,7 @@ class PyarrowFieldParser:
             return AtomicType('VARIANT', nullable)
         elif types.is_struct(pa_type):
             pa_type: pyarrow.StructType
-            fields = []
-            for i, pa_field in enumerate(pa_type):
-                field_type = PyarrowFieldParser.to_paimon_type(pa_field.type, pa_field.nullable)
-                fields.append(DataField(
-                    id=i,
-                    name=pa_field.name,
-                    type=field_type
-                ))
+            fields = [PyarrowFieldParser.to_paimon_field(i, field) for i, field in enumerate(pa_type)]
             return RowType(nullable, fields)
         if type_name is not None:
             return AtomicType(type_name, nullable)
@@ -878,91 +845,19 @@ class PyarrowFieldParser:
         field_id = AtomicInteger(-1)
         fields = []
         for pa_field in pa_schema:
-            pa_field: pyarrow.Field
-            top_id = field_id.increment_and_get()
-            data_type = PyarrowFieldParser.to_paimon_type(pa_field.type, pa_field.nullable)
-            data_type = reassign_field_id(data_type, field_id)
-            description = pa_field.metadata.get(b'description', b'').decode('utf-8') \
-                if pa_field.metadata and b'description' in pa_field.metadata else None
-            fields.append(DataField(top_id, pa_field.name, data_type, description))
+            field = PyarrowFieldParser.to_paimon_field(field_id.increment_and_get(), pa_field)
+            field.type = reassign_field_id(field.type, field_id)
+            fields.append(field)
         return fields
 
     @staticmethod
     def to_avro_type(field_type: pyarrow.DataType, field_name: str,
                      parent_name: str = "record") -> Union[str, Dict[str, Any]]:
-        if pyarrow.types.is_integer(field_type):
-            if (pyarrow.types.is_signed_integer(field_type) and field_type.bit_width <= 32) or \
-                    (pyarrow.types.is_unsigned_integer(field_type) and field_type.bit_width < 32):
-                return "int"
-            else:
-                return "long"
-        elif pyarrow.types.is_float32(field_type):
-            return "float"
-        elif pyarrow.types.is_float64(field_type):
-            return "double"
-        elif pyarrow.types.is_boolean(field_type):
-            return "boolean"
-        elif pyarrow.types.is_string(field_type) or pyarrow.types.is_large_string(field_type):
-            return "string"
-        elif pyarrow.types.is_binary(field_type) or pyarrow.types.is_large_binary(field_type):
-            return "bytes"
-        elif pyarrow.types.is_decimal(field_type):
-            return {
-                "type": "bytes",
-                "logicalType": "decimal",
-                "precision": field_type.precision,
-                "scale": field_type.scale,
-            }
-        elif pyarrow.types.is_date(field_type):
-            return {"type": "int", "logicalType": "date"}
-        elif pyarrow.types.is_time(field_type):
-            return {"type": "int", "logicalType": "time-millis"}
-        elif pyarrow.types.is_timestamp(field_type):
-            unit = field_type.unit
-            if field_type.tz is None:
-                if unit in ('s', 'ms'):
-                    # Avro's coarsest timestamp is millis; seconds map to it
-                    # losslessly, matching Java AvroSchemaConverter (precision<=3).
-                    return {"type": "long", "logicalType": "timestamp-millis"}
-                elif unit == 'us':
-                    return {"type": "long", "logicalType": "timestamp-micros"}
-                else:
-                    raise ValueError(f"Avro does not support pyarrow timestamp with unit {unit}.")
-            else:
-                if unit in ('s', 'ms'):
-                    return {"type": "long", "logicalType": "local-timestamp-millis"}
-                elif unit == 'us':
-                    return {"type": "long", "logicalType": "local-timestamp-micros"}
-                else:
-                    raise ValueError(f"Avro does not support pyarrow timestamp with unit {unit}.")
-        elif pyarrow.types.is_fixed_size_list(field_type) or \
-                pyarrow.types.is_list(field_type) or \
-                pyarrow.types.is_large_list(field_type):
-            value_field = field_type.value_field
-            items = PyarrowFieldParser.to_avro_type(value_field.type, value_field.name, parent_name)
-            if value_field.nullable and not pyarrow.types.is_fixed_size_list(field_type):
-                items = ["null", items]
-            return {"type": "array", "items": items}
-        elif pyarrow.types.is_struct(field_type):
-            nested_name = "{}_{}".format(parent_name, field_name)
-            return PyarrowFieldParser.to_avro_schema(field_type, name=nested_name)
-
-        raise ValueError("Unsupported pyarrow type for Avro conversion: {}".format(field_type))
+        from pypaimon.execution.python.schema.avro import to_avro_type
+        return to_avro_type(field_type, field_name, parent_name)
 
     @staticmethod
-    def to_avro_schema(pyarrow_schema: Union[pyarrow.Schema, pyarrow.StructType],
-                       name: str = "record",
-                       namespace: str = "org.apache.paimon.avro.generated"
-                       ) -> Dict[str, Any]:
-        fields = []
-        for field in pyarrow_schema:
-            avro_type = PyarrowFieldParser.to_avro_type(field.type, field.name, parent_name=name)
-            if field.nullable:
-                avro_type = ["null", avro_type]
-            fields.append({"name": field.name, "type": avro_type})
-        return {
-            "type": "record",
-            "name": name,
-            "namespace": namespace,
-            "fields": fields,
-        }
+    def to_avro_schema(pyarrow_schema: Union[pyarrow.Schema, pyarrow.StructType], name: str = "record",
+                       namespace: str = "org.apache.paimon.avro.generated") -> Dict[str, Any]:
+        from pypaimon.execution.python.schema.avro import to_avro_schema
+        return to_avro_schema(pyarrow_schema, name, namespace)

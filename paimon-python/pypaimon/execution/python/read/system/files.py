@@ -19,6 +19,8 @@ from typing import Any, List, Optional
 
 import pyarrow
 
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.table_paths import manifest_data_file_path
 from pypaimon.execution.python.schema.data_file import data_file_fields
 from pypaimon.execution.python.utils.string_utils import render_object, render_value
 from pypaimon.utils.path import format_identifier
@@ -98,7 +100,7 @@ def build_rows(table, predicate) -> pyarrow.Table:
     if snapshot is None:
         return _empty_table()
 
-    entries = table.manifest_file_reader().read_snapshot(snapshot, drop_stats=False)
+    entries = ManifestFileManager(table).read_snapshot(snapshot, drop_stats=False)
 
     rows = {
         "partition": [],
@@ -123,13 +125,13 @@ def build_rows(table, predicate) -> pyarrow.Table:
         "write_cols": [],
     }
 
-    metadata = table.metadata_reader()
+    paths = table.path_factory()
     columns = [field.name for field in table.fields]
     for entry in entries:
         meta = entry.file
         rows["partition"].append(_render_partition(entry.partition))
         rows["bucket"].append(int(entry.bucket))
-        rows["file_path"].append(metadata.data_file_path(entry))
+        rows["file_path"].append(manifest_data_file_path(paths, entry))
         rows["file_format"].append(format_identifier(meta.file_name))
         rows["schema_id"].append(int(meta.schema_id))
         rows["level"].append(int(meta.level))
@@ -138,7 +140,7 @@ def build_rows(table, predicate) -> pyarrow.Table:
         rows["min_key"].append(_render_key(meta.min_key))
         rows["max_key"].append(_render_key(meta.max_key))
 
-        nulls, lower, upper = _file_stats(table, meta, metadata.schema(meta.schema_id))
+        nulls, lower, upper = _file_stats(table, meta, table.schema_manager.get_schema(meta.schema_id))
         rows["null_value_counts"].append(_render_null_counts(nulls, columns))
         rows["min_value_stats"].append(_render_stats_map(lower, columns, table.fields))
         rows["max_value_stats"].append(_render_stats_map(upper, columns, table.fields))

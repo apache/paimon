@@ -17,6 +17,7 @@
 
 import json
 import unittest
+from contextlib import closing
 from datetime import date, datetime
 from decimal import Decimal
 import os
@@ -31,7 +32,9 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.tests.commit_utils import python_messages
+from pypaimon.tests.table_utils import schema_file_path
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options import CoreOptions
 from pypaimon import CatalogFactory
@@ -47,12 +50,12 @@ from pypaimon import Schema
 from pypaimon.common.json_util import JSON
 from pypaimon.execution.python.globalindex.bitmap.bitmap_index_writer import BITMAP_IDENTIFIER
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
-from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
+from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder, _IndexBuildContext
 from pypaimon.execution.python.globalindex.btree.btree_file_footer import BTreeFileFooter
 from pypaimon.execution.python.globalindex.btree.btree_index_writer import BTREE_IDENTIFIER
 from pypaimon.execution.python.globalindex.key_serializer import create_serializer
 from pypaimon.execution.python.globalindex.full_text_options import NativeFullTextIndexOptions
-from pypaimon.globalindex.full_text_options import FULL_TEXT_IDENTIFIER
+from pypaimon.globalindex.index_types import FULL_TEXT_IDENTIFIER
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.globalindex.sorted_index_file_meta import SortedIndexFileMeta
 from pypaimon.execution.python.write.native_full_text_index_writer import NativeFullTextIndexWriter
@@ -64,7 +67,7 @@ from pypaimon.execution.python.globalindex.vindex.vindex_vector_index_writer imp
 )
 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import DataEvolutionGlobalIndexScanner
 from pypaimon.index.index_file_meta import IndexFileMeta
-from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+from pypaimon.execution.python.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.schema.data_types import ArrayType, AtomicType, RowType
 from pypaimon.tests.data_evolution_test_helpers import (
     BatchModeMixin,
@@ -72,7 +75,115 @@ from pypaimon.tests.data_evolution_test_helpers import (
 )
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.utils.range import Range
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.parametrize('kind,execution', [('full-text', 'local'), ('ivf-flat', 'local'), ('ivf-flat', 'ray')])
+def test_python_index_commit_rejects_an_update_to_the_planned_column(tmp_path, monkeypatch, kind, execution):
+    from pypaimon.tests.index import sorted_index_build_test as indexes
+    from pypaimon.tests.integrations.ray_index_build_test import _Ray
+
+    vector = kind == 'ivf-flat'
+    pytest.importorskip('paimon_vindex' if vector else 'paimon_ftindex')
+    if execution == 'ray':
+        monkeypatch.setitem(sys.modules, 'ray', _Ray())
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
+    catalog.create_database('default', True)
+    dtype = pa.list_(pa.float32()) if vector else pa.string()
+    schema = pa.schema([('id', pa.int32()), ('value', dtype)])
+    table = indexes._create(catalog, schema=schema)
+    values = [[1., 0.], [0., 1.], [1., 1.]] if vector else ['dog', 'house', 'car']
+    indexes._append(table, [dict(id=i, value=v) for i, v in enumerate(values)], schema)
+    options = {'ivf-flat.dimension': '2', 'ivf-flat.nlist': '1'} if vector else {}
+    messages = GlobalIndexBuilder(table, 'value', kind, options=options).build(execution=execution)
+    assert messages
+    indexes._assert_index_source(indexes._message_files(messages), table.latest_snapshot().id, table.table_schema.id)
+    builder = table.new_batch_write_builder()
+    update = pa.table({'_ROW_ID': [0], 'value': pa.array([[-1., 0.]] if vector else ['animal'], type=dtype)})
+    with closing(builder.new_commit()) as commit:
+        commit.commit(builder.new_update().update_by_arrow_with_row_id(update))
+    before = table.latest_snapshot().id
+    with closing(table.new_batch_write_builder().new_commit()) as commit:
+        with pytest.raises(RuntimeError, match='Global index source conflict'):
+            commit.commit(messages)
+    assert table.latest_snapshot().id == before
+    assert not IndexManifestFile(table).read_snapshot(table.latest_snapshot())
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.parametrize('execution', ['local', 'ray'])
+def test_python_shards_use_the_same_plan_after_an_append(tmp_path, monkeypatch, execution):
+    from pypaimon.read.table_scan import TableScan
+    from pypaimon.tests.index import sorted_index_build_test as indexes
+    from pypaimon.tests.integrations.ray_index_build_test import _Ray
+
+    pytest.importorskip('paimon_vindex')
+    if execution == 'ray':
+        monkeypatch.setitem(sys.modules, 'ray', _Ray())
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
+    catalog.create_database('default', True)
+    schema = pa.schema([('id', pa.int32()), ('value', pa.list_(pa.float32()))])
+    table = indexes._create(catalog, schema=schema)
+    rows = [dict(id=i, value=[float(i), 1.]) for i in range(4)]
+    indexes._append(table, rows, schema)
+    plan = table.new_read_builder().new_scan().plan(all_files=True)
+    indexes._append(table, rows, schema)
+    options = {'ivf-flat.dimension': '2', 'ivf-flat.nlist': '1', 'global-index.row-count-per-shard': '2',
+               'global-index.build.parallelism': '2'}
+    with patch.object(TableScan, 'plan', return_value=plan) as plan_scan:
+        messages = GlobalIndexBuilder(table, 'value', 'ivf-flat', options=options).build(execution=execution)
+    plan_scan.assert_called_once_with(all_files=True)
+    files = indexes._message_files(messages)
+    indexes._assert_index_source(files, plan.snapshot_id, table.table_schema.id)
+    assert [(f.global_index_meta.row_range_start, f.global_index_meta.row_range_end)
+            for f in files] == [(0, 1), (2, 3)]
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.parametrize('kind', ['bitmap', 'btree'])
+def test_python_skips_legacy_timestamp_keys_truncated_to_microseconds(tmp_path, kind):
+    from pypaimon.execution.python.globalindex.key_serializer import TimestampSerializer
+    from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
+    from pypaimon.tests.index import sorted_index_build_test as indexes
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
+    catalog.create_database('default', True)
+    schema = pa.schema([('id', pa.int32()), ('value', pa.timestamp('ns'))])
+    table = indexes._create(catalog, schema=schema)
+    values = pa.array([255000000, 255000001], type=pa.timestamp('ns')).to_pylist()
+    indexes._append(table, [dict(id=i, value=v) for i, v in enumerate(values)], schema)
+    # Old Python builds stored both keys at microsecond precision and only
+    # recorded the scan snapshot in the manifest.
+    with patch.object(TimestampSerializer, 'serialize', TimestampSerializer(6).serialize):
+        messages = GlobalIndexBuilder(table, 'value', kind).build()
+    for file in indexes._message_files(messages):
+        file.global_index_meta.source_meta = DataEvolutionIndexSourceMeta(1).serialize()
+    indexes._commit(table, messages)
+    p = table.new_read_builder().new_predicate_builder()
+    assert indexes._ids(table, p.equal('value', values[1])) == [1]
+    assert indexes._ids(table, p.less_than('value', values[1])) == [0]
+
+
+@pytest.mark.execution_defaults
+def test_python_build_requires_the_planned_snapshot_for_nonempty_splits(tmp_path):
+    from pypaimon.read.table_scan import TableScan
+    from pypaimon.table.source.plan import SplitPlan
+    from pypaimon.tests.index import sorted_index_build_test as indexes
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
+    catalog.create_database('default', True)
+    table = indexes._create(catalog)
+    indexes._append(table, indexes.ROWS)
+    splits = table.new_read_builder().new_scan().plan(all_files=True).splits()
+    builder = GlobalIndexBuilder(table, 'name', 'bitmap')
+    with patch.object(TableScan, 'plan', return_value=SplitPlan([])):
+        assert builder.build() == []
+    for snapshot_id in (None, 999):
+        with patch.object(TableScan, 'plan', return_value=SplitPlan(splits, snapshot_id)):
+            with pytest.raises(RuntimeError, match='snapshot'):
+                builder.build()
+    assert not indexes._files(table)
 
 
 class _FakeFile:
@@ -324,7 +435,7 @@ class GlobalIndexBuildTest(
         finally:
             commit.close()
         self.assertEqual(len(centroid_files), table.drop_global_index('embedding', 'ivf-flat'))
-        self.assertEqual([], table.metadata_reader().index_entries())
+        self.assertEqual([], IndexManifestFile(table).read_snapshot(table.latest_snapshot()))
 
     @pytest.mark.usefixtures("index_catalog")
     def test_vector_build_preserves_field_option_formats(self):
@@ -475,7 +586,7 @@ class GlobalIndexBuildTest(
     def test_full_text_build_and_raw_fallback_share_field_options(self):
         from pypaimon.execution.python.read.search.full_text_read import DataEvolutionFullTextRead
         from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
-        from pypaimon.table.source.full_text_search_split import RawFullTextSearchSplit
+        from pypaimon.execution.python.read.search.full_text_search_split import RawFullTextSearchSplit
 
         schema = pa.schema([('id', pa.int32()), ('content', pa.string())])
         configurations = {
@@ -543,7 +654,8 @@ class GlobalIndexBuildTest(
                     commit.close()
                 # Both deleted keys and the live key belong to index coverage.
                 self.assertEqual(1, table.create_global_index('name', index_type=kind))
-                entries = [e for e in table.metadata_reader().index_entries() if e.index_file.index_type == kind]
+                entries = IndexManifestFile(table).read_snapshot(
+                    table.latest_snapshot(), lambda e: e.index_file.index_type == kind)
                 self.assertEqual(3, sum(e.index_file.row_count for e in entries))
                 self.assertEqual([(0, 2)], [(e.index_file.global_index_meta.row_range_start,
                                             e.index_file.global_index_meta.row_range_end) for e in entries])
@@ -607,7 +719,7 @@ class GlobalIndexBuildTest(
         snapshot = table.snapshot_manager().get_latest_snapshot()
         self.assertIsNotNone(snapshot.index_manifest)
 
-        entries = table.metadata_reader().index_entries(snapshot)
+        entries = IndexManifestFile(table).read_snapshot(snapshot)
         self.assertEqual(2, len(entries))
         self.assertEqual({'btree'}, {e.index_file.index_type for e in entries})
         self.assertEqual({0}, {e.index_file.global_index_meta.row_range_start for e in entries})
@@ -681,12 +793,11 @@ class GlobalIndexBuildTest(
         )
 
         self.assertEqual(2, table.drop_global_index('id', dry_run=True))
-        self.assertEqual(2, len(table.metadata_reader().index_entries(
-            table.snapshot_manager().get_latest_snapshot())))
+        self.assertEqual(2, len(IndexManifestFile(table).read_snapshot(table.latest_snapshot())))
 
         self.assertEqual(2, table.drop_global_index('id'))
         latest_snapshot = table.snapshot_manager().get_latest_snapshot()
-        self.assertEqual([], table.metadata_reader().index_entries(latest_snapshot))
+        self.assertEqual([], IndexManifestFile(table).read_snapshot(latest_snapshot))
 
         index_read_builder = table_indexes.new_read_builder()
         index_table = index_read_builder.new_read().to_arrow(
@@ -738,7 +849,7 @@ class GlobalIndexBuildTest(
         )
         self.assertEqual(
             [],
-            table.metadata_reader().index_entries(table.snapshot_manager().get_latest_snapshot()),
+            IndexManifestFile(table).read_snapshot(table.latest_snapshot()),
         )
 
     def test_create_bitmap_global_index_from_python(self):
@@ -764,7 +875,7 @@ class GlobalIndexBuildTest(
 
         self.assertEqual(3, added)
         snapshot = table.snapshot_manager().get_latest_snapshot()
-        entries = table.metadata_reader().index_entries(snapshot)
+        entries = IndexManifestFile(table).read_snapshot(snapshot)
         self.assertEqual(3, len(entries))
         self.assertEqual({'bitmap'}, {e.index_file.index_type for e in entries})
         self.assertEqual([1, 2, 2],
@@ -853,7 +964,7 @@ class GlobalIndexBuildTest(
         self.assertEqual(1, table.create_global_index('id'))
 
         snapshot = table.snapshot_manager().get_latest_snapshot()
-        entries = table.metadata_reader().index_entries(snapshot)
+        entries = IndexManifestFile(table).read_snapshot(snapshot)
         self.assertEqual(1, len(entries))
         external_path = entries[0].index_file.external_path
         self.assertIsNotNone(external_path)
@@ -873,7 +984,7 @@ class GlobalIndexBuildTest(
         ))
         self.assertEqual(4, table.create_global_index('id', options={'sorted-index.records-per-file': '1'}))
         snapshot = table.snapshot_manager().get_latest_snapshot()
-        paths = [entry.index_file.external_path for entry in table.metadata_reader().index_entries(snapshot)]
+        paths = [entry.index_file.external_path for entry in IndexManifestFile(table).read_snapshot(snapshot)]
         self.assertTrue(all(table.file_io.exists(path) for path in paths))
         allocated = [path.rsplit('/', 1)[0] for path in paths]
         self.assertEqual(2, allocated.count(roots[0]))
@@ -895,12 +1006,12 @@ class GlobalIndexBuildTest(
 
         self.assertEqual(2, table.create_global_index('id', options=options))
         snapshot = table.snapshot_manager().get_latest_snapshot()
-        self.assertEqual(2, len(table.metadata_reader().index_entries(snapshot)))
+        self.assertEqual(2, len(IndexManifestFile(table).read_snapshot(snapshot)))
 
         self.assertEqual(0, table.create_global_index('id', options=options))
 
         latest_snapshot = table.snapshot_manager().get_latest_snapshot()
-        self.assertEqual(2, len(table.metadata_reader().index_entries(latest_snapshot)))
+        self.assertEqual(2, len(IndexManifestFile(table).read_snapshot(latest_snapshot)))
 
         self._write_arrow(table, pa.table(
             {
@@ -915,7 +1026,7 @@ class GlobalIndexBuildTest(
         self.assertEqual(1, table.create_global_index('id', options=options))
         latest_snapshot = table.snapshot_manager().get_latest_snapshot()
         entries = sorted(
-            table.metadata_reader().index_entries(latest_snapshot),
+            IndexManifestFile(table).read_snapshot(latest_snapshot),
             key=lambda entry: (
                 entry.index_file.global_index_meta.row_range_start,
                 entry.index_file.file_name,
@@ -934,8 +1045,7 @@ class GlobalIndexBuildTest(
         self.assertEqual(0, table.create_global_index('id', options=options))
         self.assertEqual(
             3,
-            len(table.metadata_reader().index_entries(
-                table.snapshot_manager().get_latest_snapshot())),
+            len(IndexManifestFile(table).read_snapshot(table.latest_snapshot())),
         )
 
     def test_create_btree_global_index_for_java_scalar_types(self):
@@ -1033,7 +1143,7 @@ class GlobalIndexBuildTest(
         self.assertTrue(fake_writer.closed)
 
         snapshot = table.snapshot_manager().get_latest_snapshot()
-        entries = table.metadata_reader().index_entries(snapshot)
+        entries = IndexManifestFile(table).read_snapshot(snapshot)
         self.assertEqual(1, len(entries))
         entry = entries[0]
         self.assertEqual('ivf-flat', entry.index_file.index_type)
@@ -1137,7 +1247,7 @@ class GlobalIndexBuildTest(
 
         snapshot = table.snapshot_manager().get_latest_snapshot()
         entries = sorted(
-            table.metadata_reader().index_entries(snapshot),
+            IndexManifestFile(table).read_snapshot(snapshot),
             key=lambda entry: entry.index_file.global_index_meta.row_range_start,
         )
         self.assertEqual(
@@ -1231,7 +1341,7 @@ class GlobalIndexBuildTest(
 
         snapshot = table.snapshot_manager().get_latest_snapshot()
         entries = sorted(
-            table.metadata_reader().index_entries(snapshot),
+            IndexManifestFile(table).read_snapshot(snapshot),
             key=lambda entry: entry.index_file.global_index_meta.row_range_start,
         )
         self.assertEqual(
@@ -1311,7 +1421,7 @@ class GlobalIndexBuildTest(
 
         snapshot = table.snapshot_manager().get_latest_snapshot()
         entries = sorted(
-            table.metadata_reader().index_entries(snapshot),
+            IndexManifestFile(table).read_snapshot(snapshot),
             key=lambda entry: entry.index_file.global_index_meta.row_range_start,
         )
         self.assertEqual(
@@ -1427,7 +1537,7 @@ class GlobalIndexBuildTest(
         legacy_options = dict(table.table_schema.options)
         legacy_options['bucket'] = str(bucket)
         legacy_schema = table.table_schema.copy(new_options=legacy_options)
-        schema_file = table.schema_manager._to_schema_path(legacy_schema.id)
+        schema_file = schema_file_path(table, legacy_schema.id)
         table.file_io.overwrite_file_utf8(
             schema_file, JSON.to_json(legacy_schema, indent=2))
 
@@ -1809,13 +1919,15 @@ class GenericIndexStreamingTest(unittest.TestCase):
         self.builder._create_generic_index_writer = Mock(return_value=self.writer)
         self.read = Mock()
         self.read.to_arrow.side_effect = AssertionError('Must not materialize a shard')
+        self.context = _IndexBuildContext(self.builder, Mock(), self.read, b"source")
         self.events = []
 
     def _index_paths(self, roots=None):
-        from pypaimon.table.paths import TablePaths
+        from pypaimon.execution.python.table_paths import PythonTablePaths
         table = self.builder._table
         table.options = CoreOptions.from_dict({'global-index.external-paths': ','.join(roots or [])})
-        table.path_factory.return_value = TablePaths('/unused', table.options)
+        table.table_path = '/unused'
+        table.path_factory.return_value = PythonTablePaths(table)
         return IndexPathProvider(table)
 
     def _batch(self, values, row_ids):
@@ -1838,11 +1950,9 @@ class GenericIndexStreamingTest(unittest.TestCase):
         self.read._to_managed_arrow_batch_reader.return_value = _ClosableArrowBatchReader.from_batches(
             self.schema, self.generator)
         module = 'pypaimon.execution.python.globalindex.create_global_index'
-        with patch(module + '._split_by_global_index_shard', return_value=[
-            (_FakeSplit([]), Range(10, 19)),
-        ]), patch(module + '._to_index_manifest_entries', return_value=[]):
+        with patch(module + '._to_index_manifest_entries', return_value=[]):
             return self.builder._build_generic_index(
-                [], [], Mock(), self.read, self._index_paths())
+                [(_FakeSplit([]), Range(10, 19))], self.context, self._index_paths())
 
     def test_batches_are_written_before_reading_the_next_batch(self):
         self.builder._index_type = 'lucene'
@@ -1973,11 +2083,8 @@ class GenericIndexStreamingTest(unittest.TestCase):
                     active -= 1
 
         self.builder._build_generic_shard = Mock(side_effect=build_shard)
-        module = 'pypaimon.execution.python.globalindex.create_global_index'
         roots = ['file:///a', 'file:///b']
-        with patch(module + '._split_by_global_index_shard', return_value=shards):
-            messages = self.builder._build_generic_index(
-                [], [], Mock(), self.read, self._index_paths(roots))
+        messages = self.builder._build_generic_index(shards, self.context, self._index_paths(roots))
 
         self.assertEqual(2, max_active)
         self.assertEqual(
@@ -2018,11 +2125,8 @@ class GenericIndexStreamingTest(unittest.TestCase):
             raise RuntimeError('injected shard failure')
 
         self.builder._build_generic_shard = Mock(side_effect=build_shard)
-        module = 'pypaimon.execution.python.globalindex.create_global_index'
-        with patch(module + '._split_by_global_index_shard', return_value=shards), \
-                self.assertRaisesRegex(RuntimeError, 'injected shard failure'):
-            self.builder._build_generic_index(
-                [], [], Mock(), self.read, self._index_paths())
+        with self.assertRaisesRegex(RuntimeError, 'injected shard failure'):
+            self.builder._build_generic_index(shards, self.context, self._index_paths())
 
         self.builder._table.file_io.delete_quietly.assert_called_once_with(
             '/index/completed.index')
@@ -2069,12 +2173,9 @@ class GenericIndexStreamingTest(unittest.TestCase):
                     raise RuntimeError("can't start new thread")
             return real_start(thread)
 
-        module = 'pypaimon.execution.python.globalindex.create_global_index'
-        with patch(module + '._split_by_global_index_shard', return_value=shards), \
-                patch.object(threading.Thread, 'start', failing_start), \
+        with patch.object(threading.Thread, 'start', failing_start), \
                 self.assertRaisesRegex(RuntimeError, "can't start new thread"):
-            self.builder._build_generic_index(
-                [], [], Mock(), self.read, self._index_paths())
+            self.builder._build_generic_index(shards, self.context, self._index_paths())
 
         deleted = {
             call[0][0]
@@ -2111,11 +2212,8 @@ class GenericIndexStreamingTest(unittest.TestCase):
             raise RuntimeError('injected shard failure')
 
         self.builder._build_generic_shard = Mock(side_effect=build_shard)
-        module = 'pypaimon.execution.python.globalindex.create_global_index'
-        with patch(module + '._split_by_global_index_shard', return_value=shards), \
-                self.assertRaisesRegex(RuntimeError, 'injected shard failure'):
-            self.builder._build_generic_index(
-                [], [], Mock(), self.read, self._index_paths())
+        with self.assertRaisesRegex(RuntimeError, 'injected shard failure'):
+            self.builder._build_generic_index(shards, self.context, self._index_paths())
 
         self.builder._table.file_io.delete_quietly.assert_called_once_with(
             '/index/completed.index')

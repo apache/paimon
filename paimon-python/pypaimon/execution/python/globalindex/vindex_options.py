@@ -20,10 +20,24 @@
 import math
 from typing import Dict, Mapping, Optional
 
-from pypaimon.globalindex.vindex_options import _is_float_type
-from pypaimon.schema.data_types import ArrayType, DataType, VectorType
+from pypaimon.schema.data_types import ArrayType, AtomicType, DataType, VectorType
 
 DEFAULT_DIMENSION = 128
+NPROBE_PARAMETER = "ivf.nprobe"
+L_SEARCH_PARAMETER = "diskann.l_search"
+READ_PARALLELISM_PARAMETER = "vindex.read.parallelism"
+
+
+def is_multi_vector_type(data_type: DataType) -> bool:
+    return (isinstance(data_type, ArrayType) and isinstance(data_type.element, (ArrayType, VectorType))
+            and _is_float_type(data_type.element.element))
+
+
+def _is_float_type(data_type: DataType) -> bool:
+    return (
+        isinstance(data_type, AtomicType)
+        and data_type.type.upper() == "FLOAT"
+    )
 
 
 def native_options(

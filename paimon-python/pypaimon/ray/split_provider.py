@@ -27,15 +27,16 @@ bridge (which already has a fully resolved ``TableRead``).
 
 import heapq
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
 from copy import copy
 from functools import partial
 from operator import itemgetter
 from typing import Dict, Iterable, List, Optional, Union
 
-from pypaimon.common.read_support import _add_row_kind_to_schema
+from pypaimon.common.read_projection import _add_row_kind_to_schema
 from pypaimon.table.source.indexed_split import IndexedSplit, has_nested_selection
-from pypaimon.table.source.plan import ScanPlan, is_native_plan, resolve_read_input
-from pypaimon.table.source.split import DataSplit, PlannedSplit, is_native_split
+from pypaimon.table.source.plan import ScanPlan, plan_splits, resolve_read_input
+from pypaimon.table.source.split import DataSplit, PlannedSplit, is_native_split, split_metadata
 from pypaimon.table.table import Table
 from pypaimon.utils.path import to_file_io_path
 
@@ -72,7 +73,7 @@ def _chunk_row_count(splits, table):
     total = 0
     for split in splits:
         if table is not None and (isinstance(split, IndexedSplit) or has_nested_selection(split)):
-            rows = table._read_builder_type.selected_row_count(table, split)
+            rows = table._read.read_split(table, split).merged_row_count()
         else:
             count = getattr(split, "merged_row_count", None)
             rows = count() if count is not None else None
@@ -88,10 +89,7 @@ def _chunk_metadata(splits, table=None):
     else:
         paths = []
         for split in splits:
-            if is_native_split(split):
-                paths.extend(to_file_io_path(file.path) for file in split.files())
-            else:
-                paths.extend(getattr(split, "file_paths", None) or [])
+            paths.extend(getattr(split_metadata(split), "file_paths", None) or [])
     return _chunk_row_count(splits, table), _estimated_size(splits), paths
 
 
@@ -127,8 +125,8 @@ class SplitProvider(ABC):
     _worker_options = {}
 
     def _read_schema(self):
-        from pypaimon.schema.data_types import PyarrowFieldParser
-        return PyarrowFieldParser.from_paimon_schema(self.read_type())
+        from pypaimon.common.read_projection import table_arrow_schema
+        return table_arrow_schema(self.table(), self.read_type())
 
     def arrow_schema(self):
         from pypaimon.common.read_projection import output_schema
@@ -260,6 +258,9 @@ class CatalogSplitProvider(SplitProvider):
             table = catalog.get_table(self._table_identifier)
             dynamic_options = {}
             if self._snapshot_id is not None:
+                if self._for_merge:
+                    from pypaimon.snapshot.time_travel_util import full_snapshot_options
+                    dynamic_options = full_snapshot_options(table.options())
                 dynamic_options["scan.snapshot-id"] = str(self._snapshot_id)
             if self._tag_name is not None:
                 dynamic_options["scan.tag-name"] = self._tag_name
@@ -298,8 +299,7 @@ class CatalogSplitProvider(SplitProvider):
 
     def splits(self) -> List[PlannedSplit]:
         self._ensure_planned()
-        splits = self._splits_cached
-        return splits.splits() if is_native_plan(splits) else splits
+        return plan_splits(self._splits_cached)
 
     def read_input(self):
         self._ensure_planned()
@@ -352,7 +352,7 @@ class PreResolvedSplitProvider(SplitProvider):
                  include_row_kind: bool = False, **options):
         self._splits = resolve_read_input(splits)
         self._table = table
-        self._read_type = read_type
+        self._read_type = list(read_type) if isinstance(read_type, Iterator) else read_type
         self._predicate = predicate
         self._limit = limit
         self._output_projection = output_projection
@@ -363,11 +363,17 @@ class PreResolvedSplitProvider(SplitProvider):
         return self._table
 
     def splits(self) -> List[PlannedSplit]:
-        splits = self._splits
-        return splits.splits() if is_native_plan(splits) else splits
+        return plan_splits(self._splits)
 
     def read_input(self):
-        return self._splits
+        # Explicit lists belong to the caller and can change before task creation.
+        splits = self._splits
+        if isinstance(splits, (list, tuple)) and splits and all(map(is_native_split, splits)):
+            from pypaimon_rust import Plan
+            snapshot = splits[0].snapshot_id()
+            if all(split.snapshot_id() == snapshot for split in splits):
+                return Plan(snapshot, splits)
+        return splits
 
     def read_type(self):
         return self._read_type

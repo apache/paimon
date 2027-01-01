@@ -44,32 +44,30 @@ def time_keys(values, time_type):
     return _time_search_keys(values, time_type).to_numpy(zero_copy_only=False)
 
 
-def payload_reader():
-    """Share decoded groups across all payload reads in a temporal join."""
+def payload_cache():
     from pypaimon.execution.python.read.reader.format_pyarrow_reader import _DecodedRowGroupCache
+    return _DecodedRowGroupCache(64 * 1024 * 1024)
+
+
+def _payload_reader(builder, cache):
     from pypaimon.common.read_projection import OutputProjection
     from pypaimon.read.table_read import TableRead
-    cache = _DecodedRowGroupCache(64 * 1024 * 1024)
-
-    def new_read(builder):
-        paths = builder._output_name_paths()
-        if paths is None:
-            read = builder.new_read()
-        else:
-            # Python Data Evolution readers need the whole ROW. Extract the
-            # requested leaves with the regular output projection after masking.
-            columns = [(field.name, path) for field, path in zip(builder._output_fields(), paths)]
-            roots = list(dict.fromkeys(path[0] for path in paths))
-            fields = builder.table.new_read_builder().with_projection(roots).read_type()
-            read = TableRead(builder.table, builder._predicate, fields,
-                             output_projection=OutputProjection(columns, named=True))
-        read._execution._parquet_row_group_cache = cache
-        return read
-
-    return new_read
+    paths = builder._output_name_paths()
+    if paths is None:
+        read = builder.new_read()
+    else:
+        # Python Data Evolution readers need the whole ROW. Extract the
+        # requested leaves with the regular output projection after masking.
+        columns = [(field.name, path) for field, path in zip(builder._output_fields(), paths)]
+        roots = list(dict.fromkeys(path[0] for path in paths))
+        fields = builder.table.new_read_builder().with_projection(roots).read_type()
+        read = TableRead(builder.table, builder._predicate, fields,
+                         output_projection=OutputProjection(columns, named=True))
+    read._execution._parquet_row_group_cache = cache
+    return read
 
 
-def metadata_read(query, plan_builder, key_columns, output_columns):
+def metadata_read(query, plan_builder, key_columns, output_columns, plan):
     table = plan_builder.table
     splits, masking = _plan_with_internal_row_id(
         plan_builder,
@@ -86,8 +84,7 @@ def metadata_read(query, plan_builder, key_columns, output_columns):
     read_projection = list(dict.fromkeys(
         output_columns + dependencies))
     read_builder = table.new_read_builder().with_projection(read_projection)
-    if query._predicate is not None:
-        read_builder = read_builder.with_filter(query._predicate)
+    query._apply_filters(read_builder)
     if query._limit is not None:
         read_builder = read_builder.with_limit(query._limit)
 
@@ -107,7 +104,7 @@ def metadata_read(query, plan_builder, key_columns, output_columns):
     return read_builder, splits
 
 
-def payload_read(query, plan_builder, read_projection, new_read, schema, visible_paths):
+def payload_read(query, plan_builder, read_projection, cache, schema, visible_paths, keys):
     table = plan_builder.table
     splits, masking = _plan_with_internal_row_id(
         plan_builder,
@@ -140,16 +137,15 @@ def payload_read(query, plan_builder, read_projection, new_read, schema, visible
     read_projection = list(dict.fromkeys(
         read_projection + dependencies + [_ROW_ID]))
     builder = table.new_read_builder().with_projection(read_projection)
-    if query._predicate is not None:
-        builder = builder.with_filter(query._predicate)
-    read = new_read(builder)
+    query._apply_filters(builder)
+    read = _payload_reader(builder, cache)
     physical_schema = PyarrowFieldParser.from_paimon_schema(
         read.read_type)
     effective_schema = _effective_masked_schema(
         physical_schema, masking)
     schema = _project_effective_schema(
         schema, visible_paths, effective_schema, masking)
-    return read, splits, schema
+    return read, splits, schema, None
 
 
 def _plan_with_internal_row_id(
@@ -435,6 +431,10 @@ def anchor_keys(metadata, on, by, time_type):
 
 
 def build_index(source, metadata):
+    order = [(name, "ascending") for name in metadata.column_names]
+    metadata = metadata.take(pc.sort_indices(metadata, sort_keys=order))
+    source._time_keys = time_keys(metadata[source.on].combine_chunks(), source.time_type)
+    source._row_ids = metadata[_ROW_ID].combine_chunks()
     index = {}
     group_columns = [metadata[name].combine_chunks() for name in source.by]
     encode = getattr(pc, "run_end_encode", None)

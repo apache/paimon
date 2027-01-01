@@ -25,7 +25,7 @@ import pytest
 from pypaimon.execution.python.read.reader.format_blob_reader import FormatBlobReader
 from pypaimon.execution.python.read.reader.format_row_reader import FormatRowReader
 from pypaimon.execution.python.write.format_file_writer import write_blob_file, write_row_file
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.execution.python.filesystem.resolving_file_io import ResolvingFileIO
 from pypaimon.common.options import Options
 from pypaimon.schema.data_types import AtomicType, DataField

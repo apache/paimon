@@ -808,6 +808,23 @@ public class DataEvolutionMaterializedTableRefreshTest {
         assertThat(readTarget(target)).isEmpty();
     }
 
+    @Test
+    void testRejectsUnsupportedTargetFileFormat() throws Exception {
+        FileStoreTable csvTarget =
+                createTable(
+                        "csv_target",
+                        dataEvolutionSchema()
+                                .column("id", DataTypes.INT())
+                                .option(CoreOptions.FILE_FORMAT.key(), "csv"));
+
+        assertThatThrownBy(
+                        () ->
+                                new DataEvolutionMaterializedTableRefresh(
+                                        source, csvTarget, INPUT_COLUMNS, row -> row))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("file format csv is unsupported");
+    }
+
     private Catalog openCatalog() {
         Options options = new Options();
         options.set("warehouse", warehouse.toUri().toString());

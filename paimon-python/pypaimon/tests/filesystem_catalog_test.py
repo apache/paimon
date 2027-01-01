@@ -286,6 +286,46 @@ class FileSystemCatalogTest(unittest.TestCase):
         table = catalog.get_table(identifier)
         self.assertEqual(len(table.fields), 2)
 
+    def test_alter_table_rejects_map_key_type_change(self):
+        options = {"warehouse": self.warehouse, "native.enabled": False}
+        catalog = CatalogFactory.create(options.copy())
+        catalog.create_database("db", False)
+        schema = Schema.from_pyarrow_schema(
+            pa.schema([("m", pa.map_(pa.int32(), pa.int32()))]), options={"bucket": "-1"})
+        catalog.create_table("db.t", schema, False)
+
+        with self.assertRaisesRegex(RuntimeError, r"m\.key"):
+            catalog.alter_table("db.t", [SchemaChange.update_column_type(["m", "key"], AtomicType("BIGINT"))])
+        stored = CatalogFactory.create(options).get_table("db.t").table_schema
+        self.assertEqual(stored.id, 0)
+        self.assertEqual(stored.fields, schema.fields)
+
+        catalog.alter_table("db.t", [SchemaChange.update_column_type(["m", "value"], AtomicType("BIGINT"))])
+        updated = catalog.get_table("db.t").field_dict["m"].type
+        self.assertEqual(updated.key, AtomicType("INT", nullable=False))
+        self.assertEqual(updated.value, AtomicType("BIGINT"))
+
+    def test_alter_table_rejects_map_key_field_drop_in_array(self):
+        options = {"warehouse": self.warehouse, "native.enabled": False}
+        catalog = CatalogFactory.create(options.copy())
+        catalog.create_database("db", False)
+        key = pa.struct([("f", pa.int32())])
+        value = pa.struct([("key", pa.int32()), ("f", pa.int32())])
+        schema = Schema.from_pyarrow_schema(
+            pa.schema([("a", pa.list_(pa.map_(key, value)))]), options={"bucket": "-1"})
+        catalog.create_table("db.t", schema, False)
+
+        with self.assertRaisesRegex(RuntimeError, r"a\.element\.KeY\.f"):
+            catalog.alter_table("db.t", [SchemaChange.drop_column(["a", "element", "KeY", "f"])])
+        stored = CatalogFactory.create(options).get_table("db.t").table_schema
+        self.assertEqual(stored.id, 0)
+        self.assertEqual(stored.fields, schema.fields)
+
+        catalog.alter_table("db.t", [
+            SchemaChange.update_column_type(["a", "element", "placeholder", "key"], AtomicType("BIGINT"))])
+        updated = catalog.get_table("db.t").field_dict["a"].type.element
+        self.assertEqual(updated.value.fields[0].type, AtomicType("BIGINT"))
+
     def test_create_table_validates_merge_engine(self):
         catalog = CatalogFactory.create({"warehouse": self.warehouse})
         catalog.create_database("db", False)
@@ -789,6 +829,7 @@ class FileSystemCatalogTest(unittest.TestCase):
                                  {p.spec['dt'] for p in partitions if p.record_count != 2})
 
     def test_list_partitions_preserves_colliding_specs(self):
+        from pypaimon.tests.table_utils import python_table
         from pypaimon.execution.python.rest.rest_exception import NotImplementedException
         from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
 
@@ -821,7 +862,7 @@ class FileSystemCatalogTest(unittest.TestCase):
                 rest_catalog.rest_api = MagicMock()
                 rest_catalog.rest_api.list_partitions_paged.side_effect = NotImplementedException(
                     "partition listing not implemented")
-                rest_catalog.get_table = MagicMock(return_value=table)
+                rest_catalog.get_table = MagicMock(return_value=python_table(table))
                 for reader in [catalog, rest_catalog]:
                     partitions = reader.list_partitions_paged(identifier).elements
                     self.assertEqual(len(partitions), 3)

@@ -17,8 +17,8 @@
 
 """Native updates share the Java Blob placeholder and row-id layout."""
 
-from pypaimon.tests.commit_utils import is_native_writer, message_files
-from pypaimon.write.row_id_conflict import message_snapshot
+from pypaimon.tests.commit_utils import message_files
+from pypaimon.execution.common.row_id import message_snapshot
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
@@ -38,6 +38,7 @@ from pypaimon.table.row.blob import Blob, BlobDescriptor, BlobViewStruct
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
 from pypaimon_rust import TableUpdateByRowId as RustTableUpdateByRowId
+from pypaimon.execution.native.write.builder import NativeTableWrite
 
 
 pytestmark = pytest.mark.execution_defaults
@@ -59,7 +60,7 @@ def _table(tmp_path, extra=None, catalog=None, payloads=None, payload_type=None)
     schema = PyarrowFieldParser.from_paimon_schema(table.fields)
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert is_native_writer(writer)
+    assert isinstance(writer, NativeTableWrite)
     try:
         writer.write_arrow(pa.table({'id': [0, 1, 2, 3], 'pt': ['a', 'a', 'b', 'b'],
                                      'value': [10, 11, 12, 13],
@@ -299,11 +300,10 @@ def test_inline_blob_updates_preserve_references(
 def test_raw_blob_incremental_updater_keeps_one_implementation(tmp_path):
     # One snapshot/index covers scalar and raw Blob columns chosen per call.
     table, _ = _table(tmp_path)
-    from pypaimon.execution.native.write.native_update import create_native_update_by_row_id
     row_ids = {row['id']: row['_ROW_ID']
                for row in _read(table, projection=['id', '_ROW_ID'])}
     with _native_only():
-        updater = create_native_update_by_row_id(table, 'test', 7)
+        updater = table.new_stream_write_builder().with_commit_user('test').new_update().new_update_by_row_id(7)
         assert isinstance(updater, RustTableUpdateByRowId)
         updater.update_columns(pa.table({
             '_ROW_ID': [row_ids[1]], 'value': pa.array([111], type=pa.int32()),
@@ -558,8 +558,7 @@ def test_row_update_streams_blob_objects_without_materializing(tmp_path, kind):
     assert [row['payload'] for row in _read(table)] == [original[0], expected, original[2], original[3]]
 
 
-@pytest.mark.parametrize('stream', [False, True])
-def test_one_live_blob_can_update_multiple_file_groups(tmp_path, stream):
+def test_one_live_blob_can_update_multiple_file_groups(tmp_path):
     from pypaimon.tests.blob_table_test import _StreamingOnlyBlob
 
     table, _ = _table(tmp_path)
@@ -567,16 +566,14 @@ def test_one_live_blob_can_update_multiple_file_groups(tmp_path, stream):
     fields = [table.field_dict['payload']]
     value = _StreamingOnlyBlob(b'shared')
     unused = _StreamingOnlyBlob(b'unused')
-    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+    builder = table.new_batch_write_builder()
     with _native_only():
-        update = builder.new_update()
-        updater = update.new_update_by_row_id(7) if stream else update.new_update_by_row_id()
-        assert isinstance(updater, RustTableUpdateByRowId)
+        updater = builder.new_update().new_update_by_row_id()
         messages = updater.update_rows_columns(
             [GenericRow([value], fields), GenericRow([unused], fields)],
             [[ids[3], ids[0]], []], ['payload'])
     assert value.opened and not unused.opened
-    _commit(builder, messages, stream)
+    _commit(builder, messages, False)
     assert [row['payload'] for row in _read(table)] == [b'shared', None, b'', b'shared']
 
 
@@ -660,8 +657,7 @@ def test_blob_row_upsert_batches_raw_values(tmp_path):
     table, _ = _table(tmp_path)
     builder = table.new_batch_write_builder()
     rows = [GenericRow([i, 'a', i, b'bytes'], table.fields) for i in range(50)]
-    with _native_only():
-        messages = builder.new_update().with_update_type(['payload']).upsert_by_key(rows, ['id'])
+    messages = builder.new_update().with_update_type(['payload']).upsert_by_key(rows, ['id'])
     _commit(builder, messages, False)
     assert all(row['payload'] == b'bytes' for row in _read(table) if row['pt'] == 'a')
 

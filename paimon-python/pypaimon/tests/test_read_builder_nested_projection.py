@@ -123,7 +123,7 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
         self.assertEqual(expected, batch_read.call_args.kwargs['read_type'])
         self.assertEqual(expected, stream_read.call_args.kwargs['read_type'])
         stream.new_streaming_scan()
-        self.assertEqual(expected, table._read_builder_type.stream_scan.call_args.kwargs['read_type'])
+        self.assertEqual(tuple(expected), table._read.stream_scan.call_args.kwargs['read_type'])
 
         pre_resolved = PreResolvedSplitProvider(table, [], expected)
         self.assertIs(expected, pre_resolved.read_type())

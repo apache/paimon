@@ -24,6 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.tests.split_utils import split_bucket, split_ranges
 from pypaimon.execution.python.read.predicate import evaluate
@@ -211,7 +212,7 @@ def _pk_sorted_index(catalog, index_type, covered=True, bucket_index=True):
     from pypaimon.index.index_file_meta import IndexFileMeta
     from pypaimon.execution.python.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourceFile
     from pypaimon.execution.python.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
-    from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+    from pypaimon.execution.python.manifest.index_manifest_entry import IndexManifestEntry
     from pypaimon.execution.python.common.external_path_provider import IndexPathProvider
     from pypaimon.execution.python.globalindex.btree.btree_index_writer import BTreeIndexWriter
     from pypaimon.execution.python.globalindex.key_serializer import create_serializer
@@ -253,8 +254,8 @@ def test_python_pk_sorted_index_refines_splits_at_selected_snapshot(catalog, cov
     table, schema, entry = _pk_sorted_index(catalog, 'btree', covered, bucket_index)
     write(table, [{'id': 2, 'v': 99, 'pt': 'a/b%'}], schema)
     predicate = table.new_read_builder().new_predicate_builder().equal('v', 20)
-    with patch('pypaimon.table.metadata_reader.TableMetadataReader.index_entries',
-               return_value=[entry]) as scan_index, \
+    with patch.object(IndexManifestFile, 'read_snapshot',
+                      return_value=[entry]) as scan_index, \
             patch('pypaimon.execution.python.read.split_read.RowIdFilterRecordBatchReader',
                   side_effect=AssertionError('Parquet must read physical ranges directly')):
         plan, rows = read(table.copy({'scan.version': '1'}), predicate)
@@ -264,7 +265,7 @@ def test_python_pk_sorted_index_refines_splits_at_selected_snapshot(catalog, cov
     assert any(isinstance(split, IndexedSplit) for split in plan.splits()) == covered
     # The latest snapshot includes a newer version. Index pruning must not
     # resurrect the old matching version from a merge-required split.
-    with patch('pypaimon.table.metadata_reader.TableMetadataReader.index_entries', return_value=[entry]):
+    with patch.object(IndexManifestFile, 'read_snapshot', return_value=[entry]):
         assert read(python_table(table), predicate)[1] == []
 
 
@@ -276,7 +277,7 @@ def test_pk_sorted_index_does_not_truncate_integer_comparisons(catalog, index_ty
 
     table, _, entry = _pk_sorted_index(catalog, index_type)
     pb = table.new_read_builder().new_predicate_builder()
-    with patch('pypaimon.table.metadata_reader.TableMetadataReader.index_entries', return_value=[entry]):
+    with patch.object(IndexManifestFile, 'read_snapshot', return_value=[entry]):
         plan, rows = read(table, pb.equal('v', 20))
         assert isinstance(plan.splits()[0], IndexedSplit)
         assert [row['id'] for row in rows] == [2]
@@ -293,8 +294,8 @@ def test_pk_full_text_only_skips_sorted_index_planning(catalog):
         'bucket': '1', 'pk-full-text.index.columns': 'v'})
     write(table, [{'id': 1, 'v': 'one'}], schema, compacted=True)
     predicate = table.new_read_builder().new_predicate_builder().equal('v', 'one')
-    with patch('pypaimon.table.metadata_reader.TableMetadataReader.index_entries',
-               side_effect=AssertionError('no scalar indexes')):
+    with patch.object(IndexManifestFile, 'read_snapshot',
+                      side_effect=AssertionError('no scalar indexes')):
         plan, rows = read(table, predicate)
     assert plan.splits()[0].raw_convertible
     assert rows == [{'id': 1, 'v': 'one'}]

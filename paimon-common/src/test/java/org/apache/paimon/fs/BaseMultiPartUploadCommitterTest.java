@@ -19,13 +19,17 @@
 package org.apache.paimon.fs;
 
 import org.apache.paimon.catalog.CatalogContext;
+import org.apache.paimon.fs.cache.CachingFileIO;
+import org.apache.paimon.fs.cache.LocalMemoryCacheManager;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.utils.FileType;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.util.Collections;
+import java.util.EnumSet;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
@@ -71,6 +75,27 @@ public class BaseMultiPartUploadCommitterTest {
         RecordingCommitter committer = new RecordingCommitter();
         committer.commit(resolved);
         assertThat(committer.received).isSameAs(resolved);
+    }
+
+    @Test
+    public void testCommitUnwrapsCachingFileIO() throws IOException {
+        RecordingCommitter committer = new RecordingCommitter();
+        committer.commit(caching(resolved));
+        // the subclasses cast this to their own concrete FileIO, so the cache wrapper cannot
+        // reach them
+        assertThat(committer.received).isSameAs(resolved);
+    }
+
+    @Test
+    public void testDiscardStagingUnwrapsCachingFileIOOverResolver() throws IOException {
+        RecordingCommitter committer = new RecordingCommitter();
+        committer.discardStaging(caching(resolvingFileIO));
+        assertThat(committer.received).isSameAs(resolved);
+    }
+
+    private static FileIO caching(FileIO delegate) {
+        return new CachingFileIO(
+                delegate, new LocalMemoryCacheManager(1024, 64), EnumSet.of(FileType.DATA));
     }
 
     private static class RecordingCommitter extends BaseMultiPartUploadCommitter<String, String> {

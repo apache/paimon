@@ -54,13 +54,68 @@ return a file count. Use `drop_global_index(..., dry_run=True)` to preview
 the number of files affected. Both operations require the latest snapshot
 and reject pinned views, time travel and incremental scans, even for a dry run.
 
+An exact column name takes precedence over comma-separated shorthand.
+If your schema contains a column named `a,b`, use `"a,b"` for that column
+and `["a", "b"]` for the composite BTree index on `a` and `b` in native
+execution. A list contains literal names in index order. Empty, duplicate
+and non-string entries raise `ValueError`. For `fm`, `multivalue` and `rtree`,
+pass exactly one column. Multiple columns raise `ValueError` even when
+`partitions=[]` or `dry_run=True` would skip the commit.
+
 | Selection | Effect on create and drop |
 | --- | --- |
 | Omit both selection arguments | All partitions |
 | `partitions={"region": "us"}` or a list of such dictionaries | Matching partitions |
+| `partitions={"region": None}` or `partitions={"region": pa.scalar(None)}` | Partitions with a null region |
 | `partitions=[]` | No files, no commit and a count of zero |
 | `partition_filter=predicate` | Partitions matching a predicate on partition columns |
 | An empty dictionary, a dictionary in `partition_filter`, or both arguments together | `ValueError` |
+
+For an explicit predicate, use `builder.is_null("region")`. Equality to null
+never matches.
+
+On a Data Evolution table, an update to an indexed column in the rows being
+indexed can cause a source conflict at commit. Rebuild the index from the
+latest snapshot. An unrelated append can still commit alongside the build.
+
+Python checks each updated partition against the indexes in the snapshot
+used for each commit attempt. It matches physical field IDs, even when the
+committer loaded the table before a worker's column was added or renamed.
+If a concurrent build indexes an updated column, the default `THROW_ERROR`
+action rejects the update.
+`DROP_PARTITION_INDEX` removes the affected indexes in the same commit as
+the update. Other partitions keep their indexes.
+
+After changing an indexed column's type, reload the table and repeat
+`table.create_global_index(column, index_type)`. A change in decimal scale,
+for example, changes the stored keys. Python rejects a stale Bitmap or BTree
+build if the key changed before planning or publication. A column rename
+that preserves the ID and type is safe.
+
+Python excludes incompatible ranges from lookup and coverage. It also
+skips older Python indexes that record only a scan snapshot or an unknown
+build schema ID. After schema evolution this applies to files without
+source metadata as well. A Python rebuild replaces these files atomically.
+Use `global-index.search-mode=full` for complete results during the rebuild.
+Identical duplicate entries in older manifests count as one file for
+lookup, replacement and removal.
+
+When upgrading a deployment that shares Bitmap indexes between Python and
+Native, upgrade Python readers before Python writers. New Python writers
+order dictionary keys by column type, as Native does. Updated Python readers
+can also read older byte-ordered dictionaries. Native can skip an older
+Bitmap index if its build schema is unknown. Rebuild those indexes with the
+updated Python writer to enable indexed lookups.
+
+Older Python writers truncated timestamps with more than six fractional
+digits to microseconds. Rebuild Python-created Bitmap and BTree
+indexes on those columns before using them with Native. In particular, an
+older BTree can miss rows when two keys differ by less than a microsecond.
+During migration, set `global-index.enabled` to `false` for affected reads.
+
+A vector column uses one distance metric across partitions. When a partition
+filter selects only unindexed rows, Python uses the metric recorded for
+that column in the scan snapshot. It does not search the excluded partitions.
 
 ### Centroid shards and Bitmap filters
 
@@ -80,6 +135,9 @@ docs.create_index(
 neighbors = docs.search([0.1, 0.2, 0.3], column="embedding",
                         pre_filter="category = 'lake'").limit(10).to_arrow()
 ```
+
+To drop this index, call `docs.raw_table.drop_global_index("embedding", "ivf-flat")`.
+The scalar filters in `extra_fields` are dropped with the vector index.
 
 Centroid indexes require native execution on a local filesystem or a supported
 REST table. Without a matching scalar index, the filter applies only to the
@@ -329,18 +387,34 @@ results = builder.new_batch_vector_search_read().read_batch_plan(
     plan, executor=RaySearchTaskExecutor(concurrency=4))
 ```
 
+A custom scheduler implements `map(tasks, ordered=True)`. Native execution
+supplies `pypaimon_rust.SearchTask` objects. Each worker calls `task.execute()`
+and returns a `pypaimon_rust.SearchTaskResult`. Yield `(ordinal, result)` pairs
+in input order. Both objects support pickle for remote execution. The SDK
+closes the result iterator and signals cancellation across the query's routes
+on failure.
+
+Ray sends Python and Native tasks directly to workers. It schedules shared
+dependencies once per batch and passes their results to
+`task.execute(*dependency_results)`.
+
 To search only a subset of the planned sources, pass the selected splits
-and the original snapshot to `VectorSearchScanPlan`.
+and the original snapshot to the plan constructor. Native execution returns
+Rust SDK scans, readers, plans and results directly. In this vector example,
+the native plan type is `pypaimon_rust.VectorScanPlan`.
 
 ```python
-from pypaimon.table.source.search_types import VectorSearchScanPlan
-
-selected = VectorSearchScanPlan(plan.splits()[:1], plan.snapshot())
+selected = type(plan)(plan.splits()[:1], plan.snapshot())
 results = builder.new_batch_vector_search_read().read_batch_plan(selected)
 ```
 
 The reader searches only the supplied splits. An empty selection returns
-no results.
+no results. Plans, scans and readers can be pickled for transport to workers.
+The plan retains its snapshot even if the table advances. Pass the captured
+plan to `read_plan()` or `read_batch_plan()` for primary-key vector searches.
+Primary-key full-text splits must share the same snapshot. Native Data Evolution
+results expose scores by row ID through `row_ids()`. Primary-key results expose
+physical positions through `positions()` and typed splits through `data_splits()`.
 
 Hybrid builders expose `execute(executor=...)` for the same scheduler.
 PyPaimon's existing `execute_local()` methods retain their local defaults.

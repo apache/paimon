@@ -258,9 +258,7 @@ class SchemaEvolutionNestedSubfieldTest(_NestedBase):
         return table
 
     def _mv_subfield_names(self, table_name):
-        schema = self.catalog.get_table(
-            'default.{}'.format(table_name)).table_schema
-        mv = next(f for f in schema.fields if f.name == 'mv')
+        mv = self.catalog.get_table('default.{}'.format(table_name)).field_dict['mv']
         return [sf.name for sf in mv.type.fields]
 
     def _top_level_names(self, table_name):
@@ -364,8 +362,7 @@ class SchemaEvolutionNestedSubfieldTest(_NestedBase):
             'default.nsub_nullability',
             [SchemaChange.update_column_nullability(
                 ['mv', 'latest_value'], False)], False)
-        schema = self.catalog.get_table('default.nsub_nullability').table_schema
-        mv = next(f for f in schema.fields if f.name == 'mv')
+        mv = self.catalog.get_table('default.nsub_nullability').field_dict['mv']
         lv = next(sf for sf in mv.type.fields if sf.name == 'latest_value')
         self.assertFalse(lv.type.nullable)
 

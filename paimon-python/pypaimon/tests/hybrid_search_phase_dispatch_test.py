@@ -28,10 +28,8 @@ from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult, ScoredGlobalIndexResult
-from pypaimon.snapshot.snapshot import Snapshot
-from pypaimon.table.source.hybrid_search_builder import (
-    HybridSearchBuilder, HybridSearchBuilderImpl, HybridSearchRoute, HybridSearchRouteBuilder,
-)
+from pypaimon.execution.common.search_builders import HybridSearchBuilderImpl
+from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilder, HybridSearchRoute, HybridSearchRouteBuilder
 
 
 @pytest.fixture
@@ -40,7 +38,8 @@ def search_table(tmp_path):
     catalog.create_database('default', True)
     catalog.create_table('default.search', Schema.from_pyarrow_schema(
         pa.schema([('embedding', pa.list_(pa.float32())), ('body', pa.string())]),
-        options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}), False)
+        options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
+                 'vector-index.search-mode': 'full', 'full-text-index.search-mode': 'full'}), False)
     from pypaimon.execution.native.rust_table import RustTable
     table = catalog.get_table('default.search')
     return RustTable(table.file_io, table.identifier, table.table_path, table.table_schema)
@@ -92,35 +91,41 @@ def test_route_capture_delegates_authorization_to_rust(search_table):
 
 
 @pytest.mark.parametrize('captured', [False, True])
-def test_routes_keep_public_builders_and_captured_metadata(search_table, captured):
+def test_routes_return_sdk_builders_and_captured_metadata(search_table, captured):
     from pypaimon.execution.native.read.native_hybrid_search import native_hybrid_routes
 
     builder = _builder(search_table)
     predicate = search_table.new_read_builder().new_predicate_builder().equal('body', 'keep')
     builder.with_filter(predicate)
-    snapshot = Snapshot(3, 7, 0, 'base', 'delta', 2, 2, 'writer', 1, 'APPEND', 0) if captured else None
-    native_snapshot = snapshot
+    snapshot = object() if captured else None
     native = Mock()
-    native.route_builders.return_value = [SimpleNamespace(snapshot=lambda: native_snapshot) for _ in range(2)]
+    native.route_builders.return_value = [SimpleNamespace(snapshot=lambda: snapshot) for _ in range(2)]
     with patch('pypaimon.execution.native.read.native_hybrid_search._native_builder',
-               return_value=(search_table, native)), \
+               return_value=native), \
             patch('pypaimon.execution.python.snapshot.time_travel_util.TimeTravelUtil.resolve_snapshot',
                   side_effect=AssertionError('Resolved a captured snapshot again')):
         routes = native_hybrid_routes(builder)
-    assert [route.route for route in routes] == builder._routes
-    assert all(route.search_builder._native_snapshot == snapshot for route in routes)
-    assert routes[0].search_builder._vector_column.name == 'embedding'
-    assert routes[0].search_builder._query_vector == [1.0, 0.0]
-    assert routes[0].search_builder._options == {'ivf.nprobe': '2'}
-    assert routes[0].search_builder._limit == 3
-    assert routes[1].search_builder._limit == 4
-    assert all(route.search_builder._filter == predicate for route in routes)
-    assert callable(routes[0].search_builder.new_vector_search_scan)
-    assert callable(routes[1].search_builder.new_full_text_read)
-    restored = pickle.loads(pickle.dumps(routes))
-    assert [route.search_builder._native_snapshot for route in restored] == [snapshot, snapshot]
-    assert '_read_snapshot' not in vars(search_table)
+    assert routes is native.route_builders.return_value
+    assert [route.snapshot() for route in routes] == [snapshot, snapshot]
+    assert not search_table.is_snapshot_pinned()
     native.route_builders.assert_called_once_with()
+
+
+def test_captured_routes_keep_reconfigured_queries_on_workers(search_table):
+    builder = _builder(search_table)
+    routes = builder.route_builders()
+    assert [r.route().field_name() for r in routes] == [r.field_name for r in builder._routes]
+    vector, text = routes
+    assert vector.search_builder().with_limit(1).with_query_vector([0., 1.]) is vector.search_builder()
+    text.search_builder().with_query('body', 'changed')
+    write = search_table.new_batch_write_builder()
+    writer = write.new_write()
+    writer.write_arrow(pa.table({'embedding': pa.array([[0., 1.]], pa.list_(pa.float32())), 'body': ['changed']}))
+    write.new_commit().commit(writer.prepare_commit())
+    restored = pickle.loads(pickle.dumps(routes))
+    for route in restored:
+        assert not route.execute().row_ids()
+    assert builder.route_builders()[0].execute().row_ids()
 
 
 def test_result_conversion_is_shared_validation_without_selecting_a_backend():

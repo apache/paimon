@@ -24,12 +24,11 @@ from unittest.mock import Mock
 import fastavro
 
 from pypaimon.common.options import Options
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
-from pypaimon.manifest.schema import data_file_meta
-from pypaimon.manifest.schema.data_file_meta import DATA_FILE_META_SCHEMA
-from pypaimon.manifest.schema.manifest_file_meta import MANIFEST_FILE_META_SCHEMA
-from pypaimon.manifest.schema.simple_stats import (
+from pypaimon.execution.python.manifest.avro import (
+    DATA_FILE_META_SCHEMA,
+    MANIFEST_FILE_META_SCHEMA,
     KEY_STATS_SCHEMA,
     VALUE_STATS_SCHEMA,
     PARTITION_STATS_SCHEMA,
@@ -56,8 +55,7 @@ def _empty_partition_stats_bytes():
 
 class ManifestSchemaTest(unittest.TestCase):
     def test_file_source_field_type_and_default(self):
-        schema = data_file_meta.DATA_FILE_META_SCHEMA
-        fields = schema.get("fields", [])
+        fields = DATA_FILE_META_SCHEMA.get("fields", [])
         file_source_field = next((f for f in fields if f.get("name") == "_FILE_SOURCE"), None)
 
         self.assertIsNotNone(file_source_field, "_FILE_SOURCE field not found in DATA_FILE_META_SCHEMA")
