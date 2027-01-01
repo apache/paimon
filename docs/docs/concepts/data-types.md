@@ -117,19 +117,6 @@ decimal precisions in the current schema and its history to be at most 38.
 | <code>TIMESTAMP</code><br> <code>TIMESTAMP(p)</code> | Data type of a timestamp without time zone consisting of year-month-day `hour:minute:second[.fractional]` with up to nanosecond precision and values ranging from 0000-01-01 00:00:00.000000000 to 9999-12-31 23:59:59.999999999.<br><br> The type can be declared using TIMESTAMP(p) where p is the number of digits of fractional seconds (precision). p must have a value between 0 and 9 (both inclusive). If no precision is specified, p is equal to 6. |
 | <code>TIMESTAMP WITH LOCAL TIME ZONE</code><br> <code>TIMESTAMP(p) WITH LOCAL TIME ZONE</code> | Data type of a timestamp with local time zone consisting of year-month-day `hour:minute:second[.fractional]` zone with up to nanosecond precision and values ranging from 0000-01-01 00:00:00.000000000 +14:59 to 9999-12-31 23:59:59.999999999 -14:59.<br><br> This type fills the gap between time zone free and time zone mandatory timestamp types by allowing the interpretation of UTC timestamps according to the configured session time zone. A conversion from and to int describes the number of seconds since epoch. A conversion from and to long describes the number of milliseconds since epoch. |
 
-### Casting strings to TIME in Java
-
-The Java cast checks the entire fractional part. For example, `12:34:56.123x` fails even though
-the first three digits are valid.
-
-Before upgrading, check the following sources of stored text.
-
-- A malformed `TIME` default can prevent a writer from opening. Correct the default with
-  `SchemaChange.updateColumnDefaultValue` and reload the table before writing.
-- If a column changed from `STRING` to `TIME`, old files may still contain strings. Check and
-  correct malformed values before reading them as `TIME`. Values already stored as `TIME`
-  do not require a string cast.
-
 ## Collection and Row Types
 
 | Type | Description and constraints |
