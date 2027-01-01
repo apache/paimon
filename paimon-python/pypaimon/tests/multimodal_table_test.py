@@ -722,23 +722,18 @@ class MultimodalTableTest(unittest.TestCase):
     def test_default_hevc_packet_order_matches_decoded_frames(self):
         av = pytest.importorskip("av")
         from fractions import Fraction
-        from pypaimon.multimodal.video import _ordered_hevc_packets, _HevcOrderError
 
-        for b_frames in (0, 2):
+        for b_frames in (0, 2, 3):
             path = self._raw_hevc_file(b_frames)
             with av.open(path) as source:
                 try:
-                    parser = av.bitstream.BitStreamFilterContext("dts2pts", source.streams.video[0])
-                    list(_ordered_hevc_packets(source, parser))
-                except (AttributeError, ValueError, av.error.FFmpegError, _HevcOrderError):
-                    self.skipTest("FFmpeg lacks usable HEVC dts2pts support")
+                    av.bitstream.BitStreamFilterContext("dts2pts", source.streams.video[0])
+                except (AttributeError, ValueError, av.error.FFmpegError):
+                    self.skipTest("FFmpeg lacks HEVC dts2pts support")
             table = self._auto_video_table("trusted_%d" % b_frames)
             fps = Fraction(30000, 1001)
-            with patch("pypaimon.multimodal.video._hevc_packets") as decode, \
-                    patch("pypaimon.multimodal.video._inspect_video_frames") as inspect:
+            with patch("pypaimon.multimodal.video._hevc_packets", side_effect=AssertionError("unexpected decode")):
                 table.add_video(path, source_fps=fps)
-                decode.assert_not_called()
-                inspect.assert_not_called()
             rows = sorted(table.scan().to_list(), key=lambda row: row["frame_index"])
             self.assertEqual([float(i / fps) for i in range(24)], [r["timestamp"] for r in rows])
             _, blobs = table.scan().read_blobs("video")

@@ -181,28 +181,34 @@ class RawVideoRemuxTest(unittest.TestCase):
         import pytest
         pytest.importorskip("av")
 
-        for timestamps, expected in [
-                ([10, 30, 20], [0, 2, 1]),
-                ([10, 20, None], None),
-                ([10, 20, 20], None),
-                ([10, 30], None),
-                ([10, 20, 35], None),
-                ([10, 20, 40], None)]:
-            with self.subTest(timestamps=timestamps):
+        for timestamps, flushing, expected in [
+                ([10, 30, 20], True, [0, 2, 1]),
+                ([10, None, 20], True, [0, 2, 1]),
+                ([10, None, 20], False, None),
+                ([10, None, 30], True, None),
+                ([10, None, None], True, None),
+                ([None, 20, 30], True, None),
+                ([10, 20, None], True, None),
+                ([10, 20, 20], True, None),
+                ([10, 30], True, None),
+                ([10, 20, 35], True, None),
+                ([10, 20, 40], True, None)]:
+            with self.subTest(timestamps=timestamps, flushing=flushing):
                 container = MagicMock()
                 packets = [SimpleNamespace(size=1, duration=10, is_corrupt=False) for _ in range(3)]
                 container.demux.return_value = packets + [SimpleNamespace(size=0)]
                 filtered = [SimpleNamespace(pts=pts, dts=i * 10, is_corrupt=False, is_discard=False)
                             for i, pts in enumerate(timestamps)]
                 parser = MagicMock()
-                parser.filter.side_effect = [[], [], [], filtered]
+                parser.filter.side_effect = [[], [], [], filtered] if flushing else [[], [], filtered, []]
                 packets = _ordered_hevc_packets(container, parser)
                 if expected is None:
                     with self.assertRaises(_HevcOrderError):
                         list(packets)
                 else:
                     self.assertEqual(expected, [pts for _, pts in packets])
-                parser.filter.assert_called_with(None)
+                if flushing:
+                    parser.filter.assert_called_with(None)
 
     def test_read_only_packet_duration(self):
         from fractions import Fraction

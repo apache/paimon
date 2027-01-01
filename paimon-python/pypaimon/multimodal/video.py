@@ -291,7 +291,8 @@ def _ordered_hevc_packets(container, parser):
     duration = origin = None
     av = _require_video_av()
     for packet in container.demux(video=0):
-        if packet.size:
+        flushing = not packet.size
+        if not flushing:
             if not received:
                 duration = packet.duration
             if duration is None or duration <= 0 or packet.duration != duration or packet.is_corrupt:
@@ -300,17 +301,26 @@ def _ordered_hevc_packets(container, parser):
             packet.pts = None
             received += 1
         try:
-            packets = parser.filter(packet if packet.size else None)
+            packets = parser.filter(None if flushing else packet)
         except (ValueError, av.error.FFmpegError) as exc:
             raise _HevcOrderError from exc
         for parsed in packets:
-            if (not received or parsed.dts != emitted * duration or parsed.pts is None
+            if (not received or parsed.dts != emitted * duration
                     or parsed.is_corrupt or parsed.is_discard):
                 raise _HevcOrderError
             if not emitted:
                 origin = parsed.pts
-            ordinal, remainder = divmod(parsed.pts - origin, duration)
-            if remainder or not first_missing <= ordinal < received or ordinal in seen:
+            if parsed.pts is None:
+                # At EOF dts2pts can omit the last display timestamp before trailing B-frames.
+                # The permutation checks below require every other ordinal exactly once.
+                if not flushing or not emitted or emitted + 1 >= received:
+                    raise _HevcOrderError
+                ordinal = received - 1
+            else:
+                ordinal, remainder = divmod(parsed.pts - origin, duration)
+                if remainder:
+                    raise _HevcOrderError
+            if not first_missing <= ordinal < received or ordinal in seen:
                 raise _HevcOrderError
             seen.add(ordinal)
             while first_missing in seen:
