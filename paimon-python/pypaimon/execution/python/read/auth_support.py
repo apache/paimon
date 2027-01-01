@@ -76,7 +76,7 @@ def latest_auth_fields(table):
     loader = getattr(environment, "catalog_loader", None)
     if loader is not None and environment.identifier is not None:
         return loader.load().get_table(environment.identifier).fields
-    latest = table.metadata_reader().latest_schema()
+    latest = table.schema_manager.latest()
     return latest.fields if latest is not None else table.fields
 
 

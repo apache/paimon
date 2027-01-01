@@ -59,7 +59,7 @@ class _SchemaManager:
     def __init__(self, schemas: list[_TableSchema]):
         self._schemas = {schema.id: schema for schema in schemas}
 
-    def schema(self, schema_id: int) -> _TableSchema:
+    def get_schema(self, schema_id: int) -> _TableSchema:
         return self._schemas[schema_id]
 
 
@@ -70,9 +70,6 @@ class _TableWithSchemas:
 
     def schema(self):
         return self.table_schema
-
-    def metadata_reader(self):
-        return self.schema_manager
 
 
 def _build_uri(warehouse_scheme: str, file_path: str) -> str:

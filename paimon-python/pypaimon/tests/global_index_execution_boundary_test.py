@@ -96,6 +96,7 @@ class RejectPythonIndexes(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, RejectPythonIndexes())
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
+from pypaimon.common.predicate import Predicate
 from pypaimon.globalindex import GlobalIndexBuilder, GlobalIndexDropper
 from pypaimon.globalindex.global_index_reader import GlobalIndexReader
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
@@ -125,6 +126,7 @@ options = CoreOptions(Options({
 table = SimpleNamespace(
     is_snapshot_pinned=lambda: False,
     _write=native_write, options=options, identifier='db.table', is_primary_key_table=False,
+    partition_keys=['pt'],
     field_dict={'embedding': DataField(0, 'embedding', ArrayType('ARRAY', AtomicType('FLOAT')))},
 )
 def copy_table(values):
@@ -139,7 +141,13 @@ with patch.object(native_index_build, '_native_table', return_value=native_table
             assert request(table, 'embedding', index_type=kind).build() == []
             native.with_index_columns.assert_called_with(['embedding'])
             native.with_index_type.assert_called_with(kind)
-assert native.build.call_count == 2 * (3 + len(VINDEX_IDENTIFIERS))
+    assert native.build.call_count == 2 * (3 + len(VINDEX_IDENTIFIERS))
+    native.with_partition_filter.assert_not_called()
+    predicate = Predicate('equal', 1, 'pt', [2])
+    for request in (GlobalIndexBuilder, GlobalIndexDropper):
+        native.with_partition_filter.reset_mock()
+        request(table, 'embedding', partition_filter=predicate).build()
+        native.with_partition_filter.assert_called_once_with(predicate)
 
 assert not any(name.startswith('pypaimon.execution.python') for name in sys.modules)
 """

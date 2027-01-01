@@ -22,7 +22,7 @@ from typing import Dict, List, Optional, Union
 
 from pypaimon.catalog.catalog import Catalog
 from pypaimon.catalog.catalog_context import CatalogContext
-from pypaimon.catalog.metadata import GetTagResponse, PagedList, Partition
+from pypaimon.catalog.metadata import PagedList, Partition
 from pypaimon.management.permission_management import PermissionManagement
 from pypaimon.management.policy_management import PolicyManagement
 from pypaimon.catalog.catalog_loader import CatalogLoader
@@ -44,8 +44,6 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options_utils import OptionsUtils
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.schema.table_schema import TableSchema
-from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.table.instant import SnapshotInstant, TagInstant
 
 
@@ -161,11 +159,11 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
 
         identifier = identifier or Identifier.create(*native.identifier_parts())
         return RustTable(RustFileIO(native, self.catalog_options), identifier, native.location(),
-                         TableSchema.from_json(native.schema_json()), catalog_loader=self._loader,
+                         native.schema(), catalog_loader=self._loader,
                          table_type=native.table_type(), native=native)
 
-    def get_table_schema(self, identifier: Identifier) -> TableSchema:
-        return TableSchema.from_json(self._native.get_table(native_identifier(identifier)).schema_json())
+    def get_table_schema(self, identifier: Identifier):
+        return self._native.get_table(native_identifier(identifier)).schema()
 
     def _validate_table_schema(self, schema: Schema) -> None:
         from pypaimon_rust import SchemaManager
@@ -180,7 +178,7 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
                     ignore_if_not_exists: bool = False) -> None:
         identifier = _identifier(identifier)
         check_not_system_table(identifier, "alter_table")
-        return self._native.alter_table(native_identifier(identifier), json_array(changes), ignore_if_not_exists)
+        return self._native.alter_table(native_identifier(identifier), changes, ignore_if_not_exists)
 
     def rename_table(self, source_identifier: Union[str, Identifier],
                      target_identifier: Union[str, Identifier]) -> None:
@@ -207,17 +205,13 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
             for p in rows], token)
 
     def load_snapshot(self, identifier):
-        result = self._native.load_snapshot(native_identifier(identifier))
-        return JSON.from_json(result.to_json(), TableSnapshot) if result is not None else None
+        return self._native.load_snapshot(native_identifier(identifier))
 
     def commit_snapshot(self, identifier, table_uuid, base_snapshot_uuid, snapshot, statistics):
-        from pypaimon.execution.native.metadata import _native_snapshot
-
         if snapshot is None or statistics is None:
             raise ValueError("Snapshot and statistics cannot be None")
         return self._native.commit_snapshot(
-            native_identifier(identifier), table_uuid, base_snapshot_uuid, _native_snapshot(snapshot),
-            json_array(statistics))
+            native_identifier(identifier), table_uuid, base_snapshot_uuid, snapshot, statistics)
 
     def rollback_to(self, identifier, instant, from_snapshot=None, *, table_uuid=None):
         from pypaimon_rust.datafusion import Instant
@@ -230,7 +224,6 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
         return self._native.rollback_to(native_identifier(identifier), target, from_snapshot, table_uuid=table_uuid)
 
     def create_tag(self, identifier, tag_name, snapshot_id=None, time_retained=None, ignore_if_exists=False):
-        validate_tag_retention(time_retained)
         return self._native.create_tag(
             native_identifier(identifier), tag_name, snapshot_id, time_retained, ignore_if_exists)
 
@@ -238,8 +231,7 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
         return self._native.delete_tag(native_identifier(identifier), tag_name)
 
     def get_tag(self, identifier, tag_name):
-        response = self._native.get_tag(native_identifier(identifier), tag_name)
-        return JSON.from_json(response.to_json(), GetTagResponse)
+        return self._native.get_tag(native_identifier(identifier), tag_name)
 
     def list_tags_paged(self, identifier, max_results=None, page_token=None, tag_name_prefix=None):
         return PagedList(*self._native.list_tags_paged(
@@ -249,7 +241,6 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
         return self._native.rename_tag(native_identifier(identifier), tag_name, target_tag_name)
 
     def replace_tag(self, identifier, tag_name, snapshot_id=None, time_retained=None):
-        validate_tag_retention(time_retained)
         return self._native.replace_tag(native_identifier(identifier), tag_name, snapshot_id, time_retained)
 
     def create_branch(self, identifier, branch_name, tag_name=None):
@@ -408,27 +399,16 @@ def _options_to_native(options, *, overrides=False) -> dict:
     result = {str(key): None if value is None else _option_value_to_string(value, str(key))
               for key, value in options.items() if overrides or value is not None}
     if overrides and result.get('query-auth.enabled') is not None:
-        from pypaimon.schema.schema_manager import _option_bool
-        result['query-auth.enabled'] = _option_value_to_string(_option_bool(options['query-auth.enabled']))
+        enabled = OptionsUtils.is_enabled(options['query-auth.enabled'])
+        result['query-auth.enabled'] = _option_value_to_string(enabled)
     return result
 
 
 def schema_json(schema):
     data = JSON.to_dict(schema)
     options = _options_to_native(schema.options)
-    if isinstance(schema, TableSchema) and 'query-auth.enabled' in options:
+    if not isinstance(schema, Schema) and 'query-auth.enabled' in options:
         options['query-auth.enabled'] = _option_value_to_string(
             OptionsUtils.convert_to_boolean(schema.options['query-auth.enabled']))
     data['options'] = options
     return json.dumps(data, ensure_ascii=False)
-
-
-def json_array(records):
-    return '[' + ','.join(JSON.to_json(record) for record in records) + ']'
-
-
-def validate_tag_retention(retention):
-    if retention is not None:
-        from pypaimon.common.time_utils import parse_duration_nanos
-        if parse_duration_nanos(retention) % 1000:
-            raise ValueError("PyPaimon cannot represent sub-microsecond tag retention")

@@ -78,7 +78,7 @@ class PaimonDataSink(DataSink[list[Any]]):
             self._commit_user is not None
             and hasattr(self._write_builder, "commit_user")
         ):
-            self._write_builder.commit_user = self._commit_user
+            self._write_builder.with_commit_user(self._commit_user)
         else:
             self._commit_user = getattr(self._write_builder, "commit_user", None)
         if self._mode == "overwrite":
@@ -500,7 +500,7 @@ def make_group_write_udf(
         arrow_table = _series_to_arrow_table(data_columns, schema)
         write_builder = table.new_batch_write_builder()
         if commit_user is not None:
-            write_builder.commit_user = commit_user
+            write_builder.with_commit_user(commit_user)
         if mode == "overwrite":
             write_builder.overwrite({})
         if precomputed_bucket and dynamic_bucket:

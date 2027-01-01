@@ -2362,7 +2362,7 @@ class RESTCatalogServer:
             return self._mock_response(response, 404)
 
         from pypaimon.execution.python.rest.api_response import GetTableSnapshotResponse
-        from pypaimon.snapshot.table_snapshot import TableSnapshot
+        from pypaimon.catalog.metadata import TableSnapshot
 
         table_snapshot = TableSnapshot(
             snapshot=snapshot,

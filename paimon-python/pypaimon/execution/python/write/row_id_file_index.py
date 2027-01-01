@@ -22,7 +22,7 @@ from typing import Dict, List, Tuple
 
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
 from pypaimon.execution.python.read.scanner.data_evolution_split_generator import (DataEvolutionSplitGenerator)
 from pypaimon.table.source.split import DataSplit
 from pypaimon.utils.range import Range

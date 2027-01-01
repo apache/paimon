@@ -520,6 +520,7 @@ def test_pk_distributed_write_on_ray():
         from pypaimon import CatalogFactory, Schema
         from pypaimon.daft.daft_paimon import _read_table, _write_table
         from pypaimon.execution.python.write.row_key_extractor import DynamicBucketRowKeyExtractor
+        from pypaimon.tests.table_utils import python_schema
 
         root = tempfile.mkdtemp(prefix="paimon-daft-pk-ray-")
         try:
@@ -630,7 +631,7 @@ def test_pk_distributed_write_on_ray():
                 "value": [f"new-{i}" for i in range(1, 9)],
             })
             assigners = DynamicBucketRowKeyExtractor(
-                dynamic.table_schema
+                python_schema(dynamic)
             ).extract_assigners_batch(assigner_probe, 2, 2)
             assert set(assigners) == {0, 1}
             dynamic_summary = _write_table(

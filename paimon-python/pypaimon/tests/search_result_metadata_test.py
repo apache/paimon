@@ -381,7 +381,7 @@ def test_inspecting_and_combining_hits_keeps_original_snapshot(docs):
 def test_search_keeps_snapshot_in_native_plan_until_inspected(docs):
     if not is_rust_table(docs.raw_table):
         return
-    with patch("pypaimon.execution.native.rust_table._snapshot",
+    with patch("pypaimon_rust.Snapshot.to_dict",
                side_effect=AssertionError("Converted the captured snapshot to Python")):
         execution = query(docs).select(["id"])._for_execution()
         assert execution._table.pin_read_view() is execution._table

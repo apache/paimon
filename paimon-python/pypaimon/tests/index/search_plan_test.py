@@ -490,12 +490,11 @@ def test_pk_transported_pruned_plan_preserves_coverage_in_fast_and_detail(
     from pypaimon_rust import IndexFileMeta, PrimaryKeyVectorSearchSplit as SdkSplit, VectorScanPlan
     from pypaimon.execution.common.commit_rows import _index_row
     from pypaimon.execution.native.read.split_adapter import plan_split
-    from pypaimon.execution.native.metadata import _native_snapshot
 
     sdk_split = SdkSplit(plan_split(pruned_split.data_split), [IndexFileMeta._deserialize(_index_row(pruned_payload))],
                          [], {name: [(r.from_, r.to) for r in ranges]
                               for name, ranges in pruned_split.row_ranges_by_file.items()})
-    transported = VectorScanPlan([sdk_split], _native_snapshot(pruned_plan.snapshot()))
+    transported = VectorScanPlan([sdk_split], pk_vector_table.snapshot(pruned_plan.snapshot_id))
     native_reader = pickle.loads(pickle.dumps(builder(pk_vector_table, filtered=False).new_vector_search_read()))
     with _native_only():
         actual = native_reader.read_plan(transported)
@@ -562,11 +561,13 @@ def test_public_sdk_plan_constructs_from_typed_sources_and_snapshot(table, famil
                    if full_text else isinstance(split, (sdk.IndexVectorSearchSplit, sdk.RawVectorSearchSplit))
                    for split in reconstructed.splits())
         assert not hasattr(reconstructed, 'metadata') and not hasattr(reconstructed, 'snapshot_id')
-        files = [file for split in reconstructed.splits()
-                 if isinstance(split, (sdk.IndexFullTextSearchSplit, sdk.IndexVectorSearchSplit))
-                 for file in (split.full_text_index_files() if full_text else split.vector_index_files())]
-        assert files and all(isinstance(file, sdk.IndexFileMeta) for file in files)
-        transported = pickle.loads(pickle.dumps(reconstructed))
-        actual = _read(pickle.loads(pickle.dumps(reader)), family, transported)
+        with patch('pypaimon.index.index_file_meta.IndexFileMeta.__init__',
+                   side_effect=AssertionError("Decoded index metadata in Python")):
+            files = [file for split in reconstructed.splits()
+                     if isinstance(split, (sdk.IndexFullTextSearchSplit, sdk.IndexVectorSearchSplit))
+                     for file in (split.full_text_index_files() if full_text else split.vector_index_files())]
+            assert files and all(isinstance(file, sdk.IndexFileMeta) for file in files)
+            transported = pickle.loads(pickle.dumps(reconstructed))
+            actual = _read(pickle.loads(pickle.dumps(reader)), family, transported)
     assert pickle.dumps(transported.splits()) == pickle.dumps(source.splits())
     _assert_results(actual, expected)

@@ -200,7 +200,7 @@ def _data_evolution_table(tmp_path, native=True):
 def test_native_coordinator_needs_only_the_exact_snapshot_id(tmp_path):
     import pyarrow as pa
     from unittest.mock import PropertyMock
-    from pypaimon.execution.common.commit import SnapshotIdRecorder
+    from pypaimon.write.commit_callback import SnapshotIdRecorder
     from pypaimon_rust import CommitCallbackContext
 
     table = _data_evolution_table(tmp_path)
@@ -324,7 +324,7 @@ def test_native_builder_shares_one_configuration_and_rebuilds_it_on_workers(tmp_
         assert commit._context is builder._context
         builder.with_commit_user('another')
         assert builder.new_commit().commit_user == 'another'
-        assert commit._context.user == writer.commit_user
+        assert commit._context.commit_user() == writer.commit_user
     finally:
         writer.close()
         commit.close()

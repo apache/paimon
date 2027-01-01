@@ -73,7 +73,7 @@ def _chunk_row_count(splits, table):
     total = 0
     for split in splits:
         if table is not None and (isinstance(split, IndexedSplit) or has_nested_selection(split)):
-            rows = table._read.selected_row_count(table, split)
+            rows = table._read.read_split(table, split).merged_row_count()
         else:
             count = getattr(split, "merged_row_count", None)
             rows = count() if count is not None else None
@@ -260,7 +260,7 @@ class CatalogSplitProvider(SplitProvider):
             if self._snapshot_id is not None:
                 if self._for_merge:
                     from pypaimon.snapshot.time_travel_util import full_snapshot_options
-                    dynamic_options = full_snapshot_options(table.options(), None)
+                    dynamic_options = full_snapshot_options(table.options())
                 dynamic_options["scan.snapshot-id"] = str(self._snapshot_id)
             if self._tag_name is not None:
                 dynamic_options["scan.tag-name"] = self._tag_name

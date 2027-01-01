@@ -198,7 +198,7 @@ def test_sorted_build_checks_key_on_each_commit_attempt(catalog, kind, retry):
         change_key()
     # If the first CAS fails after a schema change, the retry must revalidate
     # its staged keys before making another publication attempt.
-    snapshot_commit = type(table.metadata_reader().new_snapshot_commit())
+    snapshot_commit = type(table.new_snapshot_commit())
     with patch.object(snapshot_commit, 'commit', side_effect=change_key) as publish:
         with pytest.raises(RuntimeError, match='Reload the table'):
             indexes._commit(table, staged)

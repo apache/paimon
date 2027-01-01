@@ -692,7 +692,7 @@ class TorchBatchIterDataset(_BaseTorchIterDataset):
     def _prepare_batches(self, raw_batches, worker_id):
         if self.batch_size is None:
             return raw_batches
-        return self.table_read.table._read.batches().rebatch(raw_batches, self.batch_size)
+        return self.table_read.table._data.rebatch(raw_batches, self.batch_size)
 
     def _arrow_batches_for_splits(
         self, splits: List[PlannedSplit]
@@ -717,7 +717,7 @@ class TorchShuffledBatchIterDataset(_TorchShuffleMixin, TorchBatchIterDataset):
         self._init_shuffle(seed, buffer_size, max_buffer_input_splits)
 
     def _prepare_batches(self, raw_batches, worker_id):
-        return self.table_read.table._read.batches().shuffle_batches(
+        return self.table_read.table._data.shuffle_batches(
             raw_batches, self.buffer_size, self._shuffle_seed(worker_id),
             batch_size=self.batch_size)
 
@@ -851,7 +851,7 @@ class TorchShuffledIterDataset(_TorchShuffleMixin, _BaseTorchIterDataset):
         worker_id: int,
     ) -> Iterator[dict]:
         try:
-            yield from self.table_read.table._read.batches().shuffle_rows(
+            yield from self.table_read.table._data.shuffle_rows(
                 rows, self.buffer_size, self._shuffle_seed(worker_id))
         finally:
             close_read_source(rows, sys.exc_info()[1])

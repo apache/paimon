@@ -34,6 +34,16 @@ def with_partition_filter(request, predicate):
     request._partition_filter = _and(request._partition_filter, predicate)
 
 
+def configure_search(native, request):
+    if request._table.is_snapshot_pinned():
+        native.with_snapshot(request._table.resolve_snapshot())
+    if request._partition_filter is not None:
+        native.with_partition_filter(request._partition_filter)
+    if request._filter is not None:
+        native.with_filter(request._filter)
+    return native
+
+
 def new_vector_scan(request):
     from pypaimon.execution.native.read.native_vector_search import _native_vector_builder
     native = _native_vector_builder(request, request._native_batch_search)

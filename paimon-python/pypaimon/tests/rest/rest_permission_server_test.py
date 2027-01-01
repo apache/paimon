@@ -434,8 +434,9 @@ def test_policies_need_query_auth_and_existing_columns(rest):
 def test_schema_changes_cannot_orphan_policies(rest, policy, column, other):
     catalog, _ = rest
     catalog.policy_management().create_policy(policy)
-    schema = catalog.get_table('default.users').table_schema
-    column_type = next(field.type for field in schema.fields if field.name == column)
+    table = catalog.get_table('default.users')
+    schema = table.schema()
+    column_type = table.field_dict[column].type
     for changes in ([SchemaChange.set_option('query-auth.enabled', 'false')],
                     [SchemaChange.remove_option('query-auth.enabled')],
                     [SchemaChange.rename_column(column, 'renamed')],
@@ -513,7 +514,7 @@ def test_float_literals_block_widening_unless_exact(rest):
     policies.create_policy(DataPolicy.row_filter(
         _table('metrics'), _row_filter('FIELD_REF', 'v', 'FLOAT', literal=1.5), 'analyst'))
     catalog.alter_table('default.metrics', widen)
-    assert [field.type.type for field in catalog.get_table('default.metrics').table_schema.fields] == ['DOUBLE']
+    assert [field.type.type for field in catalog.get_table('default.metrics').fields] == ['DOUBLE']
 
 
 def test_instants_take_a_leap_second_only_at_the_end_of_a_day(rest):

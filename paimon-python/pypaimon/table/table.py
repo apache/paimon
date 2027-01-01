@@ -25,7 +25,6 @@ if TYPE_CHECKING:
     from pypaimon.table.source import ReadBuilder
     from pypaimon.common.file_io import FileIO
     from pypaimon.common.identifier import Identifier
-    from pypaimon.table.metadata_reader import TableMetadataReader
     from pypaimon.read.stream_read_builder import StreamReadBuilder
     from pypaimon.schema.data_types import DataField, RowType
     from pypaimon.schema.table_schema import TableSchema
@@ -89,10 +88,10 @@ class Table(ABC):
 
         self._set_schema(table_schema)
 
-    def _set_schema(self, table_schema):
+    def _set_schema(self, table_schema, fields=None):
         self.table_schema = table_schema
-        self.fields = table_schema.fields
-        self.field_names = [field.name for field in table_schema.fields]
+        self.fields = table_schema.fields if fields is None else fields
+        self.field_names = [field.name for field in self.fields]
         self.field_dict = {field.name: field for field in self.fields}
         self.primary_keys = table_schema.primary_keys
         self.primary_keys_fields = [self.field_dict[name] for name in self.primary_keys]
@@ -171,7 +170,7 @@ class Table(ABC):
 
     def snapshot(self, snapshot_id: int) -> "Snapshot":
         """Return the requested snapshot or raise ValueError if it does not exist."""
-        snapshot = self.metadata_reader().snapshot(snapshot_id)
+        snapshot = self.snapshot_manager().get_snapshot_by_id(snapshot_id)
         if snapshot is None:
             raise ValueError(f"Snapshot {snapshot_id} not found for table '{self.full_name()}'.")
         return snapshot
@@ -192,9 +191,15 @@ class Table(ABC):
         """Pin the resolved snapshot while retaining the current read schema."""
         raise self._unsupported("snapshot pinning")
 
-    def metadata_reader(self) -> "TableMetadataReader":
-        """Access versioned schemas, retained snapshots and physical metadata."""
-        raise self._unsupported("physical metadata inspection")
+    def snapshot_view(self, snapshot_id: Optional[int]):
+        """An explicit version selects historical fields. Pinning alone keeps the table schema."""
+        table = self
+        snapshot = table.latest_snapshot() if snapshot_id is None else table.snapshot(snapshot_id)
+        if snapshot_id is not None and snapshot.schema_id != table.schema().id:
+            if snapshot.schema_id is None:
+                raise ValueError(f"Snapshot {snapshot.id} does not contain a schema ID.")
+            table = table._with_snapshot_schema(snapshot)
+        return snapshot, table._copy_with_snapshot(snapshot)
 
     def rollback_to(self, target: Union[int, str]) -> None:
         """Roll back to a snapshot ID or tag name."""
@@ -322,16 +327,16 @@ class Table(ABC):
                                  partitions=partitions, dry_run=dry_run)
 
     def consumer_manager(self):
-        return self.metadata_reader().consumer_manager()
+        raise self._unsupported("consumers")
 
     def snapshot_manager(self):
-        return self.metadata_reader().snapshot_manager()
+        raise self._unsupported("snapshots")
 
     def tag_manager(self):
-        return self.metadata_reader().tag_manager()
+        raise self._unsupported("tags")
 
     def changelog_manager(self):
-        return self.metadata_reader().changelog_manager()
+        raise self._unsupported("changelogs")
 
     def new_snapshot_commit(self):
-        return self.metadata_reader().new_snapshot_commit()
+        raise self._unsupported("snapshot commits")

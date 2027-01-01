@@ -28,7 +28,6 @@ from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.globalindex.drop_global_index import GlobalIndexDropper
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.execution.native.table import (_native_table)
-from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.tests.index import sorted_index_build_test as indexes
 from pypaimon.execution.common.commit import BatchCommit as BatchTableCommit
@@ -140,13 +139,13 @@ def test_drop_binding_conjunction_and_execute_dry_run(rest_catalog):
     before = table.snapshot_manager().get_latest_snapshot().id
     predicates = table.new_read_builder().new_predicate_builder()
     native = _native_table(table).new_global_index_drop_builder().with_index_column('name')
-    native.with_partition_filter(_predicate_to_native(predicates.equal('pt', 0)))
-    native.with_partition_filter(_predicate_to_native(predicates.equal('pt', 1)))
+    native.with_partition_filter(predicates.equal('pt', 0))
+    native.with_partition_filter(predicates.equal('pt', 1))
     assert native.build() == []
     assert native.execute() == 0
     assert table.snapshot_manager().get_latest_snapshot().id == before
     with pytest.raises(Exception, match='only partition keys'):
-        native.with_partition_filter(_predicate_to_native(predicates.equal('id', 1)))
+        native.with_partition_filter(predicates.equal('id', 1))
     native = _native_table(table).new_global_index_drop_builder().with_index_column('name')
     files = indexes._files(table)
     assert native.with_dry_run(True).execute() == len(files)

@@ -26,7 +26,7 @@ from pypaimon.common.options.core_options import (
 from pypaimon.common.options.options import Options
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
-from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+from pypaimon.execution.python.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.execution.python.write.global_index_update_checker import (

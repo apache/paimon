@@ -25,7 +25,7 @@ from pypaimon.execution.python.manifest.index_manifest_file import IndexManifest
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.execution.python.read.predicate import evaluate
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
 from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
 from pypaimon.snapshot.snapshot import Snapshot
 

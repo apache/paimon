@@ -403,7 +403,7 @@ class BlobViewStruct:
         if hasattr(upstream, 'fields') and upstream.fields is not None:
             return upstream.fields
         if hasattr(upstream, 'table_schema') and getattr(upstream.table_schema, 'fields', None) is not None:
-            return upstream.table_schema.fields
+            return upstream.fields
         if isinstance(upstream, (list, tuple)):
             return upstream
         raise TypeError("Expected Table, TableSchema, RowType, or sequence of DataField.")

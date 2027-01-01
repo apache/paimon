@@ -175,6 +175,7 @@ assert not any(name.startswith('pypaimon.execution.python') for name in sys.modu
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.python_only
 @pytest.mark.parametrize('bucket,primary_keys,expected', [
     ('2', ['id', 'p'], 'FixedBucketRowKeyExtractor'),
     ('-1', [], 'UnawareBucketRowKeyExtractor'),

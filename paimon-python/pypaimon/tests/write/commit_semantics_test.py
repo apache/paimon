@@ -24,7 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.tests.commit_utils import callback_snapshot, python_messages
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
@@ -118,7 +118,7 @@ def test_truncate_records_empty_overwrite_and_notifies(rest_catalog, ignore_empt
         assert snapshot.delta_record_count == 0
         callback.call.assert_called_once()
         context = callback.call.call_args[0][0]
-        assert callback_snapshot(context) == snapshot
+        assert context.snapshot == snapshot
         assert context.identifier == BATCH_COMMIT_IDENTIFIER
         assert context.commit_entries == []
     finally:
@@ -162,7 +162,7 @@ def test_changelog_only_commit_keeps_snapshot_and_recovers_once(
             file.file_name for message in changes for file in message.changelog_files]
         callback.call.assert_called_once()
         context = callback.call.call_args[0][0]
-        assert callback_snapshot(context) == snapshot
+        assert context.snapshot == snapshot
         assert context.identifier == snapshot.commit_identifier
         assert context.commit_entries == [], 'changelogs are not data-file deltas'
         assert all(table.file_io.exists(path) for path in paths)
@@ -230,7 +230,7 @@ def test_zero_data_snapshot_callback_error_preserves_confirmed_publication(rest_
         assert snapshot.commit_kind == ('APPEND' if operation == 'changelog-only' else 'OVERWRITE')
         assert snapshot.total_record_count == snapshot.delta_record_count == 0
         callback.call.assert_called_once()
-        assert callback_snapshot(callback.call.call_args[0][0]) == snapshot
+        assert callback.call.call_args[0][0].snapshot == snapshot
         follower.call.assert_not_called()
         assert all(table.file_io.exists(path) for path in paths)
     finally:

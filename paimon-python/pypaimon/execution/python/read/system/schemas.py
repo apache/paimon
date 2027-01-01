@@ -38,7 +38,7 @@ def _to_json(value: Any) -> str:
 
 
 def build_rows(table, predicate) -> pyarrow.Table:
-    schemas = table.metadata_reader().list_schemas()
+    schemas = table.schema_manager.list_all()
 
     schema_ids: List[int] = []
     fields_jsons: List[str] = []

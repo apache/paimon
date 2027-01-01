@@ -39,6 +39,7 @@ from pypaimon.multimodal.source_utils import (
     _validate_source_kerberos,
 )
 from pypaimon.multimodal.table import _target_schema
+from pypaimon.write.commit_callback import SnapshotIdRecorder
 
 
 _HDF5_SUFFIXES = (".h5", ".hdf5")
@@ -143,8 +144,6 @@ def load_from_hdf5(
 
 
 def _load_hdf5_files(table, files, transform, source_file_io, h5py):
-    from pypaimon.execution.common.commit import SnapshotIdRecorder
-
     target_schema = _target_schema(table.raw_table)
     write_builder = table.raw_table.new_batch_write_builder()
     table_write = None

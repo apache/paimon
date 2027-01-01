@@ -21,7 +21,6 @@ from contextlib import contextmanager
 
 from pypaimon.execution.common.commit import BatchCommit, StreamCommit
 from pypaimon.execution.native.runtime import unsupported_native
-from pypaimon.execution.native.table import _native_table
 from pypaimon.utils.path import to_file_io_path
 
 
@@ -110,18 +109,19 @@ class NativeStreamTableCommit(_NativeCommit, StreamCommit):
 def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=False, context=None):
     """Use the same table and snapshot publisher as the native writer."""
     if context is None:
-        from pypaimon.execution.native.write.builder import _WriteContext
-        context = _WriteContext(_native_table(table), not batch and overwrite_partition is None,
-                                commit_user, overwrite_partition)
-    return context.builder.new_commit()
+        from pypaimon.execution.native.write.builder import new_builder
+        context = new_builder(table, not batch and overwrite_partition is None, commit_user, overwrite_partition)
+    return context.new_commit()
 
 
 def to_native_commit_messages(table, messages, *, publication=False):
     from pypaimon_rust import CommitMessage as NativeCommitMessage, TableType
 
     if table.table_type is TableType.FORMAT_TABLE:
-        from pypaimon.execution.native.file_table import staged_files
-        return staged_files(messages)
+        from pypaimon_rust import TwoPhaseCommitMessage
+        if not all(isinstance(message, TwoPhaseCommitMessage) for message in messages):
+            raise ValueError("Native format commit requires native messages")
+        return messages
 
     if publication:
         # Keep original SDK objects and their origin. Materialize a one-shot

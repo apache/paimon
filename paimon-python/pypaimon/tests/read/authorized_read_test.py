@@ -21,7 +21,7 @@ import json
 import shutil
 from pathlib import Path
 from contextlib import ExitStack
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 from urllib.parse import urlparse
 
 import pytest
@@ -51,24 +51,19 @@ completion_api = pytest.mark.skipif(
 
 def test_rest_snapshot_is_shared_by_reads_and_recreated_on_workers(guarded_table):
     import pickle
-    from pypaimon.execution.native.read.builder import _with_snapshot
 
     table, _ = guarded_table
     snapshot = table.snapshot_manager().get_snapshot_by_id(1)
     fixed = table.copy_with_snapshot(snapshot)
 
-    def head(view):
-        builder = Mock()
-        _with_snapshot(view, builder)
-        return builder.with_snapshot.call_args.args[0]
-
-    captured = head(fixed)
-    assert captured.id == snapshot.id
-    assert head(fixed.copy({'read.batch-size': '64'})) is captured
-    restored = head(pickle.loads(pickle.dumps(fixed)))
-    assert restored is not captured
-    assert restored.id == captured.id
-    assert head(fixed._copy_with_snapshot(None)) is None
+    assert fixed.is_snapshot_pinned()
+    assert fixed.resolve_snapshot().id == snapshot.id
+    copied = fixed.copy({'read.batch-size': '64'})
+    assert copied.resolve_snapshot().id == snapshot.id
+    restored = pickle.loads(pickle.dumps(fixed))
+    assert restored.is_snapshot_pinned()
+    assert restored.resolve_snapshot().id == snapshot.id
+    assert fixed._copy_with_snapshot(None).resolve_snapshot() is None
 
 
 @pytest.mark.parametrize('enabled,expected', [
@@ -111,7 +106,7 @@ def test_authorized_full_read_preserves_scan_mode_across_transport(guarded_table
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
         filter=[_filter('id', 'EQUAL', [2])])
     table = table.copy({'scan.file-creation-time-millis': '4102444800000'})
-    _, full = table.metadata_reader().snapshot_view(None)
+    _, full = table.snapshot_view(None)
     splits = full.new_read_builder().new_scan().plan().splits()
     wire = [deserialize_split_v1(serialize_split_v1(split), [], table.trimmed_primary_keys_fields)
             for split in splits]
@@ -163,7 +158,7 @@ def test_authorized_captured_snapshot_survives_expiration(guarded_table, retaine
         # without planning the first read until after the snapshot file expires.
         selected = table.copy({'scan.snapshot-id': str(snapshot.id)}).copy_with_latest_schema()
         assert selected.table_schema.id != snapshot.schema_id
-        _, fixed = selected.metadata_reader().snapshot_view(snapshot.id)
+        _, fixed = selected.snapshot_view(snapshot.id)
         assert fixed.table_schema.id == snapshot.schema_id
     else:
         fixed = table.copy_with_snapshot(snapshot)

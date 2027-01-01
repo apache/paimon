@@ -134,10 +134,10 @@ def _options_to_dict(options: Any) -> dict[str, Any]:
 
 def _raw_file_reader(table: Table, columns: list[str] | None):
     # Format, object and system tables use PyPaimon's split reader.
-    backend = getattr(table, "_read", None)
-    if backend is None:
+    reader = getattr(table, "raw_file_reader", None)
+    if reader is None:
         return lambda split: None
-    return backend.raw_file_reader(table, columns)
+    return reader(columns)
 
 
 def _extract_catalog_options(table: Table) -> dict[str, Any]:

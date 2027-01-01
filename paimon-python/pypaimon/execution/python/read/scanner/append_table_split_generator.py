@@ -19,7 +19,7 @@ from collections import defaultdict
 from typing import List
 
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
 from pypaimon.execution.python.read.scanner.split_generator import AbstractSplitGenerator
 from pypaimon.table.source.split import Split
 from pypaimon.execution.python.read.scan_distribution import slice_append_splits

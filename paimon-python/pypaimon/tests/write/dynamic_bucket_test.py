@@ -32,7 +32,7 @@ from pypaimon.execution.python.write.dynamic_bucket import (
     DynamicBucketAssigner, _PartitionIndex, _iter_hashes, compute_assigner, to_signed_int32, validate_bucket_id,
 )
 from pypaimon.index.index_file_meta import IndexFileMeta
-from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+from pypaimon.execution.python.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.execution.python.write.row_key_extractor import DynamicBucketRowKeyExtractor
@@ -255,6 +255,7 @@ class DynamicBucketTest(unittest.TestCase):
         )
         entry = Mock()
         entry.bucket = 32768
+        entry.index_file.index_type = 'HASH'
 
         with patch.object(IndexManifestFile, 'read_snapshot', return_value=[entry]):
             with patch.object(
@@ -525,7 +526,8 @@ class DynamicBucketTest(unittest.TestCase):
             )
             catalog.create_table('default.partitioned', schema, False)
             table = catalog.get_table('default.partitioned')
-            extractor = DynamicBucketRowKeyExtractor(table.table_schema)
+            from pypaimon.tests.table_utils import python_schema
+            extractor = DynamicBucketRowKeyExtractor(python_schema(table))
             hash_code = Mock(wraps=extractor._binary_row_hash_code)
             extractor._binary_row_hash_code = hash_code
 

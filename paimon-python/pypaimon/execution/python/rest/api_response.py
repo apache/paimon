@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from typing import Dict, Generic, List, Optional
 
 from pypaimon.execution.python.rest.api_request import RESTRequest
-from pypaimon.catalog.metadata import GetTagResponse, PagedList, Partition  # noqa: F401
+from pypaimon.catalog.metadata import GetTagResponse, PagedList, Partition, TableSnapshot  # noqa: F401
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import T, json_field, optional_json_field
 from pypaimon.common.options import Options
@@ -28,7 +28,6 @@ from pypaimon.management.data_policy import DataPolicy
 from pypaimon.management.permission_assignment import PermissionAssignment
 from pypaimon.schema.data_types import DataField
 from pypaimon.schema.schema import Schema
-from pypaimon.snapshot.table_snapshot import TableSnapshot
 
 
 class RESTResponse(ABC):

@@ -663,8 +663,9 @@ class RayUpdateByRowIdTest(unittest.TestCase):
             def schema(self):
                 return self.table_schema
 
-            def metadata_reader(self):
-                return types.SimpleNamespace(schema=lambda schema_id: self.table_schema)
+            @property
+            def schema_manager(self):
+                return types.SimpleNamespace(get_schema=lambda schema_id: self.table_schema)
 
             def copy_with_latest_schema(self):
                 return self

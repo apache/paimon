@@ -25,6 +25,7 @@ from pypaimon.common.json_util import JSON, json_field, json_field_with_codec
 from pypaimon.common.memory_size import MemorySize
 from pypaimon.execution.common import commit_options
 from pypaimon.common.options import ConfigOption, ConfigOptions, CoreOptions, Description, Options
+from pypaimon.common.options.options_utils import OptionsUtils
 from pypaimon.common.time_utils import parse_duration, parse_duration_nanos
 
 
@@ -38,6 +39,15 @@ def test_direct_and_fluent_options_share_conversion_and_defaults():
         assert Options({"count": None}).get(option, 0) == 0
         assert Options({}).get(option) == 4
     assert commit_options.commit_timeout(CoreOptions.from_dict({"commit.timeout": "1500micro"})) == 2
+
+
+def test_option_enabled_preserves_strict_boolean_conversion():
+    assert OptionsUtils.is_enabled(" yes ")
+    assert not OptionsUtils.is_enabled("off")
+    assert not OptionsUtils.is_enabled(None)
+    assert not OptionsUtils.is_enabled("unknown")
+    with pytest.raises(ValueError):
+        OptionsUtils.convert_to_boolean("unknown")
 
 
 def test_table_options_use_one_map_and_keep_overrides_local():

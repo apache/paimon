@@ -185,7 +185,7 @@ def test_empty_native_pk_search_preserves_java_snapshot_zero(source, rest_catalo
     options = {key: value for key, value in schema.options.items()
                if key not in ('path', 'createdBy', 'createdAt', 'updatedBy', 'updatedAt')}
     catalog.create_table('default.empty_text', Schema(
-        schema.fields, schema.partition_keys, schema.primary_keys, options), False)
+        source[0].fields, schema.partition_keys, schema.primary_keys, options), False)
     table = catalog.get_table('default.empty_text')
     assert table.table_path != source[0].table_path
     assert table.snapshot_manager().get_latest_snapshot() is None

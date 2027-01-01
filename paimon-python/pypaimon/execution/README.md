@@ -71,8 +71,8 @@ pypaimon/
   globalindex/                  Public index contracts and backend coordination
   index/                        Shared index metadata
   management/                   Permission and policy models, requests and catalog interfaces
-  manifest/                     Manifest entries and file metadata values
-  snapshot/                     Snapshot values, paths, commit contract and selector names
+  manifest/schema/              DataFileMeta and SimpleStats for split and commit serialization
+  snapshot/                     Snapshot value, commit identifiers and scan selectors
   table/source/                 Scan plans, split models and source contracts
     plan.py                     Plan types and access to captured splits
     split.py                    Physical files and split metadata
@@ -116,6 +116,7 @@ pypaimon/
       schema/                   Type casts, field defaults, column directives and physical schemas
         avro.py                 Arrow schema conversion for fastavro
         nested_types.py         Nested type checks for Python readers, writers and schema validation
+      snapshot_manager.py       Snapshot paths and filesystem lookup
       snapshot/                 Snapshot loaders, time travel and publication
       table/                    Format, Object and Iceberg tables and rollback
         simple_table.py         Fixed-schema base for Python file tables
@@ -124,7 +125,7 @@ pypaimon/
       casting/                  Old-file array value casts
       map_blob_key_serializer.py Physical MAP BLOB key encoding for readers/writers
       variant_shredding.py      VARIANT value encoders shared by Python readers
-      manifest/                 Avro schemas and codecs, manifest I/O, sidecars and partition listing
+      manifest/                 Manifest entries, Avro codecs, manifest I/O, sidecars and partition listing
       read/                     File scanners, readers, predicate evaluation and merge execution
         explain.py              Split summaries and pruning counts from Python scans
         projection.py           Flat file-reader fields and nested Arrow extraction
@@ -160,7 +161,6 @@ pypaimon/
       runtime.py                Lazy SDK discovery and process safety
       schema.py                 Rust field conversion and Arrow schemas for reads and writes
       table.py                  Rust table/configuration bridge
-      metadata.py               Rust metadata managers and table paths
       read/                     Rust scan/read/search, temporal and system metadata adapters
       write/                    Rust write/commit/update/index adapters
 ```
@@ -201,7 +201,10 @@ target of a table MERGE. Shared plans and commit messages keep their public repr
 `TableScan` and `StreamReadBuilder` select the table's backend. The streaming
 builder returns the backend cursor directly. That cursor owns pending
 acknowledgements, restore and cancellation. Only Python execution constructs
-a file scanner. Native planning sends the request to Rust. Writer metadata
+a file scanner. Native scans and readers configure the SDK's `ReadBuilder`
+directly with predicates and fields. The Rust table owns captured snapshots,
+including an explicitly empty view, across reads, searches and worker
+serialization. Writer metadata
 restoration uses the selected executor's private scanner and retains its
 write authorization boundary.
 
@@ -239,16 +242,21 @@ splits, untracked files and any query authorization. Ordinary filters and
 deletions can require a separate read of the visible IDs.
 
 Batch and streaming builders share projection, filtering and reader creation.
+Native passes SDK plans and lists of SDK splits directly to Rust. Explicit
+Python splits use the split serializer. A default stream uses the SDK schema
+while an explicit projection carries the selected fields and their IDs.
 An explicit snapshot ID selects the historical fields using the snapshot already
-loaded by the metadata reader. Pinning the head preserves the current read schema.
+loaded by the snapshot manager. Pinning the head preserves the current read schema.
 Use the `$files` system table for live data files and `$manifests` for data manifests.
 Native system tables read through Rust. Python execution merges snapshot entries
 in `ManifestFileManager` and owns its Avro codecs and commit conflict merging.
-The two raw manifest commands use Python Avro readers with the configured
-table's FileIO, including Native FileIO. `table list-manifests` shares the
-`$manifests` schema and row conversion but reads the selected lists separately
-to retain their names and base, delta or changelog labels. `table manifest`
-reads a named file directly to preserve ADD and DELETE entries in file order.
+Both raw manifest commands use the selected execution backend and its FileIO.
+Native calls Rust's `Table.list_manifests` and `Table.inspect_manifest` directly.
+Python execution uses its own Avro readers. `table list-manifests` reads the
+requested lists in snapshot order, retaining base, delta and changelog labels
+and list names alongside the `$manifests` columns. `table manifest` reads a named
+file directly and decodes statistics with each file's schema, preserving ADD
+and DELETE entries in file order.
 
 Scans retain Arrow row-ID chunks until execution. Rust compacts the IDs in each
 chunk and merges the ranges during planning.
@@ -418,8 +426,11 @@ captured group once and return references to the deletion batches.
 
 Native primary-key batch searches pass all selections to Rust. Compatible
 lookups share reads of overlapping files and retain per-query row limits.
-Native BLOB batches pass Arrow ARRAYs and MAPs to FileIO with scalar columns.
-The backend reads visible children and restores row boundaries and MAP keys.
+Native multimodal scans read ordinary BLOB payloads directly from Arrow,
+including ARRAY and MAP values. Video frames remain descriptors. Both batch
+and streaming reads fetch those frames together through `FileIO.read_blobs()`.
+Python execution fetches descriptor columns in one batch and restores row
+boundaries and MAP keys.
 
 Both backends plan a single lightweight `SystemSplit`. Its row count of one
 represents a task. The reader materializes the metadata and applies filters

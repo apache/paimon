@@ -17,10 +17,7 @@
 
 """Translate logical fields for Rust readers and writers."""
 
-import json
-
-from pypaimon.schema.arrow_schema import runtime_read_type
-from pypaimon.schema.data_types import DataField, DataTypeParser, RowType
+from pypaimon.schema.data_types import DataField, DataTypeParser
 
 
 def data_fields(fields):
@@ -28,15 +25,8 @@ def data_fields(fields):
                       f.description, f.default_value) for f in fields]
 
 
-def read_type_json(fields):
-    """Reads and shard updates must request the same nullable nested fields."""
-    return json.dumps(runtime_read_type(RowType(True, fields)).to_dict())
-
-
 def arrow_schema(fields, *, runtime=False):
     """Use Core's Arrow layout for the declared fields or the nullable read view."""
     from pypaimon_rust.data import read_arrow_schema, to_arrow_schema
-    if runtime:
-        fields = runtime_read_type(RowType(True, fields)).fields
     convert = read_arrow_schema if runtime else to_arrow_schema
-    return convert(json.dumps([field.to_dict() for field in fields]))
+    return convert(fields)

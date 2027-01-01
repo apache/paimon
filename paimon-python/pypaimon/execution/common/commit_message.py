@@ -24,7 +24,7 @@ from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.table.sink import BatchCommitMessage, WrittenFile
 
 if TYPE_CHECKING:
-    from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+    from pypaimon.execution.python.manifest.index_manifest_entry import IndexManifestEntry
 
 
 # Java CommitMessageSerializer body version, supplied separately from the bytes.

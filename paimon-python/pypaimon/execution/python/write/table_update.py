@@ -33,7 +33,7 @@ from pypaimon.common.predicate_builder import _fold_constants
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.utils.range import Range
 from pypaimon.table.source.indexed_split import IndexedSplit
-from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+from pypaimon.execution.python.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta

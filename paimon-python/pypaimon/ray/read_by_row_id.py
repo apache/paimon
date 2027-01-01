@@ -162,7 +162,7 @@ def read_by_row_id(
     if base is not None and dynamic_options and any(k in dynamic_options for k in SCAN_KEYS):
         # A pre-row-tracking snapshot has files without row ids; fail clearly here rather
         # than deep in the planner (the persisted-table check above cannot see this).
-        base_schema = table.metadata_reader().schema(base.schema_id)
+        base_schema = table.schema_manager.get_schema(base.schema_id)
         if table.schema().id != base_schema.id:
             raise ValueError(
                 "The time-travel schema changed while resolving the read snapshot; "

@@ -29,6 +29,7 @@ from pypaimon.execution.python.write.dynamic_bucket import DynamicBucketAssigner
 from pypaimon.execution.python.read.plan import Plan
 from pypaimon.common.split_serializer import deserialize_split_v1, serialize_split_v1
 from pypaimon.execution.python.write.input_routing import DynamicBucketInputRouter, FixedBucketInputRouter
+from pypaimon.tests.table_utils import python_schema
 
 
 def _table(tmp_path, bucket):
@@ -67,7 +68,7 @@ def test_ray_fixed_grouping_executes_input_router_without_python_extractor(tmp_p
     rows = pa.table({'id': [1, 2, 1], 'value': ['a', 'b', 'c'], 'p': ['p', 'p', 'q']})
     actual = udf(rows)
     assert actual.column_names[:3] == rows.column_names
-    assert actual.column(3).to_pylist() == FixedBucketInputRouter(table.table_schema).extract_partition_bucket_batch(
+    assert actual.column(3).to_pylist() == FixedBucketInputRouter(python_schema(table)).extract_partition_bucket_batch(
         rows.to_batches()[0])[1]
     assert dataset.map_batches.return_value.groupby.call_args[0][0] == ['p', actual.column_names[3]]
 
@@ -83,11 +84,11 @@ def test_daft_fixed_and_dynamic_routing_do_not_construct_python_extractors(tmp_p
     columns = [daft.col(name) for name in table.field_names]
     fixed = daft.from_pydict(rows).with_column('bucket', make_fixed_bucket_udf(table)(*columns)).to_pydict()
     batch = pa.table(rows).to_batches()[0]
-    assert fixed['bucket'] == FixedBucketInputRouter(table.table_schema).extract_partition_bucket_batch(batch)[1]
+    assert fixed['bucket'] == FixedBucketInputRouter(python_schema(table)).extract_partition_bucket_batch(batch)[1]
     # Only input hashing belongs to this stage; it must not construct even a
     # transient SimpleDynamicBucketAssigner or persistent HASH-index maintainer.
     dynamic = _table(tmp_path / 'dynamic', '-1')
-    router = DynamicBucketInputRouter(dynamic.table_schema)
+    router = DynamicBucketInputRouter(python_schema(dynamic))
     _, partition_hashes, key_hashes = router.extract_hashes_batch(batch)
     routed = daft.from_pydict(rows).select(
         *columns, make_dynamic_routing_udf(dynamic, 2, 2, 'assigner', 'hash')(*columns)).to_pydict()
@@ -123,7 +124,7 @@ def test_daft_dynamic_assignment_dispatches_pinned_snapshot_and_arrow_hashes(tmp
     table = _table(tmp_path, '-1')
     snapshot, _ = _seed_snapshot(table)
     rows = {'id': [2, 1], 'value': ['other', 'new'], 'p': ['p', 'p']}
-    router = DynamicBucketInputRouter(table.table_schema)
+    router = DynamicBucketInputRouter(python_schema(table))
     _, _, hashes = router.extract_hashes_batch(pa.table(rows).to_batches()[0])
     rows.update(assigner=[0, 0], hash=hashes)
     execution = Mock()
@@ -142,7 +143,7 @@ def test_daft_dynamic_assignment_dispatches_pinned_snapshot_and_arrow_hashes(tmp
         factory = stack.enter_context(patch.object(
             table._write, 'create_dynamic_bucket_assigner', return_value=execution))
         native_scan = stack.enter_context(patch(
-            'pypaimon.execution.native.read.plan.create_scan', side_effect=AssertionError('Read authorization')))
+            'pypaimon.execution.native.read.create_scan', side_effect=AssertionError('Read authorization')))
         udf = make_dynamic_bucket_assignment_udf(
             table, 1, 1, 'bucket', 'hash', 'base_snapshot',
             ignore_existing=ignore_existing, base_snapshot_id=snapshot.id)
@@ -166,7 +167,7 @@ def test_selected_python_dynamic_assigner_validates_real_live_buckets(tmp_path):
     # selected Python assigner obtains complete live metadata from its own
     # scanner even though the original table requests Native writes.
     with patch.object(IndexManifestFile, 'read_snapshot') as indexes, \
-            patch('pypaimon.execution.native.read.plan.create_scan',
+            patch('pypaimon.execution.native.read.create_scan',
                   side_effect=AssertionError('Selected Python assigner entered Native')) as native_scan:
         indexes.return_value = []
         assigner = DynamicBucketAssigner(table, 1, 1, 0, 1, -1, snapshot=snapshot)

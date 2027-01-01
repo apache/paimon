@@ -23,7 +23,7 @@ def build_rows(table, predicate) -> pyarrow.Table:
     # output is deterministic. Build with explicit column types so an
     # empty table still carries the declared (string, int64) schema
     # rather than pyarrow's null-type inference.
-    consumers = table.metadata_reader().consumers()
+    consumers = table.consumer_manager().consumers()
     consumer_ids = sorted(consumers.keys())
     next_snapshot_ids = [consumers[cid] for cid in consumer_ids]
     return pyarrow.table({

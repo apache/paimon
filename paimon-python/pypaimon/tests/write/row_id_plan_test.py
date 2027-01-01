@@ -251,11 +251,14 @@ def test_native_capture_and_shard_keep_the_selected_view(tmp_path):
     table = _create_table(tmp_path, **{'native.enabled': True})
     empty = capture_row_id_plan(table)
     _append(table, [1, 2])
+    first = table.pin_read_view()
     _append(table, [3])
     assert len(pickle.loads(pickle.dumps(empty))) == 0 and empty.snapshot_id() is None
+    assert capture_row_id_plan(table.copy_with_snapshot(None)).snapshot_id() is None
+    assert capture_row_id_plan(first).snapshot_id() == 1
     with patch.object(RustTable, 'resolve_snapshot', side_effect=AssertionError('separate head lookup')), \
             patch.object(RustTable, 'copy_with_snapshot', side_effect=AssertionError('builder rebuilt')), \
-            patch('pypaimon.execution.native.rust_table._snapshot', side_effect=AssertionError('eager snapshot')):
+            patch('pypaimon_rust.Snapshot.to_dict', side_effect=AssertionError('decoded snapshot')):
         captured = capture_row_id_plan(table)
         _append(table, [4])
         restored = pickle.loads(pickle.dumps(captured))

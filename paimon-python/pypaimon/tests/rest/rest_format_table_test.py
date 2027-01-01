@@ -125,7 +125,8 @@ class RESTFormatTableTest(RESTBaseTest):
             read_builder.new_read().to_arrow([
                 splits_by_name[path.rsplit("/", 1)[-1]]
             ]).num_rows
-            for path in commit_messages[0].written_paths
+            for path in ([message.target_path() for message in commit_messages] if is_native_split(splits[0])
+                         else commit_messages[0].written_paths)
         ]
         self.assertEqual([2, 2, 1], row_counts)
 
