@@ -327,7 +327,7 @@ def test_standard_rest_query_auth_write_table_keeps_native_publication(rest_cata
     assert table.table_schema.id != catalog.get_table('default.t').table_schema.id
     with patch.object(table.catalog_loader, 'native_catalog', side_effect=AssertionError('reopen')):
         assert _native_table(table) is table._native
-        assert table._native.schema().options()['query-auth.enabled'] == 'true'
+        assert table._native.schema().options['query-auth.enabled'] == 'true'
 
 
 @pytest.mark.execution_defaults

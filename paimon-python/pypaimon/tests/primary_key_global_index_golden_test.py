@@ -547,7 +547,7 @@ def test_search_splits_keep_captured_snapshot_after_append(tmp_path, kind, nativ
             commit.commit(writer.prepare_commit())
     else:
         _append_unindexed_vector(table)
-    snapshot_id = plan.snapshot().id() if native else plan.snapshot_id
+    snapshot_id = plan.snapshot().id if native else plan.snapshot_id
     assert table.latest_snapshot().id > snapshot_id
 
     def results(items):

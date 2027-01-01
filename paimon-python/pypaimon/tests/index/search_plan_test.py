@@ -139,7 +139,7 @@ def test_explicit_native_plan_and_read_avoid_python_search(table, family, mode, 
     with _native_only():
         plan = _scan(native, family).scan()
         actual = _read(_reader(native, family), family, plan)
-    assert plan.snapshot().id() == expected_plan.snapshot().id
+    assert plan.snapshot().id == expected_plan.snapshot().id
     _assert_results(actual, expected)
     _assert_results(_read(_reader(native, family), family, pickle.loads(pickle.dumps(plan))), expected)
 
@@ -154,7 +154,7 @@ def test_transported_plan_uses_captured_snapshot_without_replanning(table, famil
     plan = scan.scan()
     reader = _reader(native, family)
     expected = _read(reader, family, plan)
-    snapshot = plan.snapshot().id()
+    snapshot = plan.snapshot().id
     captured = pickle.dumps(plan.splits())
     indexes._append(table, hybrid._rows(12, 4), hybrid.SCHEMA)
     if transport in ('pickle-plan', 'pickle-both'):
@@ -163,7 +163,7 @@ def test_transported_plan_uses_captured_snapshot_without_replanning(table, famil
         reader = pickle.loads(pickle.dumps(reader))
     with _native_only():
         actual = _read(reader, family, plan)
-    assert plan.snapshot().id() == snapshot
+    assert plan.snapshot().id == snapshot
     assert pickle.dumps(plan.splits()) == captured
     _assert_results(actual, expected)
 
@@ -406,7 +406,7 @@ def test_pickled_pk_plans_match_python(source, pk_vector_table, family, filtered
     with _native_only():
         plan = _scan(native, family).scan()
         actual = _read(_reader(native, family), family, plan)
-    assert plan.snapshot().id() == expected[0].snapshot_id
+    assert plan.snapshot().id == expected[0].snapshot_id
     _assert_results(actual, expected)
     transported = pickle.loads(pickle.dumps(plan))
     _assert_results(_read(_reader(native, family), family, transported), expected)
@@ -513,7 +513,7 @@ def test_pk_plan_retains_snapshot_and_sources_after_primary_key_update(source, p
     plan = _scan(builder, family).scan()
     expected = _read(_reader(builder, family), family, plan)
     expected_rows = vectors._rows(table, expected[0]).to_pylist()
-    captured = plan.snapshot().id()
+    captured = plan.snapshot().id
     if family == 'full-text':
         schema = pa.schema([pa.field('id', pa.int32(), False), pa.field('content', pa.string())])
         rows = [{'id': 1, 'content': 'changed after the captured search'}, {'id': 100, 'content': 'new document'}]
@@ -557,7 +557,7 @@ def test_public_sdk_plan_constructs_from_typed_sources_and_snapshot(table, famil
                                 sdk.BatchVectorRead if family == "batch" else sdk.VectorRead)
         cls = sdk.FullTextScanPlan if full_text else sdk.VectorScanPlan
         reconstructed = cls(native.splits(), native.snapshot())
-        assert reconstructed.snapshot().id() == source.snapshot().id()
+        assert reconstructed.snapshot().id == source.snapshot().id
         assert all(isinstance(split, (sdk.IndexFullTextSearchSplit, sdk.RawFullTextSearchSplit))
                    if full_text else isinstance(split, (sdk.IndexVectorSearchSplit, sdk.RawVectorSearchSplit))
                    for split in reconstructed.splits())

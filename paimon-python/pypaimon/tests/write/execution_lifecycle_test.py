@@ -220,7 +220,7 @@ def test_native_coordinator_needs_only_the_exact_snapshot_id(tmp_path):
         assert recorder.snapshot_id == 1
         context = retained.call.call_args[0][0]
         assert isinstance(context, CommitCallbackContext)
-        assert context.snapshot.id() == context.snapshot_id == 1
+        assert context.snapshot.id == context.snapshot_id == 1
         assert len(context.commit_entries) == 1
     finally:
         writer.close()

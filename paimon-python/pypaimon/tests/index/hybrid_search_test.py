@@ -465,8 +465,8 @@ def test_sdk_route_mutations_affect_route_execute_and_keep_the_captured_view(res
     assert set(text_result.row_ids()) == {5}
     assert vector_result.row_ids() == vector.execute().row_ids()
     assert text_result.row_ids() == text.execute().row_ids()
-    assert vector_result.snapshot_id() == vector_route.snapshot().id()
-    assert text_result.snapshot_id() == text_route.snapshot().id()
+    assert vector_result.snapshot_id() == vector_route.snapshot().id
+    assert text_result.snapshot_id() == text_route.snapshot().id
 
     # Repeated getters share the same state, including later reconfiguration.
     vector_route.search_builder().with_limit(2)

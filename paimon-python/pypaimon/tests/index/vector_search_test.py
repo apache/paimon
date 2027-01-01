@@ -160,7 +160,7 @@ def test_scan_plan_is_reusable_and_snapshot_pinned(vector_table):
     builder = table.new_vector_search_builder().with_vector_column('embedding')
     scan = builder.new_vector_search_scan()
     plan = scan.scan()
-    snapshot = plan.snapshot().id()
+    snapshot = plan.snapshot().id
     _write(vector_table, [{'id': 7, 'embedding': [1, 0], 'pt': 0}])
     builder.with_limit(10).with_query_vector([1, 0])
     reader = builder.new_vector_search_read()

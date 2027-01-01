@@ -148,7 +148,7 @@ def test_captured_plan_does_not_resolve_latest_again_and_accepts_another_query(s
     table, server = source
     builder = _native(table)
     plan = builder.new_full_text_scan().scan()
-    snapshot_id = plan.snapshot().id()
+    snapshot_id = plan.snapshot().id
     expected = _native(table, 'Flink', 1).execute().positions()
     reader = _native(table, 'Flink', 1).new_full_text_read()
     unavailable = server._mock_response(ErrorResponse('TABLE', 'pk_text', 'snapshot unavailable', 503), 503)

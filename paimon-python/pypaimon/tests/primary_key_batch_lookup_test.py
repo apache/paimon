@@ -270,7 +270,7 @@ def test_batch_lookup_matches_independent_scans(tmp_path, projection, deleted, p
         path = tmp_path / "deleted.dv"
         path.write_bytes(data)
         source.data_deletion_files = [DeletionFile(str(path), 0, len(data) - 8, 1)]
-    snapshot_id = plan.snapshot().id()
+    snapshot_id = plan.snapshot().id
     results = [result(snapshot_id, source, rows) for rows in ([0, 2], [1, 2], [], [0, 2])]
     execution = query(table, projection=projection, limit=1)
     if predicate is not None:

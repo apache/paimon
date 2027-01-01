@@ -129,7 +129,7 @@ def test_resolved_rest_table_keeps_refreshable_file_io(rest_source, rest_catalog
     with patch.object(server, '_table_token_handle', return_value=expired):
         rt = PaimonCatalog(options).get_table('default.t')
         resolved = rt.copy_with_resolved_schema(_resolved_schema_json(table))
-    assert resolved.latest_snapshot().id() == 2
+    assert resolved.latest_snapshot().id == 2
     denied = server._mock_response(ErrorResponse('TABLE', 't', 'token denied', 403), 403)
     with patch.object(server, '_table_token_handle', return_value=denied) as refresh:
         with pytest.raises(Exception, match='token denied'):

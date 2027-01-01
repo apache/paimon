@@ -933,8 +933,8 @@ def test_callbacks_receive_sdk_context_and_allow_native_read(
         context, actual_rows = calls[0]
         assert actual_rows == rows
         assert context.identifier == BATCH_COMMIT_IDENTIFIER
-        assert context.snapshot.properties() == {'source': 'callback-test'}
-        assert context.snapshot.id() == table.snapshot_manager().get_latest_snapshot().id
+        assert context.snapshot.properties == {'source': 'callback-test'}
+        assert context.snapshot.id == table.snapshot_manager().get_latest_snapshot().id
         adds = [entry for entry in context.commit_entries if entry.kind == 0]
         assert [entry.file.file_path for entry in adds] == paths
         assert all(table.file_io.exists(file_path) for file_path in paths)
@@ -1003,7 +1003,7 @@ def test_callback_recovery_and_error_preserve_files(
         assert attempts == [200], 'notification failure must not republish the snapshot'
         context = callback.call.call_args[0][0]
         assert context.snapshot_id == 1
-        assert context.snapshot.next_row_id() == 1
+        assert context.snapshot.next_row_id == 1
         assert context.commit_entries[0].file.first_row_id == 0
         assert context.commit_entries[0].file.file_path == paths[0]
         assert context.commit_entries[0].partition_spec == {'pt': 'a/b%'}

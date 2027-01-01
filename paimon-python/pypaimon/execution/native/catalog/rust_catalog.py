@@ -211,10 +211,12 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
         return JSON.from_json(result.to_json(), TableSnapshot) if result is not None else None
 
     def commit_snapshot(self, identifier, table_uuid, base_snapshot_uuid, snapshot, statistics):
+        from pypaimon.execution.native.metadata import _native_snapshot
+
         if snapshot is None or statistics is None:
             raise ValueError("Snapshot and statistics cannot be None")
         return self._native.commit_snapshot(
-            native_identifier(identifier), table_uuid, base_snapshot_uuid, JSON.to_json(snapshot),
+            native_identifier(identifier), table_uuid, base_snapshot_uuid, _native_snapshot(snapshot),
             json_array(statistics))
 
     def rollback_to(self, identifier, instant, from_snapshot=None, *, table_uuid=None):
