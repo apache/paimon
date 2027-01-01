@@ -245,9 +245,9 @@ def create_dynamic_bucket_assigner(table, num_channels, num_assigners, assign_id
 def create_row_id_plan(table, plan):
     from pypaimon_rust import RowIdPlan
     if plan is None:
-        from pypaimon.execution.native.read.plan import create_scan
+        from pypaimon.execution.native.table import new_read_builder
         table._require_file_store("snapshots")
-        plan = create_scan(table).plan(all_files=True)
+        plan = new_read_builder(table).new_scan().plan(all_files=True)
     return RowIdPlan(plan)
 
 
