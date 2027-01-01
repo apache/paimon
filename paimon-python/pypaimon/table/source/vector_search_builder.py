@@ -18,9 +18,6 @@
 """Builder to build vector search."""
 
 from abc import ABC, abstractmethod
-from math import isfinite
-
-from pypaimon.table.source.search_filters import SearchFilters
 
 
 class VectorSearchBuilder(ABC):
@@ -90,87 +87,3 @@ class VectorSearchBuilder(ABC):
         return self.new_vector_search_read().read_plan(
             self.new_vector_search_scan().scan()
         )
-
-
-class AbstractVectorSearchBuilderImpl(SearchFilters):
-    """Shared state and filter/partition handling for the vector search builders."""
-
-    _native_batch_search = False
-
-    def __init__(self, table):
-        self._table = table
-        self._limit = 0
-        self._vector_column = None
-        self._filter = None
-        self._partition_filter = None
-        self._options = {}
-
-    def with_limit(self, limit):
-        # type: (int) -> VectorSearchBuilder
-        self._limit = limit
-        return self
-
-    def with_vector_column(self, name):
-        # type: (str) -> VectorSearchBuilder
-        field_dict = {f.name: f for f in self._table.fields}
-        if name not in field_dict:
-            raise ValueError("Vector column '%s' not found in table schema" % name)
-        self._vector_column = field_dict[name]
-        return self
-
-    def with_option(self, key, value):
-        # type: (str, str) -> VectorSearchBuilder
-        return self.with_options({key: value})
-
-    def with_options(self, options):
-        # type: (dict) -> VectorSearchBuilder
-        if options is not None:
-            self._options.update(options)
-        return self
-
-    def new_vector_search_scan(self):
-        search = self._table._search
-        if self._vector_column is None:
-            raise ValueError("Vector column must be set via with_vector_column()")
-        return search.new_vector_scan(self)
-
-
-class VectorSearchBuilderImpl(AbstractVectorSearchBuilderImpl, VectorSearchBuilder):
-    """Implementation for VectorSearchBuilder."""
-
-    def __init__(self, table):
-        super().__init__(table)
-        self._query_vector = None
-        self._multi_vector = None
-
-    def with_query_vector(self, vector):
-        # type: (list) -> VectorSearchBuilder
-        self._query_vector = vector
-        self._multi_vector = None
-        return self
-
-    def with_multi_vector(self, vectors):
-        try:
-            query = tuple(tuple(vector) for vector in vectors)
-            valid = (query and query[0] and all(len(vector) == len(query[0]) for vector in query)
-                     and all(isfinite(value) for vector in query for value in vector))
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError("A query matrix requires numeric vectors with finite coordinates.") from exc
-        if not valid:
-            raise ValueError("A query matrix requires non-empty, equally sized vectors with finite coordinates.")
-        self._multi_vector = query
-        self._query_vector = None
-        return self
-
-    def execute_local(self):
-        return self._table._search.execute_vector(self)
-
-    def new_vector_search_read(self):
-        search = self._table._search
-        if self._limit <= 0:
-            raise ValueError("Limit must be positive, set via with_limit()")
-        if self._vector_column is None:
-            raise ValueError("Vector column must be set via with_vector_column()")
-        if self._query_vector is None and self._multi_vector is None:
-            raise ValueError("Query must be set via with_query_vector() or with_multi_vector()")
-        return search.new_vector_read(self)

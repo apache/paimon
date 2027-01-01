@@ -82,4 +82,4 @@ def _indexed_read_table(raw_table):
 
 def _index_predicate(table, indices):
     return table.new_read_builder().new_predicate_builder().is_in(
-        "index", indices)
+        "index", list(indices))

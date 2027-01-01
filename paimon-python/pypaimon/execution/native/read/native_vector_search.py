@@ -32,12 +32,18 @@ def _native_vector_builder(builder, batch=False):
     return configure_search(native, builder)
 
 
+def _vector_builder(request):
+    if request._execution is None:
+        request._execution = _native_vector_builder(request, request._native_batch_search)
+    return request._execution
+
+
 def vector_query(builder):
-    native = _native_vector_builder(builder)
+    native = _vector_builder(builder)
     if getattr(builder, '_multi_vector', None) is not None:
         return native.with_multi_vector(builder._multi_vector)
     return native.with_query_vector(builder._query_vector)
 
 
 def batch_vector_query(builder):
-    return _native_vector_builder(builder, batch=True).with_query_vectors(builder._query_vectors)
+    return _vector_builder(builder).with_query_vectors(builder._query_vectors)

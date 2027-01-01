@@ -28,7 +28,7 @@ from pypaimon import Schema
 from pypaimon.execution.python.rest.api_response import ErrorResponse
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.tests.table_utils import python_table
-from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
+from pypaimon.execution.common.search_builders import FullTextSearchBuilderImpl
 from pypaimon.tests.index import vector_search_test as vectors
 from pypaimon.tests.vector_search_filter_test import match_query
 

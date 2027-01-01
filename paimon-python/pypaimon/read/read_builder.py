@@ -126,7 +126,7 @@ class ReadBuilder(_ReadOptions, source.ReadBuilder):
     _partition_filter: Optional[Union[Predicate, dict]] = None
 
     def arrow_schema(self):
-        return table_arrow_schema(self.table, self.read_type())
+        return table_arrow_schema(self.table, None if self._read_type is None else self.read_type())
 
     def with_partition_filter(self, partition_filter: Optional[Union[Predicate, dict]]) -> 'ReadBuilder':
         """Replace scan-only partition selection; None restores derived pruning.

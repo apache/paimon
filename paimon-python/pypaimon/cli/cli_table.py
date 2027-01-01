@@ -530,8 +530,8 @@ def cmd_table_list_manifests(args):
                 return
             import pandas as pd
             from itertools import groupby
-            from pypaimon.table.system.manifests_table import TABLE_TYPE
-            columns = [field.name for field in TABLE_TYPE.fields]
+            from pypaimon.table.system.manifests_table import ManifestsTable
+            columns = ManifestsTable(table).field_names
             for (kind, name), group in groupby(manifests, key=lambda row: (row['type'], row['manifest_list'])):
                 print('\n{} ({}):'.format(kind, name))
                 # Convert before Pandas can coerce nullable row IDs to floats.

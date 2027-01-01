@@ -59,7 +59,7 @@ assert sink._is_overwrite()
 restored = pickle.loads(pickle.dumps(sink))
 assert type(restored) is PaimonDatasink
 assert PaimonDatasink.__module__ == 'pypaimon.ray.datasink'
-assert restored.__getstate__().keys() == sink.__getstate__().keys()
+assert vars(restored).keys() == vars(sink).keys()
 assert restored.static_partition == {'p': 'value'}
 result = PaimonWriteResult(7, 11)
 assert pickle.loads(pickle.dumps(result)) == result
