@@ -102,3 +102,76 @@ def test_ray_read_task_preserves_column_comments_with_and_without_rows(tmp_path)
         block, = task()
         assert block.schema.equals(expected, check_metadata=True)
         assert block.column('ts').to_pylist() == values
+
+
+def test_native_table_keeps_schema_until_public_field_access(tmp_path, monkeypatch):
+    import pickle
+    from pypaimon import Table
+    from pypaimon.execution.native import schema as native_schema
+    from pypaimon.schema.schema_change import SchemaChange
+    from pypaimon.schema.table_schema import TableSchema
+    import pypaimon_rust
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True})
+    catalog.create_database('db', True)
+    nested = pa.field('label', pa.string(), metadata={'description': 'nested label'})
+    catalog.create_table('db.events', Schema.from_pyarrow_schema(
+        pa.schema([('dt', pa.string()), ('id', pa.int64()), ('payload', pa.struct([nested]))]),
+        partition_keys=['dt'], primary_keys=['dt', 'id'], options={'bucket': '1'}, comment='events'), False)
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError('Native schema was decoded or serialized in Python')
+
+    with monkeypatch.context() as guard:
+        guard.setattr(TableSchema, 'from_json', unexpected)
+        guard.setattr(native_schema, 'data_fields', unexpected)
+        guard.setattr(DataField, 'to_dict', unexpected)
+        table = catalog.get_table('db.events')
+        assert isinstance(table, Table)
+        assert isinstance(table._schema, pypaimon_rust.TableSchema)
+        assert table.full_name() == 'db.events'
+        assert table.field_names == ['dt', 'id', 'payload']
+        assert table.partition_keys == ['dt']
+        assert table.primary_keys == ['dt', 'id']
+        assert table.trimmed_primary_keys == ['id']
+        assert table.comment() == 'events'
+        assert table.new_read_builder().arrow_schema().names == table.field_names
+        copied = table.copy({'read.parallelism': '2'})
+        assert copied.options()['read.parallelism'] == '2'
+        assert Table.from_path(table.location()).field_names == table.field_names
+        assert table_arrow_schema(copied).equals(table_arrow_schema(table), check_metadata=True)
+
+    restored = pickle.loads(pickle.dumps(copied))
+    assert isinstance(restored.schema(), TableSchema)
+    assert isinstance(restored.schema().to_schema(), Schema)
+    assert restored.row_type().fields == table.fields
+    assert restored.fields[1].type == AtomicType('BIGINT', False)
+    assert restored.primary_keys_fields == restored.fields[:2]
+    assert restored.trimmed_primary_keys_fields == restored.fields[1:2]
+    assert restored.partition_keys_fields == restored.fields[:1]
+
+    with monkeypatch.context() as guard:
+        guard.setattr(TableSchema, 'from_json', unexpected)
+        guard.setattr('pypaimon.execution.native.catalog.rust_catalog.json_array', unexpected)
+        catalog.alter_table('db.events', [SchemaChange.add_column('score', AtomicType('INT'))])
+        latest = table.copy_with_latest_schema()
+        assert latest.field_names[-1] == 'score'
+        assert latest.field_dict['score'].type == AtomicType('INT')
+        assert 'score' not in table.field_dict
+        changed = latest.schema_manager.commit_changes([SchemaChange.rename_column('score', 'points')])
+        assert changed.fields[-1].name == 'points'
+        assert latest.schema_manager.get_schema(changed.id) == changed
+        assert latest.schema_manager.list_all(-1) == []
+        pinned = latest.copy_with_snapshot(None)
+        with pytest.raises(ValueError, match='historical'):
+            pinned.schema_manager.copy_with_branch('main').commit_changes([SchemaChange.drop_column('points')])
+        assert latest.schema_manager.latest() == changed
+
+
+def test_native_append_schema_preserves_public_bucket_keys(tmp_path):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True})
+    catalog.create_database('db', True)
+    catalog.create_table('db.t', Schema.from_pyarrow_schema(pa.schema([('id', pa.int32())])), False)
+    table = catalog.get_table('db.t')
+    assert table.schema().bucket_keys == []
+    assert table.schema().logical_bucket_key_fields == []

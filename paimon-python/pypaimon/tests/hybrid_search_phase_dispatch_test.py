@@ -28,9 +28,8 @@ from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult, ScoredGlobalIndexResult
-from pypaimon.table.source.hybrid_search_builder import (
-    HybridSearchBuilder, HybridSearchBuilderImpl, HybridSearchRoute, HybridSearchRouteBuilder,
-)
+from pypaimon.execution.common.search_builders import HybridSearchBuilderImpl
+from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilder, HybridSearchRoute, HybridSearchRouteBuilder
 
 
 @pytest.fixture

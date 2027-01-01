@@ -23,7 +23,7 @@ from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_utils import unwrap_encoded_scalar
 from pypaimon.execution.native import table as native_table
 from pypaimon.execution.native.read import plan as planner, table_read as reader, torch_read as torch
-from pypaimon.execution.native.schema import arrow_schema as schema_for_fields, read_type_json
+from pypaimon.execution.native.schema import arrow_schema as schema_for_fields, read_fields
 from pypaimon.schema.data_types import AtomicType, DataField
 
 
@@ -86,7 +86,7 @@ def _configure_native_read_builder(builder, predicate, limit, projection,
                                    read_type: Optional[List[DataField]] = None,
                                    include_row_kind=False):
     if read_type is not None:
-        builder = builder.with_read_type(read_type_json(read_type))
+        builder = builder.with_read_type(read_fields(read_type))
     elif projection is not None:
         builder = builder.with_projection(projection)
     if predicate is not None:

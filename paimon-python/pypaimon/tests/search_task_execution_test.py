@@ -25,7 +25,7 @@ import pytest
 
 from pypaimon.common.options import CoreOptions
 from pypaimon.table.source.search_execution import SearchTaskExecutor
-from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilderImpl
+from pypaimon.execution.common.search_builders import HybridSearchBuilderImpl
 
 
 class InlineExecutor(SearchTaskExecutor):

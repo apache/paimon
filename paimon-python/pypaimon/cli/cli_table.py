@@ -552,8 +552,8 @@ def cmd_table_list_manifests(args):
                 print(f"No manifests found for table '{args.table}'.")
                 return
             import pandas as pd
-            from pypaimon.table.system.manifests_table import TABLE_TYPE
-            columns = [field.name for field in TABLE_TYPE.fields]
+            from pypaimon.table.system.manifests_table import ManifestsTable
+            columns = ManifestsTable(table).field_names
             for kind in kinds:
                 group = [meta for meta in manifests if meta['type'] == kind]
                 if not group:

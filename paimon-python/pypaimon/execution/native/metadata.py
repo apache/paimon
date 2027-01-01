@@ -25,7 +25,7 @@ from pypaimon.changelog.changelog_manager import ChangelogManager
 from pypaimon.common.json_util import JSON
 from pypaimon.consumer.consumer import Consumer
 from pypaimon.consumer.consumer_manager import ConsumerManager
-from pypaimon.schema.table_schema import TableSchema
+from pypaimon.execution.native.schema import public_schema
 from pypaimon.snapshot.snapshot_commit import SnapshotCommit
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_manager import SnapshotPaths
@@ -44,10 +44,6 @@ def _snapshot(value):
     # Nested refresh state belongs to the caller just like properties and log offsets.
     snapshot._source = (value, deepcopy(snapshot))
     return snapshot
-
-
-def _schema(value):
-    return None if value is None else TableSchema.from_json(value.to_json())
 
 
 class _SnapshotCommit(SnapshotCommit):
@@ -120,26 +116,23 @@ class RustSchemaManager(SchemaPaths):
         return RustSchemaManager(self._table, branch_name or 'main')
 
     def _manager(self):
-        manager = self._table._native_table().schema_manager()
-        return manager if self.branch == self._table.current_branch() else manager.copy_with_branch(self.branch)
+        manager = self._table._native_table().schema_manager(read_only=self._table.is_snapshot_pinned())
+        return manager if self.branch == manager.branch else manager.copy_with_branch(self.branch)
 
     def get_schema(self, schema_id):
-        return _schema(self._manager().schema(schema_id))
+        return public_schema(self._manager().get_schema(schema_id))
 
     def latest(self):
-        return _schema(self._manager().latest())
+        return public_schema(self._manager().latest())
 
     def list_all(self, limit=None):
-        return [_schema(s) for s in self._manager().list_all(None if limit is None else max(0, limit))]
+        return [public_schema(s) for s in self._manager().list_all(limit)]
 
     def earliest_creation_time(self):
         return self._manager().earliest_creation_time()
 
     def commit_changes(self, changes):
-        from pypaimon.execution.native.catalog.rust_catalog import json_array
-        if self._table.is_snapshot_pinned():
-            raise ValueError("Cannot change schema through a historical table")
-        return _schema(self._manager().commit_changes(json_array(changes)))
+        return public_schema(self._manager().commit_changes(map(JSON.to_dict, changes)))
 
 
 class RustSnapshotManager(SnapshotPaths):

@@ -82,29 +82,6 @@ class Table(ABC):
     def total_buckets(self):
         return self.options.get(CoreOptions.BUCKET)
 
-    def _init_from_schema(self, file_io, identifier, table_path, table_schema):
-        self.file_io = file_io
-        self.identifier = identifier
-        self.table_path = table_path
-
-        self._set_schema(table_schema)
-
-    def _set_schema(self, table_schema):
-        self.table_schema = table_schema
-        self.fields = table_schema.fields
-        self.field_names = [field.name for field in table_schema.fields]
-        self.field_dict = {field.name: field for field in self.fields}
-        self.primary_keys = table_schema.primary_keys
-        self.primary_keys_fields = [self.field_dict[name] for name in self.primary_keys]
-        self.partition_keys = table_schema.partition_keys
-        self.partition_keys_fields = [self.field_dict[name] for name in self.partition_keys]
-        self.trimmed_primary_keys = [pk for pk in self.primary_keys if pk not in self.partition_keys]
-        self.trimmed_primary_keys_fields = [self.field_dict[name] for name in self.trimmed_primary_keys]
-
-        self.options = TableOptions(table_schema.options)
-        self.cross_partition_update = self.table_schema.cross_partition_update()
-        self.is_primary_key_table = bool(self.primary_keys)
-
     def current_branch(self) -> str:
         """Get the current branch name from the identifier."""
         return self.identifier.get_branch_name_or_default()
@@ -280,22 +257,22 @@ class Table(ABC):
 
     def new_full_text_search_builder(self) -> "FullTextSearchBuilder":
         self._require_file_store("full-text search")
-        from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
+        from pypaimon.execution.common.search_builders import FullTextSearchBuilderImpl
         return FullTextSearchBuilderImpl(self)
 
     def new_vector_search_builder(self) -> "VectorSearchBuilder":
         self._require_file_store("vector search")
-        from pypaimon.table.source.vector_search_builder import VectorSearchBuilderImpl
+        from pypaimon.execution.common.search_builders import VectorSearchBuilderImpl
         return VectorSearchBuilderImpl(self)
 
     def new_hybrid_search_builder(self) -> "HybridSearchBuilder":
         self._require_file_store("hybrid search")
-        from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilderImpl
+        from pypaimon.execution.common.search_builders import HybridSearchBuilderImpl
         return HybridSearchBuilderImpl(self)
 
     def new_batch_vector_search_builder(self) -> "BatchVectorSearchBuilder":
         self._require_file_store("batch vector search")
-        from pypaimon.table.source.batch_vector_search_builder import BatchVectorSearchBuilderImpl
+        from pypaimon.execution.common.search_builders import BatchVectorSearchBuilderImpl
         return BatchVectorSearchBuilderImpl(self)
 
     def new_postpone_fixed_bucket_write_builder(self):

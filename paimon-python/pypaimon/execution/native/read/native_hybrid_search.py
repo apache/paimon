@@ -25,6 +25,8 @@ from pypaimon.execution.native.read.builder import _predicate_to_native, _with_s
 def _native_builder(builder):
     table = builder._table
     builder._validate_search()
+    if builder._execution is not None:
+        return builder._execution
     native = _with_snapshot(table, _native_table(table).new_hybrid_search_builder())
     native.with_limit(builder._limit).with_ranker(builder._ranker)
     for route in builder._routes:
@@ -33,7 +35,8 @@ def _native_builder(builder):
             native.add_vector_route(route.field_name, route.vector, route.limit, route.weight, options)
         else:
             native.add_full_text_route(route.field_name, route.full_text_query, route.limit, route.weight, options)
-    return configure_search_filters(native, builder)
+    builder._execution = configure_search_filters(native, builder)
+    return builder._execution
 
 
 def native_hybrid_search(builder, executor=None):

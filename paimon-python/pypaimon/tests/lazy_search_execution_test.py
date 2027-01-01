@@ -467,3 +467,19 @@ def test_search_adapters_use_only_sdk_execute(search_table, family, failure):
             assert [{row: result.score_getter()(row) for row in result.results()} for result in results] == (
                 [{7: 0.75}] * (2 if family == 'batch' else 1))
     core.execute.assert_called_once_with()
+
+
+@pytest.mark.parametrize('family', ['vector', 'batch', 'text'])
+def test_native_search_reuses_builder_until_configuration_changes(search_table, family):
+    request = _builder(search_table, family)
+    scan_factory, read_factory = _factories(request, family)
+    first, first_scan, first_read = _native_builder(family)
+    second, next_scan, next_read = _native_builder(family)
+    with patch(_native_factory(family), side_effect=[first, second]) as bind:
+        assert scan_factory() is first_scan
+        assert read_factory() is first_read
+        assert bind.call_count == 1
+        request.with_limit(8)
+        assert read_factory() is next_read
+        assert scan_factory() is next_scan
+        assert bind.call_count == 2

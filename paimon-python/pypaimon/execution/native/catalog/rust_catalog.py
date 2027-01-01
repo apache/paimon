@@ -37,6 +37,7 @@ from pypaimon.execution.common.catalog import load_table
 from pypaimon.execution.native.catalog import records
 from pypaimon.execution.native.catalog.records import native_identifier
 from pypaimon.execution.native.file_io import RustFileIO
+from pypaimon.execution.native.schema import public_schema
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 from pypaimon.common.options.config import CatalogOptions
@@ -161,11 +162,11 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
 
         identifier = identifier or Identifier.create(*native.identifier_parts())
         return RustTable(RustFileIO(native, self.catalog_options), identifier, native.location(),
-                         TableSchema.from_json(native.schema_json()), catalog_loader=self._loader,
+                         native.schema(), catalog_loader=self._loader,
                          table_type=native.table_type(), native=native)
 
     def get_table_schema(self, identifier: Identifier) -> TableSchema:
-        return TableSchema.from_json(self._native.get_table(native_identifier(identifier)).schema_json())
+        return public_schema(self._native.get_table(native_identifier(identifier)).schema())
 
     def _validate_table_schema(self, schema: Schema) -> None:
         from pypaimon_rust import SchemaManager
@@ -180,7 +181,7 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
                     ignore_if_not_exists: bool = False) -> None:
         identifier = _identifier(identifier)
         check_not_system_table(identifier, "alter_table")
-        return self._native.alter_table(native_identifier(identifier), json_array(changes), ignore_if_not_exists)
+        return self._native.alter_table(native_identifier(identifier), map(JSON.to_dict, changes), ignore_if_not_exists)
 
     def rename_table(self, source_identifier: Union[str, Identifier],
                      target_identifier: Union[str, Identifier]) -> None:

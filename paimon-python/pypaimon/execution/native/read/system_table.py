@@ -41,12 +41,14 @@ class RustSystemTable(SystemTable):
 
 
 def system_table_type(table):
-    # A declared schema is available before a query grant is issued. The read
-    # itself always goes through SystemRead with the table's authorization.
-    if table._schema is not None and table.base_table.options.query_auth_enabled:
-        return table._schema
-    reader = _native_table(table.base_table).new_system_read(table.system_table_name())
-    return RowType(False, data_fields(reader.read_type()))
+    from pypaimon_rust import SystemRead
+    name = table.system_table_name()
+    if name in ('audit_log', 'binlog'):
+        fields = _native_table(table.base_table).new_system_read(name).read_type()
+    else:
+        # Describing fixed fields needs no grant. Reading always goes through SystemRead.
+        fields = SystemRead.declared_fields(name)
+    return RowType(False, data_fields(fields))
 
 
 def read_system_table(read, splits):

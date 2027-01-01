@@ -21,7 +21,7 @@ from pypaimon.execution.common.merge_inputs import check_merge_backend, _is_tabl
 from pypaimon.execution.common.write import BatchUpdate, StreamUpdate
 from pypaimon.execution.native.write.builder import prepare_native
 from pypaimon.execution.native.read.builder import _native_read_builder, _predicate_to_native, _with_snapshot
-from pypaimon.execution.native.schema import read_type_json
+from pypaimon.execution.native.schema import read_fields
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.snapshot.snapshot import validate_commit_identifier
 
@@ -63,7 +63,7 @@ def shard_updator(table, update, projection, shard, shard_count):
     projected = read_builder.new_read().output_projection
     output = projected.columns if projected is not None else None
     return update.new_shard_updator(
-        shard, shard_count, read_type=read_type_json(read_builder.read_type())).with_pyarrow_reader(output)
+        shard, shard_count, read_type=read_fields(read_builder.read_type())).with_pyarrow_reader(output)
 
 
 def _predicate(predicate):
