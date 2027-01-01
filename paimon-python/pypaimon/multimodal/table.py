@@ -200,7 +200,10 @@ class MultimodalTable:
 
                 return self.add_batches(batches())
         elif metadata is not None or source_fps is not None or not validate_frames:
-            raise ValueError("Use metadata, source_fps or validate_frames=False only when frames is omitted.")
+            raise ValueError(
+                "metadata, source_fps and validate_frames=False "
+                "are only supported when frames is omitted."
+            )
         return self.add_videos(
             [(video, frames, first_frame)], video_column=video_column
         )
