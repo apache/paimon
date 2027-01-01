@@ -14,3 +14,10 @@
 # limitations under the License.
 
 org.apache.paimon.factories.DummyFactory
+org.apache.paimon.rest.TestRESTTokenTransformerFactories$ProxyInjectingFactory
+org.apache.paimon.rest.TestRESTTokenTransformerFactories$TagAppendingFactory
+org.apache.paimon.rest.TestRESTTokenTransformerFactories$CountingFactory
+org.apache.paimon.rest.TestRESTTokenTransformerFactories$NullTokenFactory
+org.apache.paimon.rest.TestRESTTokenTransformerFactories$NullValueFactory
+org.apache.paimon.rest.TestRESTTokenTransformerFactories$FailingFactory
+org.apache.paimon.rest.TestRESTTokenTransformerFactories$ConstantFactory
