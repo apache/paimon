@@ -160,6 +160,7 @@ def test_pin_preserves_scan_boundaries_after_new_commit(catalog, staged):
     snapshot_id, _ = _write(catalog, [{'id': 3, 'v': 'third'}], second + 1000)
     _set_snapshot_time(catalog, snapshot_id, second + 2000)
 
+    assert future.resolve_snapshot().id == snapshot_id
     assert read_ids(future.copy_with_snapshot(before_append)) == []
     for view in pinned:
         assert read_ids(view) == [2]

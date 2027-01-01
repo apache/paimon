@@ -113,6 +113,8 @@ class TimeTravelUtil:
         """Resolve the table's read view, including an explicitly pinned empty view."""
         if hasattr(table, "_read_snapshot"):
             return table._read_snapshot
+        if hasattr(table, "_travel_snapshot"):
+            return table._travel_snapshot
         manager = table.snapshot_manager()
         snapshot = TimeTravelUtil.try_travel_to_snapshot(
             table.options, table.tag_manager(), manager)
@@ -173,7 +175,7 @@ class TimeTravelUtil:
             snapshot_id = int(core_options.get(CoreOptions.SCAN_SNAPSHOT_ID))
             snapshot = snapshot_manager.get_snapshot_by_id(snapshot_id)
             if snapshot is None:
-                raise ValueError(f"Snapshot id '{snapshot_id}' doesn't exist.")
+                raise ValueError(f"Snapshot {snapshot_id} not found.")
             return snapshot
         elif key == py_options.SCAN_TIMESTAMP_MILLIS.key():
             if snapshot_manager is None:

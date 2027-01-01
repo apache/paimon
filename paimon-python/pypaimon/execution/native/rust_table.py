@@ -288,13 +288,6 @@ class RustTable(SchemaTable):
         # REST clients can independently assign a creation time to the same schema.
         if schema.id == self._schema.id and schema.options == self._schema.options:
             return self
-        return self._with_schema(native, schema)
-
-    def _with_snapshot_schema(self, snapshot):
-        native = self._native_table()._with_snapshot_schema(snapshot)
-        return self._with_schema(native, native.schema())
-
-    def _with_schema(self, native, schema):
         view = copy(self)
         view._native = native
         view._set_schema(schema)

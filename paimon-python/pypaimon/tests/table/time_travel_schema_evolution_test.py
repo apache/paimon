@@ -101,13 +101,18 @@ class TestTimeTravelSchemaEvolution:
         explicit = table_at_snapshot(selected, 1)
         assert self._read(explicit) == [{'id': 1}]
         assert selected.options()['scan.snapshot-id'] == '2'
-        captured = window.snapshot(1)
-        window.file_io.delete(window.snapshot_manager().get_snapshot_path(1))
+        copy_window = window.copy
 
-        with patch.object(type(window), 'snapshot', return_value=captured) as lookup:
+        def expire_after_copy(options):
+            selected = copy_window(options)
+            window.file_io.delete(window.snapshot_manager().get_snapshot_path(1))
+            return selected
+
+        with patch.object(window, 'copy', side_effect=expire_after_copy):
             view = table_at_snapshot(window, 1)
-        lookup.assert_called_once_with(1)
-        assert view.resolve_snapshot() is captured
+        assert view.resolve_snapshot().id == 1
+        assert view.field_names == ['id']
+        assert 'incremental-between' not in view.options()
         assert view.options()['read.batch-size'] == '7'
         assert window.options()['incremental-between'] == '1,2'
         assert self._read(view) == [{'id': 1}]

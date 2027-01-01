@@ -74,12 +74,17 @@ def _open_table_catalog(args):
 
 def table_at_snapshot(table, snapshot_id):
     """Read all live rows. Only an explicit snapshot ID selects historical fields."""
-    snapshot = table.latest_snapshot() if snapshot_id is None else table.snapshot(snapshot_id)
-    if snapshot_id is not None and snapshot.schema_id != table.schema().id:
-        if snapshot.schema_id is None:
-            raise ValueError(f"Snapshot {snapshot.id} does not contain a schema ID.")
-        table = table._with_snapshot_schema(snapshot)
-    return table.copy_with_snapshot(snapshot, full_scan=True)
+    from pypaimon.snapshot.time_travel_util import full_snapshot_options
+
+    if snapshot_id is None:
+        return table.copy_with_snapshot(table.latest_snapshot(), full_scan=True)
+    table._require_file_store("snapshots")
+    try:
+        return table.copy(full_snapshot_options(table.options(), snapshot_id)).pin_read_view()
+    except ValueError as error:
+        if getattr(error, 'resource_type', None) == 'SNAPSHOT' and error.code == 404:
+            raise ValueError(f"Snapshot {snapshot_id} not found for table '{table.full_name()}'.") from error
+        raise
 
 
 def _open_schema_table(args, snapshot_id=None):
