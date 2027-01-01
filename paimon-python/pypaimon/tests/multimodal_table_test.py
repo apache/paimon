@@ -768,33 +768,35 @@ class MultimodalTableTest(unittest.TestCase):
             order.assert_not_called()
             decode.assert_called_once()
 
-    def test_raw_hevc_reopens_source_on_late_fallback(self):
+    def test_raw_hevc_fallback_reopens_only_after_multiple_reads(self):
         from fractions import Fraction
         from pathlib import Path
         from unittest.mock import Mock
-        from pypaimon.multimodal.video import _HevcOrderError, _remux_raw_source
+        from pypaimon.multimodal.video import _HevcOrderError, _remux_raw_source, _timed_hevc_packets
 
         class ShortReads(io.BytesIO):
             def read(self, size=-1):
                 return super().read(min(size, 1024))
 
-        def invalid_order(container, parser):
-            # Start muxing before packet timing becomes inconclusive.
-            yield next(container.demux(video=0)), 0
-            raise _HevcOrderError
+        def invalid_order(container, time_base, replay, validate_frames):
+            if not validate_frames:
+                # Start muxing before packet timing becomes inconclusive.
+                yield next(container.demux(video=0)), 0, 0
+                raise _HevcOrderError
+            yield from _timed_hevc_packets(container, time_base, replay, validate_frames)
 
         data = Path(self._raw_hevc_file(0)).read_bytes()
-        streams = [ShortReads(data), ShortReads(data)]
-        source = Mock()
-        source.side_effect = streams
         output = os.path.join(self.temp_dir, "retry.mp4")
-        with patch("pypaimon.multimodal.video._ordered_hevc_packets", side_effect=invalid_order) as order:
-            count = _remux_raw_source(source, output, Fraction(1, 30), False)
-        # Builds without the filter decode on the first pass.
-        opened = 2 if order.called else 1
-        self.assertEqual(opened, source.call_count)
-        self.assertTrue(all(stream.closed for stream in streams[:opened]))
-        self.assertEqual(24, count)
+        for stream_type, opens in [(io.BytesIO, 1), (ShortReads, 2)]:
+            with self.subTest(stream_type=stream_type):
+                streams = [stream_type(data) for _ in range(opens)]
+                source = Mock(side_effect=streams)
+                with patch("pypaimon.multimodal.video._timed_hevc_packets", side_effect=invalid_order) as timed:
+                    count = _remux_raw_source(source, output, Fraction(1, 30), False)
+                self.assertEqual(2, timed.call_count)
+                self.assertEqual(opens, source.call_count)
+                self.assertTrue(all(stream.closed for stream in streams))
+                self.assertEqual(24, count)
 
     @pytest.mark.python_only
     def test_auto_video_raw_hevc_remote_descriptor(self):

@@ -225,14 +225,8 @@ class _SequentialVideoInput:
         self.source = source
         self.replay = None
         self.first_chunk = None
-        self.prefix = None
 
     def read(self, size):
-        if self.prefix is not None:
-            data = self.prefix.read(size)
-            if data:
-                return data
-            self.prefix = None
         data = self.source.read(size)
         if self.replay is not None:
             self.replay.write(data)
@@ -380,12 +374,11 @@ def _remux_raw_source(open_source, output_path, time_base, validate_frames):
         except _HevcOrderError:
             # Replay the first buffer in place, even for forward-only streams.
             if raw.first_chunk:
-                raw.prefix = io.BytesIO(raw.first_chunk)
-                return _mux_raw_video(raw, output_path, time_base, True)
+                return _remux_raw_video(_PrefixedStream(raw.first_chunk, stream), output_path, time_base)
 
     # Later failures require a fresh stream from the same descriptor.
     with open_source() as stream:
-        return _mux_raw_video(_SequentialVideoInput(stream), output_path, time_base, True)
+        return _remux_raw_video(stream, output_path, time_base)
 
 
 def _mux_raw_video(raw, output_path, time_base, validate_frames):
