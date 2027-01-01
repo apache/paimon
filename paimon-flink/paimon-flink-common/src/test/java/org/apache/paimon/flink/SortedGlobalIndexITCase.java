@@ -969,7 +969,7 @@ public class SortedGlobalIndexITCase extends CatalogITCaseBase {
                                         "btree",
                                         null,
                                         new Options(table.options())))
-                .hasStackTraceContaining("which modified the same partition");
+                .hasStackTraceContaining("BTree index source rows changed");
         assertThat(indexEntries(table, "btree")).isEmpty();
     }
 

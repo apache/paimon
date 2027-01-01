@@ -20,6 +20,8 @@ package org.apache.paimon.table;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.append.dataevolution.DataEvolutionNormalCompactTask;
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.Path;
@@ -35,12 +37,16 @@ import org.apache.paimon.globalindex.btree.BTreeIndexOptions;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexScanner;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexTestUtils;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
+import org.apache.paimon.index.FileIndexProcessor;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataIncrement;
+import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.manifest.IndexManifestEntry;
+import org.apache.paimon.manifest.ManifestEntry;
+import org.apache.paimon.operation.FileStoreCommit;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.Predicate;
@@ -77,6 +83,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -88,6 +95,7 @@ import static org.apache.paimon.predicate.SortValue.NullOrdering.NULLS_LAST;
 import static org.apache.paimon.predicate.SortValue.SortDirection.ASCENDING;
 import static org.apache.paimon.predicate.SortValue.SortDirection.DESCENDING;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 /** Test for BTree indexed batch scan. */
@@ -120,6 +128,145 @@ public class BtreeGlobalIndexTableTest extends DataEvolutionTestBase {
                 new PredicateBuilder(table.rowType()).equal(1, BinaryString.fromString("a1"));
         assertThat(globalIndexScan(table, predicate).toRangeList())
                 .containsExactly(new Range(1, 1));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testBTreeBuildAllowsConcurrentFileIndexRewrite(boolean rollback) throws Exception {
+        write(2L);
+        FileStoreTable table = getTableDefault();
+        Snapshot original = table.snapshotManager().latestSnapshot();
+        List<CommitMessage> btree =
+                rollback ? Collections.emptyList() : prepareIndex(table, "f1", null, "btree");
+
+        ManifestEntry entry =
+                table.store().newScan().plan().files().stream()
+                        .filter(file -> file.file().writeCols().contains("f0"))
+                        .findFirst()
+                        .get();
+        FileStoreTable withFileIndex =
+                table.copy(Collections.singletonMap("file-index.bitmap.columns", "f0"));
+        DataFileMeta rewritten =
+                new FileIndexProcessor(withFileIndex)
+                        .process(entry.partition(), entry.bucket(), entry);
+        assertThat(rewritten).isNotEqualTo(entry.file());
+        CommitMessage rewrite =
+                new CommitMessageImpl(
+                        entry.partition(),
+                        entry.bucket(),
+                        entry.totalBuckets(),
+                        DataIncrement.emptyIncrement(),
+                        new CompactIncrement(
+                                Collections.singletonList(entry.file()),
+                                Collections.singletonList(rewritten),
+                                Collections.emptyList()));
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.commit(Collections.singletonList(rewrite));
+        }
+        assertThat(table.snapshotManager().latestSnapshot().commitKind())
+                .isEqualTo(Snapshot.CommitKind.COMPACT);
+        if (rollback) {
+            btree = prepareIndex(table, "f1", null, "btree");
+            try (FileStoreCommit commit = table.store().newCommit("restore", table)) {
+                assertThat(commit.rollbackToAsLatest(original)).isTrue();
+            }
+            assertThat(table.snapshotManager().latestSnapshot().commitKind())
+                    .isEqualTo(Snapshot.CommitKind.OVERWRITE);
+        }
+
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.commit(btree);
+        }
+        Predicate predicate =
+                new PredicateBuilder(table.rowType()).equal(1, BinaryString.fromString("a1"));
+        assertThat(globalIndexScan(table, predicate).toRangeList())
+                .containsExactly(new Range(1, 1));
+    }
+
+    @Test
+    public void testBTreeBuildWithConcurrentCompactionAndPartialUpdate() throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        write(table, GenericRow.of(10, BinaryString.fromString("a"), null));
+        write(table, GenericRow.of(20, BinaryString.fromString("b"), null));
+        List<CommitMessage> indexOnId = prepareIndex(table, "f0", null, "btree");
+        List<CommitMessage> indexOnValue = prepareIndex(table, "f1", null, "btree");
+
+        List<DataFileMeta> inputs =
+                table.store().newScan().plan().files().stream()
+                        .map(ManifestEntry::file)
+                        .sorted(Comparator.comparingLong(DataFileMeta::nonNullFirstRowId))
+                        .collect(Collectors.toList());
+        CommitMessageImpl compaction =
+                (CommitMessageImpl)
+                        new DataEvolutionNormalCompactTask(
+                                        BinaryRow.EMPTY_ROW, inputs, Collections.emptyList(), false)
+                                .doCompact(table, "compact");
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.commit(prepareF1Write(table, "updated"));
+        }
+        long updateSnapshot = table.snapshotManager().latestSnapshotId();
+        DataFileMeta updatedFile =
+                table.store().newScan().plan().files().stream()
+                        .map(ManifestEntry::file)
+                        .filter(file -> Collections.singletonList("f1").equals(file.writeCols()))
+                        .findFirst()
+                        .get();
+
+        // Use the same increments and source sequence numbers as Spark's compact MERGE rebase.
+        CommitMessageImpl partialWrite =
+                (CommitMessageImpl) prepareF1Write(table, "updated", "b").get(0);
+        long compactMinSequence =
+                compaction.compactIncrement().compactAfter().get(0).minSequenceNumber();
+        DataFileMeta rebasedFile =
+                partialWrite
+                        .newFilesIncrement()
+                        .newFiles()
+                        .get(0)
+                        .assignSequenceNumber(compactMinSequence, updatedFile.maxSequenceNumber());
+        assertThat(rebasedFile.fileSource()).contains(FileSource.APPEND);
+        CommitMessage rebase =
+                new CommitMessageImpl(
+                        partialWrite.partition(),
+                        partialWrite.bucket(),
+                        partialWrite.totalBuckets(),
+                        DataIncrement.emptyIncrement(),
+                        new CompactIncrement(
+                                Collections.singletonList(updatedFile),
+                                Collections.singletonList(rebasedFile),
+                                Collections.emptyList()));
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.commit(Arrays.asList(compaction, rebase));
+        }
+        assertThat(table.snapshotManager().latestSnapshot().commitKind())
+                .isEqualTo(Snapshot.CommitKind.COMPACT);
+
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.commit(indexOnId);
+        }
+        Predicate predicate = new PredicateBuilder(table.rowType()).equal(0, 10);
+        assertThat(globalIndexScan(table, predicate).toRangeList())
+                .containsExactly(new Range(0, 0));
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            assertThatThrownBy(() -> commit.commit(indexOnValue))
+                    .hasMessageContaining(
+                            "BTree index source rows changed in snapshot " + updateSnapshot);
+        }
+    }
+
+    private List<CommitMessage> prepareF1Write(FileStoreTable table, String... values)
+            throws Exception {
+        try (BatchTableWrite write =
+                table.newBatchWriteBuilder()
+                        .newWrite()
+                        .withWriteType(table.rowType().project(Collections.singletonList("f1")))) {
+            for (String value : values) {
+                write.write(GenericRow.of(BinaryString.fromString(value)));
+            }
+            List<CommitMessage> messages = write.prepareCommit();
+            setFirstRowId(messages, 0L);
+            return messages;
+        }
     }
 
     @Test
@@ -1458,6 +1605,15 @@ public class BtreeGlobalIndexTableTest extends DataEvolutionTestBase {
     private void createIndex(String fieldName, List<Range> rowRanges, String indexType)
             throws Exception {
         FileStoreTable table = (FileStoreTable) catalog.getTable(identifier());
+        List<CommitMessage> commitMessages = prepareIndex(table, fieldName, rowRanges, indexType);
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.commit(commitMessages);
+        }
+    }
+
+    private List<CommitMessage> prepareIndex(
+            FileStoreTable table, String fieldName, List<Range> rowRanges, String indexType)
+            throws Exception {
         SortedGlobalIndexScanner builder =
                 new SortedGlobalIndexScanner(table, indexType)
                         .withIndexFields(Collections.singletonList(fieldName));
@@ -1473,9 +1629,7 @@ public class BtreeGlobalIndexTableTest extends DataEvolutionTestBase {
                     SortedGlobalIndexTestUtils.buildIndex(
                             table, indexType, fieldName, dataSplit, scanResult.scanSnapshotId()));
         }
-        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
-            commit.commit(commitMessages);
-        }
+        return commitMessages;
     }
 
     private List<DataSplit> indexSplits(
