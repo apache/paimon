@@ -131,34 +131,28 @@ class MultimodalTable:
             video_column=None,
             first_frame=0,
             metadata=None,
-            source_fps=None):
+            source_fps=None,
+            validate_frames=True):
         """Append frame rows sharing one encoded video.
 
         ``frames`` supplies non-video columns; descriptor ordinals start at
         ``first_frame``. Omit it to generate ``frame_index`` (int64) and
         ``timestamp`` (float64 seconds relative to the first frame).
-        ``metadata`` supplies constant fields. Auto import requires PyAV
-        and one video stream. For raw H.264/AVC or H.265/HEVC, ``source_fps``
-        sets fixed-rate timing and remuxes to MP4 without re-encoding; when
-        ``frames`` is supplied, raw H.264/H.265 streams are also remuxed to
-        MP4 to build ``moov``.
+        ``metadata`` supplies constant fields. Automatic import requires PyAV
+        and one video stream. It decodes every frame by default. For trusted
+        raw HEVC, set ``validate_frames=False`` to infer frame order from packets.
+
+        Raw H.264/H.265 is remuxed to MP4 without re-encoding. For automatic
+        import, specify its frame rate with ``source_fps``.
         """
+        if not isinstance(validate_frames, bool):
+            raise ValueError("validate_frames must be a boolean.")
         if frames is None:
             import os
-            import stat
-            import tempfile
-            from contextlib import ExitStack
             from urllib.parse import urlparse
 
-            from pypaimon.multimodal.blob_read import open_blob
+            from pypaimon.multimodal.video import _prepare_video_import
             from pypaimon.table.row.blob import BlobDescriptor
-            from pypaimon.common.file_io import _is_local_path
-            from pypaimon.common.uri_utils import local_path
-            from pypaimon.multimodal.video import (
-                _inspect_video_frames, _require_video_av, _raw_video_time_base, _remux_raw_hevc,
-            )
-
-            time_base = _raw_video_time_base(source_fps) if source_fps is not None else None
 
             if isinstance(first_frame, bool) or not isinstance(first_frame, int) or first_frame != 0:
                 raise ValueError("first_frame must be 0 when frames is omitted.")
@@ -189,42 +183,11 @@ class MultimodalTable:
                 video = BlobDescriptor(video, 0, -1)
             if not isinstance(video, BlobDescriptor):
                 raise ValueError("Automatic video import requires a path, URI, or BlobDescriptor.")
-            _require_video_av()
-            source_path = local_path(video.uri) if _is_local_path(video.uri) else None
 
-            def source_state():
-                if source_path is None:
-                    return None
-                info = os.stat(source_path)
-                if not stat.S_ISREG(info.st_mode):
-                    raise ValueError("Automatic video import requires a regular local file.")
-                return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-
-            with ExitStack() as stack:
-                timestamps = None
-                original = source_state()
-                # Reuse the writer's source credentials.
-                with open_blob(self.raw_table, video) as stream:
-                    if time_base is not None:
-                        directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="paimon_hevc_"))
-                        path = os.path.join(directory, "video.mp4")
-                        count = _remux_raw_hevc(stream, path, time_base)
-                        video = BlobDescriptor(path, 0, os.path.getsize(path))
-                    else:
-                        timestamps = _inspect_video_frames(stream)
-                        count = len(timestamps)
-
-                def check_source():
-                    if source_state() != original:
-                        raise ValueError("Video source changed during import.")
-
-                check_source()
-
+            with _prepare_video_import(self.raw_table, video, source_fps, validate_frames) as (payload, timestamps):
                 def batches():
-                    for start in range(0, count, 1024):
-                        end = min(start + 1024, count)
-                        times = (timestamps[start:end] if time_base is None else
-                                 [float(i * time_base) for i in range(start, end)])
+                    for start, times in timestamps:
+                        end = start + len(times)
                         values = {
                             "frame_index": pa.array(range(start, end), type=pa.int64()),
                             "timestamp": pa.array(times, type=pa.float64()),
@@ -233,13 +196,14 @@ class MultimodalTable:
                             repeated = constants.take(pa.array([0] * (end - start), type=pa.int32()))
                             values.update({name: repeated[name] for name in repeated.column_names})
                         yield _video_frame_table(
-                            self.raw_table.file_io, video, pa.table(values), column, start, schema)
-                    # Check again before commit.
-                    check_source()
+                            self.raw_table.file_io, payload, pa.table(values), column, start, schema)
 
                 return self.add_batches(batches())
-        elif metadata is not None or source_fps is not None:
-            raise ValueError("metadata and source_fps are only supported when frames is omitted.")
+        elif metadata is not None or source_fps is not None or not validate_frames:
+            raise ValueError(
+                "metadata, source_fps and validate_frames=False "
+                "are only supported when frames is omitted."
+            )
         return self.add_videos(
             [(video, frames, first_frame)], video_column=video_column
         )

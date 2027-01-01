@@ -221,14 +221,17 @@ def _extract_stream_fps(stream):
 class _SequentialVideoInput:
     """Expose only read so FFmpeg cannot seek during probing or demuxing."""
 
-    def __init__(self, source, replay):
+    def __init__(self, source):
         self.source = source
-        self.replay = replay
+        self.replay = None
+        self.first_chunk = None
 
     def read(self, size):
         data = self.source.read(size)
         if self.replay is not None:
             self.replay.write(data)
+        elif data:
+            self.first_chunk = data if self.first_chunk is None else b""
         return data
 
 
@@ -271,8 +274,71 @@ def _hevc_packets(container, time_base):
         raise ValueError("Raw video must contain one decodable frame per packet.")
 
 
-def _timed_hevc_packets(container, time_base, replay):
-    packets = _hevc_packets(container, time_base)
+class _HevcOrderError(Exception):
+    """Packet timing is inconclusive. Retry the import with the decoder."""
+
+
+def _ordered_hevc_packets(container, parser):
+    """Stream packets in decode order with their display ordinals."""
+    received = emitted = first_missing = 0
+    seen = set()
+    duration = origin = None
+    av = _require_video_av()
+    for packet in container.demux(video=0):
+        flushing = not packet.size
+        if not flushing:
+            if not received:
+                duration = packet.duration
+            if duration is None or duration <= 0 or packet.duration != duration or packet.is_corrupt:
+                raise _HevcOrderError
+            packet.dts = received * duration
+            packet.pts = None
+            received += 1
+        try:
+            packets = parser.filter(None if flushing else packet)
+        except (ValueError, av.error.FFmpegError) as exc:
+            raise _HevcOrderError from exc
+        for parsed in packets:
+            if (not received or parsed.dts != emitted * duration
+                    or parsed.is_corrupt or parsed.is_discard):
+                raise _HevcOrderError
+            if not emitted:
+                origin = parsed.pts
+            if parsed.pts is None:
+                # At EOF dts2pts can omit the last display timestamp before trailing B-frames.
+                # The permutation checks below require every other ordinal exactly once.
+                if not flushing or not emitted or emitted + 1 >= received:
+                    raise _HevcOrderError
+                ordinal = received - 1
+            else:
+                ordinal, remainder = divmod(parsed.pts - origin, duration)
+                if remainder:
+                    raise _HevcOrderError
+            if not first_missing <= ordinal < received or ordinal in seen:
+                raise _HevcOrderError
+            seen.add(ordinal)
+            while first_missing in seen:
+                seen.remove(first_missing)
+                first_missing += 1
+            emitted += 1
+            yield parsed, ordinal
+        if received - first_missing > _MAX_PENDING_HEVC_PACKETS:
+            raise _HevcOrderError
+    if not received or first_missing != received:
+        raise _HevcOrderError
+
+
+def _timed_hevc_packets(container, time_base, replay, validate_frames):
+    parser = None
+    if not validate_frames and replay is None and container.format.name == "hevc":
+        av = _require_video_av()
+        try:
+            parser = av.bitstream.BitStreamFilterContext("dts2pts", container.streams.video[0])
+        except (AttributeError, ValueError, av.error.FFmpegError):
+            # Older PyAV/FFmpeg builds lack the filter or its HEVC support.
+            pass
+    packets = (_hevc_packets(container, time_base) if parser is None else
+               _ordered_hevc_packets(container, parser))
     if replay is None:
         for index, (packet, pts) in enumerate(packets):
             yield packet, pts, index - _MAX_HEVC_DELAY
@@ -299,8 +365,23 @@ def _timed_hevc_packets(container, time_base, replay):
             raise ValueError("Raw video packet count changed during remux.")
 
 
-def _remux_raw_video(source, output_path, time_base=None):
-    """Read the source once and preserve H.264/HEVC packets at a constant frame rate."""
+def _remux_raw_source(open_source, output_path, time_base, validate_frames):
+    """Retry with the decoder if packet timing cannot establish frame order."""
+    with open_source() as stream:
+        raw = _SequentialVideoInput(stream)
+        try:
+            return _mux_raw_video(raw, output_path, time_base, validate_frames)
+        except _HevcOrderError:
+            # Replay the first buffer in place, even for forward-only streams.
+            if raw.first_chunk:
+                return _remux_raw_video(_PrefixedStream(raw.first_chunk, stream), output_path, time_base)
+
+    # Later failures require a fresh stream from the same descriptor.
+    with open_source() as stream:
+        return _remux_raw_video(stream, output_path, time_base)
+
+
+def _mux_raw_video(raw, output_path, time_base, validate_frames):
     av = _require_video_av()
     with ExitStack() as stack:
         # Large tick counts can overflow the composition offset with a fixed
@@ -313,7 +394,7 @@ def _remux_raw_video(source, output_path, time_base=None):
                 import tempfile
                 replay = stack.enter_context(tempfile.SpooledTemporaryFile(max_size=1024 * 1024))
         # Each PyArrow S3 read can issue a range GET. Keep the previous 1 MiB read size.
-        raw = _SequentialVideoInput(source, replay)
+        raw.replay = replay
         container = stack.enter_context(av.open(raw, buffer_size=1024 * 1024))
         fmt_name = container.format.name
         if fmt_name not in _RAW_VIDEO_FORMATS or len(container.streams) != 1:
@@ -331,7 +412,7 @@ def _remux_raw_video(source, output_path, time_base=None):
         # Represent the edit list duration exactly even at fractional frame rates.
         scale = str(effective_tb.denominator)
         options = {"movie_timescale": scale, "video_track_timescale": scale}
-        packets = _timed_hevc_packets(container, effective_tb, replay)
+        packets = _timed_hevc_packets(container, effective_tb, replay, validate_frames)
         with av.open(output_path, "w", format="mp4", options=options) as output, closing(packets):
             if hasattr(output, "add_stream_from_template"):
                 stream = output.add_stream_from_template(container.streams.video[0], opaque=True)
@@ -383,9 +464,8 @@ def _remux_raw_video(source, output_path, time_base=None):
     return count
 
 
-def _remux_raw_hevc(source, output_path, time_base):
-    """Read the source once and preserve H.264/HEVC packets at a constant frame rate."""
-    return _remux_raw_video(source, output_path, time_base)
+def _remux_raw_video(source, output_path, time_base=None):
+    return _mux_raw_video(_SequentialVideoInput(source), output_path, time_base, True)
 
 
 class _RawVideoRemuxSession:
@@ -464,6 +544,60 @@ class _RawVideoRemuxSession:
             self._active_remuxed = remuxed
             self._active_frame_count = frame_count
             return remuxed
+
+
+@contextmanager
+def _prepare_video_import(table, video, source_fps, validate_frames):
+    """Keep the payload alive until the writer consumes all timestamp batches."""
+    import stat
+    import tempfile
+
+    from pypaimon.common.file_io import _is_local_path
+    from pypaimon.common.uri_utils import local_path
+    from pypaimon.multimodal.blob_read import open_blob
+    from pypaimon.table.row.blob import BlobDescriptor
+
+    time_base = _raw_video_time_base(source_fps) if source_fps is not None else None
+    _require_video_av()
+    source_path = local_path(video.uri) if _is_local_path(video.uri) else None
+
+    def source_state():
+        if source_path is None:
+            return None
+        info = os.stat(source_path)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Automatic video import requires a regular local file.")
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    def check_source():
+        if source_state() != original:
+            raise ValueError("Video source changed during import.")
+
+    def open_source():
+        return open_blob(table, video)
+
+    original = source_state()
+    with ExitStack() as stack:
+        if time_base is None:
+            payload = video
+            with open_source() as stream:
+                timestamps = _inspect_video_frames(stream)
+            count = len(timestamps)
+        else:
+            directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="paimon_hevc_"))
+            path = os.path.join(directory, "video.mp4")
+            count = _remux_raw_source(open_source, path, time_base, validate_frames)
+            payload = BlobDescriptor(path, 0, os.path.getsize(path))
+        check_source()
+
+        def batches():
+            for start in range(0, count, 1024):
+                end = min(start + 1024, count)
+                yield start, (timestamps[start:end] if time_base is None else
+                              [float(i * time_base) for i in range(start, end)])
+            check_source()
+
+        yield payload, batches()
 
 
 def _inspect_video_frames(source):

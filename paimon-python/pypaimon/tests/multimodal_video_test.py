@@ -175,10 +175,45 @@ class RawVideoRemuxTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pending raw HEVC"):
             list(_hevc_packets(SimpleNamespace(demux=packets), Fraction(1, 30)))
 
+    def test_hevc_packet_order_requires_one_presentation_ordinal_per_packet(self):
+        from unittest.mock import MagicMock
+        from pypaimon.multimodal.video import _ordered_hevc_packets, _HevcOrderError
+        import pytest
+        pytest.importorskip("av")
+
+        for timestamps, flushing, expected in [
+                ([10, 30, 20], True, [0, 2, 1]),
+                ([10, None, 20], True, [0, 2, 1]),
+                ([10, None, 20], False, None),
+                ([10, None, 30], True, None),
+                ([10, None, None], True, None),
+                ([None, 20, 30], True, None),
+                ([10, 20, None], True, None),
+                ([10, 20, 20], True, None),
+                ([10, 30], True, None),
+                ([10, 20, 35], True, None),
+                ([10, 20, 40], True, None)]:
+            with self.subTest(timestamps=timestamps, flushing=flushing):
+                container = MagicMock()
+                packets = [SimpleNamespace(size=1, duration=10, is_corrupt=False) for _ in range(3)]
+                container.demux.return_value = packets + [SimpleNamespace(size=0)]
+                filtered = [SimpleNamespace(pts=pts, dts=i * 10, is_corrupt=False, is_discard=False)
+                            for i, pts in enumerate(timestamps)]
+                parser = MagicMock()
+                parser.filter.side_effect = [[], [], [], filtered] if flushing else [[], [], filtered, []]
+                packets = _ordered_hevc_packets(container, parser)
+                if expected is None:
+                    with self.assertRaises(_HevcOrderError):
+                        list(packets)
+                else:
+                    self.assertEqual(expected, [pts for _, pts in packets])
+                if flushing:
+                    parser.filter.assert_called_with(None)
+
     def test_read_only_packet_duration(self):
         from fractions import Fraction
         from unittest.mock import MagicMock, patch
-        from pypaimon.multimodal.video import _remux_raw_hevc
+        from pypaimon.multimodal.video import _remux_raw_source
 
         class Packet:
             size = 1
@@ -218,13 +253,13 @@ class RawVideoRemuxTest(unittest.TestCase):
                 mp4 = MagicMock()
                 mp4.__enter__.return_value.streams.video[0].frames = len(packets)
                 av.open.side_effect = [source, output, mp4]
+                args = (lambda: io.BytesIO(b"source"), os.path.join(directory, "out.mp4"), Fraction(1, 30), True)
                 with patch("pypaimon.multimodal.video._require_video_av", return_value=av):
                     if duration in (0, None):
                         with self.assertRaisesRegex(ValueError, "no duration"):
-                            _remux_raw_hevc(io.BytesIO(b"source"), os.path.join(directory, "out.mp4"), Fraction(1, 30))
+                            _remux_raw_source(*args)
                     else:
-                        self.assertEqual(2, _remux_raw_hevc(
-                            io.BytesIO(b"source"), os.path.join(directory, "out.mp4"), Fraction(1, 30)))
+                        self.assertEqual(2, _remux_raw_source(*args))
                         self.assertEqual(2, output.mux.call_count)
                         first_dts = packets[0].dts * packets[0].time_base
                         for i, packet in enumerate(packets):
