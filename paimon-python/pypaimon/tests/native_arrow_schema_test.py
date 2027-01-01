@@ -144,6 +144,7 @@ def test_native_table_keeps_schema_until_public_field_access(tmp_path, monkeypat
     restored = pickle.loads(pickle.dumps(copied))
     assert isinstance(restored.schema(), pypaimon_rust.TableSchema)
     assert restored.schema().to_schema() == copied.schema().to_schema()
+    assert isinstance(restored.table_schema, TableSchema)
     assert restored.row_type().fields == table.fields
     assert restored.fields[1].type == AtomicType('BIGINT', False)
     assert restored.primary_keys_fields == restored.fields[:2]
@@ -176,3 +177,4 @@ def test_native_append_schema_has_no_primary_keys(tmp_path):
     assert table.primary_keys == table.trimmed_primary_keys == []
     assert table.primary_keys_fields == table.trimmed_primary_keys_fields == []
     assert not table.is_primary_key_table
+    assert table.table_schema.logical_bucket_key_fields == []

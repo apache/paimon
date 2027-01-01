@@ -29,7 +29,7 @@ class SchemaTable(Table):
         self._set_schema(schema)
 
     def _set_schema(self, schema):
-        self.table_schema = schema
+        self._schema = schema
         self._field_dict = None
         self.field_names = schema.field_names
         self.primary_keys = schema.primary_keys
@@ -38,6 +38,10 @@ class SchemaTable(Table):
         self.options = TableOptions(schema.options)
         self.cross_partition_update = schema.cross_partition_update()
         self.is_primary_key_table = bool(self.primary_keys)
+
+    @property
+    def table_schema(self):
+        return self._schema
 
     @property
     def fields(self):

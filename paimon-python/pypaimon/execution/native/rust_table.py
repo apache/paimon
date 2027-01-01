@@ -49,21 +49,24 @@ class RustTable(SchemaTable):
 
     def _set_schema(self, schema):
         super()._set_schema(schema)
-        self._fields = None
+        self._public_schema = None
 
     @property
-    def fields(self):
-        from pypaimon_rust import TableSchema
-        from pypaimon.execution.native.schema import data_fields
-        if self._fields is None:
-            fields = self.table_schema.fields
-            self._fields = data_fields(fields) if isinstance(self.table_schema, TableSchema) else fields
-        return self._fields
+    def table_schema(self):
+        # Python field consumers expect DataField.type and logical bucket keys.
+        from pypaimon.execution.native.schema import public_schema
+        if self._public_schema is None:
+            self._public_schema = public_schema(self._schema)
+        return self._public_schema
+
+    @table_schema.setter
+    def table_schema(self, schema):
+        self._set_schema(schema)
 
     def _arrow_schema(self):
         from pypaimon_rust import TableSchema
-        if isinstance(self.table_schema, TableSchema):
-            return self.table_schema.to_arrow_schema()
+        if isinstance(self._schema, TableSchema):
+            return self._schema.to_arrow_schema()
         return self._read.schema_for_fields(self.fields)
 
     @property
@@ -79,10 +82,10 @@ class RustTable(SchemaTable):
         return self.table_path
 
     def schema(self):
-        return self.table_schema
+        return self._schema
 
     def comment(self):
-        return self.table_schema.comment
+        return self._schema.comment
 
     def format(self):
         from pypaimon.table.format.format import Format
@@ -111,23 +114,23 @@ class RustTable(SchemaTable):
         # Keep manually supplied schemas lazy until a branch or snapshot needs storage.
         schema_only = self._native is None and self.table_type in (TableType.TABLE, TableType.MATERIALIZED_TABLE)
         if schema_only and resolve_time_travel:
-            selectors = self.table_schema.options.keys() | options.keys()
+            selectors = self._schema.options.keys() | options.keys()
             schema_only = 'branch' not in options and selectors.isdisjoint(SCAN_KEYS)
 
         native = None
         if self.table_type is TableType.ICEBERG_TABLE or (
-                not options and (not resolve_time_travel or self.table_schema.options.keys().isdisjoint(SCAN_KEYS))):
-            schema = self.table_schema.copy(new_options=self.options.with_overrides(options))
+                not options and (not resolve_time_travel or self._schema.options.keys().isdisjoint(SCAN_KEYS))):
+            schema = self._schema.copy(new_options=self.options.with_overrides(options))
         elif schema_only:
             from pypaimon_rust import TableSchema as NativeSchema
             changes = _options_to_native(options, overrides=True)
-            schema = NativeSchema.copy_with_options(schema_json(self.table_schema), changes)
+            schema = NativeSchema.copy_with_options(schema_json(self._schema), changes)
         else:
             changes = _options_to_native(applied if self._native is None else options, overrides=True)
             base = self._native_table()
             native = base.copy(changes) if resolve_time_travel else base.copy_without_time_travel(changes)
             schema = native.schema()
-            if not options and schema == self.table_schema:
+            if not options and schema == self._schema:
                 native = base
         identifier = self.identifier
         if 'branch' in options:
@@ -290,7 +293,7 @@ class RustTable(SchemaTable):
         native = self._native_table().copy_with_latest_schema()
         schema = native.schema()
         # REST clients can independently assign a creation time to the same schema.
-        if schema.id == self.table_schema.id and schema.options == self.table_schema.options:
+        if schema.id == self._schema.id and schema.options == self._schema.options:
             return self
         return self._with_schema(native, schema)
 
