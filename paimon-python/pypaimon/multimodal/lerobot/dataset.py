@@ -1446,7 +1446,7 @@ def _local_source_stats(source, episodes_table, frames_table=None):
                 part = summary.get(name)
                 if (isinstance(part, dict) and part.get("count") == [row["length"]]
                         and all(part.get(key) is not None for key in _STATS)):
-                    parts[name].append(part)
+                    parts[name].append({key: part[key] for key in _STATS})
         for name, values in parts.items():
             if len(values) == info["total_episodes"] and sum(v["count"][0] for v in values) == info["total_frames"]:
                 stats[name] = _merge_stats(values)
@@ -1693,7 +1693,7 @@ def _merged_source_stats(sources, frames_table, vocabulary_maps):
                     key = "total_frames" if name == "index" else "total_episodes"
                     scan[name] = (pa.array(shifts), pa.array([r[0][key] for r in ranges]), None)
                 break
-            part = dict(summary)
+            part = {key: summary[key] for key in _STATS}
             for key in ("min", "max", "mean"):
                 part[key] = [value + shift for value in summary[key]]
             parts.append(part)

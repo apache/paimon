@@ -895,6 +895,7 @@ def test_episode_stats_require_full_coverage(setup, complete, combined):
     path.write_text(json.dumps(stats))
     path = root / "meta/episodes/chunk-000/file-000.parquet"
     episodes = pq.read_table(path)
+    episodes = episodes.append_column("stats/index/q25", pa.array([[0.25], [2.5]]))
     for name in episodes.column_names:
         if not complete and name.startswith("stats/index/"):
             column = episodes[name]
@@ -996,12 +997,19 @@ def test_combined_control_stats_use_source_offsets_without_scan(setup, monkeypat
     from pypaimon.multimodal.lerobot import dataset as dataset_module
 
     conn, sources = setup
+    path = Path(sources[1][7:]) / "meta/stats.json"
+    summary = json.loads(path.read_text())
+    summary["index"]["q25"] = [1.0]
+    path.write_text(json.dumps(summary))
     conn.load_from_lerobot("robot", sources)
+    stored = rows(conn, "robot_datasets").sort_by("id")["stats"][1].as_py()
+    assert json.loads(stored)["index"]["q25"] == [1.0]
     monkeypatch.setattr(dataset_module, "_frame_control_stats",
                         lambda *args: pytest.fail("Unexpected Frames scan"))
     reader = LegacyMultiDataset(conn.get_table("robot_frames"))
     try:
         stats = reader.meta.stats
+        assert "q25" not in stats["index"]
         items = reader.get_items(range(len(reader)))
         for name in aggregate._CONTROLS:
             expected = _batch_stats([int(row[name]) for row in items])
