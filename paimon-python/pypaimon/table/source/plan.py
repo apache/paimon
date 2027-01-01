@@ -52,11 +52,14 @@ def plan_snapshot_id(plan: ScanPlan):
     return plan.snapshot_id() if is_native_plan(plan) else plan.snapshot_id
 
 
+def plan_splits(splits):
+    """Materialize a plan only when a consumer explicitly requests its splits."""
+    return splits.splits() if hasattr(splits, 'splits') else splits
+
+
 def resolve_read_input(splits):
     """Keep SDK plans intact and unwrap Python plans into their split list."""
-    if is_native_plan(splits) or not hasattr(splits, 'splits'):
-        return splits
-    return splits.splits()
+    return splits if is_native_plan(splits) else plan_splits(splits)
 
 
 def row_id_input(splits, table):

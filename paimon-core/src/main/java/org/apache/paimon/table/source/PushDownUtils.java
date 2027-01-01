@@ -18,9 +18,11 @@
 
 package org.apache.paimon.table.source;
 
+import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.stats.SimpleStatsEvolution;
 import org.apache.paimon.stats.SimpleStatsEvolutions;
+import org.apache.paimon.table.FallbackReadFileStoreTable.FallbackSplit;
 import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.BooleanType;
 import org.apache.paimon.types.DataField;
@@ -38,6 +40,7 @@ import org.apache.paimon.utils.InternalRowUtils;
 
 import java.util.HashSet;
 import java.util.List;
+import java.util.OptionalLong;
 import java.util.Set;
 
 import static org.apache.paimon.utils.ListUtils.isNullOrEmpty;
@@ -64,7 +67,7 @@ public class PushDownUtils {
     }
 
     public static boolean minmaxAvailable(Split split, Set<String> columns) {
-        if (!(split instanceof DataSplit)) {
+        if (!(split instanceof DataSplit) || ofAnotherBranch(split)) {
             return false;
         }
 
@@ -150,6 +153,63 @@ public class PushDownUtils {
         DataType dataType = dataRowType.getField(field.id()).type().copy(true);
         return minmaxAvailable(dataType)
                 && DataTypeCasts.supportsCast(dataType, field.type().copy(true), false);
+    }
+
+    /**
+     * The number of rows of the split whose {@code column} is not null, taken from the null counts
+     * of its data files, or empty when they cannot tell it exactly: the split needs a merge, rows
+     * of a file are deleted (whether a deleted row held a null is not recorded), a file has no null
+     * count for the column, a file holds only a part of the columns, the column had another type
+     * when a file was written, or the table reads two branches.
+     */
+    public static OptionalLong nonNullCount(
+            Split split, String column, RowType rowType, SimpleStatsEvolutions evolutions) {
+        if (!(split instanceof DataSplit)
+                || ofAnotherBranch(split)
+                || !((DataSplit) split).rawConvertible()
+                || !tightBoundsAvailable(split)) {
+            return OptionalLong.empty();
+        }
+        int fieldIndex = rowType.getFieldIndex(column);
+        DataField field = rowType.getField(column);
+        long count = 0;
+        for (DataFileMeta file : ((DataSplit) split).dataFiles()) {
+            SimpleStatsEvolution evolution = evolutions.getOrCreate(file.schemaId());
+            RowType dataRowType = evolution.dataRowType();
+            if (!dataRowType.containsField(field.id())) {
+                // written before the field was added, so the file holds only nulls for it
+                continue;
+            }
+            List<String> statsCols = file.valueStatsCols();
+            InternalArray nullCounts = file.valueStats().nullCounts();
+            // null counts listed by name leave a null for a field they lack; listed by position
+            // they have to be those of every field of the file
+            if (file.writeCols() != null
+                    || !dataRowType.getField(field.id()).type().equalsIgnoreNullable(field.type())
+                    || (statsCols == null && nullCounts.size() != dataRowType.getFieldCount())) {
+                return OptionalLong.empty();
+            }
+            Long nullCount =
+                    (Long)
+                            InternalRowUtils.get(
+                                    evolution.evolution(nullCounts, file.rowCount(), statsCols),
+                                    fieldIndex,
+                                    DataTypes.BIGINT());
+            if (nullCount == null || nullCount < 0 || nullCount > file.rowCount()) {
+                return OptionalLong.empty();
+            }
+            count += file.rowCount() - nullCount;
+        }
+        return OptionalLong.of(count);
+    }
+
+    /**
+     * A table that reads two branches hands out splits of both, and the schema id of a data file
+     * counts in the branch that wrote it: resolved in the schemas of the other branch, its
+     * statistics would be mapped to the wrong fields.
+     */
+    private static boolean ofAnotherBranch(Split split) {
+        return split instanceof FallbackSplit;
     }
 
     public static boolean tightBoundsAvailable(Split split) {

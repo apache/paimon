@@ -1028,6 +1028,34 @@ public class CastExecutorTest {
     }
 
     @Test
+    public void testTimeToTimestampTargetPrecision() {
+        compareCastResult(
+                CastExecutors.resolve(DataTypes.TIME(3), DataTypes.TIMESTAMP(0)),
+                987,
+                Timestamp.fromEpochMillis(0));
+        compareCastResult(
+                CastExecutors.resolve(DataTypes.TIME(3), DataTypes.TIMESTAMP(1)),
+                987,
+                Timestamp.fromEpochMillis(900));
+    }
+
+    @Test
+    public void testTimeToLocalZonedTimestampTargetPrecision() {
+        TimeZone original = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("Asia/Shanghai"));
+            compareCastResult(
+                    CastExecutors.resolve(
+                            DataTypes.TIME(3), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(2)),
+                    987,
+                    DateTimeUtils.parseTimestampData(
+                            "1970-01-01 00:00:00.980", 3, TimeZone.getDefault()));
+        } finally {
+            TimeZone.setDefault(original);
+        }
+    }
+
+    @Test
     public void testTimeToTimestampWithLocalZone() {
         TimeZone timeZone = TimeZone.getDefault();
         try {
@@ -1100,6 +1128,48 @@ public class CastExecutorTest {
                 CastExecutors.resolve(rowType, DataTypes.STRING()),
                 row,
                 BinaryString.fromString("{1, {2025-01-06, {1 -> [1, null, 2]}, null}}"));
+    }
+
+    @Test
+    public void testArrayToBoundedCharacterString() {
+        ArrayType type = DataTypes.ARRAY(DataTypes.STRING());
+        GenericArray array = new GenericArray(new Object[] {BinaryString.fromString("北京"), null});
+        compareCastResult(
+                CastExecutors.resolve(type, DataTypes.VARCHAR(3)),
+                array,
+                BinaryString.fromString("[北京"));
+        compareCastResult(
+                CastExecutors.resolve(type, DataTypes.CHAR(12)),
+                array,
+                BinaryString.fromString("[北京, null]  "));
+    }
+
+    @Test
+    public void testMapToBoundedCharacterString() {
+        MapType type = DataTypes.MAP(DataTypes.INT(), DataTypes.INT());
+        GenericMap map = new GenericMap(Collections.singletonMap(1, 2));
+        compareCastResult(
+                CastExecutors.resolve(type, DataTypes.VARCHAR(2)),
+                map,
+                BinaryString.fromString("{1"));
+        compareCastResult(
+                CastExecutors.resolve(type, DataTypes.CHAR(10)),
+                map,
+                BinaryString.fromString("{1 -> 2}  "));
+    }
+
+    @Test
+    public void testRowToBoundedCharacterString() {
+        RowType type = RowType.of(DataTypes.INT(), DataTypes.INT());
+        GenericRow row = GenericRow.of(1, null);
+        compareCastResult(
+                CastExecutors.resolve(type, DataTypes.VARCHAR(2)),
+                row,
+                BinaryString.fromString("{1"));
+        compareCastResult(
+                CastExecutors.resolve(type, DataTypes.CHAR(11)),
+                row,
+                BinaryString.fromString("{1, null}  "));
     }
 
     @Test

@@ -112,7 +112,7 @@ class MosaicWriterExtensionTest {
         List<Integer> values = new ArrayList<>();
         MosaicFileFormat format = new MosaicFileFormat(CONTEXT);
         try (RecordReader<InternalRow> reader =
-                format.createReaderFactory(TYPE, TYPE, Collections.emptyList())
+                format.createReaderFactory(() -> TYPE, TYPE, Collections.emptyList())
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, path, fileIO.getFileSize(path), null, null))) {

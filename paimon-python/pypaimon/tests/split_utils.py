@@ -17,10 +17,19 @@
 
 """Compare split metadata across execution backends in parity tests."""
 
+import pytest
+
 from pypaimon.table.source.split import is_native_split
 from pypaimon.table.source.deletion_file import DeletionFile
 from pypaimon.utils.path import to_file_io_path
 from pypaimon.utils.range import Range
+
+
+SCAN_PLANS = (
+    pytest.param(lambda scan: scan.plan(), id='plan'),
+    pytest.param(lambda scan: scan.plan(all_files=True), id='all_files'),
+    pytest.param(lambda scan: scan.scan_with_stats()[0], id='scan_with_stats'),
+)
 
 
 def mock_native_split(file_name='data.parquet', file_size=1):

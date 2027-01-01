@@ -42,7 +42,7 @@ from pypaimon.ray.partitioning import (
 )
 from pypaimon.schema.data_types import is_blob_file_field
 from pypaimon.table.table import Table
-from pypaimon.write.row_input import normalize_row_ids
+from pypaimon.execution.common.row_id import normalize_arrow_row_ids
 
 __all__ = ["update_by_row_id"]
 
@@ -76,7 +76,7 @@ def update_by_row_id(
     Returns ``{"num_updated": <rows>}``.
     """
     from pypaimon.catalog.catalog_factory import CatalogFactory
-    from pypaimon.schema.data_types import PyarrowFieldParser
+    from pypaimon.common.read_projection import table_arrow_schema
     from pypaimon.table.special_fields import SpecialFields
 
     _require_ray_join()
@@ -113,7 +113,7 @@ def update_by_row_id(
         raise ValueError(
             "update_by_row_id does not accept a table-name source; pass a ray.data."
             f"Dataset / pyarrow.Table / pandas.DataFrame carrying the target {rid}.")
-    source_ds = _normalize_source(source, catalog_options)
+    source_ds = _normalize_source(source)
     estimated_size_bytes = None
     estimated_num_rows = None
     data_context = None
@@ -129,14 +129,14 @@ def update_by_row_id(
 
     # Cast to the on-disk schema (int64 _ROW_ID + target column types) so the writer
     # gets exactly the target types regardless of the source's arrow types.
-    target_pa = PyarrowFieldParser.from_paimon_schema(table.fields)
+    target_pa = table_arrow_schema(table)
     update_schema = build_update_schema(target_pa, update_cols, rid)
 
     def _project_cast(batch: pa.Table) -> pa.Table:
         if not batch.num_rows:
             return update_schema.empty_table()
         # Validate identity before casting the payload. Arrow accepts "1" and True as 1.
-        ids = normalize_row_ids(batch.column(rid))
+        ids = normalize_arrow_row_ids(batch.column(rid))
         projected = batch.select([rid] + update_cols).set_column(0, update_schema.field(0), ids)
         return cast_arrow(projected, update_schema)
 

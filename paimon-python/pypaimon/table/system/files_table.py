@@ -19,39 +19,7 @@
 
 from typing import List
 
-from pypaimon.schema.data_types import (ArrayType, AtomicType, DataField,
-                                        RowType)
 from pypaimon.table.system.system_table import SystemTable
-
-
-TABLE_TYPE = RowType(False, [
-    DataField(0, "partition", AtomicType("STRING", nullable=True)),
-    DataField(1, "bucket", AtomicType("INT", nullable=False)),
-    DataField(2, "file_path", AtomicType("STRING", nullable=False)),
-    DataField(3, "file_format", AtomicType("STRING", nullable=False)),
-    DataField(4, "schema_id", AtomicType("BIGINT", nullable=False)),
-    DataField(5, "level", AtomicType("INT", nullable=False)),
-    DataField(6, "record_count", AtomicType("BIGINT", nullable=False)),
-    DataField(7, "file_size_in_bytes", AtomicType("BIGINT", nullable=False)),
-    DataField(8, "min_key", AtomicType("STRING", nullable=True)),
-    DataField(9, "max_key", AtomicType("STRING", nullable=True)),
-    DataField(10, "null_value_counts", AtomicType("STRING", nullable=False)),
-    DataField(11, "min_value_stats", AtomicType("STRING", nullable=False)),
-    DataField(12, "max_value_stats", AtomicType("STRING", nullable=False)),
-    DataField(13, "min_sequence_number", AtomicType("BIGINT", nullable=True)),
-    DataField(14, "max_sequence_number", AtomicType("BIGINT", nullable=True)),
-    DataField(15, "creation_time", AtomicType("TIMESTAMP(3)", nullable=True)),
-    # ``deleteRowCount`` is intentionally camelCase to keep the on-wire
-    # column name stable.
-    DataField(16, "deleteRowCount", AtomicType("BIGINT", nullable=True)),
-    DataField(17, "file_source", AtomicType("STRING", nullable=True)),
-    DataField(18, "first_row_id", AtomicType("BIGINT", nullable=True)),
-    DataField(
-        19,
-        "write_cols",
-        ArrayType(nullable=True,
-                  element_type=AtomicType("STRING", nullable=True))),
-])
 
 
 class FilesTable(SystemTable):
@@ -59,8 +27,6 @@ class FilesTable(SystemTable):
 
     def system_table_name(self) -> str:
         return "files"
-
-    _schema = TABLE_TYPE
 
     def _primary_keys(self) -> List[str]:
         return ["file_path"]

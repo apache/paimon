@@ -36,6 +36,7 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.function.Supplier;
 
 /** CSV {@link FileFormat}. */
 public class CsvFileFormat extends FileFormat {
@@ -51,10 +52,10 @@ public class CsvFileFormat extends FileFormat {
 
     @Override
     public FormatReaderFactory createReaderFactory(
-            RowType dataSchemaRowType,
+            Supplier<RowType> dataSchemaSupplier,
             RowType projectedRowType,
             @Nullable List<Predicate> filters) {
-        return new CsvReaderFactory(dataSchemaRowType, projectedRowType, options);
+        return new CsvReaderFactory(dataSchemaSupplier.get(), projectedRowType, options);
     }
 
     @Override

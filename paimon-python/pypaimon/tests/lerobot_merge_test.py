@@ -691,7 +691,7 @@ def test_merge_aborts_prepared_files_after_read_failure(tmp_path):
 
 @pytest.mark.parametrize("prepared", [False, True])
 def test_merge_abort_failure_preserves_original_error(tmp_path, monkeypatch, caplog, prepared):
-    from pypaimon.write.table_commit import TableCommit
+    from pypaimon.execution.common.commit import Commit as TableCommit
 
     conn, _, _ = stored(tmp_path)
     copy_frames = merge_module._copy_frames

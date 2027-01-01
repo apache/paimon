@@ -807,7 +807,7 @@ public class CsvFileFormatTest extends FormatReadWriteTest {
             FileFormat format, RowType fullRowType, RowType readRowType, Path testFile)
             throws IOException {
         try (RecordReader<InternalRow> reader =
-                format.createReaderFactory(fullRowType, readRowType, new ArrayList<>())
+                format.createReaderFactory(() -> fullRowType, readRowType, new ArrayList<>())
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO,
@@ -827,7 +827,7 @@ public class CsvFileFormatTest extends FormatReadWriteTest {
             FileFormat format, RowType rowType, Path testFile, long offset, long length)
             throws IOException {
         try (RecordReader<InternalRow> reader =
-                format.createReaderFactory(rowType, rowType, new ArrayList<>())
+                format.createReaderFactory(() -> rowType, rowType, new ArrayList<>())
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, testFile, fileIO.getFileSize(testFile), null, null),

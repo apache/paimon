@@ -232,7 +232,7 @@ def test_writer_retains_moov_on_rewrite(mp4, tmp_path):
     from pypaimon.common.options import Options
     from pypaimon.execution.python.write.video_format_writer import VideoFormatWriter
     from pypaimon.execution.python.read.reader.video_format_reader import VideoFileMeta
-    from pypaimon.filesystem.local_file_io import LocalFileIO
+    from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
     from pypaimon.table.row.blob import Blob, VideoFrameDescriptor
     from pypaimon.table.row.generic_row import GenericRow
     from pypaimon.schema.data_types import AtomicType, DataField

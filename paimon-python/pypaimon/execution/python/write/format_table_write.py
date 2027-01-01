@@ -22,6 +22,7 @@ from typing import Dict, List, Optional
 
 import pyarrow
 
+from pypaimon.execution.common.write import require_format_columns
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.common.options.core_options import CoreOptions
@@ -29,7 +30,7 @@ from pypaimon.execution.python.read.format_table_read import _partition_key_type
 from pypaimon.execution.python.read.format_table_scan import _partition_matches
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.sink import WrittenFile
-from pypaimon.table.format.format_commit_message import (
+from pypaimon.execution.python.write.format_commit_message import (
     FormatTableCommitMessage,
     NULL_TEXT_FILE_PREFIX,
 )
@@ -139,7 +140,7 @@ class PythonFormatTableWrite:
     def _align_task_batch(self, data: pyarrow.RecordBatch) -> pyarrow.RecordBatch:
         target = self._task_schema
         names = data.schema.names
-        self.table.validate_write_columns(names)
+        require_format_columns(self.table, names)
         if names != target.names:
             data = data.select(target.names)
         for field, column in zip(target, data.columns):

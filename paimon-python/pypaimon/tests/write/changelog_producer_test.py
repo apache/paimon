@@ -30,7 +30,7 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.tests.commit_utils import python_message, python_messages
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.schema.data_types import DataField, AtomicType
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 
 
 class ChangelogProducerTest(unittest.TestCase):

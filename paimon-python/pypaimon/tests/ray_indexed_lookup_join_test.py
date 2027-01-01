@@ -87,6 +87,7 @@ def records(batches):
 @pytest.mark.parametrize("kind", ["btree", "bitmap"])
 def test_index_lookup_preserves_duplicates_and_nulls(lookup, kind):
     table, _ = lookup
+    assert not hasattr(table.new_read_builder(), "new_indexed_lookup")
     table.create_global_index("col0", kind)
     lookup_batch = worker(table)
     try:
@@ -174,7 +175,7 @@ def test_projection_type_and_auth_validation(lookup):
 
 
 def test_unsupported_indexes_do_not_satisfy_preflight(lookup):
-    from pypaimon.table.metadata_reader import TableMetadataReader
+    from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
     table, _ = lookup
     entries = [SimpleNamespace(index_file=SimpleNamespace(index_type="fm", global_index_meta=object()),
                                partition=None)]
@@ -182,7 +183,7 @@ def test_unsupported_indexes_do_not_satisfy_preflight(lookup):
     def scan(handler, snapshot, entry_filter=None):
         return [entry for entry in entries if entry_filter is None or entry_filter(entry)]
 
-    with patch.object(TableMetadataReader, "index_entries", scan):
+    with patch.object(IndexManifestFile, "read_snapshot", scan):
         with pytest.raises(ValueError, match="BTree or Bitmap"):
             _prepare_lookup(table, "col0")
 

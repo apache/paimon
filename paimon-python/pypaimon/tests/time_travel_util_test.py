@@ -18,8 +18,17 @@
 import unittest
 
 from pypaimon.common.options.options import Options
-from pypaimon.snapshot.time_travel_util import SCAN_KEYS
+from pypaimon.snapshot.time_travel_util import SCAN_KEYS, full_snapshot_options
 from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
+
+
+def test_full_snapshot_options_clear_windows_without_changing_the_source():
+    options = {'scan.tag-name': 'saved', 'incremental-between': '1,3', 'read.batch-size': '64'}
+    assert full_snapshot_options(options) == {
+        'scan.tag-name': None, 'incremental-between': None, 'scan.mode': 'default'}
+    assert full_snapshot_options(options, 2) == {
+        'scan.tag-name': None, 'incremental-between': None, 'scan.mode': 'from-snapshot', 'scan.snapshot-id': '2'}
+    assert options == {'scan.tag-name': 'saved', 'incremental-between': '1,3', 'read.batch-size': '64'}
 
 
 class _StubSnapshot:

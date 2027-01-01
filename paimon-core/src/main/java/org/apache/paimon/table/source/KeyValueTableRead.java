@@ -28,6 +28,7 @@ import org.apache.paimon.operation.MergeFileSplitRead;
 import org.apache.paimon.operation.RawFileSplitRead;
 import org.apache.paimon.operation.SplitRead;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateVisitor;
 import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.reader.LimitRecordReader;
 import org.apache.paimon.reader.ReadBatchSizer;
@@ -167,7 +168,7 @@ public final class KeyValueTableRead extends AbstractDataTableRead {
 
     @Override
     public RecordReader<InternalRow> createReader(List<Split> splits) throws IOException {
-        return LimitRecordReader.limit(super.createReader(splits), limit);
+        return LimitRecordReader.limit(super.createReader(splits), applicableLimit());
     }
 
     @Override
@@ -182,7 +183,20 @@ public final class KeyValueTableRead extends AbstractDataTableRead {
                     createDataReader(
                             queryAuthContext.split(), queryAuthContext.authResult(), executeFilter);
         }
-        return LimitRecordReader.limit(reader, limit);
+        return LimitRecordReader.limit(reader, applicableLimit());
+    }
+
+    /**
+     * Returns the limit, or null if the caller still has to apply a filter to the returned rows.
+     * Only partition filters are complete without {@link #executeFilter()}.
+     */
+    @Nullable
+    private Long applicableLimit() {
+        boolean complete =
+                executeFilter
+                        || schema().partitionKeys()
+                                .containsAll(PredicateVisitor.collectFieldNames(predicate()));
+        return complete ? limit : null;
     }
 
     private RecordReader<InternalRow> createReaderWithBlobView(
@@ -197,7 +211,7 @@ public final class KeyValueTableRead extends AbstractDataTableRead {
                         currentReadType(),
                         predicate(),
                         topN,
-                        limit,
+                        applicableLimit(),
                         executeFilter,
                         () ->
                                 createDataReader(

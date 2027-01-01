@@ -135,7 +135,7 @@ public class ManifestListTest {
                 LocalFileIO.create(),
                 new LegacyManifestFileMetaSerializerPaimon10(),
                 legacyMetaType,
-                avro.createReaderFactory(legacyMetaType, legacyMetaType, new ArrayList<>()),
+                avro.createReaderFactory(() -> legacyMetaType, legacyMetaType, new ArrayList<>()),
                 avro.createWriterFactory(legacyMetaType),
                 "zstd",
                 pathFactory.manifestListFactory(),

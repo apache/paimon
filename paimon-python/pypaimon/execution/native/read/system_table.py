@@ -19,9 +19,9 @@
 
 import pyarrow
 
-from pypaimon.execution.native.read.builder import _predicate_to_native, _with_snapshot
 from pypaimon.execution.native.table import _native_table
-from pypaimon.schema.data_types import DataField, DataTypeParser, RowType
+from pypaimon.execution.native.schema import arrow_schema, data_fields
+from pypaimon.schema.data_types import RowType
 from pypaimon.table.system.system_table import SystemTable
 
 
@@ -40,24 +40,26 @@ class RustSystemTable(SystemTable):
 
 
 def system_table_type(table):
-    # A declared schema is available before a query grant is issued. The read
-    # itself always goes through SystemRead with the table's authorization.
-    if table._schema is not None and table.base_table.options.query_auth_enabled:
-        return table._schema
-    reader = _native_table(table.base_table).new_system_read(table.system_table_name())
-    return RowType(False, [
-        DataField(field.id(), field.name(), DataTypeParser.parse_data_type(field.data_type()),
-                  field.description(), field.default_value())
-        for field in reader.read_type()
-    ])
+    from pypaimon_rust import SystemRead
+    name = table.system_table_name()
+    if name in ('audit_log', 'binlog'):
+        fields = _native_table(table.base_table).new_system_read(name).read_type()
+    else:
+        # Describing fixed fields needs no grant. Reading always goes through SystemRead.
+        fields = SystemRead.declared_fields(name)
+    return RowType(False, data_fields(fields))
 
 
-def read_system_table(read, split):
+def read_system_table(read, splits):
+    if not splits:
+        return arrow_schema(read.read_type).empty_table()
     table = read.system_table
-    base = read._base_table(split)
-    reader = _with_snapshot(base, _native_table(base).new_system_read(table.system_table_name()))
+    base = read._base_table(splits[0])
+    reader = _native_table(base).new_system_read(table.system_table_name())
+    if base.is_snapshot_pinned():
+        reader.with_snapshot(base.resolve_snapshot())
     if read.predicate is not None:
-        reader.with_filter(_predicate_to_native(read.predicate))
+        reader.with_filter(read.predicate)
     reader.with_projection([field.name for field in read.read_type])
     if read.limit is not None:
         reader.with_limit(read.limit)

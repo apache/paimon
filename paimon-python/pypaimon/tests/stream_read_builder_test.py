@@ -43,8 +43,8 @@ def mock_table():
     table = MagicMock()
     table.fields = []
     table.options = CoreOptions.from_dict({})
-    table._read_builder_type = PythonReadBuilder
-    table.new_read_builder.side_effect = lambda: table._read_builder_type(table)
+    table._read = PythonReadBuilder
+    table.new_read_builder.side_effect = lambda: table._read(table)
     return table
 
 
@@ -62,8 +62,8 @@ def mock_scan_table():
     table.table_path = "/tmp/test"
     table.fields = []
     table.options = CoreOptions.from_dict({})
-    table._read_builder_type = PythonReadBuilder
-    table.new_read_builder.side_effect = lambda: table._read_builder_type(table)
+    table._read = PythonReadBuilder
+    table.new_read_builder.side_effect = lambda: table._read(table)
     table.catalog_environment.table_query_auth.return_value = None
     return table
 
@@ -177,22 +177,35 @@ if __name__ == '__main__':
 
 class TestStreamFactory:
     def test_initialization_failure_is_propagated(self, mock_scan_table):
-        from pypaimon.execution.native.rust_table import NativeReadBuilder
-        mock_scan_table._read_builder_type = NativeReadBuilder
+        from pypaimon.execution.native import read as native_builder
+        mock_scan_table._read = native_builder
         builder = StreamReadBuilder(mock_scan_table)
-        with patch('pypaimon.execution.native.read.streaming_table_scan.StreamTableScan',
-                   side_effect=ImportError('optional native runtime unavailable')):
+        with patch.object(mock_scan_table, '_native_table', create=True,
+                          side_effect=ImportError('optional native runtime unavailable')):
             with pytest.raises(ImportError, match='optional native runtime unavailable'):
                 builder.new_streaming_scan()
 
     def test_planning_failure_is_not_retried_with_python(self, mock_scan_table):
         failure = LookupError('native planning failed')
-        from pypaimon.execution.native.rust_table import NativeReadBuilder
-        mock_scan_table._read_builder_type = NativeReadBuilder
+        from pypaimon.execution.native import read as native_builder
+        mock_scan_table._read = native_builder
         native = MagicMock()
         native.plan.side_effect = failure
-        with patch('pypaimon.execution.native.read.streaming_table_scan.native_stream_scan', return_value=native):
-            scan = StreamReadBuilder(mock_scan_table).new_streaming_scan()
+        with patch.object(mock_scan_table, '_native_table', create=True) as native_table:
+            configured = native_table.return_value.new_read_builder.return_value.with_read_type.return_value
+            configured.new_stream_scan.return_value = native
+            bucket_filter = MagicMock(return_value=True)
+            scan = (StreamReadBuilder(mock_scan_table)
+                    .with_poll_interval_ms(250)
+                    .with_bucket_filter(bucket_filter)
+                    .with_consumer_id("reader")
+                    .new_streaming_scan())
+            assert scan is native
+            native_table.return_value.new_read_builder.return_value.with_read_type.assert_called_once_with(None)
+            configured.new_stream_scan.assert_called_once_with()
+            assert scan.poll_interval == 0.25
+            native.with_bucket_filter.assert_called_once_with(bucket_filter)
+            native.with_consumer_id.assert_called_once_with("reader")
         with patch('pypaimon.execution.python.read.streaming_table_scan.FileScanner') as python_planner:
             with pytest.raises(LookupError) as caught:
                 scan.plan()

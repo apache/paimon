@@ -15,19 +15,19 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Shared metadata for tables whose location and schema come from the catalog."""
+"""Shared read options and the serialized options type for fixed-schema tables."""
 
-from copy import copy
-from typing import Dict, Optional, TypeVar
+import sys
+from typing import Dict
 
-from pypaimon.snapshot import time_travel_util
-from pypaimon.common.file_io import FileIO
-from pypaimon.common.identifier import Identifier
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.schema.table_schema import TableSchema
+from pypaimon.snapshot import time_travel_util
 from pypaimon.table.table import Table, TableOptions
 
-_T = TypeVar("_T", bound="SimpleTable")
+__all__ = ['SimpleTable', 'validate_simple_table_read']
+
+if sys.version_info < (3, 7):
+    from pypaimon.execution.python.table.simple_table import SimpleTable
 
 
 class _SimpleTableOptions(TableOptions):
@@ -36,54 +36,16 @@ class _SimpleTableOptions(TableOptions):
         return self.to_map()
 
 
-class SimpleTable(Table):
-    """Table with a fixed schema and no Paimon snapshot or branch resolution."""
-
-    def __init__(self, file_io: FileIO, identifier: Identifier, table_schema: TableSchema,
-                 location: str, options: Optional[Dict[str, str]] = None,
-                 comment: Optional[str] = None, uuid: Optional[str] = None):
-        self.file_io = file_io
-        self.identifier = identifier
-        self.table_schema = table_schema
-        self._location = location.rstrip("/")
-        self._comment = comment if comment is not None else table_schema.comment
-        self._uuid = uuid
-        self.options = _SimpleTableOptions(options or dict(table_schema.options))
-        self.fields = table_schema.fields
-        self.field_names = [field.name for field in self.fields]
-        self.partition_keys = table_schema.partition_keys or []
-        self.primary_keys = []
-
-    def schema(self) -> TableSchema:
-        return self.table_schema
-
-    def location(self) -> str:
-        return self._location
-
-    def uuid(self) -> str:
-        return self._uuid or super().uuid()
-
-    def comment(self) -> Optional[str]:
-        return self._comment
-
-    def _validate_read_options(self) -> None:
-        validate_simple_table_read(self)
-
-    def copy(self: _T, options: Optional[dict] = None, *, dynamic_options: Optional[dict] = None) -> _T:
-        # ObjectTable and IcebergTable previously named this argument dynamic_options.
-        if options is not None and dynamic_options is not None:
-            raise TypeError("Specify either options or dynamic_options")
-        merged = self.options.with_overrides(options or dynamic_options or {})
-        result = copy(self)
-        result.options = _SimpleTableOptions(merged)
-        result.table_schema = self.table_schema.copy(new_options=merged)
-        result._validate_read_options()
-        return result
-
-
 def validate_simple_table_read(table: Table) -> None:
     options = table.options()
     mode = options.get(CoreOptions.SCAN_MODE.key(), "default")
     if (any(options.get(key) is not None for key in time_travel_util.SCAN_KEYS + time_travel_util.INCREMENTAL_SCAN_KEYS)
             or mode not in ("default", "latest-full", "full", "latest")):
         raise table._unsupported("time travel or incremental scans")
+
+
+def __getattr__(name):
+    if name == "SimpleTable":
+        from pypaimon.execution.python.table.simple_table import SimpleTable
+        return SimpleTable
+    raise AttributeError(name)

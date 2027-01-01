@@ -663,8 +663,9 @@ class RayUpdateByRowIdTest(unittest.TestCase):
             def schema(self):
                 return self.table_schema
 
-            def metadata_reader(self):
-                return types.SimpleNamespace(schema=lambda schema_id: self.table_schema)
+            @property
+            def schema_manager(self):
+                return types.SimpleNamespace(get_schema=lambda schema_id: self.table_schema)
 
             def copy_with_latest_schema(self):
                 return self
@@ -695,8 +696,7 @@ class RayUpdateByRowIdTest(unittest.TestCase):
         with mock.patch(
                 "pypaimon.catalog.catalog_factory.CatalogFactory.create",
                 return_value=FakeCatalog()), \
-                mock.patch.object(m, "_normalize_source",
-                                  side_effect=lambda source, catalog_options: source), \
+                mock.patch.object(m, "_normalize_source", side_effect=lambda source: source), \
                 mock.patch.object(m, "build_update_schema",
                                   return_value=pa.schema([
                                       ("_ROW_ID", pa.int64()),

@@ -24,10 +24,10 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.tests.commit_utils import is_native_writer, writer_with_core
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.row_kind import RowKind
+from pypaimon.execution.native.write.builder import NativeBatchTableWrite, NativeTableWrite
 from pypaimon.execution.python.write.row_kind import skip_write_row
 
 
@@ -74,10 +74,10 @@ def test_filtered_events_check_required_nulls_before_routing(tmp_path, input_, s
     invalid[field] = None
     try:
         with pytest.raises(ValueError, match=r'non-null column\(%s\)' % field), \
-                patch.object(writer._execution.row_key_extractor, 'extract_partition_bucket_groups',
+                patch.object(writer.row_key_extractor, 'extract_partition_bucket_groups',
                              side_effect=AssertionError('invalid event reached bucket routing')):
             _write(writer, table, schema, [invalid], input_)
-        assert not writer._execution.file_store_write.data_writers
+        assert not writer.file_store_write.data_writers
     finally:
         writer.close()
 
@@ -91,7 +91,7 @@ def test_ignored_delete_may_omit_non_key_not_null_values(tmp_path, input_, strea
     writer, commit = builder.new_write(), builder.new_commit()
     expected = dict(id=2, op='+I', seq=2, value=42)
     try:
-        assert is_native_writer(writer) == native
+        assert isinstance(writer, NativeTableWrite) == native
         _write(writer, table, schema, [dict(id=1, op='-D', seq=1, value=None), expected], input_)
         if native:
             assert writer._execution is not None
@@ -115,7 +115,7 @@ def test_large_string_row_kinds_filter_before_casting_payloads(tmp_path, input_,
     writer, commit = builder.new_write(), builder.new_commit()
     expected = dict(id=2, op='+I', seq=2, value=42)
     try:
-        assert is_native_writer(writer) == native
+        assert isinstance(writer, NativeTableWrite) == native
         # A whole-table STRING cast checks unrelated top-level NOT NULL
         # fields, and would reject this DELETE before its row kind is applied.
         _write(writer, table, transport, [dict(id=1, op='-D', seq=1, value=None), expected], input_)
@@ -142,7 +142,7 @@ def test_filtered_events_keep_required_null_checks(tmp_path, input_, stream, kin
     invalid = dict(id=1, op=kind, seq=1, value=10)
     invalid[field] = None
     try:
-        assert is_native_writer(writer)
+        assert isinstance(writer, NativeTableWrite)
         with pytest.raises(ValueError, match=r'non-null column\(%s\)' % field):
             _write(writer, table, schema, [invalid], input_)
         assert writer._execution is not None
@@ -160,8 +160,8 @@ def test_pandas_facade_preserves_null_payload_for_core_filtering(tmp_path):
     rows = [dict(id=1, op='-D', seq=1, value=None), dict(id=2, op='+I', seq=2, value=42)]
     receive = Mock()
     try:
-        writer.write_arrow_batch = receive
-        writer.write_pandas(pd.DataFrame.from_records(rows, columns=schema.names))
+        with patch.object(writer, 'write_arrow_batch', receive):
+            writer.write_pandas(pd.DataFrame.from_records(rows, columns=schema.names))
         receive.assert_called_once()
         transported = receive.call_args[0][0]
         assert writer._execution is not None
@@ -189,7 +189,6 @@ def test_pandas_non_filtering_writers_keep_not_null_validation(tmp_path, primary
     native = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True})
     facade = native.get_table('default.t').new_batch_write_builder().new_write()
     receive = Mock()
-    facade.write_arrow_batch = receive
     try:
         with pytest.raises(ValueError, match='non-null column|non-nullable'):
             writer.write_pandas(data)
@@ -197,16 +196,17 @@ def test_pandas_non_filtering_writers_keep_not_null_validation(tmp_path, primary
             # The native facade preserves nullable KV transport; the actual
             # core writer enforces logical INSERT nullability, covered by the
             # retained DELETE integration tests.
-            facade.write_pandas(data)
+            with patch.object(facade, 'write_arrow_batch', receive):
+                facade.write_pandas(data)
             transported = receive.call_args[0][0]
             assert transported.column('value').to_pylist() == [None]
             assert transported.schema.field('value').nullable
             assert not schema.field('value').nullable
         else:
-            with pytest.raises(ValueError, match='non-nullable'):
+            with patch.object(facade, 'write_arrow_batch', receive), pytest.raises(ValueError, match='non-nullable'):
                 facade.write_pandas(data)
             receive.assert_not_called()
-        assert not writer._execution.file_store_write.data_writers
+        assert not writer.file_store_write.data_writers
     finally:
         writer.close()
         facade.close()
@@ -232,7 +232,7 @@ def test_internal_row_kinds_check_required_nulls_before_filtering(tmp_path, kind
     try:
         with pytest.raises(ValueError, match=r'non-null column\(%s\)' % field):
             writer.write_row(GenericRow([values[field.name] for field in table.fields], table.fields, kind))
-        assert not writer._execution.file_store_write.data_writers
+        assert not writer.file_store_write.data_writers
     finally:
         writer.close()
 
@@ -247,36 +247,31 @@ def test_bridge_leaves_nested_value_validation_to_core():
     table = SimpleNamespace(table_schema=Schema.from_pyarrow_schema(declared),
                             table_type=TableType.TABLE, options=CoreOptions.from_dict({}))
     native = Mock()
-    from pypaimon.execution.native.write import builder
-    table._write = builder
-    table.fields = table.table_schema.fields
-    writer = writer_with_core(table, native)
+    writer = NativeBatchTableWrite(table, "user", None, native)
     writer.write_arrow(data)
     native.write_arrow.assert_called_once_with(data, None)
 
 
 def test_schema_only_writer_keeps_strict_nested_validation():
-    from pypaimon.write.table_write import TableWrite
     from pypaimon.execution.python.write.table_write import PythonTableWrite
 
-    writer = TableWrite.__new__(TableWrite)
-    writer._execution = PythonTableWrite()
-    writer._execution.file_store_write = SimpleNamespace(write_cols=None)
-    writer._execution.table_pyarrow_schema = pa.schema([
+    writer = object.__new__(PythonTableWrite)
+    writer.file_store_write = SimpleNamespace(write_cols=None)
+    writer.table_pyarrow_schema = pa.schema([
         ('items', pa.list_(pa.field('element', pa.int32(), nullable=False)))])
     data = pa.table({'items': [[None]]}, schema=pa.schema([('items', pa.list_(pa.int32()))]))
     with pytest.raises(ValueError, match='consistent'):
-        writer._execution._prepare_arrow_data(data)
+        writer._prepare_arrow_data(data)
 
 
 def test_python_filters_before_nested_normalization(tmp_path):
     table, _ = _table(tmp_path)
     writer = table.new_batch_write_builder().new_write()
     declared = pa.schema([field if field.name != 'value' else field.with_type(
-        pa.list_(pa.field('element', pa.int32(), nullable=False))) for field in writer._execution.table_pyarrow_schema])
+        pa.list_(pa.field('element', pa.int32(), nullable=False))) for field in writer.table_pyarrow_schema])
     # Use a real table for options and routing, but a schema-only writer facade
     # to observe normalization before any actual Parquet output is attempted.
-    writer._execution.table_pyarrow_schema = declared
+    writer.table_pyarrow_schema = declared
     transport = pa.schema([field if field.name != 'value' else field.with_type(pa.list_(pa.int32()))
                            for field in declared])
     data = pa.table({'id': [1, 2], 'op': ['-D', '+I'], 'seq': [1, 2], 'value': [[None], [42]]}, schema=transport)
@@ -290,7 +285,7 @@ def test_python_filters_before_nested_normalization(tmp_path):
         with patch(
                 'pypaimon.execution.python.write.table_write.normalize_arrow_write_nullability',
                 side_effect=normalize):
-            selected = writer._execution._prepare_arrow_data(data)
+            selected = writer._prepare_arrow_data(data)
         assert selected.to_pydict() == {'id': [2], 'op': ['+I'], 'seq': [2], 'value': [[42]]}
     finally:
         writer.close()
@@ -300,18 +295,18 @@ def test_python_filters_before_nested_normalization(tmp_path):
 def test_python_retained_nested_schema_stays_strict_without_native_extension(tmp_path, ignored):
     table, _ = _table(tmp_path)
     writer = table.new_batch_write_builder().new_write()
-    writer._execution.table_pyarrow_schema = pa.schema([field if field.name != 'value' else field.with_type(
-        pa.list_(pa.field('element', pa.int32(), nullable=False))) for field in writer._execution.table_pyarrow_schema])
+    writer.table_pyarrow_schema = pa.schema([field if field.name != 'value' else field.with_type(
+        pa.list_(pa.field('element', pa.int32(), nullable=False))) for field in writer.table_pyarrow_schema])
     transport = pa.schema([field if field.name != 'value' else field.with_type(pa.list_(pa.int32()))
-                           for field in writer._execution.table_pyarrow_schema])
+                           for field in writer.table_pyarrow_schema])
     data = pa.table({'id': [1], 'op': ['-D' if ignored else '+I'], 'seq': [1], 'value': [[None]]}, schema=transport)
     try:
         with patch('pypaimon.execution.native.runtime.native_runtime_available', return_value=False):
             if ignored:
-                assert writer._execution._prepare_arrow_data(data).num_rows == 0
+                assert writer._prepare_arrow_data(data).num_rows == 0
             else:
                 with pytest.raises(ValueError, match='consistent'):
-                    writer._execution._prepare_arrow_data(data)
-        assert not writer._execution.file_store_write.data_writers
+                    writer._prepare_arrow_data(data)
+        assert not writer.file_store_write.data_writers
     finally:
         writer.close()

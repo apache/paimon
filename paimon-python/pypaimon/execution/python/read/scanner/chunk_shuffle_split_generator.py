@@ -26,7 +26,7 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
 from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
 from pypaimon.execution.python.read.scanner.split_generator import AbstractSplitGenerator
 from pypaimon.table.source.split import DataSplit, Split
 from pypaimon.table.row.generic_row import GenericRow

@@ -19,14 +19,7 @@
 
 from typing import List
 
-from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.table.system.system_table import SystemTable
-
-
-TABLE_TYPE = RowType(False, [
-    DataField(0, "branch_name", AtomicType("STRING", nullable=False)),
-    DataField(1, "create_time", AtomicType("TIMESTAMP(3)", nullable=False)),
-])
 
 
 class BranchesTable(SystemTable):
@@ -34,8 +27,6 @@ class BranchesTable(SystemTable):
 
     def system_table_name(self) -> str:
         return "branches"
-
-    _schema = TABLE_TYPE
 
     def _primary_keys(self) -> List[str]:
         return ["branch_name"]

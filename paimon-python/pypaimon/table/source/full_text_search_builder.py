@@ -18,12 +18,8 @@
 """Builder to build full-text search."""
 
 from abc import ABC, abstractmethod
-from typing import Optional
 
-from pypaimon.table.source.search_filters import SearchFilters
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
-from pypaimon.table.source.search_types import FullTextRead, FullTextScan
-from pypaimon.table.table import Table
 
 
 class FullTextSearchBuilder(ABC):
@@ -50,64 +46,15 @@ class FullTextSearchBuilder(ABC):
         pass
 
     @abstractmethod
-    def new_full_text_scan(self) -> FullTextScan:
+    def new_full_text_scan(self):
         """Create full-text scan to scan index files."""
         pass
 
     @abstractmethod
-    def new_full_text_read(self) -> FullTextRead:
+    def new_full_text_read(self):
         """Create full-text read to read index files."""
         pass
 
     def execute_local(self) -> GlobalIndexResult:
         """Execute full-text index search in local."""
         return self.new_full_text_read().read_plan(self.new_full_text_scan().scan())
-
-
-class FullTextSearchBuilderImpl(SearchFilters, FullTextSearchBuilder):
-    """Implementation for FullTextSearchBuilder."""
-
-    def __init__(self, table: Table):
-        self._table = table
-        self._limit: int = 0
-        self._field_name: Optional[str] = None
-        self._query: Optional[str] = None
-        self._partition_filter = None
-        self._filter = None
-
-    def with_limit(self, limit: int) -> 'FullTextSearchBuilder':
-        self._limit = limit
-        return self
-
-    def _validate_limit(self):
-        if self._limit <= 0:
-            raise ValueError("Limit must be positive, set via with_limit()")
-
-    def execute_local(self) -> GlobalIndexResult:
-        search = self._table._search
-        self._validate_limit()
-        return search.execute_full_text(self)
-
-    def with_query(self, field_name: str, query: str) -> 'FullTextSearchBuilder':
-        self._field_name = field_name
-        self._query = query
-        return self
-
-    def new_full_text_scan(self) -> FullTextScan:
-        return self._table._search.new_full_text_scan(self)
-
-    def new_full_text_read(self) -> FullTextRead:
-        search = self._table._search
-        self._validate_limit()
-        return search.new_full_text_read(self)
-
-    def _text_columns(self):
-        if self._query is None:
-            raise ValueError("Query must be set via with_query()")
-        if self._field_name is None:
-            raise ValueError("Field name must be set via with_query()")
-        field_dict = {f.name: f for f in self._table.fields}
-        if self._field_name not in field_dict:
-            raise ValueError(
-                f"Text column '{self._field_name}' not found in table schema")
-        return [field_dict[self._field_name]]

@@ -17,12 +17,11 @@
 
 import unittest
 
-from pypaimon.catalog.metadata import GetTagResponse
 from pypaimon.catalog.catalog_exception import (TableNotExistException,
                                                 TagAlreadyExistException,
                                                 TagNotExistException)
 from pypaimon.common.identifier import Identifier
-from pypaimon.snapshot.snapshot import Snapshot
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
@@ -43,6 +42,11 @@ class RESTCatalogTagCRUDTest(RESTBaseTest):
         identifier = self._identifier()
         self.rest_catalog.create_tag(identifier, "t1")
         response = self.rest_catalog.get_tag(identifier, "t1")
+        if isinstance(self.rest_catalog, RustCatalog):
+            from pypaimon_rust import GetTagResponse, Snapshot
+        else:
+            from pypaimon.catalog.metadata import GetTagResponse
+            from pypaimon.snapshot.snapshot import Snapshot
         self.assertIsInstance(response, GetTagResponse)
         self.assertEqual(response.tag_name, "t1")
         self.assertIsInstance(response.snapshot, Snapshot)

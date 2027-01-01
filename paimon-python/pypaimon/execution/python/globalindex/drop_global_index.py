@@ -17,11 +17,11 @@
 
 """Python global index deletion message preparation."""
 
-from typing import List
-
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
+from pypaimon.execution.python.globalindex.index_file_utils import index_field_ids
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.execution.python.write.global_index_update_checker import build_index_delete_msgs
-from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+from pypaimon.execution.python.manifest.index_manifest_entry import IndexManifestEntry
 
 
 def build_global_index_drop(self, partition_filter):
@@ -29,27 +29,16 @@ def build_global_index_drop(self, partition_filter):
     if snapshot is None:
         return []
 
-    target_field_ids = [
-        self._table.field_dict[column].id for column in self._index_columns
-    ]
+    target_field_ids = tuple(self._table.field_dict[column].id for column in self._index_columns)
 
     def should_delete(entry: IndexManifestEntry) -> bool:
         index_file = entry.index_file
         global_meta = index_file.global_index_meta
         if index_file.index_type.lower().strip() != self._index_type or global_meta is None:
             return False
-        if (_indexed_field_ids(global_meta) != target_field_ids
-                and not (target_field_ids == [global_meta.index_field_id]
-                         and global_meta.has_centroid_scalar_fields())):
+        if index_field_ids(global_meta) != target_field_ids:
             return False
         return partition_filter is None or evaluate(partition_filter, entry.partition)
 
-    entries = self._table.metadata_reader().index_entries(snapshot, should_delete)
+    entries = IndexManifestFile(self._table).read_snapshot(snapshot, should_delete)
     return build_index_delete_msgs(entries)
-
-
-def _indexed_field_ids(global_meta) -> List[int]:
-    field_ids = [global_meta.index_field_id]
-    if global_meta.extra_field_ids:
-        field_ids.extend(global_meta.extra_field_ids)
-    return field_ids

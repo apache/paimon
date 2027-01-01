@@ -26,7 +26,8 @@ from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.binary_row import BinaryRow
-from pypaimon.table.row.generic_row import GenericRow, GenericRowDeserializer, GenericRowSerializer
+from pypaimon.common.generic_row_codec import GenericRowDeserializer, GenericRowSerializer
+from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.utils.path import to_file_io_path
 
 

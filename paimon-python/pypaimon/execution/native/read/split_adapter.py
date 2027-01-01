@@ -17,16 +17,15 @@
 
 """Pass native splits through and transport explicitly supplied Python splits."""
 
-from pypaimon.table.source.indexed_split import split_selections
-from pypaimon.common import split_serializer
 from pypaimon.table.source.split import is_native_split
 
 
 def plan_split(split):
     if is_native_split(split):
         return split
+    from pypaimon.common.split_serializer import serialize_split_v1
     from pypaimon_rust.datafusion import Split
-    return Split.deserialize(split_serializer.serialize_split_v1(split))
+    return Split.deserialize(serialize_split_v1(split))
 
 
 def read_split(table, split):
@@ -34,6 +33,7 @@ def read_split(table, split):
     if is_native_split(split):
         return split
 
+    from pypaimon.table.source.indexed_split import split_selections
     from pypaimon.table.source.sliced_split import SlicedSplit
     base, selectors = split_selections(split)
     native = plan_split(base)
@@ -50,10 +50,12 @@ def read_split(table, split):
 
 def read_splits(table, splits):
     """Pass captured plans through and adapt explicit split lists once per read."""
-    from pypaimon_rust import Plan
-    from pypaimon.table.source.plan import resolve_read_input
+    from pypaimon_rust import Plan, Split
+    from pypaimon.table.source.plan import plan_splits
 
-    splits = resolve_read_input(splits)
     if isinstance(splits, Plan):
+        return splits
+    splits = plan_splits(splits)
+    if isinstance(splits, (list, tuple)) and all(isinstance(split, Split) for split in splits):
         return splits
     return [read_split(table, split) for split in splits]

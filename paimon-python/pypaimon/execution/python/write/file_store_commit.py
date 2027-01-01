@@ -22,7 +22,7 @@ import uuid
 from contextlib import ExitStack
 from typing import Dict, List, Optional
 
-from pypaimon.write import commit_options
+from pypaimon.execution.common import commit_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.build_info import full_version as build_full_version
@@ -31,19 +31,19 @@ from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFil
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.manifest.schema.file_entry import FileEntry
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
 
 from pypaimon.snapshot.snapshot import Snapshot
-from pypaimon.snapshot.snapshot_commit import (PartitionStatistics,
-                                               SnapshotCommit)
+from pypaimon.catalog.metadata import PartitionStatistics
+from pypaimon.execution.python.snapshot.snapshot_commit import SnapshotCommit
 from pypaimon.table.row.generic_row import GenericRow, GenericRowSerializer
 from pypaimon.table.row.offset_row import OffsetRow
-from pypaimon.execution.python.write.commit.commit_scanner import CommitScanner
+from pypaimon.execution.python.write.commit.commit_scanner import CommitScanner, merge_entries
 from pypaimon.execution.python.write.commit.conflict_detection import (
     ConflictDetection,
     RowIdExistenceConflict,
 )
+from pypaimon.execution.common.commit import conflict_baseline
 from pypaimon.execution.python.write.commit.row_id_conflict_rewriter import (
     RowIdConflictRewriter,
     RowIdRewriteResult,
@@ -51,25 +51,27 @@ from pypaimon.execution.python.write.commit.row_id_conflict_rewriter import (
 from pypaimon.execution.python.write.commit.overwrite_changes_provider import OverwriteChanges, OverwriteChangesProvider
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.commit_callback import CommitCallback, CommitCallbackContext
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 from pypaimon.execution.python.write.commit.row_id_fields import validate_row_id_update_fields
 from pypaimon.execution.python.partition_spec import partition_spec_filter
 
 logger = logging.getLogger(__name__)
 
 
-def _row_id_check_from_messages(messages: List[CommitMessage]) -> Optional[int]:
-    """Check conflicts from the earliest baseline, matching the native committer."""
+def _row_id_check_from_messages(messages: List[CommitMessage], data_evolution: bool) -> Optional[int]:
+    """A DE batch must share one nextRowId boundary for conflict detection."""
     check_from_snapshot = None
     for message in messages:
-        snapshot = message.check_from_snapshot
+        snapshot = conflict_baseline(message)
         if snapshot is None:
             continue
-        if snapshot < 0:
-            raise ValueError('Invalid row-id check snapshot: %s' % snapshot)
-        check_from_snapshot = (snapshot if check_from_snapshot is None
-                               else min(check_from_snapshot, snapshot))
-    if check_from_snapshot is not None:
+        if check_from_snapshot is not None:
+            if data_evolution and check_from_snapshot != snapshot:
+                raise ValueError(
+                    f'Commit messages have different row-id check snapshots: {check_from_snapshot} and {snapshot}')
+            snapshot = min(snapshot, check_from_snapshot)
+        check_from_snapshot = snapshot
+    if data_evolution and check_from_snapshot is not None:
         for message in messages:
             if message.check_from_snapshot is not None:
                 continue
@@ -198,7 +200,8 @@ class FileStoreCommit:
             return
 
         _reject_compact_increment(commit_messages)
-        check_from_snapshot = _row_id_check_from_messages(commit_messages)
+        check_from_snapshot = _row_id_check_from_messages(
+            commit_messages, self.conflict_detection.data_evolution_enabled)
         self._set_fixed_bucket_commit_check(commit_messages)
         # A committer can be reused; an untagged commit clears the prior baseline.
         self.conflict_detection._row_id_check_from_snapshot = check_from_snapshot
@@ -219,17 +222,8 @@ class FileStoreCommit:
         for msg in commit_messages:
             index_deletes.extend(msg.index_deletes)
             index_adds.extend(msg.index_adds)
-        from pypaimon.execution.python.write.global_index_update_checker import (
-            _updated_columns_for_commit, apply_global_index_update_action,
-        )
-        updated_cols, written_partitions = _updated_columns_for_commit(self.table, commit_messages)
-        if updated_cols:
-            snapshot = self.snapshot_manager.get_latest_snapshot()
-            index_msgs = apply_global_index_update_action(
-                self.table, snapshot, list(updated_cols), written_partitions, index_deletes,
-            )
-            for m in index_msgs:
-                index_deletes.extend(m.index_deletes)
+        from pypaimon.execution.python.write.global_index_update_checker import _updated_columns_for_commit
+        updated_columns = _updated_columns_for_commit(self.table, commit_messages)
 
         commit_kind = "APPEND"
         detect_conflicts = False
@@ -252,6 +246,7 @@ class FileStoreCommit:
         self._try_commit(commit_kind=commit_kind,
                          commit_identifier=commit_identifier,
                          commit_entries_plan=lambda snapshot: commit_entries,
+                         updated_columns=updated_columns,
                          changelog_entries=changelog_entries,
                          detect_conflicts=detect_conflicts,
                          index_deletes=index_deletes,
@@ -267,7 +262,8 @@ class FileStoreCommit:
             snapshot_properties: Optional[Dict[str, str]] = None):
         """Commit the given commit messages in overwrite mode."""
         _reject_compact_increment(commit_messages)
-        check_from_snapshot = _row_id_check_from_messages(commit_messages)
+        check_from_snapshot = _row_id_check_from_messages(
+            commit_messages, self.conflict_detection.data_evolution_enabled)
         self._set_fixed_bucket_commit_check(commit_messages)
         self.conflict_detection._row_id_check_from_snapshot = check_from_snapshot
         logger.info(
@@ -350,7 +346,7 @@ class FileStoreCommit:
                     detect_conflicts=False, index_deletes=None,
                     index_adds=None, changelog_entries=None,
                     snapshot_properties: Optional[Dict[str, str]] = None,
-                    allow_empty_commit=False):
+                    allow_empty_commit=False, updated_columns=None):
 
         retry_count = 0
         retry_result = None
@@ -420,6 +416,15 @@ class FileStoreCommit:
                     commit_entries = changes
                     attempt_index_adds = index_adds
                     attempt_index_deletes = index_deletes
+
+                # A concurrent builder may publish an index between attempts. Always
+                # start from the explicit deletes and the snapshot we will commit on.
+                if updated_columns:
+                    from pypaimon.execution.python.write.global_index_update_checker import (
+                        apply_global_index_update_action,
+                    )
+                    attempt_index_deletes = attempt_index_deletes + apply_global_index_update_action(
+                        self.table, latest_snapshot, updated_columns, attempt_index_deletes)
 
                 # Callers opt in when the operation records an empty snapshot.
                 if (not allow_empty_commit and not commit_entries and not changelog_entries
@@ -568,7 +573,7 @@ class FileStoreCommit:
                 base_data_files = list(commit_fail_retry.base_data_files)
                 if incremental:
                     base_data_files.extend(incremental)
-                    base_data_files = FileEntry.merge_entries(base_data_files)
+                    base_data_files = merge_entries(base_data_files)
             elif latest_snapshot is not None:
                 # First attempt, or incremental could not be built (missing
                 # snapshot): scan the changed partitions in full.
@@ -689,6 +694,9 @@ class FileStoreCommit:
             # staged IDs against the exact schema recorded by this attempt,
             # rather than relying only on the coordinator's earlier check.
             snapshot_schema = self.table.schema_manager.latest()
+            if index_adds:
+                from pypaimon.execution.python.globalindex.sorted_index_schema import validate_sorted_index_adds
+                validate_sorted_index_adds(snapshot_schema, self.table.schema_manager.get_schema, index_adds)
             if update_files:
                 validate_row_id_update_fields(snapshot_schema, self.table.schema_manager.get_schema, update_files)
             snapshot_data = Snapshot(
@@ -1077,19 +1085,7 @@ class FileStoreCommit:
             self.snapshot_commit.close()
 
     def _generate_partition_statistics(self, commit_entries: List[ManifestEntry]) -> List[PartitionStatistics]:
-        """
-        Generate partition statistics from commit entries.
-
-        This method follows the Java implementation pattern from
-        org.apache.paimon.manifest.PartitionEntry.fromManifestEntry() and
-        PartitionEntry.merge() methods.
-
-        Args:
-            commit_entries: List of commit entries to analyze
-
-        Returns:
-            List of PartitionStatistics for each unique partition
-        """
+        """Aggregate signed file deltas for each partition in a catalog commit."""
         partition_stats = {}
         path_factory = self.table.path_factory()
 
@@ -1106,50 +1102,19 @@ class FileStoreCommit:
             file_creation_time = (file_meta.creation_time_epoch_millis()
                                   if file_meta.creation_time is not None else int(time.time() * 1000))
 
-            if partition_key not in partition_stats:
-                partition_stats[partition_key] = {
-                    'partition_spec': path_factory.partition_spec(partition_value),
-                    'record_count': 0,
-                    'file_count': 0,
-                    'file_size_in_bytes': 0,
-                    # Java starts with the first entry, including times before
-                    # the epoch, rather than clamping negative times to zero.
-                    'last_file_creation_time': file_creation_time,
-                    'total_buckets': entry.total_buckets
-                }
-            partition_stats[partition_key]['total_buckets'] = (
-                entry.total_buckets)
-
-            # Following Java implementation: PartitionEntry.fromDataFile()
-            # Extract actual file metadata (following Java DataFileMeta pattern)
-            record_count = file_meta.row_count if entry.kind == 0 else file_meta.row_count * -1
-            file_size_in_bytes = file_meta.file_size if entry.kind == 0 else file_meta.file_size * -1
-            file_count = 1 if entry.kind == 0 else -1
-
-            # Accumulate statistics (following Java PartitionEntry.merge() logic)
-            partition_stats[partition_key]['record_count'] += record_count
-            partition_stats[partition_key]['file_size_in_bytes'] += file_size_in_bytes
-            partition_stats[partition_key]['file_count'] += file_count
-
-            # Keep the latest creation time
-            partition_stats[partition_key]['last_file_creation_time'] = max(
-                partition_stats[partition_key]['last_file_creation_time'],
-                file_creation_time
-            )
-
-        # Convert to PartitionStatistics objects
-        # Following Java PartitionEntry.toPartitionStatistics() pattern
-        return [
-            PartitionStatistics.create(
-                partition_spec=stats['partition_spec'],
-                record_count=stats['record_count'],
-                file_count=stats['file_count'],
-                file_size_in_bytes=stats['file_size_in_bytes'],
-                last_file_creation_time=stats['last_file_creation_time'],
-                total_buckets=stats['total_buckets']
-            )
-            for stats in partition_stats.values()
-        ]
+            stats = partition_stats.get(partition_key)
+            if stats is None:
+                # Start with the first file so timestamps before the epoch remain negative.
+                stats = PartitionStatistics(spec=path_factory.partition_spec(partition_value),
+                                            last_file_creation_time=file_creation_time)
+                partition_stats[partition_key] = stats
+            sign = 1 if entry.kind == 0 else -1
+            stats.record_count += sign * file_meta.row_count
+            stats.file_size_in_bytes += sign * file_meta.file_size
+            stats.file_count += sign
+            stats.last_file_creation_time = max(stats.last_file_creation_time, file_creation_time)
+            stats.total_buckets = entry.total_buckets
+        return list(partition_stats.values())
 
     def _assign_snapshot_id(self, snapshot_id: int, commit_entries: List[ManifestEntry]) -> List[ManifestEntry]:
         """Replace pending sequence numbers as in Java RowTrackingCommitUtils."""

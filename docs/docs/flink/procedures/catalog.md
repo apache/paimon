@@ -80,7 +80,10 @@ CALL sys.alter_view_dialect(`view` => 'view_identifier', `action` => 'drop');
 
 ## create_function
 
-To create a function. Arguments:
+Use a database-qualified function name for `create_function`, `alter_function`, and `drop_function`.
+The following examples use `default.area` in the current Paimon catalog.
+
+Arguments:
 
 - `function`: the target function identifier. Cannot be empty.
 
@@ -98,7 +101,7 @@ To create a function. Arguments:
 
 ```sql
 CALL [catalog.]sys.create_function(
-    'function_identifier',
+    'default.area',
     '[{"id": 0, "name":"length", "type":"INT"}, {"id": 1, "name":"width", "type":"INT"}]',
     '[{"id": 0, "name":"area", "type":"BIGINT"}]',
     true, 'comment', 'k1=v1,k2=v2');
@@ -107,18 +110,21 @@ CALL [catalog.]sys.create_function(
 **Example**
 
 ```sql
-CALL sys.create_function(`function` => 'function_identifier',
+CALL sys.create_function(`function` => 'default.area',
     inputParams => '[{"id": 0, "name":"length", "type":"INT"}, {"id": 1, "name":"width", "type":"INT"}]',
     returnParams => '[{"id": 0, "name":"area", "type":"BIGINT"}]',
-    deterministic => true,
-    comment => 'comment',
+    `deterministic` => true,
+    `comment` => 'comment',
     options => 'k1=v1,k2=v2'
     );
 ```
 
 ## alter_function
 
-To alter a function. Arguments:
+Replace the JAR URI and class name with those of your implementation before adding the
+Flink definition to the function created above.
+
+Arguments:
 
 - `function`: the target function identifier. Cannot be empty.
 
@@ -128,14 +134,14 @@ To alter a function. Arguments:
 
 ```sql
 CALL [catalog.]sys.alter_function(
-    'function_identifier',
+    'default.area',
     '{"action" : "addDefinition", "name" : "flink", "definition" : {"type" : "file", "fileResources" : [{"resourceType": "JAR", "uri": "oss://mybucket/xxxx.jar"}], "language": "JAVA", "className": "xxxx", "functionName": "functionName" } }');
 ```
 
 **Example**
 
 ```sql
-CALL sys.alter_function(`function` => 'function_identifier',
+CALL sys.alter_function(`function` => 'default.area',
     `change` => '{"action" : "addDefinition", "name" : "flink", "definition" : {"type" : "file", "fileResources" : [{"resourceType": "JAR", "uri": "oss://mybucket/xxxx.jar"}], "language": "JAVA", "className": "xxxx", "functionName": "functionName" } }'
     );
 ```
@@ -149,11 +155,11 @@ To drop a function. Arguments:
 **Syntax**
 
 ```sql
-CALL [catalog.]sys.drop_function('function_identifier');
+CALL [catalog.]sys.drop_function('default.area');
 ```
 
 **Example**
 
 ```sql
-CALL sys.drop_function(`function` => 'function_identifier');
+CALL sys.drop_function(`function` => 'default.area');
 ```

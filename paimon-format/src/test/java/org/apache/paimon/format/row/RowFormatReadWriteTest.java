@@ -548,7 +548,7 @@ public class RowFormatReadWriteTest {
 
         LocalFileIO fileIO = new LocalFileIO();
         FormatReaderFactory readerFactory =
-                format.createReaderFactory(rowType, rowType, new ArrayList<>());
+                format.createReaderFactory(() -> rowType, rowType, new ArrayList<>());
         FileRecordReader<InternalRow> reader =
                 readerFactory.createReader(
                         new FormatReaderContext(
@@ -592,7 +592,7 @@ public class RowFormatReadWriteTest {
 
         LocalFileIO fileIO = new LocalFileIO();
         FormatReaderFactory readerFactory =
-                format.createReaderFactory(fullType, projectedType, new ArrayList<>());
+                format.createReaderFactory(() -> fullType, projectedType, new ArrayList<>());
         FileRecordReader<InternalRow> reader =
                 readerFactory.createReader(
                         new FormatReaderContext(
@@ -635,7 +635,7 @@ public class RowFormatReadWriteTest {
 
         LocalFileIO fileIO = new LocalFileIO();
         FormatReaderFactory readerFactory =
-                format.createReaderFactory(fullType, projectedType, new ArrayList<>());
+                format.createReaderFactory(() -> fullType, projectedType, new ArrayList<>());
         try (FileRecordReader<InternalRow> readerA =
                         readerFactory.createReader(
                                 new FormatReaderContext(
@@ -687,7 +687,7 @@ public class RowFormatReadWriteTest {
 
         LocalFileIO fileIO = new LocalFileIO();
         FormatReaderFactory readerFactory =
-                format.createReaderFactory(fullType, projectedType, new ArrayList<>());
+                format.createReaderFactory(() -> fullType, projectedType, new ArrayList<>());
         FileRecordReader<InternalRow> reader =
                 readerFactory.createReader(
                         new FormatReaderContext(
@@ -728,7 +728,7 @@ public class RowFormatReadWriteTest {
 
         LocalFileIO fileIO = new LocalFileIO();
         FormatReaderFactory readerFactory =
-                format.createReaderFactory(rowType, rowType, new ArrayList<>());
+                format.createReaderFactory(() -> rowType, rowType, new ArrayList<>());
         FileRecordReader<InternalRow> reader =
                 readerFactory.createReader(
                         new FormatReaderContext(
@@ -749,7 +749,7 @@ public class RowFormatReadWriteTest {
         writeRows(format, rowType, path, Arrays.asList(GenericRow.of(1), GenericRow.of(2)));
         FileReadCache cache = new FileReadCache(4096);
         FormatReaderFactory factory =
-                format.createReaderFactory(rowType, rowType, new ArrayList<>());
+                format.createReaderFactory(() -> rowType, rowType, new ArrayList<>());
         LocalFileIO fileIO = new LocalFileIO();
         long size = fileIO.getFileSize(path);
         try (FileRecordReader<InternalRow> reader =
@@ -806,7 +806,7 @@ public class RowFormatReadWriteTest {
 
         LocalFileIO fileIO = new LocalFileIO();
         FormatReaderFactory readerFactory =
-                format.createReaderFactory(rowType, rowType, new ArrayList<>());
+                format.createReaderFactory(() -> rowType, rowType, new ArrayList<>());
         FileRecordReader<InternalRow> reader =
                 readerFactory.createReader(
                         new FormatReaderContext(
@@ -995,7 +995,7 @@ public class RowFormatReadWriteTest {
         writer.close();
 
         FormatReaderFactory readerFactory =
-                format.createReaderFactory(rowType, rowType, new ArrayList<>());
+                format.createReaderFactory(() -> rowType, rowType, new ArrayList<>());
         FileRecordReader<InternalRow> reader =
                 readerFactory.createReader(
                         new FormatReaderContext(
@@ -1056,7 +1056,7 @@ public class RowFormatReadWriteTest {
 
         LocalFileIO fileIO = new LocalFileIO();
         FormatReaderFactory readerFactory =
-                format.createReaderFactory(dataSchema, projectedSchema, new ArrayList<>());
+                format.createReaderFactory(() -> dataSchema, projectedSchema, new ArrayList<>());
         FileRecordReader<InternalRow> reader =
                 readerFactory.createReader(
                         new FormatReaderContext(
@@ -1113,7 +1113,7 @@ public class RowFormatReadWriteTest {
 
         LocalFileIO fileIO = new LocalFileIO();
         FormatReaderFactory readerFactory =
-                format.createReaderFactory(dataSchema, projectedSchema, new ArrayList<>());
+                format.createReaderFactory(() -> dataSchema, projectedSchema, new ArrayList<>());
         FileRecordReader<InternalRow> reader =
                 readerFactory.createReader(
                         new FormatReaderContext(
@@ -1160,7 +1160,7 @@ public class RowFormatReadWriteTest {
 
         LocalFileIO fileIO = new LocalFileIO();
         FormatReaderFactory readerFactory =
-                format.createReaderFactory(dataSchema, projectedSchema, new ArrayList<>());
+                format.createReaderFactory(() -> dataSchema, projectedSchema, new ArrayList<>());
         FileRecordReader<InternalRow> reader =
                 readerFactory.createReader(
                         new FormatReaderContext(
@@ -1224,7 +1224,7 @@ public class RowFormatReadWriteTest {
 
         LocalFileIO fileIO = new LocalFileIO();
         FormatReaderFactory readerFactory =
-                format.createReaderFactory(dataSchema, projectedSchema, new ArrayList<>());
+                format.createReaderFactory(() -> dataSchema, projectedSchema, new ArrayList<>());
         FileRecordReader<InternalRow> reader =
                 readerFactory.createReader(
                         new FormatReaderContext(
@@ -1277,7 +1277,7 @@ public class RowFormatReadWriteTest {
 
         LocalFileIO fileIO = new LocalFileIO();
         FormatReaderFactory readerFactory =
-                format.createReaderFactory(dataSchema, projectedSchema, new ArrayList<>());
+                format.createReaderFactory(() -> dataSchema, projectedSchema, new ArrayList<>());
         FileRecordReader<InternalRow> reader =
                 readerFactory.createReader(
                         new FormatReaderContext(
@@ -1329,7 +1329,7 @@ public class RowFormatReadWriteTest {
 
         LocalFileIO fileIO = new LocalFileIO();
         FormatReaderFactory readerFactory =
-                format.createReaderFactory(dataSchema, projectedSchema, new ArrayList<>());
+                format.createReaderFactory(() -> dataSchema, projectedSchema, new ArrayList<>());
         FileRecordReader<InternalRow> reader =
                 readerFactory.createReader(
                         new FormatReaderContext(
@@ -1385,7 +1385,7 @@ public class RowFormatReadWriteTest {
 
         LocalFileIO fileIO = new LocalFileIO();
         FormatReaderFactory readerFactory =
-                format.createReaderFactory(dataSchema, projectedSchema, new ArrayList<>());
+                format.createReaderFactory(() -> dataSchema, projectedSchema, new ArrayList<>());
         FileRecordReader<InternalRow> reader =
                 readerFactory.createReader(
                         new FormatReaderContext(
@@ -1424,7 +1424,7 @@ public class RowFormatReadWriteTest {
             throws IOException {
         LocalFileIO fileIO = new LocalFileIO();
         FormatReaderFactory readerFactory =
-                format.createReaderFactory(rowType, rowType, new ArrayList<>());
+                format.createReaderFactory(() -> rowType, rowType, new ArrayList<>());
         FileRecordReader<InternalRow> reader =
                 readerFactory.createReader(
                         new FormatReaderContext(

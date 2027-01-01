@@ -128,7 +128,7 @@ def test_partition_specs_parse_declared_types(rest_catalog, operation, name, dat
                           'FileStoreCommit.' + method,
                           side_effect=AssertionError('Python fallback'))
         else:
-            guard = patch('pypaimon.execution.native.write.builder.prepare_commit',
+            guard = patch('pypaimon.execution.native.write.native_commit.create_native_commit',
                           side_effect=AssertionError('Unexpected native commit'))
         with guard:
             if operation == 'truncate':
@@ -152,11 +152,13 @@ def test_invalid_specs_do_not_publish_or_delete(rest_catalog, operation, spec):
     builder = table.new_batch_write_builder()
     if operation == 'overwrite':
         builder.overwrite(spec)
-    commit = builder.new_commit()
     before = _files(table)
+    commit = None
     try:
         with patch.object(server, '_table_commit_handle', wraps=server._table_commit_handle) as publish:
             with pytest.raises((ValueError, RuntimeError)):
+                # Native builders validate the overwrite spec when binding the committer.
+                commit = builder.new_commit()
                 if operation == 'truncate':
                     commit.truncate_partitions([spec])
                 else:
@@ -166,7 +168,8 @@ def test_invalid_specs_do_not_publish_or_delete(rest_catalog, operation, spec):
         assert _ids(table) == [1, 2]
         assert _files(table) == before
     finally:
-        commit.close()
+        if commit is not None:
+            commit.close()
 
 
 @pytest.mark.parametrize('data_type,values,text', [

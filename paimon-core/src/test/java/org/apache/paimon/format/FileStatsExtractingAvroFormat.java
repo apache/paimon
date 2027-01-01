@@ -28,6 +28,7 @@ import javax.annotation.Nullable;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 /** An avro {@link FileFormat} for test. It provides a {@link SimpleStatsExtractor}. */
 public class FileStatsExtractingAvroFormat extends FileFormat {
@@ -41,8 +42,8 @@ public class FileStatsExtractingAvroFormat extends FileFormat {
 
     @Override
     public FormatReaderFactory createReaderFactory(
-            RowType dataSchemaRowType, RowType type, @Nullable List<Predicate> filters) {
-        return avro.createReaderFactory(dataSchemaRowType, type, filters);
+            Supplier<RowType> dataSchemaSupplier, RowType type, @Nullable List<Predicate> filters) {
+        return avro.createReaderFactory(dataSchemaSupplier, type, filters);
     }
 
     @Override

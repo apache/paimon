@@ -26,8 +26,60 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.rust_table import RustTable
-from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
+from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, lit, source_col
 from pypaimon.tests.write.merge_into_test import _SCHEMA, _table, _rows, _write_rows
+
+
+@pytest.mark.parametrize('options,delete', [
+    ({'scan.mode': 'latest-delta'}, True),
+    ({'incremental-between': '1,2'}, False),
+])
+def test_merge_row_id_uses_same_table_source_window(tmp_path, options, delete):
+    first = dict(id=1, value=10, name='first')
+    second = dict(id=2, value=20, name='second')
+    table = _table(tmp_path, [first])
+    _write_rows(table, _SCHEMA, [second])
+    source = table.copy(options)
+    assert _rows(source) == [second]
+    builder = table.new_batch_write_builder()
+    action = (WhenMatched.delete() if delete else
+              WhenMatched.update({'value': lit(100)}, condition='t._ROW_ID >= 0'))
+    messages = builder.new_update().merge_into(source, on=['_ROW_ID'], when_matched=[action])
+    builder.new_commit().commit(messages)
+    assert _rows(table) == ([first] if delete else [first, dict(second, value=100)])
+
+
+@pytest.mark.parametrize('source_kind', ['pinned', 'branch', 'other-catalog'])
+def test_row_id_merge_preserves_independent_source_rows(tmp_path, source_kind):
+    from pypaimon.common.identifier import Identifier
+
+    first = dict(id=1, value=10, name='first')
+    second = dict(id=2, value=20, name='second')
+    table = _table(tmp_path / 'target', [first])
+    if source_kind == 'branch':
+        catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'target')})
+        catalog.create_tag(table.identifier, 'base')
+        catalog.create_branch(table.identifier, 'dev', tag_name='base')
+        source = catalog.get_table(Identifier('db', 't', branch='dev'))
+    elif source_kind == 'other-catalog':
+        source = _table(tmp_path / 'other', [first])
+    else:
+        source = table.pin_read_view()
+    _write_rows(table, _SCHEMA, [second])
+    builder = table.new_batch_write_builder()
+    messages = builder.new_update().merge_into(
+        source, on=iter(['_ROW_ID']), when_matched=[WhenMatched.delete()])
+    builder.new_commit().commit(messages)
+    assert _rows(table) == [second]
+
+
+def test_merge_rejects_unknown_target_key_before_empty_target_insert(tmp_path):
+    table = _table(tmp_path)
+    source = pa.Table.from_pylist([dict(id=1, value=10, name='first')], schema=_SCHEMA)
+    with pytest.raises(ValueError, match="unknown target column 'missing'"):
+        table.new_batch_write_builder().new_update().merge_into(
+            source, on={'missing': 'id'}, when_not_matched=[WhenNotMatched('*')])
+    assert table.latest_snapshot() is None
 
 
 def _set_time(table, timestamp):

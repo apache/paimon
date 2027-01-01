@@ -60,7 +60,7 @@ class _DummySystemTable(SystemTable):
 def _fake_base():
     from pypaimon.execution.python.file_store_table import PythonReadBuilder
     return types.SimpleNamespace(
-        _read_builder_type=PythonReadBuilder,
+        _read=PythonReadBuilder,
         identifier=Identifier.create("db", "t"),
         file_io=object(),
         location=lambda: "/tmp/db/t",
@@ -74,6 +74,13 @@ class SystemReadPipelineTest(unittest.TestCase):
 
     def _splits_and_read(self, rb):
         return rb.new_read(), rb.new_scan().plan().splits()
+
+    def test_system_iterator_preserves_map_pairs_and_nulls_across_chunks(self):
+        pairs = [("a", 1), ("a", 2)]
+        data = pa.table({"pairs": pa.array([pairs, None] * 300, type=pa.map_(pa.string(), pa.int64()))})
+        read, splits = self._splits_and_read(self.table.new_read_builder())
+        with patch.object(read, "to_arrow", return_value=data):
+            self.assertEqual([{"pairs": pairs}, {"pairs": None}] * 300, list(read.to_iterator(splits)))
 
     def test_new_read_builder_returns_system_read_builder(self):
         self.assertIsInstance(self.table.new_read_builder(), SystemReadBuilder)
@@ -257,7 +264,7 @@ class SystemReadPipelineTest(unittest.TestCase):
                 ]
                 from pypaimon.execution.python.file_store_table import PythonReadBuilder
                 table = SimpleNamespace(
-                    base_table=SimpleNamespace(_read_builder_type=PythonReadBuilder),
+                    base_table=SimpleNamespace(_read=PythonReadBuilder),
                     system_table_name=lambda: "dummy",
                     row_type=lambda: RowType(False, fields),
                     _build_arrow_table=lambda: pa.table({

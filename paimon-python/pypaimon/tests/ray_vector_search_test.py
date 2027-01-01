@@ -16,7 +16,9 @@
 # under the License.
 
 import os
+from concurrent.futures import CancelledError
 from contextlib import closing
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import call, patch
 
@@ -66,6 +68,53 @@ def add_rows(table, vectors, start=0):
     ids = list(range(start, start + len(vectors)))
     table.add(pa.table({"id": ids, "category": ["yes" if i % 2 == 0 else "no" for i in ids],
                         "embedding": vectors}, schema=SCHEMA))
+
+
+def test_worker_executes_opaque_tasks_directly(ray_cluster):
+    class Task:
+        def __init__(self, value, dependencies=()):
+            self.value = value
+            self.dependencies = dependencies
+
+        def execute(self, *results):
+            return self.value + sum(results)
+
+    shared = Task(10)
+    tasks = [Task(2, (shared,)), Task(0), Task(1, (shared,))]
+    assert list(RaySearchTaskExecutor(2).map(tasks, ordered=True)) == [(0, 12), (1, 0), (2, 11)]
+
+
+@pytest.mark.execution_defaults
+def test_native_ray_workers_execute_sdk_search_tasks(tmp_path, ray_cluster):
+    sdk = pytest.importorskip("pypaimon_rust")
+    docs = pm.connect(options={"warehouse": str(tmp_path), "native.enabled": True}).create_table(
+        "vectors", schema=SCHEMA, options={"vector-index.search-mode": "full", "vector.file.format": "parquet"})
+    add_rows(docs, VECTORS[:3])
+    add_rows(docs, VECTORS[3:], 3)
+    builder = (docs.raw_table.new_vector_search_builder().with_vector_column("embedding")
+               .with_query_vector([1., 1.]).with_limit(3))
+    plan = builder.new_vector_search_scan().scan()
+    reader = builder.new_vector_search_read()
+    assert isinstance(reader, sdk.VectorRead)
+    expected = reader.read_plan(plan).row_ids()
+    assert len(expected) == 3
+
+    scheduler = RaySearchTaskExecutor(2)
+
+    class RecordingExecutor:
+        def map(self, tasks, *, ordered):
+            assert ordered and all(type(task) is sdk.SearchTask for task in tasks)
+            for ordinal, result in scheduler.map(tasks, ordered=ordered):
+                assert type(result) is sdk.SearchTaskResult
+                yield ordinal, result
+
+    assert reader.read_plan(plan, executor=RecordingExecutor()).row_ids() == expected
+    cancelled = Event()
+    with scheduler.cancellation_scope(cancelled):
+        cancelled.set()
+        with pytest.raises(CancelledError):
+            reader.read_plan(plan, executor=scheduler)
+    assert reader.read_plan(plan, executor=scheduler).row_ids() == expected
 
 
 def build_index(table, metric="l2"):
@@ -327,7 +376,7 @@ def test_map_tasks_bounds_submissions_and_cancels_on_early_close(ordered, ray_cl
 
 
 def test_refinement_uses_global_candidates(table):
-    from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit
+    from pypaimon.execution.python.read.search.vector_search_split import IndexVectorSearchSplit
     from pypaimon.index.index_file_meta import IndexFileMeta
 
     add_rows(table, [[0., 1.], [10., 1.], [20., 1.], [1., 1.]])
@@ -350,13 +399,13 @@ def test_refinement_uses_global_candidates(table):
         yield 1, ("l2", {2: 8., 3: 7.})
 
     with patch.object(RaySearchTaskExecutor, "map", completed):
-        result = distributed._read_indexed(splits, [1., 1.], query._table._read_snapshot)
+        result = distributed._read_indexed(splits, [1., 1.], query._table.resolve_snapshot())
     assert list(result.results()) == [0]
     assert result.score_getter()(0) == 0.5  # L2 score is 1 / (1 + squared distance).
 
 
 def test_duplicate_scores_keep_plan_order(table):
-    from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit
+    from pypaimon.execution.python.read.search.vector_search_split import IndexVectorSearchSplit
     from pypaimon.index.index_file_meta import IndexFileMeta
 
     query = table.search([1., 1.]).limit(2)._for_execution()
@@ -377,7 +426,7 @@ def test_duplicate_scores_keep_plan_order(table):
 
 
 def test_metric_mismatch_fails_even_when_one_shard_has_no_hits(table):
-    from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit
+    from pypaimon.execution.python.read.search.vector_search_split import IndexVectorSearchSplit
 
     query = table.search([1., 1.])
     reader = query._vector_search_builder(query).new_vector_search_read()
@@ -462,11 +511,11 @@ def test_single_vector_top_k_in_either_split_order(table, ray_cluster, first_val
 def test_slow_first_task_bounds_completed_results(ordered, early_close):
     submitted, completed, consumed, cancelled = [], [], [], []
 
-    def submit(operation, context, item, *dependencies):
+    def submit(task, *dependencies):
         # A slow prefix must not allow all later tasks/results to accumulate.
         assert len(submitted) - len(consumed) < 3
-        submitted.append(item)
-        return item
+        submitted.append(task.item)
+        return task.item
 
     def wait(refs, **kwargs):
         # Complete the newest task first, delaying the first submitted task.
@@ -476,8 +525,7 @@ def test_slow_first_task_bounds_completed_results(ordered, early_close):
 
     remote = SimpleNamespace(remote=submit)
     remote.options = lambda **kwargs: remote
-    with patch.object(ray, "put", return_value=None), \
-            patch.object(ray, "remote", return_value=remote), \
+    with patch.object(ray, "remote", return_value=remote), \
             patch.object(ray, "wait", side_effect=wait), \
             patch.object(ray, "get", side_effect=lambda ref: ref), \
             patch.object(ray, "cancel", side_effect=cancelled.append):

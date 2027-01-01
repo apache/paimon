@@ -26,7 +26,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.execution.python.snapshot_manager import SnapshotManager
 
 
@@ -461,6 +461,36 @@ class SnapshotManagerLatestReadTest(unittest.TestCase):
             'commitKind': 'APPEND', 'timeMillis': snapshot_id * 1000,
         }), encoding='utf-8')
         return path
+
+    def test_direct_oss_snapshot_reads_without_preflight(self):
+        from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
+
+        io = object.__new__(OssFileIO)
+        manager = SnapshotManager(io, 'oss://bucket/table')
+        io.exists = Mock()
+        io.read_file_utf8 = Mock(return_value=self._write_snapshot(1).read_text())
+        self.assertEqual(1, manager.get_snapshot_by_id(1).id)
+        io.read_file_utf8.assert_called_once_with(manager.get_snapshot_path(1))
+
+        cached = CachingFileIO(io, LocalMemoryCacheManager(1024 * 1024))
+        io.exists.return_value = False
+        self.assertIsNone(SnapshotManager(cached, 'oss://bucket/table').get_snapshot_by_id(1))
+        io.exists.assert_called_once_with(manager.get_snapshot_path(1))
+        io.exists.reset_mock()
+
+        io.read_file_utf8.side_effect = FileNotFoundError()
+        self.assertIsNone(manager.get_snapshot_by_id(1))
+        io.read_file_utf8.side_effect = PermissionError()
+        with self.assertRaises(PermissionError):
+            manager.get_snapshot_by_id(1)
+        io.exists.assert_not_called()
+
+        # Some providers report a missing object as an untyped I/O error.
+        io.read_file_utf8.side_effect = OSError('read failed')
+        io.exists.side_effect = [False, True]
+        self.assertIsNone(manager.get_snapshot_by_id(1))
+        with self.assertRaisesRegex(OSError, 'read failed'):
+            manager.get_snapshot_by_id(1)
 
     def test_valid_hint_reads_without_directory_or_hint_preflight(self):
         self._write_snapshot(1)

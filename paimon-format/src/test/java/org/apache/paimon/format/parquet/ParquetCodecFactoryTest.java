@@ -86,7 +86,7 @@ class ParquetCodecFactoryTest {
         parquetCodecCache().clear();
         List<Integer> ids = new ArrayList<>();
         try (RecordReader<InternalRow> reader =
-                format.createReaderFactory(rowType, rowType, null)
+                format.createReaderFactory(() -> rowType, rowType, null)
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, file, fileIO.getFileSize(file), null, null))) {

@@ -15,13 +15,13 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from copy import copy
 from dataclasses import dataclass, fields
 from typing import Any, Dict, Iterator, List, Optional, TYPE_CHECKING, Union
 
 import pyarrow
 
 from pypaimon.common.predicate import Predicate
+from pypaimon.common import cached_property
 from pypaimon.table.source.plan import ScanPlan
 from pypaimon.table.source.split import PlannedSplit
 from pypaimon.common.read_projection import OutputProjection, output_schema
@@ -49,8 +49,22 @@ class TableRead(TorchReadMixin, source.TableRead):
     limit: Optional[int] = None
     update_read: bool = False
 
-    def __post_init__(self):
-        self._execution = self.table._read_builder_type.prepare_read(self)
+    @cached_property
+    def _execution(self):
+        return self.table._read.prepare_read(self)
+
+    def __setattr__(self, name, value):
+        if name in TableRead.__dataclass_fields__:
+            self.__dict__.pop('_execution', None)
+        super().__setattr__(name, value)
+
+    def __getstate__(self):
+        # The table and options travel to the worker, the prepared reader stays local.
+        state = self.__dict__.copy()
+        state.pop('_execution', None)
+        slots = {key: getattr(self, key) for cls in type(self).__mro__
+                 for key in getattr(cls, '__slots__', ()) if hasattr(self, key)}
+        return (state, slots) if slots else state
 
     def _read_options(self, **overrides):
         """Capture constructor fields without the executor, caches or subclass state."""
@@ -58,10 +72,9 @@ class TableRead(TorchReadMixin, source.TableRead):
 
     def __setstate__(self, state):
         read_support.restore_state(self, state)
-        # A shallow copy needs its own request while sharing the prepared caches.
-        if self._execution.request is not self:
-            self._execution = copy(self._execution)
-            self._execution.request = self
+
+    def _read_row_ids(self, plan, row_ids, *, blob_parallelism=None):
+        return self.table._read.reader.read_row_ids(self, plan, row_ids, blob_parallelism=blob_parallelism)
 
     def to_iterator(self, splits: Union[ScanPlan, List[PlannedSplit]]) -> Iterator:
         """Lazily read InternalRows from a scan Plan or its list of splits.
@@ -74,7 +87,7 @@ class TableRead(TorchReadMixin, source.TableRead):
         VARIANT extraction expressions require native reading.
         """
         if self.limit is None or self.limit > 0:
-            yield from self._execution.read_rows(splits)
+            yield from self.table._read.reader.read_rows(self, splits)
 
     def to_arrow_batch_reader(
             self,
@@ -93,8 +106,7 @@ class TableRead(TorchReadMixin, source.TableRead):
         serial. ``blob_parallelism`` follows the backend-specific defaults
         and total worker budget described in :meth:`to_arrow`.
         """
-        return self._execution.to_arrow_batch_reader(
-            splits, parallelism, blob_parallelism)
+        return self.table._read.reader.arrow_batch_reader(self, splits, parallelism, blob_parallelism)
 
     def _to_managed_arrow_batch_reader(
             self,
@@ -102,8 +114,8 @@ class TableRead(TorchReadMixin, source.TableRead):
             blob_parallelism: Optional[int] = None,
             parallelism: Optional[int] = None):
         """Close the input on early exit, including retained Python generators."""
-        return self._execution.managed_arrow_batch_reader(
-            splits, parallelism, blob_parallelism)
+        return self.table._read.reader.arrow_batch_reader(
+            self, splits, parallelism, blob_parallelism, managed=True)
 
     def to_arrow(
         self,
@@ -141,11 +153,11 @@ class TableRead(TorchReadMixin, source.TableRead):
                 toward a total budget of 64, but retains at least one read per
                 split worker; more than 64 split workers can exceed that budget.
         """
-        return self._execution._materialize(splits, parallelism, blob_parallelism)
+        return self.table._read.reader.to_arrow(self, splits, parallelism, blob_parallelism)
 
     def _output_arrow_schema(self):
         """Describe the logical projection without opening a reader."""
-        return output_schema(self._execution.schema_for_read(self.read_type), self.output_projection)
+        return output_schema(self.table._read.reader.schema_for_read(self), self.output_projection)
 
     def to_pandas(
         self,

@@ -21,17 +21,19 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.tests.commit_utils import is_native_commit, is_native_writer, message_files
+from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import is_native_commit
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.common.identifier import Identifier
 from pypaimon.execution.python.common.table_options import MergeEngine
+from pypaimon.execution.native.write.builder import NativeTableWrite
 
 pytestmark = pytest.mark.execution_defaults
 _SCHEMA = pa.schema([('id', pa.int32()), ('value', pa.int32()), ('p', pa.string())])
@@ -50,11 +52,11 @@ def _table(tmp_path, rest_catalog, rest, options=None, primary_keys=None):
 
 def _prepare(builder, rows, checkpoint=None):
     writer = builder.new_write()
-    assert is_native_writer(writer)
+    assert isinstance(writer, NativeTableWrite)
     try:
         writer.write_arrow(rows if isinstance(rows, pa.Table)
                            else pa.Table.from_pylist(rows, schema=_SCHEMA))
-        assert is_native_writer(writer)
+        assert writer._execution is not None
         return writer.prepare_commit() if checkpoint is None else writer.prepare_commit(checkpoint)
     finally:
         writer.close()
@@ -91,8 +93,8 @@ def _branch(catalog, table, from_tag=True, name='dev'):
 def _rows(table):
     builder = table.new_read_builder()
     scan = builder.new_scan()
-    splits = (scan.plan_all() if table.is_primary_key_table
-              and table.options.get(py_options.MERGE_ENGINE) == MergeEngine.FIRST_ROW else scan.plan()).splits()
+    all_files = table.is_primary_key_table and table.options.get(py_options.MERGE_ENGINE) == MergeEngine.FIRST_ROW
+    splits = scan.plan(all_files=all_files).splits()
     reader = builder.new_read()
     if isinstance(table, RustTable):
         with patch(
@@ -200,12 +202,12 @@ def test_branch_stream_checkpoint_histories(tmp_path, rest_client, rest):
 
 
 def _update_value(table, value):
-    from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+    from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 
     builder = table.new_batch_write_builder()
     data = pa.table({'_ROW_ID': pa.array([0], type=pa.int64()),
                      'value': pa.array([value], type=pa.int32())})
-    with patch.object(TableUpdateByRowId, 'update_columns',
+    with patch.object(PythonTableUpdateByRowId, 'update_columns',
                       side_effect=AssertionError('Python update fallback')):
         messages = builder.new_update().with_update_type(['value']).update_by_arrow_with_row_id(data)
     assert messages
@@ -238,7 +240,7 @@ def test_branch_row_id_conflicts_are_scoped(tmp_path, rest_client, rest):
 @pytest.mark.parametrize('from_tag', [False, True], ids=['empty', 'tagged'])
 def test_branch_deletion_vectors_and_row_id_allocation(
         tmp_path, rest_client, rest, from_tag):
-    from pypaimon.write.table_delete import TableDeleteByRowId
+    from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 
     catalog, main = _table(tmp_path, rest_client, rest, {
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
@@ -249,7 +251,7 @@ def test_branch_deletion_vectors_and_row_id_allocation(
     if not from_tag:
         _write(branch, original)
     builder = branch.new_batch_write_builder()
-    with patch.object(TableDeleteByRowId, 'delete',
+    with patch.object(PythonTableDeleteByRowId, 'delete',
                       side_effect=AssertionError('Python delete fallback')):
         messages = builder.new_update().delete_by_row_id([0])
     _commit(builder, messages)
@@ -301,7 +303,7 @@ def test_branch_schema_evolution_is_independent(tmp_path, rest_client, rest):
 @pytest.mark.parametrize('rest', [False, True], ids=['filesystem', 'rest'])
 def test_branch_predicate_upsert_and_batch_updates(tmp_path, rest_client, rest):
     from pypaimon.read.table_read import TableRead
-    from pypaimon.write.table_delete import TableDeleteByRowId
+    from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 
     catalog, main = _table(tmp_path, rest_client, rest, {
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
@@ -335,7 +337,7 @@ def test_branch_predicate_upsert_and_batch_updates(tmp_path, rest_client, rest):
             pa.table({'_ROW_ID': [ids[2]], 'value': [21]})])
     _commit(builder, messages)
     builder = branch.new_batch_write_builder()
-    with patch.object(TableDeleteByRowId, 'delete', side_effect=AssertionError('Python delete fallback')):
+    with patch.object(PythonTableDeleteByRowId, 'delete', side_effect=AssertionError('Python delete fallback')):
         messages = builder.new_update().delete_by_predicate(
             branch.new_read_builder().new_predicate_builder().equal('id', 2))
     _commit(builder, messages)
