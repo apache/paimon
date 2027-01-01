@@ -172,16 +172,6 @@ class Table(ABC):
         """
         raise self._unsupported("snapshot pinning")
 
-    def snapshot_view(self, snapshot_id: Optional[int]):
-        """An explicit version selects historical fields. Pinning alone keeps the table schema."""
-        table = self
-        snapshot = table.latest_snapshot() if snapshot_id is None else table.snapshot(snapshot_id)
-        if snapshot_id is not None and snapshot.schema_id != table.schema().id:
-            if snapshot.schema_id is None:
-                raise ValueError(f"Snapshot {snapshot.id} does not contain a schema ID.")
-            table = table._with_snapshot_schema(snapshot)
-        return snapshot, table.copy_with_snapshot(snapshot, full_scan=True)
-
     def rollback_to(self, target: Union[int, str]) -> None:
         """Roll back to a snapshot ID or tag name."""
         raise self._unsupported("rollback")

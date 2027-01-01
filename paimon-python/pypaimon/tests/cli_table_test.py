@@ -32,6 +32,7 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.cli.cli import main
+from pypaimon.cli.cli_table import table_at_snapshot
 from pypaimon.common.json_util import JSON
 from pypaimon.data.timestamp import Timestamp
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
@@ -416,7 +417,7 @@ class CliTableTest(unittest.TestCase):
             self._append_table_row(identifier, id=2, pt=pt)
 
             # Time travel preserves the current partition options, including overrides.
-            _, historical = table.snapshot_view(1)
+            historical = table_at_snapshot(table, 1)
             assert historical.table_schema.options[option] == value
             assert table.copy({'scan.snapshot-id': '1'}).table_schema.options[option] == value
 

@@ -124,12 +124,12 @@ def test_system_table_parity_and_no_python_materialization(source, name, empty):
 
 
 def test_cli_system_reads_keep_native_table_and_snapshot(source):
-    from pypaimon.cli.cli_table import _read_system_table
+    from pypaimon.cli.cli_table import _read_system_table, table_at_snapshot
 
     _, table, _ = source
     _append(table, [{'id': 1, 'value': 'a', 'pt': 'old'}])
     _append(table, [{'id': 2, 'value': 'b', 'pt': 'new'}])
-    _, view = table.snapshot_view(1)
+    view = table_at_snapshot(table, 1)
     with patch('pypaimon.execution.python.read.system.reader.read_system_table',
                side_effect=AssertionError('CLI used a Python metadata reader')):
         assert _read_system_table(view, 'files', 1, bucket=0)['partition'].to_pylist() == ['{old}']

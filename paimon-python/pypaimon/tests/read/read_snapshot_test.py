@@ -229,7 +229,7 @@ def test_metadata_full_read_preserves_window_and_shared_table(rest_catalog):
     table = hybrid._table(catalog).copy({'scan.file-creation-time-millis': '4102444800000'})
     snapshot = table.latest_snapshot()
     window = table.copy_with_snapshot(snapshot)
-    _, full = table.snapshot_view(snapshot.id)
+    full = table.copy_with_snapshot(snapshot, full_scan=True)
     restored = pickle.loads(pickle.dumps(full.copy({'read.batch-size': '2'})))
 
     assert window.file_io is full.file_io is table.file_io

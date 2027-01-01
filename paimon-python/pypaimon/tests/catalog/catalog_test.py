@@ -28,6 +28,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.cli.cli_table import table_at_snapshot
 from pypaimon.table.source.split import is_native_split
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalog, RustCatalogLoader
 from pypaimon.execution.native.table import _native_table
@@ -326,7 +327,7 @@ def test_schema_copies_keep_native_handles_and_read_state(catalog):
     _write(current, [{'id': 2, 'extra': 'new'}])
     _native_table(current)
     with patch.object(native, '_resolved_schema_json', side_effect=AssertionError('rebuilt from Python schema')):
-        _, previous = current.snapshot_view(1)
+        previous = table_at_snapshot(current, 1)
         selected = current.copy({'scan.snapshot-id': '1'})
         for historical in (previous, selected):
             assert historical.field_names == ['id']

@@ -139,7 +139,7 @@ def test_cross_partition_historical_writer_restores_latest_locations(
             commit.close()
 
     append(table, [('x', 'a', 1, 10)])
-    _, historical = table.snapshot_view(None)
+    historical = table.pin_read_view()
     append(table, [('x', 'b', 2, 20)])
     view = empty if captured_empty else historical
     # The second key is absent from the selected read view but already has a

@@ -57,7 +57,7 @@ def _hybrid(table, routes):
 @pytest.mark.parametrize('routes', [1, 2])
 @pytest.mark.parametrize('distributed', [False, True])
 def test_python_hybrid_keeps_routes_and_fusion_in_python(search_table, routes, distributed):
-    _, table = search_table.snapshot_view(None)
+    table = search_table.pin_read_view()
     python_table = table.copy_without_time_travel({})
     executor = _InlineExecutor() if distributed else None
     expected = _hybrid(python_table, routes).execute(executor)

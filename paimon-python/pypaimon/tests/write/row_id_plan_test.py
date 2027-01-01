@@ -104,6 +104,7 @@ def test_distributed_lookup_selects_only_the_routed_group(table):
     _append(table, [1, 2])
     _append(table, [3])
     source = Mock()
+    table = table.pin_read_view()
     plan_type = type(capture_row_id_plan(table))
     select = plan_type.select
 
@@ -112,6 +113,7 @@ def test_distributed_lookup_selects_only_the_routed_group(table):
         return select(plan, ids)
 
     with patch("ray.put", side_effect=lambda x: x), patch("ray.get", side_effect=lambda x: x) as get, \
+            patch.object(type(table), "pin_read_view", side_effect=AssertionError("Pinned twice")), \
             patch.object(plan_type, "select", select_group):
         distributed_read_by_row_id(source, table, ["id"], num_partitions=1)
         assign = source.map_batches.call_args[0][0]

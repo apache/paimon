@@ -65,11 +65,35 @@ def _parse_table_identifier(table_identifier: str, label: str = 'table identifie
 
 
 def _open_table_catalog(args):
-    """Open the catalog and resolve the table used by branch and tag commands."""
+    """Open the catalog and validate the table identifier."""
     from pypaimon.cli.cli import create_catalog, load_catalog_config
 
     identifier = _parse_table_identifier(args.table)
     return create_catalog(load_catalog_config(args.config)), identifier
+
+
+def table_at_snapshot(table, snapshot_id):
+    """Read all live rows. Only an explicit snapshot ID selects historical fields."""
+    snapshot = table.latest_snapshot() if snapshot_id is None else table.snapshot(snapshot_id)
+    if snapshot_id is not None and snapshot.schema_id != table.schema().id:
+        if snapshot.schema_id is None:
+            raise ValueError(f"Snapshot {snapshot.id} does not contain a schema ID.")
+        table = table._with_snapshot_schema(snapshot)
+    return table.copy_with_snapshot(snapshot, full_scan=True)
+
+
+def _open_schema_table(args, snapshot_id=None):
+    target = f"table '{args.table}'"
+    try:
+        catalog, identifier = _open_table_catalog(args)
+        table = catalog.get_table(identifier)
+        if snapshot_id is None:
+            return table
+        target += f" at snapshot {snapshot_id}"
+        return table_at_snapshot(table, snapshot_id)
+    except Exception as e:
+        print(f"Error: Failed to get {target}: {e}", file=sys.stderr)
+        sys.exit(1)
 
 
 def cmd_table_read(args):
@@ -81,31 +105,7 @@ def cmd_table_read(args):
     Args:
         args: Parsed command line arguments.
     """
-    from pypaimon.cli.cli import load_catalog_config, create_catalog
-    
-    # Load catalog configuration
-    config_path = args.config
-    config = load_catalog_config(config_path)
-    
-    # Create catalog
-    catalog = create_catalog(config)
-    
-    # Parse table identifier
-    table_identifier = _parse_table_identifier(args.table)
-    
-    # Get table
-    snapshot_id = args.snapshot_id
-    target = f"table '{table_identifier}'"
-    try:
-        table = catalog.get_table(table_identifier)
-        if snapshot_id is not None:
-            target += f" at snapshot {snapshot_id}"
-            _, table = table.snapshot_view(snapshot_id)
-    except Exception as e:
-        print(f"Error: Failed to get {target}: {e}", file=sys.stderr)
-        sys.exit(1)
-    
-    # Build read pipeline
+    table = _open_schema_table(args, args.snapshot_id)
     read_builder = table.new_read_builder()
     
     field_names = table.field_names
@@ -124,7 +124,7 @@ def cmd_table_read(args):
         # Validate that all columns exist in the table schema
         invalid_columns = [col for col in user_columns if col not in available_fields]
         if invalid_columns:
-            print(f"Error: Column(s) {invalid_columns} do not exist in table '{table_identifier}'.", file=sys.stderr)
+            print(f"Error: Column(s) {invalid_columns} do not exist in table '{args.table}'.", file=sys.stderr)
             sys.exit(1)
 
     # Apply where filter if specified
@@ -186,9 +186,9 @@ def cmd_table_read(args):
             df = pd.DataFrame(rows, columns=user_columns or field_names, dtype=object)
             print(df.to_string(index=False))
     except Exception as e:
-        if snapshot_id is None:
+        if args.snapshot_id is None:
             raise
-        print(f"Error: Failed to query {target}: {e}", file=sys.stderr)
+        print(f"Error: Failed to query table '{args.table}' at snapshot {args.snapshot_id}: {e}", file=sys.stderr)
         sys.exit(1)
 
 
@@ -203,23 +203,7 @@ def cmd_table_explain(args):
     Args:
         args: Parsed command line arguments.
     """
-    from pypaimon.cli.cli import load_catalog_config, create_catalog
-
-    config = load_catalog_config(args.config)
-    catalog = create_catalog(config)
-
-    table_identifier = _parse_table_identifier(args.table)
-    snapshot_id = args.snapshot_id
-    target = f"table '{table_identifier}'"
-    try:
-        table = catalog.get_table(table_identifier)
-        if snapshot_id is not None:
-            target += f" at snapshot {snapshot_id}"
-            _, table = table.snapshot_view(snapshot_id)
-    except Exception as e:
-        print(f"Error: Failed to get {target}: {e}", file=sys.stderr)
-        sys.exit(1)
-
+    table = _open_schema_table(args, args.snapshot_id)
     read_builder = table.new_read_builder()
     available_fields = set(table.field_names)
 
@@ -228,7 +212,7 @@ def cmd_table_explain(args):
         user_columns = [col.strip() for col in select_columns.split(',')]
         invalid_columns = [col for col in user_columns if col not in available_fields]
         if invalid_columns:
-            print(f"Error: Column(s) {invalid_columns} do not exist in table '{table_identifier}'.",
+            print(f"Error: Column(s) {invalid_columns} do not exist in table '{args.table}'.",
                   file=sys.stderr)
             sys.exit(1)
         read_builder = read_builder.with_projection(user_columns)
@@ -255,6 +239,9 @@ def cmd_table_explain(args):
     try:
         result = read_builder.explain(verbose=verbose)
     except Exception as e:
+        target = f"table '{args.table}'"
+        if args.snapshot_id is not None:
+            target += f" at snapshot {args.snapshot_id}"
         print(f"Error: Failed to explain {target}: {e}", file=sys.stderr)
         sys.exit(1)
 
@@ -294,27 +281,12 @@ def cmd_table_full_text_search(args):
     Args:
         args: Parsed command line arguments.
     """
-    from pypaimon.cli.cli import load_catalog_config, create_catalog
-
-    config_path = args.config
-    config = load_catalog_config(config_path)
-    catalog = create_catalog(config)
-
-    table_identifier = _parse_table_identifier(args.table)
-
-    try:
-        table = catalog.get_table(table_identifier)
-    except Exception as e:
-        print(f"Error: Failed to get table '{table_identifier}': {e}", file=sys.stderr)
-        sys.exit(1)
-
-    limit = args.limit
-
+    table = _open_schema_table(args)
     try:
         table = table.pin_read_view()
         builder = table.new_full_text_search_builder()
         builder.with_query(args.column, args.query)
-        builder.with_limit(limit)
+        builder.with_limit(args.limit)
         result = builder.execute_local()
     except Exception as e:
         print(f"Error: Full-text search failed: {e}", file=sys.stderr)
@@ -333,7 +305,7 @@ def cmd_table_full_text_search(args):
         available_fields = set(table.field_names)
         invalid_columns = [col for col in projection if col not in available_fields]
         if invalid_columns:
-            print(f"Error: Column(s) {invalid_columns} do not exist in table '{table_identifier}'.",
+            print(f"Error: Column(s) {invalid_columns} do not exist in table '{args.table}'.",
                   file=sys.stderr)
             sys.exit(1)
         read_builder = read_builder.with_projection(projection)
@@ -574,7 +546,9 @@ def cmd_table_manifest(args):
 
 def _file_metadata_view(table, snapshot_id):
     _check_raw_file_access(table)
-    return table.snapshot_view(snapshot_id)
+    view = table_at_snapshot(table, snapshot_id)
+    snapshot = view.resolve_snapshot()
+    return (snapshot.id if snapshot is not None else None), view
 
 
 def _read_system_table(view, name, limit, bucket=None):
@@ -599,11 +573,10 @@ def cmd_table_list_files(args):
     """
     table = _open_schema_table(args)
     try:
-        snapshot, view = _file_metadata_view(table, args.snapshot_id)
+        snapshot_id, view = _file_metadata_view(table, args.snapshot_id)
         files = _read_system_table(view, 'files', args.limit, args.bucket)
         files = files.rename_columns(['delete_row_count' if name == 'deleteRowCount' else name
                                       for name in files.column_names])
-        snapshot_id = snapshot.id if snapshot is not None else None
         # Table.to_pylist is unavailable in the supported PyArrow 6 release.
         columns = files.to_pydict()
         rows = [dict(snapshot_id=snapshot_id, **dict(zip(columns, values))) for values in zip(*columns.values())]
@@ -730,7 +703,8 @@ def cmd_table_list_indexes(args):
     """
     table = _open_schema_table(args)
     try:
-        snapshot, view = table.snapshot_view(args.snapshot_id)
+        view = table_at_snapshot(table, args.snapshot_id)
+        snapshot = view.resolve_snapshot()
         snapshot_id = snapshot.id if snapshot is not None else None
         rows = []
         if snapshot is not None and snapshot.index_manifest:
@@ -766,9 +740,8 @@ def cmd_table_list_file_indexes(args):
     """
     table = _open_schema_table(args)
     try:
-        snapshot, view = _file_metadata_view(table, args.snapshot_id)
+        snapshot_id, view = _file_metadata_view(table, args.snapshot_id)
         indexes = _read_system_table(view, 'file_indexes', args.limit)
-        snapshot_id = snapshot.id if snapshot is not None else None
         columns = indexes.to_pydict()
         rows = [dict(snapshot_id=snapshot_id, **dict(zip(columns, values))) for values in zip(*columns.values())]
         if args.format == 'json':
@@ -796,9 +769,8 @@ def cmd_table_list_file_key_ranges(args):
     """
     table = _open_schema_table(args)
     try:
-        snapshot, view = _file_metadata_view(table, args.snapshot_id)
+        snapshot_id, view = _file_metadata_view(table, args.snapshot_id)
         ranges = _read_system_table(view, 'file_key_ranges', args.limit)
-        snapshot_id = snapshot.id if snapshot is not None else None
         columns = ranges.to_pydict()
         rows = [dict(snapshot_id=snapshot_id, **dict(zip(columns, values))) for values in zip(*columns.values())]
         if args.format == 'json':
@@ -827,9 +799,8 @@ def cmd_table_list_row_ranges(args):
     """
     table = _open_schema_table(args)
     try:
-        snapshot, view = _file_metadata_view(table, args.snapshot_id)
+        snapshot_id, view = _file_metadata_view(table, args.snapshot_id)
         ranges = _read_system_table(view, 'row_ranges', args.limit)
-        snapshot_id = snapshot.id if snapshot is not None else None
         # $row_ranges already includes snapshot_id. Display it first like the other metadata commands.
         names = ['snapshot_id'] + [name for name in ranges.column_names if name != 'snapshot_id']
         columns = ranges.select(names).to_pydict()
@@ -1300,29 +1271,6 @@ def cmd_table_drop_partition(args):
               f"from table '{table_identifier}'.")
     except Exception as e:
         print(f"Error: Failed to drop partition(s): {e}", file=sys.stderr)
-        sys.exit(1)
-
-
-def _open_schema_table(args):
-    """Load a table through the configured catalog."""
-    from pypaimon.cli.cli import load_catalog_config, create_catalog
-    
-    # Parse table identifier
-    table_identifier = _parse_table_identifier(args.table)
-    
-    try:
-        # Load catalog configuration
-        config_path = args.config
-        config = load_catalog_config(config_path)
-        
-        # Create catalog
-        catalog = create_catalog(config)
-        
-        # Get table
-        table = catalog.get_table(table_identifier)
-        return table
-    except Exception as e:
-        print(f"Error: Failed to get table '{table_identifier}': {e}", file=sys.stderr)
         sys.exit(1)
 
 

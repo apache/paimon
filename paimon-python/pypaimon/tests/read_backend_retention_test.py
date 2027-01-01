@@ -117,7 +117,7 @@ def search_table(tmp_path, request):
 def test_python_search_dependency_reads_keep_real_rows_in_python(search_table, path, captured):
     table = search_table
     if captured:
-        _, table = table.snapshot_view(None)
+        table = table.pin_read_view()
     predicate = table.new_read_builder().new_predicate_builder().equal('id', 2)
     with _forbid_native():
         if path == 'vector':
@@ -149,7 +149,7 @@ def test_python_search_dependency_reads_keep_real_rows_in_python(search_table, p
 def test_python_primary_key_search_dependency_reads_keep_python(search_table, path, captured):
     table = search_table
     if captured:
-        _, table = table.snapshot_view(None)
+        table = table.pin_read_view()
     scan = table.copy_without_time_travel({}).new_read_builder().new_scan()
     splits = scan.plan(all_files=True).splits()
     plan = PrimaryKeyVectorScanPlan(1, [PrimaryKeyVectorSearchSplit(

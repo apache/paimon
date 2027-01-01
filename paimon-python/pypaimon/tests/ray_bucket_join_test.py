@@ -177,6 +177,19 @@ class RayBucketJoinTest(unittest.TestCase):
         got = {r["url"]: r["row_id"] for r in ds.take_all()}
         self.assertEqual(got, {f"u{i}": i for i in range(20)})
 
+    def test_join_planners_read_full_snapshot_without_changing_scan_window(self):
+        from pypaimon.ray.range_join import _range_scan
+
+        data = pa.table({"id": [1, 2]})
+        name = self._bucketed_table("default.join_window", data.schema, "id", data)
+        table = self.catalog.get_table(name).copy({"scan.file-creation-time-millis": "4102444800000"})
+        buckets, _ = bjmod._plan_splits_by_bucket(table, ["id"], self.NUM_BUCKETS)
+        scan, _ = _range_scan(table, ["id"], None)
+        self.assertTrue(buckets)
+        self.assertTrue(scan.plan().splits())
+        self.assertFalse(table.is_snapshot_pinned())
+        self.assertFalse(table.new_read_builder().new_scan().plan().splits())
+
     def test_dispatches_one_task_per_shared_bucket(self):
         # No cross-bucket shuffle: exactly one Ray task (object ref) per shared bucket.
         loc = pa.schema([("url", pa.string()), ("row_id", pa.int64())])
