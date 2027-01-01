@@ -390,9 +390,9 @@ def test_writer_and_reader_share_filesystem_table(tmp_path):
                    side_effect=AssertionError('re-encoded schema')):
             assert _native_table(copied) is handle
         copied.table_schema.options['read.batch-size'] = '23'
-        assert _native_table(copied).schema().options()['read.batch-size'] == '23'
-        assert handle.schema().options() == table.table_schema.options
-    assert _native_table(source).schema().options() == source.table_schema.options
+        assert _native_table(copied).schema().options['read.batch-size'] == '23'
+        assert handle.schema().options == table.table_schema.options
+    assert _native_table(source).schema().options == source.table_schema.options
 
 
 def test_path_table_branch_restores_literal_name(tmp_path):

@@ -217,7 +217,7 @@ def test_reader_preserves_schema_on_empty_and_rejects_catalog_tables(source):
     result = read.read()
     assert result.schema.names[16] == 'deleteRowCount'
     assert result.num_rows == 0
-    assert [field.name() for field in read.read_type()] == result.schema.names
+    assert [field.name for field in read.read_type()] == result.schema.names
     assert native.new_system_read('partitions').read().num_rows == 0
     with pytest.raises(Exception, match='requires a catalog|unknown'):
         native.new_system_read('unknown')
@@ -389,7 +389,7 @@ def test_system_read_filters_before_projection_without_python_arrow_filter(sourc
         result = read.read()
     assert result.num_rows == 1
     assert result.schema.names == ['commit_user']
-    assert [field.name() for field in read.read_type()] == ['commit_user']
+    assert [field.name for field in read.read_type()] == ['commit_user']
     read.with_limit(0)
     empty = read.read()
     assert empty.num_rows == 0
@@ -442,7 +442,7 @@ def test_system_tables_use_core_schema_and_projection(source, name):
     system = catalog.get_table('default.metadata$' + name)
     native = _native_table(table).new_system_read(name)
     assert not system.primary_keys()
-    assert system.field_names == [f.name() for f in native.read_type()]
+    assert system.field_names == [f.name for f in native.read_type()]
     assert _read(system).to_pylist() == native.read().to_pylist()
     projection = [system.field_names[-1]]
     assert _read(system.copy({}), projection, limit=1).column_names == projection

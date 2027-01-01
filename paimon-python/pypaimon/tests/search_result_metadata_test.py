@@ -407,4 +407,4 @@ def test_batch_scan_does_not_capture_queries(docs):
     assert type(scan) is VectorScan
     plan = scan.scan()
     assert type(plan) is VectorScanPlan
-    assert plan.snapshot().id() == docs.raw_table.latest_snapshot().id
+    assert plan.snapshot().id == docs.raw_table.latest_snapshot().id

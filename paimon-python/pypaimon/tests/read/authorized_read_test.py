@@ -63,11 +63,11 @@ def test_rest_snapshot_is_shared_by_reads_and_recreated_on_workers(guarded_table
         return builder.with_snapshot.call_args.args[0]
 
     captured = head(fixed)
-    assert captured.id() == snapshot.id
+    assert captured.id == snapshot.id
     assert head(fixed.copy({'read.batch-size': '64'})) is captured
     restored = head(pickle.loads(pickle.dumps(fixed)))
     assert restored is not captured
-    assert restored.id() == captured.id()
+    assert restored.id == captured.id
     assert head(fixed._copy_with_snapshot(None)) is None
 
 

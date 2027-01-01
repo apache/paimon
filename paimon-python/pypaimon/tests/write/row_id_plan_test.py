@@ -276,7 +276,7 @@ def test_native_plan_keeps_incremental_head_without_promoting_changes_to_mutatio
     incremental = table.copy({'incremental-between': '1,2'})
     plan = incremental.new_read_builder().new_scan().plan(all_files=True)
     assert plan.snapshot_id() == 2
-    assert plan.snapshot().id() == 3
+    assert plan.snapshot().id == 3
     with pytest.raises(ValueError, match='full snapshot file groups'):
         capture_row_id_plan(incremental)
 

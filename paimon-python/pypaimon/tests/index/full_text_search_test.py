@@ -317,7 +317,7 @@ def test_scan_read_plan_pins_snapshot_and_accepts_reader_filters(rest_catalog):
               .with_query('content', match_query('paimon')).with_limit(64))
     plan = native.new_full_text_scan().scan()
     before = table.snapshot_manager().get_latest_snapshot().id
-    assert plan.snapshot().id() == before
+    assert plan.snapshot().id == before
     reader = native.new_full_text_read()
     indexes._append(table, _rows(8, 4), schema=SCHEMA)
     assert set(reader.read_plan(plan).row_ids()) == {0, 1, 2, 4, 5, 6, 7}

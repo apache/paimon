@@ -24,8 +24,8 @@ from pypaimon.schema.data_types import DataField, DataTypeParser, RowType
 
 
 def data_fields(fields):
-    return [DataField(f.id(), f.name(), DataTypeParser.parse_data_type(f.data_type()),
-                      f.description(), f.default_value()) for f in fields]
+    return [DataField(f.id, f.name, DataTypeParser.parse_data_type(f.data_type()),
+                      f.description, f.default_value) for f in fields]
 
 
 def read_type_json(fields):

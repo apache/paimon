@@ -118,7 +118,7 @@ def test_reads_use_the_owned_table_and_keep_split_files_lazy(source):
         split = source.new_read_builder().new_scan().plan().splits()[0]
     with patch('pypaimon.execution.native.metadata.JSON.to_json',
                side_effect=AssertionError('Re-encoded a captured snapshot')):
-        assert _native_snapshot(snapshot).id() == snapshot.id
+        assert _native_snapshot(snapshot).id == snapshot.id
     # The value file and BLOB file cover the same logical row.
     assert split.row_count() == 2
     assert split.total_size() > 0
@@ -126,7 +126,7 @@ def test_reads_use_the_owned_table_and_keep_split_files_lazy(source):
     assert is_native_split(split)
     assert plan_split(split) is split
     snapshot.id += 1
-    assert _native_snapshot(snapshot).id() == snapshot.id
+    assert _native_snapshot(snapshot).id == snapshot.id
 
 
 @native_required
