@@ -26,7 +26,7 @@ import pytest
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.tests.table_utils import rust_table
 from pypaimon.execution.python.read.search import hybrid_search
-from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilderImpl
+from pypaimon.execution.common.search_builders import HybridSearchBuilderImpl
 from pypaimon.tests import operation_backend_isolation_test as operations
 from pypaimon.tests import read_backend_retention_test as retention
 

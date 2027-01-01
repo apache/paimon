@@ -55,6 +55,14 @@ class TableSchema:
     comment: Optional[str] = json_field(FIELD_COMMENT, default=None)
     time_millis: int = json_field("timeMillis", default_factory=lambda: int(time.time() * 1000))
 
+    @property
+    def field_names(self):
+        return [field.name for field in self.fields]
+
+    @property
+    def trimmed_primary_keys(self):
+        return [key for key in self.primary_keys if key not in self.partition_keys]
+
     def cross_partition_update(self) -> bool:
         return bool(self.primary_keys) and any(key not in self.primary_keys for key in self.partition_keys or [])
 
@@ -70,7 +78,7 @@ class TableSchema:
                 raise ValueError(
                     "bucket-key references unknown columns: {}".format(missing))
             return keys
-        return [pk for pk in self.primary_keys if pk not in self.partition_keys]
+        return self.trimmed_primary_keys
 
     @property
     def logical_bucket_key_fields(self) -> List[DataField]:

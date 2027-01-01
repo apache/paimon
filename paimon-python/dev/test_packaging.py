@@ -325,7 +325,9 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/python/read/search/full_text_search_split.py",
             "pypaimon/execution/native/read/search_result.py",
             "pypaimon/execution/python/write/postpone_bucket.py",
-            "pypaimon/table/source/search_filters.py",
+            "pypaimon/execution/common/search_builders.py",
+            "pypaimon/execution/common/schema_table.py",
+            "pypaimon/execution/python/read/system/definitions.py",
             "pypaimon/execution/python/write/input_routing.py",
         )
         for name in execution_files:
@@ -334,6 +336,7 @@ class PackagingTest(unittest.TestCase):
             if name.startswith("pypaimon/execution/") and name.endswith(".py"):
                 self.assertIn(name.split("/")[2], ("common", "python", "native", "__init__.py"))
         internal_aliases = (
+            "pypaimon/table/source/search_filters.py",
             "pypaimon/execution/native/file_table.py",
             "pypaimon/table/paths.py",
             "pypaimon/table/metadata_reader.py",

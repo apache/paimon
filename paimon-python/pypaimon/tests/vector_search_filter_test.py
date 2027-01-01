@@ -51,7 +51,7 @@ from pypaimon.execution.python.manifest.index_manifest_entry import IndexManifes
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.execution.python.file_store_table import FileStoreTable
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.table.source.vector_search_builder import VectorSearchBuilderImpl
+from pypaimon.execution.common.search_builders import VectorSearchBuilderImpl
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 from pypaimon.utils.range import Range
 
@@ -136,15 +136,11 @@ class _StubTable:
     _copy_with_snapshot = FileStoreTable._copy_with_snapshot
 
     def new_vector_search_builder(self):
-        from pypaimon.table.source.vector_search_builder import (
-            VectorSearchBuilderImpl,
-        )
+        from pypaimon.execution.common.search_builders import VectorSearchBuilderImpl
         return VectorSearchBuilderImpl(self)
 
     def new_full_text_search_builder(self):
-        from pypaimon.table.source.full_text_search_builder import (
-            FullTextSearchBuilderImpl,
-        )
+        from pypaimon.execution.common.search_builders import FullTextSearchBuilderImpl
         return FullTextSearchBuilderImpl(self)
 
 
@@ -811,9 +807,7 @@ class FullTextSearchBuilderDslTest(unittest.TestCase):
         mock.patch.stopall()
 
     def test_full_text_builder_threads_structured_query_to_reader(self):
-        from pypaimon.table.source.full_text_search_builder import (
-            FullTextSearchBuilderImpl,
-        )
+        from pypaimon.execution.common.search_builders import FullTextSearchBuilderImpl
         from pypaimon.execution.python.read.search.full_text_search_split import (
             IndexFullTextSearchSplit,
         )
@@ -858,9 +852,7 @@ class FullTextSearchBuilderDslTest(unittest.TestCase):
         self.assertEqual(match_query("paimon", "And"), captured_searches[0].query)
 
     def test_full_text_builder_sends_top_k_for_compound_queries(self):
-        from pypaimon.table.source.full_text_search_builder import (
-            FullTextSearchBuilderImpl,
-        )
+        from pypaimon.execution.common.search_builders import FullTextSearchBuilderImpl
         from pypaimon.execution.python.read.search.full_text_search_split import (
             IndexFullTextSearchSplit,
         )
@@ -1851,7 +1843,7 @@ class VectorSearchFilterTest(unittest.TestCase):
 
     def test_scan_threads_builder_options_to_raw_split_index_type(self):
         from pypaimon.execution.python.read.search.vector_search_split import RawVectorSearchSplit
-        from pypaimon.table.source.batch_vector_search_builder import BatchVectorSearchBuilderImpl
+        from pypaimon.execution.common.search_builders import BatchVectorSearchBuilderImpl
 
         class _Snapshots:
             def get_latest_snapshot(self_inner):
@@ -2527,9 +2519,7 @@ class VectorSearchPartitionedFilterTest(unittest.TestCase):
         from pypaimon.globalindex.vector_search_result import (
             DictBasedScoredIndexResult,
         )
-        from pypaimon.table.source.batch_vector_search_builder import (
-            BatchVectorSearchBuilderImpl,
-        )
+        from pypaimon.execution.common.search_builders import BatchVectorSearchBuilderImpl
 
         self.table.options = CoreOptions(Options({
             "scalar-index.search-mode": "fast",
@@ -2607,9 +2597,7 @@ class VectorSearchPartitionedFilterTest(unittest.TestCase):
         self.assertIs(cross_field_or, builder._filter)
 
     def test_partition_filters_accumulate_in_any_order(self):
-        from pypaimon.table.source.batch_vector_search_builder import (
-            BatchVectorSearchBuilderImpl,
-        )
+        from pypaimon.execution.common.search_builders import BatchVectorSearchBuilderImpl
 
         _patch_snapshot(
             self, self.entries, types.SimpleNamespace(next_row_id=10))
@@ -2634,9 +2622,7 @@ class VectorSearchPartitionedFilterTest(unittest.TestCase):
                     [], builder.new_vector_search_scan().scan().splits())
 
     def test_none_partition_filter_is_noop(self):
-        from pypaimon.table.source.batch_vector_search_builder import (
-            BatchVectorSearchBuilderImpl,
-        )
+        from pypaimon.execution.common.search_builders import BatchVectorSearchBuilderImpl
 
         _patch_snapshot(
             self, self.entries, types.SimpleNamespace(next_row_id=10))
@@ -2662,8 +2648,8 @@ class VectorSearchPartitionedFilterTest(unittest.TestCase):
                     [f.file_name for f in splits[0].vector_index_files])
 
     def test_none_keeps_full_text_and_hybrid_partition_filters(self):
-        from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
-        from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilderImpl
+        from pypaimon.execution.common.search_builders import FullTextSearchBuilderImpl
+        from pypaimon.execution.common.search_builders import HybridSearchBuilderImpl
 
         predicate = PredicateBuilder(self.table.fields).equal("pt", 2)
         for builder_class in (FullTextSearchBuilderImpl, HybridSearchBuilderImpl):
@@ -2694,9 +2680,7 @@ class HybridSearchBuilderTest(unittest.TestCase):
         from pypaimon.globalindex.vector_search_result import (
             DictBasedScoredIndexResult,
         )
-        from pypaimon.table.source.hybrid_search_builder import (
-            HybridSearchBuilderImpl,
-        )
+        from pypaimon.execution.common.search_builders import HybridSearchBuilderImpl
 
         id_field = _field(0, "id")
         title_embedding = _field(1, "title_embedding", "FLOAT")
@@ -2777,9 +2761,7 @@ class HybridSearchBuilderTest(unittest.TestCase):
                          captured_builders[1].calls[0])
 
     def test_hybrid_search_forwards_data_filter_to_full_text_route(self):
-        from pypaimon.table.source.hybrid_search_builder import (
-            HybridSearchBuilderImpl,
-        )
+        from pypaimon.execution.common.search_builders import HybridSearchBuilderImpl
 
         id_field = _field(0, "id")
         content = _field(1, "content", "STRING")
@@ -2798,9 +2780,7 @@ class HybridSearchBuilderTest(unittest.TestCase):
         self.assertEqual(pb.equal("id", 1), route.search_builder._filter)
 
     def test_hybrid_search_rejects_full_text_route_options(self):
-        from pypaimon.table.source.hybrid_search_builder import (
-            HybridSearchBuilderImpl,
-        )
+        from pypaimon.execution.common.search_builders import HybridSearchBuilderImpl
 
         id_field = _field(0, "id")
         content = _field(1, "content", "STRING")
@@ -2816,9 +2796,7 @@ class HybridSearchBuilderTest(unittest.TestCase):
                       str(ctx.exception))
 
     def test_hybrid_search_partition_filter_prunes_full_text_route(self):
-        from pypaimon.table.source.hybrid_search_builder import (
-            HybridSearchBuilderImpl,
-        )
+        from pypaimon.execution.common.search_builders import HybridSearchBuilderImpl
 
         pt_field = _field(0, "pt")
         content = _field(1, "content", "STRING")
@@ -3506,9 +3484,7 @@ class BatchVectorSearchTest(unittest.TestCase):
         from pypaimon.globalindex.vector_search_result import (
             DictBasedScoredIndexResult,
         )
-        from pypaimon.table.source.batch_vector_search_builder import (
-            BatchVectorSearchBuilderImpl,
-        )
+        from pypaimon.execution.common.search_builders import BatchVectorSearchBuilderImpl
 
         embedding_field = _field(1, "embedding", "FLOAT")
         entry = _entry(None, field_id=1, index_type="lumina-vector-ann",
@@ -3558,9 +3534,7 @@ class BatchVectorSearchTest(unittest.TestCase):
         from pypaimon.globalindex.vector_search_result import (
             DictBasedScoredIndexResult,
         )
-        from pypaimon.table.source.batch_vector_search_builder import (
-            BatchVectorSearchBuilderImpl,
-        )
+        from pypaimon.execution.common.search_builders import BatchVectorSearchBuilderImpl
 
         embedding_field = _field(1, "embedding", "FLOAT")
         entry = _entry(None, field_id=1, index_type="lumina-vector-ann",
@@ -3615,9 +3589,7 @@ class BatchVectorSearchTest(unittest.TestCase):
         from pypaimon.globalindex.vector_search_result import (
             DictBasedScoredIndexResult,
         )
-        from pypaimon.table.source.batch_vector_search_builder import (
-            BatchVectorSearchBuilderImpl,
-        )
+        from pypaimon.execution.common.search_builders import BatchVectorSearchBuilderImpl
 
         embedding_field = _field(1, "embedding", "FLOAT")
         entry = _entry(None, field_id=1, index_type="ivf-pq",
@@ -3668,9 +3640,7 @@ class BatchVectorSearchTest(unittest.TestCase):
         self.assertEqual([2], sorted(list(results[1].results())))
 
     def test_batch_empty_splits_returns_empty_per_query(self):
-        from pypaimon.table.source.batch_vector_search_builder import (
-            BatchVectorSearchBuilderImpl,
-        )
+        from pypaimon.execution.common.search_builders import BatchVectorSearchBuilderImpl
 
         embedding_field = _field(1, "embedding", "FLOAT")
         table = _StubTable(fields=[embedding_field], entries=[])

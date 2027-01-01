@@ -235,7 +235,7 @@ class CliTableTest(unittest.TestCase):
 
     def test_full_text_search_reads_ranking_snapshot_after_overwrite(self):
         from pypaimon.globalindex.global_index_result import GlobalIndexResult
-        from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
+        from pypaimon.execution.common.search_builders import FullTextSearchBuilderImpl
         from pypaimon.utils.range import Range
 
         identifier = 'test_db.full_text_snapshot'

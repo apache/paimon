@@ -251,7 +251,7 @@ def test_torch_dataset_adapters_do_not_import_either_execution_backend():
                 include_row_kind = False
                 nested_name_paths = None
                 table = SimpleNamespace(options=SimpleNamespace(get=lambda key: False),
-                                        _read=SimpleNamespace(batches=lambda: Reader.batches))
+                                        _data=batches)
                 def _output_arrow_schema(self):
                     return pa.schema([pa.field('id', pa.int64())])
                 def to_arrow(self, splits):

@@ -19,21 +19,7 @@
 
 from typing import List
 
-from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.table.system.system_table import SystemTable
-
-
-TABLE_TYPE = RowType(False, [
-    DataField(0, "file_name", AtomicType("STRING", nullable=False)),
-    DataField(1, "file_size", AtomicType("BIGINT", nullable=False)),
-    DataField(2, "num_added_files", AtomicType("BIGINT", nullable=False)),
-    DataField(3, "num_deleted_files", AtomicType("BIGINT", nullable=False)),
-    DataField(4, "schema_id", AtomicType("BIGINT", nullable=False)),
-    DataField(5, "min_partition_stats", AtomicType("STRING", nullable=True)),
-    DataField(6, "max_partition_stats", AtomicType("STRING", nullable=True)),
-    DataField(7, "min_row_id", AtomicType("BIGINT", nullable=True)),
-    DataField(8, "max_row_id", AtomicType("BIGINT", nullable=True)),
-])
 
 
 class ManifestsTable(SystemTable):
@@ -41,8 +27,6 @@ class ManifestsTable(SystemTable):
 
     def system_table_name(self) -> str:
         return "manifests"
-
-    _schema = TABLE_TYPE
 
     def _primary_keys(self) -> List[str]:
         return ["file_name"]

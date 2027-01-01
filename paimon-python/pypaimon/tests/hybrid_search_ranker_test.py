@@ -23,9 +23,10 @@ import math
 import unittest
 
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
+from pypaimon.execution.common.search_builders import HybridSearchBuilderImpl
 from pypaimon.table.source.hybrid_search_builder import (
-    HybridSearchBuilderImpl, HybridSearchRoute, HybridSearchRouteResult,
-    MRR_RANKER, RRF_RANKER, WEIGHTED_SCORE_RANKER)
+    HybridSearchRoute, HybridSearchRouteResult, MRR_RANKER, RRF_RANKER, WEIGHTED_SCORE_RANKER,
+)
 
 
 def _route_result(weight, id_to_scores):

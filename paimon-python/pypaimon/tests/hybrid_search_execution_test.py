@@ -22,10 +22,8 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
-from pypaimon.table.source.hybrid_search_builder import (
-    HybridSearchBuilderImpl,
-    HybridSearchRouteBuilder,
-)
+from pypaimon.execution.common.search_builders import HybridSearchBuilderImpl
+from pypaimon.table.source.hybrid_search_builder import HybridSearchRouteBuilder
 
 
 class _CallableSearchBuilder:
