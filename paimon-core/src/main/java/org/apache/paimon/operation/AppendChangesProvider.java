@@ -72,6 +72,7 @@ final class AppendChangesProvider implements CommitChangesProvider {
     private final ManifestFile manifestFile;
     private final String tableName;
     private final CommitChanges changes;
+    private final boolean skipEmptyAppend;
     private final long base;
     private final long maxAppendSnapshot;
     private final int bucket;
@@ -81,10 +82,12 @@ final class AppendChangesProvider implements CommitChangesProvider {
     private final Set<FileEntry.Identifier> removed = new HashSet<>();
     private final Set<Set<FileEntry.Identifier>> columnAppends = new HashSet<>();
     private long checkedThrough;
+    private boolean skipped;
 
     AppendChangesProvider(
             CommitChanges changes,
             ManifestCommittable committable,
+            boolean hasCompaction,
             int bucket,
             RowType partitionType,
             FileStorePathFactory pathFactory,
@@ -93,6 +96,7 @@ final class AppendChangesProvider implements CommitChangesProvider {
             ManifestFile manifestFile,
             String tableName) {
         this.changes = changes;
+        this.skipEmptyAppend = hasCompaction && committable instanceof RecoveredAppend;
         this.bucket = bucket;
         this.partitionType = partitionType;
         this.pathFactory = pathFactory;
@@ -136,7 +140,7 @@ final class AppendChangesProvider implements CommitChangesProvider {
         // Recovery checks all remaining files, even when the snapshot history has gaps.
         scanRemovals(snapshotManager.latestSnapshot());
         if (removed.isEmpty() && checkedThrough == base) {
-            return committable;
+            return new RecoveredAppend(committable, committable.fileCommittables(), columnAppends);
         }
 
         List<CommitMessage> pending = new ArrayList<>();
@@ -174,17 +178,11 @@ final class AppendChangesProvider implements CommitChangesProvider {
                                 checked));
             }
         }
-        if (!removed.isEmpty()) {
-            return new RecoveredAppend(committable, pending, columnAppends);
-        }
-        return new ManifestCommittable(
-                committable.identifier(),
-                committable.watermark(),
-                pending,
-                committable.properties());
+        // Live-file deduplication can still empty the append even if history removed nothing.
+        return new RecoveredAppend(committable, pending, columnAppends);
     }
 
-    /** Marks a recovery that filtered out replaced append files. */
+    /** Marks a recovered append so a pending compaction can record its checkpoint. */
     static final class RecoveredAppend extends ManifestCommittable {
         // Recovery strips replaced files before commit, so preserve the remaining checks.
         private final Set<Set<FileEntry.Identifier>> columnAppends;
@@ -287,8 +285,22 @@ final class AppendChangesProvider implements CommitChangesProvider {
         }
     }
 
+    boolean skipped() {
+        return skipped;
+    }
+
+    boolean skipAfterFiltering(List<ManifestEntry> remaining) {
+        checkPartialAppends(remaining);
+        skipped =
+                skipEmptyAppend
+                        && remaining.isEmpty()
+                        && changes.changelogFiles.isEmpty()
+                        && changes.indexFiles.isEmpty();
+        return skipped;
+    }
+
     // After both filters, publish either the entire original append or none of it.
-    void checkPartialAppends(List<ManifestEntry> remaining) {
+    private void checkPartialAppends(List<ManifestEntry> remaining) {
         if (columnAppends.isEmpty() || remaining.isEmpty()) {
             return;
         }

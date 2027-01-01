@@ -394,7 +394,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                 changes.appendTableFiles, changes.appendIndexFiles)) {
             return committable;
         }
-        return appendChangesProvider(appendChanges(changes), committable)
+        return appendChangesProvider(appendChanges(changes), committable, false)
                 .filterForRecovery(committable);
     }
 
@@ -409,10 +409,11 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     }
 
     private AppendChangesProvider appendChangesProvider(
-            CommitChanges append, ManifestCommittable committable) {
+            CommitChanges append, ManifestCommittable committable, boolean hasCompaction) {
         return new AppendChangesProvider(
                 append,
                 committable,
+                hasCompaction,
                 options.bucket(),
                 partitionType,
                 pathFactory,
@@ -488,11 +489,15 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                 }
 
                 CommitChanges append = appendChanges(changes);
+                AppendChangesProvider replay = null;
                 CommitChangesProvider provider;
                 if (commitKind == CommitKind.APPEND
                         && discardDuplicateAppends()
                         && !append.tableFiles.isEmpty()) {
-                    provider = appendChangesProvider(append, committable);
+                    replay =
+                            appendChangesProvider(
+                                    append, committable, hasCompaction && refreshState == null);
+                    provider = replay;
                 } else {
                     provider =
                             dataEvolutionChangesProvider(
@@ -510,7 +515,9 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                 allowRollback,
                                 checkAppendFiles,
                                 null);
-                generatedSnapshot += 1;
+                if (replay == null || !replay.skipped()) {
+                    generatedSnapshot += 1;
+                }
             }
 
             if (hasCompaction) {
@@ -1615,8 +1622,11 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                 throw exception.get();
             }
         }
-        if (changesProvider instanceof AppendChangesProvider) {
-            ((AppendChangesProvider) changesProvider).checkPartialAppends(deltaFiles);
+        // Live-file deduplication can remove the last append after recovery filtered history.
+        // Only the pending COMPACT may record the checkpoint in that case.
+        if (changesProvider instanceof AppendChangesProvider
+                && ((AppendChangesProvider) changesProvider).skipAfterFiltering(deltaFiles)) {
+            return new SuccessCommitResult();
         }
         if (latestSnapshot != null) {
             conflictDetection.checkRetainedGlobalIndexes(

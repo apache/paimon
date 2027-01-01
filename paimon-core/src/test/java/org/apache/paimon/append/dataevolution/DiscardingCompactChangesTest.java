@@ -62,6 +62,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.FileNotFoundException;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -881,14 +882,27 @@ public class DiscardingCompactChangesTest extends TableTestBase {
     }
 
     @ParameterizedTest
-    @CsvSource({"false, true", "true, true", "true, false"})
-    void testReplayWithUnrelatedCompaction(boolean recovery, boolean ignoreEmptyCommit)
-            throws Exception {
+    @CsvSource({
+        "false, true, REPLACED",
+        "true, true, REPLACED",
+        "true, false, REPLACED",
+        "true, true, MIXED",
+        "true, false, MIXED",
+        "true, false, LIVE"
+    })
+    void testReplayWithUnrelatedCompaction(
+            boolean recovery, boolean ignoreEmptyCommit, String duplicates) throws Exception {
         FileStoreTable table = replayTable();
         BinaryString a = BinaryString.fromString("a");
         BinaryString b = BinaryString.fromString("b");
-        List<CommitMessage> original = prepareAppend(table, GenericRow.of(a, 1, 1));
-        commit(table, original, false);
+        boolean liveDuplicate = !duplicates.equals("REPLACED");
+        List<CommitMessage> combined =
+                new ArrayList<>(prepareAppend(table, GenericRow.of(a, 1, 1)));
+        if (liveDuplicate) {
+            combined.addAll(
+                    prepareAppend(table, GenericRow.of(BinaryString.fromString("c"), 5, 5)));
+        }
+        commit(table, combined, false);
         write(table, GenericRow.of(a, 2, 2));
         commit(table, Collections.singletonList(compact(table, "a")), false);
         write(table, GenericRow.of(b, 3, 3));
@@ -898,10 +912,31 @@ public class DiscardingCompactChangesTest extends TableTestBase {
         }
 
         CommitMessageImpl task = compact(table, "b");
-        List<CommitMessage> replay = Arrays.asList(original.get(0), task);
+        List<CommitMessage> replay = new ArrayList<>(combined);
+        if (duplicates.equals("LIVE")) {
+            replay.remove(0);
+        }
+        replay.add(task);
         if (recovery) {
             long before = table.snapshotManager().latestSnapshotId();
             Map<Long, List<CommitMessage>> checkpoint = Collections.singletonMap(42L, replay);
+            if (liveDuplicate) {
+                FileStoreTable failing =
+                        withConcurrentCommit(
+                                        table,
+                                        Snapshot.CommitKind.COMPACT,
+                                        new AtomicInteger(),
+                                        ignored -> {
+                                            throw new IOException("Injected compact failure");
+                                        })
+                                .copy(Collections.singletonMap("commit.max-retries", "0"));
+                try (StreamTableCommit committer =
+                        failing.newCommit("recovery-user").ignoreEmptyCommit(ignoreEmptyCommit)) {
+                    assertThatThrownBy(() -> committer.filterAndCommit(checkpoint))
+                            .hasStackTraceContaining("Injected compact failure");
+                }
+                assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(before);
+            }
             try (StreamTableCommit committer =
                     table.newCommit("recovery-user").ignoreEmptyCommit(ignoreEmptyCommit)) {
                 assertThat(committer.filterAndCommit(checkpoint)).isEqualTo(1);
@@ -918,10 +953,11 @@ public class DiscardingCompactChangesTest extends TableTestBase {
         assertThat(liveFiles(table))
                 .containsAll(fileNames(task.compactIncrement().compactAfter()))
                 .doesNotContainAnyElementsOf(fileNames(task.compactIncrement().compactBefore()));
-        assertRows(table, 1, 2, 3, 4);
+        int[] expected = liveDuplicate ? new int[] {1, 2, 3, 4, 5} : new int[] {1, 2, 3, 4};
+        assertRows(table, expected);
         assertThat(table.newExpireSnapshots().config(table.coreOptions().expireConfig()).expire())
                 .isPositive();
-        assertRows(table, 1, 2, 3, 4);
+        assertRows(table, expected);
     }
 
     private FileStoreTable prepare() throws Exception {
