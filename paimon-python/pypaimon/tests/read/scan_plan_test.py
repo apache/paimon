@@ -188,7 +188,7 @@ class PlanTest(unittest.TestCase):
         )
 
         self.assertIs(result, builder)
-        fields = json.loads(builder.with_read_type.call_args.args[0])['fields']
+        fields = builder.with_read_type.call_args.args[0]
         self.assertEqual([field['name'] for field in fields], ['id', 'payload'])
         self.assertEqual(fields[1]['id'], 2)
         self.assertEqual(fields[1]['type']['fields'][0]['type'], 'FLOAT')

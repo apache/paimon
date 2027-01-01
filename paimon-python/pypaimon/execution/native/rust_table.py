@@ -72,6 +72,10 @@ class RustTable(SchemaTable):
             self._public_schema = public_schema(self._schema)
         return self._public_schema
 
+    @table_schema.setter
+    def table_schema(self, schema):
+        self._set_schema(schema)
+
     def _arrow_schema(self):
         from pypaimon_rust.data import to_arrow_schema
         if isinstance(self._schema, TableSchema):

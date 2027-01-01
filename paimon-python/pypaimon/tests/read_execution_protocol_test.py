@@ -563,7 +563,7 @@ def test_point_reads_reuse_native_reader_and_restore_it_on_worker(tmp_path):
     builder = table.new_read_builder().with_projection(['id'])
     plan = builder.new_scan().plan()
     read = builder.new_read()
-    with patch.object(native_builder, 'read_type_json', side_effect=AssertionError('serialized flat fields')), \
+    with patch.object(native_builder, 'read_fields', side_effect=AssertionError('converted flat fields')), \
             patch.object(native_builder, 'prepare_read', wraps=native_builder.prepare_read) as create:
         for ids in ([2, 0, 2], [1], [2, 2]):
             assert read._read_row_ids(plan, ids).to_pydict() == {'id': [i + 1 for i in ids]}

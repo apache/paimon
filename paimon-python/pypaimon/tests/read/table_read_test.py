@@ -15,7 +15,6 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import json
 import sys
 from types import ModuleType
 from unittest.mock import Mock, patch
@@ -439,7 +438,7 @@ def test_read_bridge_transports_current_ordered_api(ordered, nullable):
         builder.with_read_type.assert_not_called()
     else:
         builder.with_read_type.assert_called_once()
-        assert json.loads(builder.with_read_type.call_args.args[0])['fields'][0]['type'] == 'INT'
+        assert builder.with_read_type.call_args.args[0][0]['type'] == 'INT'
         assert not read.table.fields[0].type.nullable
     reader.read_arrow.assert_called_once_with(
         splits, parallelism=2, ordered=bool(ordered), blob_parallelism=None, include_row_kind=False)
