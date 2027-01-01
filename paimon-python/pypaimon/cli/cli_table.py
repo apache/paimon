@@ -516,8 +516,8 @@ def cmd_table_list_manifests(args):
         _check_raw_file_access(table)
         snapshot = table.latest_snapshot() if args.snapshot_id is None else table.snapshot(args.snapshot_id)
 
-        manifests = [] if snapshot is None else table._read.list_manifests(
-            table, snapshot, kind=args.type, limit=args.limit)
+        manifests = [] if snapshot is None else table.list_manifests(
+            snapshot, kind=args.type, limit=args.limit)
 
         snapshot_id = snapshot.id if snapshot is not None else None
         if args.format == 'json':
@@ -558,7 +558,7 @@ def cmd_table_manifest(args):
             'table': args.table,
             'manifest_file': args.file,
             'manifest_path': table.path_factory().manifest_path() + '/' + args.file,
-            'entries': table._read.inspect_manifest(table, args.file),
+            'entries': table.inspect_manifest(args.file),
         }
         result = _manifest_json_value(result)
         if getattr(args, 'format', 'json') == 'json':

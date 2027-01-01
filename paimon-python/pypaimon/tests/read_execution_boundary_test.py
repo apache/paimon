@@ -125,7 +125,7 @@ def test_read_scan_and_stream_preparation_do_not_import_python_execution():
             assert builder.explain().native_planned
             assert plan.splits() == []
             scan = SimpleNamespace(plan=lambda *, all_files=False: Plan(7, []))
-            with patch('pypaimon.execution.native.read.plan.create_scan', return_value=scan):
+            with patch('pypaimon.execution.native.read.create_scan', return_value=scan):
                 assert builder.new_scan().plan().snapshot_id() == 7
                 assert builder.new_scan().plan(all_files=True).snapshot_id() == 7
                 assert builder.new_scan().scan_with_stats()[0].snapshot_id() == 7
@@ -204,7 +204,7 @@ def test_stream_failure_does_not_create_a_python_reader(failure):
         def __arrow_c_stream__(self, requested_schema=None):
             return pa.RecordBatchReader.from_batches(schema, batches()).__arrow_c_stream__()
 
-    from pypaimon.execution.native.read import builder as native_builder
+    from pypaimon.execution.native import read as native_builder
     read.table._read = native_builder
     with patch.object(native_read_api, 'read_batches', return_value=Stream()), \
             patch.dict(sys.modules, {'pypaimon.execution.python.read.table_read': None}):

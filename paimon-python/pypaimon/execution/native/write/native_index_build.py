@@ -17,7 +17,6 @@
 
 """Global-index builds delegated to Rust, retaining Python's commit API."""
 
-from pypaimon.execution.native.read.builder import _predicate_to_native
 from pypaimon.execution.native.table import _native_table, _options_to_native
 
 
@@ -34,7 +33,7 @@ def build_native_global_index(builder, partition_filter, *, execute, execution="
     native.with_index_columns(builder._index_columns).with_index_type(builder._index_type)
     native.with_options(options)
     if partition_filter is not None:
-        native.with_partition_filter(_predicate_to_native(partition_filter))
+        native.with_partition_filter(partition_filter)
     if execution == "ray":
         from pypaimon.execution.common.commit import commit_index_changes
         from pypaimon.ray.global_index_build import build_native_index

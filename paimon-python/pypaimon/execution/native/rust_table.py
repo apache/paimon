@@ -20,7 +20,6 @@
 
 from copy import copy
 
-from pypaimon.snapshot import time_travel_util
 from pypaimon.execution.native.read.split_adapter import read_splits
 from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.table.bucket_mode import BucketMode
@@ -94,18 +93,15 @@ class RustTable(Table):
         if options.get('branch') is not None:
             self._require_file_store("branches")
         applied = {**self._applied_dynamic_options, **options}
-        pinned = self.is_snapshot_pinned() and not any(
-            key in options for key in SCAN_KEYS + time_travel_util.INCREMENTAL_SCAN_KEYS + ['scan.mode', 'branch'])
-        resolve = resolve_time_travel and not pinned
         # Keep manually supplied schemas lazy until a branch or snapshot needs storage.
         schema_only = self._native is None and self.table_type in (TableType.TABLE, TableType.MATERIALIZED_TABLE)
-        if schema_only and resolve:
+        if schema_only and resolve_time_travel:
             selectors = self.table_schema.options.keys() | options.keys()
             schema_only = 'branch' not in options and selectors.isdisjoint(SCAN_KEYS)
 
         native = None
         if self.table_type is TableType.ICEBERG_TABLE or (
-                not options and (not resolve or self.table_schema.options.keys().isdisjoint(SCAN_KEYS))):
+                not options and (not resolve_time_travel or self.table_schema.options.keys().isdisjoint(SCAN_KEYS))):
             schema = self.table_schema.copy(new_options=self.options.with_overrides(options))
         elif schema_only:
             from pypaimon_rust import TableSchema as NativeSchema
@@ -114,7 +110,7 @@ class RustTable(Table):
         else:
             changes = _options_to_native(applied if self._native is None else options, overrides=True)
             base = self._native_table()
-            native = base.copy(changes) if resolve else base.copy_without_time_travel(changes)
+            native = base.copy(changes) if resolve_time_travel else base.copy_without_time_travel(changes)
             schema = native.schema()
             if not options and schema == self.table_schema:
                 native = base
@@ -130,21 +126,37 @@ class RustTable(Table):
         view._applied_dynamic_options = applied
         if self.table_type not in (TableType.TABLE, TableType.MATERIALIZED_TABLE):
             validate_simple_table_read(view)
-        if pinned:
-            view._read_snapshot = self._read_snapshot
-            view._read_full_scan = getattr(self, '_read_full_scan', False)
         return view
 
     def bucket_mode(self):
         return BucketMode.from_table(self)
 
+    from pypaimon.execution.native import read as _read
+
     @property
-    def _read(self):
-        from pypaimon.execution.native.read import builder
-        return builder
+    def _data(self):
+        from pypaimon_rust import data
+        return data
+
+    @property
+    def _episode_reader(self):
+        from pypaimon.execution.native.read.episode_reader import EpisodeReader
+        return EpisodeReader
 
     def _new_indexed_lookup(self, key):
-        return self._read._native_read_builder(self).new_indexed_lookup(key)
+        return self._native_table().new_read_builder().new_indexed_lookup(key)
+
+    def raw_file_reader(self, columns):
+        builder = self._native_table().new_read_builder()
+        if columns is not None:
+            builder.with_projection(columns)
+        return builder.new_read().raw_files
+
+    def list_manifests(self, snapshot, *, kind='all', limit=None):
+        return self._native_table().list_manifests(snapshot, kind=kind, limit=limit)
+
+    def inspect_manifest(self, name):
+        return self._native_table().inspect_manifest(name)
 
     def _row_id_index(self, splits):
         from pypaimon_rust import RowIdReadIndex
@@ -199,7 +211,7 @@ class RustTable(Table):
 
     @property
     def schema_manager(self):
-        return self._native_table().schema_manager(read_only=self.is_snapshot_pinned())
+        return self._native_table().schema_manager()
 
     def _native_table(self):
         from pypaimon.execution.native.table import _native_table
@@ -237,8 +249,6 @@ class RustTable(Table):
 
     def new_snapshot_commit(self):
         self._require_file_store("snapshot commits")
-        if self.is_snapshot_pinned():
-            raise ValueError("Cannot commit through a pinned snapshot")
         return self._native_table().new_snapshot_commit()
 
     def latest_snapshot(self):
@@ -255,10 +265,11 @@ class RustTable(Table):
         snapshot = self._native_table().latest_snapshot()
         return None if snapshot is None else self._copy_with_snapshot(snapshot)
 
+    def is_snapshot_pinned(self):
+        return self._native is not None and self._native.is_snapshot_pinned()
+
     def resolve_snapshot(self):
         self._require_file_store("snapshots")
-        if self.is_snapshot_pinned():
-            return self._read_snapshot
         return self._native_table().resolve_snapshot()
 
     def copy_with_latest_schema(self):
@@ -283,20 +294,15 @@ class RustTable(Table):
         view._native_schema = (schema, schema.options.copy())
         return view
 
-    def copy_with_snapshot(self, snapshot):
+    def copy_with_snapshot(self, snapshot, *, full_scan=False):
         self._require_file_store("snapshot pinning")
-        from pypaimon.execution.native.read.builder import _native_read_builder
         view = copy(self)
-        view._read_snapshot = snapshot
-        view._read_full_scan = False
-        _native_read_builder(view)  # Validate the original scan options before distribution.
+        view._native = self._native_table().copy_with_snapshot(snapshot, full_scan=full_scan)
+        view._native_schema = (view.table_schema, view.table_schema.options.copy())
         return view
 
     def _copy_with_snapshot(self, snapshot):
-        # Explicit metadata reads select the complete state without rewriting options.
-        view = self.copy_with_snapshot(snapshot)
-        view._read_full_scan = True
-        return view
+        return self.copy_with_snapshot(snapshot, full_scan=True)
 
     def create_tag(self, tag_name, snapshot_id=None, ignore_if_exists=False, time_retained=None):
         self._require_file_store("tags")
@@ -324,7 +330,7 @@ class RustTable(Table):
 
     def branch_manager(self):
         self._require_file_store("branches")
-        return self._native_table().branch_manager(pinned=self.is_snapshot_pinned())
+        return self._native_table().branch_manager()
 
     def rollback_to(self, target):
         self._require_file_store("rollback")

@@ -33,7 +33,6 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.catalog.catalog_utils import get_table_if_exists
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.multimodal import source_col
-from pypaimon.common.json_util import JSON
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon import Schema as PaimonSchema
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
@@ -2284,10 +2283,10 @@ class MultimodalTableTest(unittest.TestCase):
         # only come from writers that skipped schema validation. Simulate it
         # by rewriting the committed schema file.
         table = self.conn.catalog.get_table("default.pk")
-        legacy_schema = replace(table.table_schema, primary_keys=["id"])
-        table.file_io.overwrite_file_utf8(
-            schema_file_path(table, legacy_schema.id),
-            JSON.to_json(legacy_schema, indent=2))
+        path = schema_file_path(table, table.table_schema.id)
+        legacy_schema = json.loads(table.file_io.read_file_utf8(path))
+        legacy_schema["primaryKeys"] = ["id"]
+        table.file_io.overwrite_file_utf8(path, json.dumps(legacy_schema))
 
         with self.assertRaisesRegex(ValueError, "primary keys"):
             self.conn.get_table("pk")
@@ -4317,35 +4316,29 @@ class MultimodalTableTest(unittest.TestCase):
     @pytest.mark.execution_defaults
     def test_update_by_row_id_never_replays_native_failures(self):
         pytest.importorskip("pypaimon_rust")
-        from unittest.mock import Mock
 
         users = self.conn.create_table(
             "users", schema=_schema({"id": pa.int32(), "label": pa.string()}),
             data=[{"id": 7, "label": "first"}, {"id": 7, "label": "second"}], options=_PARQUET_OPTIONS)
         row_ids = {row["label"]: row["_ROW_ID"]
                    for row in users.scan().select(["label"]).with_row_id().to_list()}
-        from pypaimon.execution.native.write import native_update
-        with patch.object(native_update, "_predicate_to_native",
-                          wraps=native_update._predicate_to_native) as prepare:
-            users.update(where="_ROW_ID = %s" % row_ids["second"], values={"label": "updated"})
-        prepare.assert_called_once()
-        predicate = prepare.call_args[0][0]
-        self.assertEqual("_ROW_ID", predicate.field)
-        self.assertEqual([row_ids["second"]], predicate.literals)
+        from pypaimon_rust import BatchTableUpdate
+        users.update(where="_ROW_ID = %s" % row_ids["second"], values={"label": "updated"})
         expected = {row_ids["first"]: "first", row_ids["second"]: "updated"}
         self.assertEqual(expected, {row["_ROW_ID"]: row["label"]
                                     for row in users.scan().select(["label"]).with_row_id().to_list()})
 
         snapshot = users.raw_table.snapshot_manager().get_latest_snapshot().id
-        backend = Mock()
         error = OSError("native execution failed")
-        backend.update_by_predicate.side_effect = error
-        with patch.object(native_update, "_with_snapshot", return_value=backend), patch(
+        with patch.object(BatchTableUpdate, "update_by_predicate", side_effect=error) as update, patch(
                 "pypaimon.execution.python.write.table_update.PythonTableUpdate",
                 side_effect=AssertionError("must not replay a failed Native update")):
             with self.assertRaises(OSError) as failure:
                 users.update(where="_ROW_ID = %s" % row_ids["second"], values={"label": "bad"})
-        backend.update_by_predicate.assert_called_once()
+        update.assert_called_once()
+        predicate = update.call_args.args[0]
+        self.assertEqual("_ROW_ID", predicate.field)
+        self.assertEqual([row_ids["second"]], predicate.literals)
         self.assertIs(failure.exception, error)
         self.assertEqual(snapshot, users.raw_table.snapshot_manager().get_latest_snapshot().id)
         self.assertEqual(expected, {row["_ROW_ID"]: row["label"]

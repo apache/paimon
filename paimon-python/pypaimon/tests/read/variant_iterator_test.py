@@ -142,7 +142,7 @@ def test_variant_iterator_propagates_strict_cast_errors(variant_builder):
 
 def variant_read_failure(failure):
     if failure == 'setup':
-        return patch('pypaimon.execution.native.read.builder._native_read_builder',
+        return patch('pypaimon.execution.native.rust_table.RustTable._native_table',
                      side_effect=RuntimeError('Native setup failed'))
     if failure == 'unsupported_split':
         return patch('pypaimon.execution.native.read.split_adapter.read_split',

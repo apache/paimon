@@ -200,7 +200,10 @@ target of a table MERGE. Shared plans and commit messages keep their public repr
 `TableScan` and `StreamReadBuilder` select the table's backend. The streaming
 builder returns the backend cursor directly. That cursor owns pending
 acknowledgements, restore and cancellation. Only Python execution constructs
-a file scanner. Native planning sends the request to Rust. Writer metadata
+a file scanner. Native scans and readers configure the SDK's `ReadBuilder`
+directly with predicates and fields. The Rust table owns captured snapshots,
+including an explicitly empty view, across reads, searches and worker
+serialization. Writer metadata
 restoration uses the selected executor's private scanner and retains its
 write authorization boundary.
 

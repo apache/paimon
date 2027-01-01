@@ -21,7 +21,6 @@ from pypaimon.utils import path_options
 from pypaimon.snapshot import time_travel_util
 from pypaimon.execution.python.read.row_id_index import PythonRowIdReadIndex
 from pypaimon.execution.python.read.scan_distribution import normalize_file_slices
-from pypaimon.execution.python.read.window_index import PythonWindowIndex
 from pypaimon.execution.python.read.split_adapter import read_split, read_splits
 from pypaimon.execution.python.catalog_branch_manager import CatalogBranchManager
 from pypaimon.execution.python.common import table_options as py_options
@@ -38,15 +37,13 @@ from pypaimon.table.table import Table
 
 
 class PythonReadBuilder(ReadBuilder):
-    from pypaimon.execution.python.manifest.diagnostics import inspect_manifest, list_manifests
     from pypaimon.execution.python.read import table_read as reader
-    from pypaimon.execution.python.read.raw_files import raw_file_reader
     from pypaimon.execution.python.read.table_scan import PythonTableScan as planner
 
     prepare_read = reader.PythonTableRead
     torch = reader.PythonTableRead
     captures_scan_request = False
-    plan_windows = staticmethod(PythonWindowIndex.plan)
+    blob_as_descriptor = True
 
     def _with_row_ids(self, ids):
         if self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
@@ -60,26 +57,10 @@ class PythonReadBuilder(ReadBuilder):
                                 if self._predicate is not None else selection)
 
     @staticmethod
-    def selected_row_count(table, split):
+    def read_split(table, split):
         use_ids = (table.options.get(CoreOptions.ROW_TRACKING_ENABLED)
                    or table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED))
-        return normalize_file_slices(read_split(table, split), use_ids).merged_row_count()
-
-    @staticmethod
-    def prepare_blob_read(query, names, parallelism):
-        from pypaimon.multimodal.blob_read import fetch_blob_bodies
-        builder, scalar, blobs = query._blob_read_builder(names, as_descriptor=True)
-        maps, arrays = query._nested_blob_columns()
-        table = builder.table
-
-        def materialize(batch):
-            data = {name: batch.column(index) for name, index in blobs.items()}
-            bodies = fetch_blob_bodies(
-                table.file_io, data, names, parallelism, maps, arrays,
-                descriptor_cols=table.options.blob_descriptor_fields())
-            return batch.select(scalar), bodies
-
-        return builder, materialize, None
+        return normalize_file_slices(read_split(table, split), use_ids)
 
     @staticmethod
     def load_system_table(table, name):
@@ -98,15 +79,6 @@ class PythonReadBuilder(ReadBuilder):
     def frame_reader(table, snapshot, columns):
         from pypaimon.execution.python.read.lerobot import frame_reader
         return frame_reader(table, snapshot, columns)
-
-    @staticmethod
-    def episode_reader():
-        from pypaimon.execution.python.read.episode_reader import EpisodeReader
-        return EpisodeReader
-
-    @staticmethod
-    def batches():
-        return PythonReadBuilder.reader.PythonTableRead
 
     def new_scan(self):
         from pypaimon.execution.python.read.scan_config import validate_scan_options
@@ -127,6 +99,9 @@ class PythonReadBuilder(ReadBuilder):
 
 
 class FileStoreTable(Table):
+    from pypaimon.execution.python.read.raw_files import raw_file_reader
+    from pypaimon.execution.python.manifest.diagnostics import inspect_manifest, list_manifests
+
     def _blob_ref(self, descriptor, ref=None):
         from pypaimon.multimodal.blob_store import _resolve_blob_ref
         return ref if ref is not None else _resolve_blob_ref(self.file_io, self.table_path, descriptor)
@@ -430,6 +405,12 @@ class FileStoreTable(Table):
         return BucketMode.from_table(self)
 
     _read = PythonReadBuilder
+    _data = PythonReadBuilder.reader.PythonTableRead
+
+    @property
+    def _episode_reader(self):
+        from pypaimon.execution.python.read.episode_reader import EpisodeReader
+        return EpisodeReader
 
     def _new_indexed_lookup(self, key):
         from pypaimon.execution.python.read.indexed_lookup import new_indexed_lookup

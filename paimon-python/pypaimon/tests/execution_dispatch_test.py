@@ -85,7 +85,8 @@ def test_row_id_updater_returns_the_selected_executor():
     from pypaimon.execution.native.write.native_update import NativeStreamTableUpdate
 
     builder = Mock()
-    result = NativeStreamTableUpdate(SimpleNamespace(), 'writer', builder).new_update_by_row_id(1)
+    table = SimpleNamespace(is_snapshot_pinned=lambda: False)
+    result = NativeStreamTableUpdate(table, 'writer', builder).new_update_by_row_id(1)
     create = builder.new_update.return_value.new_update_by_row_id
     create.assert_called_once_with(1)
     assert result is create.return_value
@@ -99,7 +100,7 @@ def test_merge_failure_never_replays_python(phase):
     from pypaimon.table.data_evolution_merge_into import WhenMatched
     import pyarrow as pa
 
-    table = SimpleNamespace(_write=builder, field_names=['id'], partition_keys=[])
+    table = SimpleNamespace(_write=builder, field_names=['id'], partition_keys=[], is_snapshot_pinned=lambda: False)
     from pypaimon.execution.native.write.native_update import NativeBatchTableUpdate
     sdk_builder = Mock()
     if phase == 'prepare':

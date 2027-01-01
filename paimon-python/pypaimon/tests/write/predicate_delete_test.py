@@ -203,8 +203,8 @@ def test_prepared_delete_rejects_concurrent_dv_changes_and_keeps_files(rest_clie
 def test_unavailable_native_operation_does_not_replay_in_python(rest_client):
     table = _table(rest_client)
     predicate = table.new_read_builder().new_predicate_builder().equal('id', 0)
-    with patch('pypaimon.execution.native.write.native_update._predicate_to_native',
-               side_effect=NotImplementedError):
+    from pypaimon_rust import BatchTableUpdate
+    with patch.object(BatchTableUpdate, 'delete_by_predicate', side_effect=NotImplementedError):
         builder = table.new_batch_write_builder()
         with pytest.raises(NotImplementedError, match='native.enabled=false'):
             builder.new_update().delete_by_predicate(predicate)
@@ -224,7 +224,7 @@ def test_partition_delete_rejects_empty_and_inside_or(rest_client):
     table = _table(rest_client, mode='append')
     pb = table.new_read_builder().new_predicate_builder()
     predicate = Predicate('or', None, None, [pb.equal('p', 'a'), Predicate('and', None, None, [])])
-    with pytest.raises(ValueError, match='Empty AND cannot be used inside OR|compound predicate requires children'):
+    with pytest.raises(ValueError, match='Empty AND cannot be used inside OR|requires non-empty'):
         table.new_batch_write_builder().new_update().delete_by_predicate(predicate)
 
 

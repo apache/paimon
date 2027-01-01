@@ -22,9 +22,6 @@ from unittest.mock import Mock, patch
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.native.read.builder import _native_read_builder
-from pypaimon.read.scan_request import ScanRequest
-from pypaimon.execution.native.read.plan import create_scan
 from pypaimon.execution.native.table import _resolved_schema_json, _options_to_native
 from pypaimon.execution.native.table import _native_table
 from pypaimon.schema.data_types import AtomicType, DataField, VectorType
@@ -115,18 +112,17 @@ def test_distinct_scalar_field_options_reach_native_scan(tmp_path, streaming):
         'fields.other.index-options': '{"fallback-scan-max-size":"2 kb"}',
     })
     predicate = table.new_read_builder().new_predicate_builder().equal('amount', 1)
-    from pypaimon.execution.native.read import plan
-    with patch.object(plan.native_builder, '_native_read_builder') as bridge, \
-            patch.object(plan.native_builder, '_configure_native_read_builder',
-                         side_effect=lambda builder, *args, **kwargs: builder):
+    with patch.object(table, '_native_table') as bridge:
+        sdk = bridge.return_value.new_read_builder.return_value
+        sdk.with_read_type.return_value = sdk
         if streaming:
-            assert plan.native_builder.stream_scan(table, predicate=predicate) is (
-                bridge.return_value.new_stream_scan.return_value)
-            bridge.assert_called_once_with(table)
+            scan = table.new_stream_read_builder().with_filter(predicate).new_streaming_scan()
+            assert scan is sdk.new_stream_scan.return_value
         else:
-            assert create_scan(table, ScanRequest(read_predicate=predicate)).plan() is (
-                bridge.return_value.new_scan.return_value.plan.return_value)
-            bridge.assert_called_once_with(table, update_read=False)
+            scan = table.new_read_builder().with_filter(predicate).new_scan()
+            assert scan.plan() is sdk.new_scan.return_value.plan.return_value
+        sdk.with_filter.assert_called_once_with(predicate)
+        bridge.return_value.new_read_builder.assert_called_once_with()
     options = json.loads(_resolved_schema_json(table))['options']
     assert 'scalar-index.search-mode' not in table.table_schema.options
     assert options['fields.amount.index-options'] != options['fields.other.index-options']
@@ -139,7 +135,8 @@ def test_index_field_options_do_not_disable_native_physical_reads(tmp_path, glob
         'fields.embedding.index-options': '{"nlist":64}',
     })
     with patch('pypaimon.execution.native.table._native_table') as bridge:
-        assert _native_read_builder(table) is bridge.return_value.new_read_builder.return_value
+        builder = bridge.return_value.new_read_builder.return_value
+        assert table.new_read_builder().new_scan()._execution is builder.new_scan.return_value
     bridge.assert_called_once_with(table)
 
 

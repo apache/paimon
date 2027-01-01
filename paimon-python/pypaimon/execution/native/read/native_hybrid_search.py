@@ -19,13 +19,13 @@
 
 from pypaimon.execution.native.read.search_result import to_native_scored_result
 from pypaimon.execution.native.table import _native_table, _options_to_native
-from pypaimon.execution.native.read.builder import _with_snapshot, configure_search_filters
+from pypaimon.execution.native.read.native_search_plan import configure_search_filters
 
 
 def _native_builder(builder):
     table = builder._table
     builder._validate_search()
-    native = _with_snapshot(table, _native_table(table).new_hybrid_search_builder())
+    native = _native_table(table).new_hybrid_search_builder()
     native.with_limit(builder._limit).with_ranker(builder._ranker)
     for route in builder._routes:
         options = _options_to_native(route.options)

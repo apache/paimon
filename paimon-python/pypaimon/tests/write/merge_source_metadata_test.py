@@ -140,14 +140,12 @@ def test_condition_transport_does_not_load_python_datafusion(rest_client, monkey
               pa.table({'key': [0], 'value': [91]}, schema=_SCHEMA))
     monkeypatch.setitem(sys.modules, 'pypaimon_rust.datafusion', merge_sdk_module())
     source_key = '_ROW_ID' if table_source else 'key'
-    native_table, native_source = Mock(), Mock()
+    native_table = Mock()
+    native_source = native_table.new_read_builder.return_value
     core = native_table.new_batch_write_builder.return_value.new_update.return_value
     core.merge_from.return_value = []
     with patch('pypaimon.execution.native.table._native_table',
                return_value=native_table), \
-            patch(
-                'pypaimon.execution.native.write.native_update._native_read_builder',
-                return_value=native_source), \
             patch('pypaimon.execution.python.write.merge_condition._load_datafusion',
                   side_effect=AssertionError('Loaded optional Python execution engine')) as python_engine:
         messages = target.new_batch_write_builder().new_update().merge_into(

@@ -23,7 +23,7 @@ def _check_manifest_name(name):
         raise ValueError('Expected a file name within the table manifest directory.')
 
 
-def list_manifests(table, snapshot, *, kind, limit):
+def list_manifests(table, snapshot, *, kind='all', limit=None):
     from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
     from pypaimon.execution.python.read.system.manifests import manifest_row
 

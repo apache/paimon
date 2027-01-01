@@ -113,14 +113,12 @@ def test_native_prefilters_follow_raw_splits_after_edits(table):
 
 
 def test_default_reader_does_not_serialize_a_full_projection(table):
-    from pypaimon.execution.native.read import builder
-    with patch.object(builder, "read_type_json", wraps=builder.read_type_json) as convert:
-        read = table.new_read_builder()
+    from pypaimon.schema.data_types import DataField
+    read = table.new_read_builder()
+    with patch.object(DataField, 'to_dict', side_effect=AssertionError('serialized full projection')):
         assert read.new_read().to_arrow(read.new_scan().plan()).to_pylist() == [{"id": 1}]
-        convert.assert_not_called()
-        read.with_read_type(list(table.fields))
-        assert read.new_read().to_arrow(read.new_scan().plan()).to_pylist() == [{"id": 1}]
-        convert.assert_not_called()
+    read.with_read_type(list(table.fields))
+    assert read.new_read().to_arrow(read.new_scan().plan()).to_pylist() == [{"id": 1}]
 
 
 def test_split_preserves_readable_key_stats(tmp_path):

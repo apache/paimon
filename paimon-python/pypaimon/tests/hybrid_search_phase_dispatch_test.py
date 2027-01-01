@@ -108,7 +108,7 @@ def test_routes_return_sdk_builders_and_captured_metadata(search_table, captured
         routes = native_hybrid_routes(builder)
     assert routes is native.route_builders.return_value
     assert [route.snapshot() for route in routes] == [snapshot, snapshot]
-    assert '_read_snapshot' not in vars(search_table)
+    assert not search_table.is_snapshot_pinned()
     native.route_builders.assert_called_once_with()
 
 

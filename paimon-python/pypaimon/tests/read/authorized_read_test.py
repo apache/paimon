@@ -21,7 +21,7 @@ import json
 import shutil
 from pathlib import Path
 from contextlib import ExitStack
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 from urllib.parse import urlparse
 
 import pytest
@@ -51,24 +51,19 @@ completion_api = pytest.mark.skipif(
 
 def test_rest_snapshot_is_shared_by_reads_and_recreated_on_workers(guarded_table):
     import pickle
-    from pypaimon.execution.native.read.builder import _with_snapshot
 
     table, _ = guarded_table
     snapshot = table.snapshot_manager().get_snapshot_by_id(1)
     fixed = table.copy_with_snapshot(snapshot)
 
-    def head(view):
-        builder = Mock()
-        _with_snapshot(view, builder)
-        return builder.with_snapshot.call_args.args[0]
-
-    captured = head(fixed)
-    assert captured.id == snapshot.id
-    assert head(fixed.copy({'read.batch-size': '64'})) is captured
-    restored = head(pickle.loads(pickle.dumps(fixed)))
-    assert restored is not captured
-    assert restored.id == captured.id
-    assert head(fixed._copy_with_snapshot(None)) is None
+    assert fixed.is_snapshot_pinned()
+    assert fixed.resolve_snapshot().id == snapshot.id
+    copied = fixed.copy({'read.batch-size': '64'})
+    assert copied.resolve_snapshot().id == snapshot.id
+    restored = pickle.loads(pickle.dumps(fixed))
+    assert restored.is_snapshot_pinned()
+    assert restored.resolve_snapshot().id == snapshot.id
+    assert fixed._copy_with_snapshot(None).resolve_snapshot() is None
 
 
 @pytest.mark.parametrize('enabled,expected', [

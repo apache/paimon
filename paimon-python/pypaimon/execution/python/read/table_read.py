@@ -231,6 +231,17 @@ class PythonTableRead:
         )
         self._blob_as_descriptor = bool(self.table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR))
 
+    from pypaimon.execution.python.read.window_index import PythonWindowIndex as WindowIndex
+
+    def materialize_blobs(self, batch, columns, *, parallelism):
+        from pypaimon.multimodal.blob_read import fetch_blob_bodies
+        from pypaimon.schema.data_types import is_array_blob_type
+        data = {name: batch.column(index) for name, index in columns.items()}
+        maps = [field.name for field in self.table.fields if is_map_blob_type(field.type)]
+        arrays = [field.name for field in self.table.fields if is_array_blob_type(field.type)]
+        return fetch_blob_bodies(self.table.file_io, data, list(columns), parallelism, maps, arrays,
+                                 descriptor_cols=self.table.options.blob_descriptor_fields())
+
     def read_parallelism(self, num_splits, runtime=None):
         return py_options.read_parallelism(self._read_parallelism, runtime, num_splits)
 

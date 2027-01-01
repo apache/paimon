@@ -17,26 +17,29 @@
 
 """Native batch and streaming planning behind the public scan facade."""
 
-from pypaimon.execution.native.read import builder as native_builder
-from pypaimon.read.scan_request import ScanRequest
 from pypaimon.diagnostics.scan_stats import ScanStats
+from pypaimon.execution.native import runtime
 
 
-def create_scan(table, request: ScanRequest = ScanRequest()):
+def create_scan(scan):
     """Apply the captured request directly to the Rust builder and scan."""
-    projection = None
+    table, request = scan.table, scan._request
+    builder = table._native_table().new_read_builder()
+    if request.update_read:
+        builder.for_update()
     if request.read_type is not None and request.chunk_shuffle is None:
-        projection = [field.name for field in request.read_type]
-    builder = native_builder._configure_native_read_builder(
-        native_builder._native_read_builder(table, update_read=request.update_read),
-        request.read_predicate, request.read_limit, projection)
+        builder.with_projection([field.name for field in request.read_type])
+    if request.read_predicate is not None:
+        builder.with_filter(request.read_predicate)
+    if request.read_limit is not None:
+        builder.with_limit(request.read_limit)
     selection = request.partition_filter
     if isinstance(selection, dict):
-        builder = builder.with_partition_filter(spec=selection)
+        builder.with_partition_filter(spec=selection)
     elif selection is not None:
-        builder = builder.with_partition_filter(native_builder._predicate_to_native(selection))
+        builder.with_partition_filter(selection)
     if request.row_ranges is not None:
-        builder = builder.with_row_ranges(request.row_ranges)
+        builder.with_row_ranges(request.row_ranges)
     scan = builder.new_scan()
     global_index_result = request.global_index_result
     if global_index_result is not None:
@@ -54,6 +57,18 @@ def create_scan(table, request: ScanRequest = ScanRequest()):
     elif request.row_slice is not None:
         scan = scan.with_row_position_slice(*request.row_slice)
     return scan
+
+
+def stream_scan(table, *, predicate, read_type, poll_interval_ms, bucket_filter, consumer_id):
+    try:
+        builder = table._native_table().new_read_builder().with_read_type(read_type)
+        if predicate is not None:
+            builder.with_filter(predicate)
+        return builder.new_stream_scan(poll_interval_ms=poll_interval_ms, bucket_filter=bucket_filter,
+                                       consumer_id=consumer_id)
+    except Exception as error:
+        runtime.propagate_fork_safety_error(error)
+        raise
 
 
 def group_by_bucket(scan):

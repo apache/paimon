@@ -26,6 +26,18 @@ from pypaimon.table.source.plan import SplitPlan
 from pypaimon.execution.native.schema import arrow_schema
 
 
+def prepare_read(read):
+    builder = read.table._native_table().new_read_builder()
+    if read.update_read:
+        builder.for_update()
+    builder.with_read_type(None if read.read_type is read.table.fields else read.read_type)
+    if read.predicate is not None:
+        builder.with_filter(read.predicate)
+    if read.limit is not None:
+        builder.with_limit(read.limit)
+    return builder.with_include_row_kind(read.include_row_kind).new_read()
+
+
 def project_reader(reader, read, *, internal_rows=False):
     columns = read.output_projection.columns if read.output_projection is not None else None
     kind = 'rowkind' if internal_rows else ROW_KIND_COLUMN if read.include_row_kind else None

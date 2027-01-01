@@ -81,8 +81,8 @@ def test_native_vector_search_uses_the_bound_table(batch, declaration):
     assert resolved_table is table
     assert resolved_table.options.to_map() == values
     core.with_options.assert_called_once_with({'ivf-flat.metric': 'l2'})
-    core.with_filter.assert_called_once_with({'method': 'equal', 'field': 'id', 'literals': [7]})
-    core.with_partition_filter.assert_called_once_with({'method': 'equal', 'field': 'pt', 'literals': [1]})
+    core.with_filter.assert_called_once_with(builder._filter)
+    core.with_partition_filter.assert_called_once_with(builder._partition_filter)
     if batch:
         core.with_query_vectors.assert_called_once_with(queries)
         results = result

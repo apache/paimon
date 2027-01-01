@@ -20,9 +20,6 @@
 from pypaimon.execution.common.merge_inputs import check_merge_backend, _is_table_like
 from pypaimon.execution.common.write import BatchUpdate, StreamUpdate
 from pypaimon.execution.native.write.builder import prepare_native
-from pypaimon.execution.native.read.builder import _native_read_builder, _predicate_to_native, _with_snapshot
-from pypaimon.execution.native.schema import read_type_json
-from pypaimon.schema.data_types import AtomicType
 from pypaimon.snapshot.snapshot import validate_commit_identifier
 
 
@@ -35,39 +32,21 @@ def worker_update(table, commit_user, plan, *, columns=None, stream=False):
         builder.with_commit_user(commit_user)
     update = builder.new_update(update_cols=columns)
     if plan is None:
-        return _with_snapshot(table, update)
+        return update.with_snapshot(table.resolve_snapshot()) if table.is_snapshot_pinned() else update
     from pypaimon_rust import Plan, RowIdPlan
     if not isinstance(plan, (Plan, RowIdPlan)):
         raise ValueError('Row-ID plan and table must use the same execution backend')
     return update.with_plan(plan)
 
 
-def _simple_projection(table, names):
-    if not isinstance(names, (list, tuple)) or not all(isinstance(name, str) for name in names):
-        return False
-    if len(set(names)) != len(names):
-        return False
-    return all(name in ('_ROW_ID', '_SEQUENCE_NUMBER') or
-               (name in table.field_dict and isinstance(table.field_dict[name].type, AtomicType))
-               for name in names)
-
-
 def shard_updator(table, update, projection, shard, shard_count):
-    names = table.field_names if projection is None else projection
-    if _simple_projection(table, names):
-        return update.new_shard_updator(shard, shard_count, projection=names).with_pyarrow_reader()
-
     read_builder = table.new_read_builder()
     if projection is not None:
         read_builder.with_projection(projection)
     projected = read_builder.new_read().output_projection
     output = projected.columns if projected is not None else None
     return update.new_shard_updator(
-        shard, shard_count, read_type=read_type_json(read_builder.read_type())).with_pyarrow_reader(output)
-
-
-def _predicate(predicate):
-    return None if predicate is None else prepare_native(_predicate_to_native, predicate)
+        shard, shard_count, read_type=read_builder.read_type()).with_pyarrow_reader(output)
 
 
 class _NativeUpdate:
@@ -75,7 +54,9 @@ class _NativeUpdate:
 
     def __init__(self, table, commit_user, builder):
         super().__init__(table, commit_user)
-        self._update = _with_snapshot(table, builder.new_update())
+        self._update = builder.new_update()
+        if table.is_snapshot_pinned():
+            self._update.with_snapshot(table.resolve_snapshot())
 
     @property
     def update_cols(self):
@@ -93,7 +74,8 @@ class _NativeUpdate:
         from pypaimon.execution.native.write.merge_transform import native_clauses
 
         check_merge_backend(self.table, source)
-        source = _native_read_builder(source) if _is_table_like(source) else _normalize_memory_source(source)
+        source = (source._native_table().new_read_builder() if _is_table_like(source)
+                  else _normalize_memory_source(source))
         return prepare_native(
             self._update.merge_from, source, on=on,
             preserve_user_errors=True, **native_clauses(matched, inserts))
@@ -114,11 +96,11 @@ class NativeBatchTableUpdate(_NativeUpdate, BatchUpdate):
 
     def update_by_predicate(self, predicate, assignments, read_columns=None):
         return prepare_native(
-            self._update.update_by_predicate, _predicate(predicate), dict(assignments),
+            self._update.update_by_predicate, predicate, dict(assignments),
             read_columns=list(read_columns or ()), preserve_user_errors=True)
 
     def delete_by_predicate(self, predicate):
-        return prepare_native(self._update.delete_by_predicate, _predicate(predicate))
+        return prepare_native(self._update.delete_by_predicate, predicate)
 
     def delete_by_row_id(self, row_ids):
         return prepare_native(self._update.delete_by_row_id, row_ids)
@@ -143,12 +125,12 @@ class NativeStreamTableUpdate(_NativeUpdate, StreamUpdate):
     def update_by_predicate(self, predicate, assignments, commit_identifier, read_columns=None):
         identifier = validate_commit_identifier(commit_identifier)
         return prepare_native(
-            self._update.update_by_predicate, _predicate(predicate), dict(assignments), identifier,
+            self._update.update_by_predicate, predicate, dict(assignments), identifier,
             read_columns=list(read_columns or ()), preserve_user_errors=True)
 
     def delete_by_predicate(self, predicate, commit_identifier):
         identifier = validate_commit_identifier(commit_identifier)
-        return prepare_native(self._update.delete_by_predicate, _predicate(predicate), identifier)
+        return prepare_native(self._update.delete_by_predicate, predicate, identifier)
 
     def delete_by_row_id(self, row_ids, commit_identifier):
         return prepare_native(

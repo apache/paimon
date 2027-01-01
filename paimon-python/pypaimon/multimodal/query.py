@@ -333,43 +333,43 @@ class ScanQuery:
 
         Unresolved blob-view columns are not supported and raise ``ValueError``.
         """
-        builder, materialize, limit = self._prepare_blob_read(columns, parallelism)
-        return materialize(builder.new_read().to_arrow(builder.new_scan().plan(), blob_parallelism=limit))
+        builder, scalar, blobs = self._blob_read_builder(columns)
+        read = builder.new_read()
+        batch = read.to_arrow(builder.new_scan().plan(), blob_parallelism=parallelism)
+        return batch.select(scalar), read._execution.materialize_blobs(batch, blobs, parallelism=parallelism)
 
     def stream_blobs(self, columns=None, *, parallelism: int = 64):
         """Memory-bounded streaming variant of :meth:`read_blobs`, with the same
         return shape per Arrow batch and one-batch peak memory.
         """
         # Validate eagerly so a bad column raises here, not on the first next().
-        builder, materialize, limit = self._prepare_blob_read(columns, parallelism)
-        return self._iter_blobs(builder, materialize, limit)
+        builder, scalar, blobs = self._blob_read_builder(columns)
+        return self._iter_blobs(builder, scalar, blobs, parallelism)
 
     @staticmethod
-    def _iter_blobs(read_builder, materialize, parallelism):
-        with read_builder.new_read()._to_managed_arrow_batch_reader(
-                read_builder.new_scan().plan(), blob_parallelism=parallelism) as reader:
+    def _iter_blobs(builder, scalar, blobs, parallelism):
+        read = builder.new_read()
+        with read._to_managed_arrow_batch_reader(builder.new_scan().plan(), blob_parallelism=parallelism) as reader:
             for batch in reader:
-                yield materialize(batch)
+                yield batch.select(scalar), read._execution.materialize_blobs(batch, blobs, parallelism=parallelism)
 
     def _descriptor_scan(self):
         table = self._table.copy({CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true"})
         builder = self._configured_read_builder(table)
         return builder, builder.new_scan()
 
-    def _prepare_blob_read(self, columns, parallelism):
+    def _blob_read_builder(self, columns):
         names = self._resolve_blob_columns(columns)
         if (not self._table.options.get(CoreOptions.BLOB_VIEW_RESOLVE_ENABLED)
                 and self._table.options.blob_view_fields().intersection(names)):
             raise ValueError("Cannot read unresolved blob-view columns")
-        return self._table._read.prepare_blob_read(self, names, parallelism)
-
-    def _blob_read_builder(self, blob_cols, *, as_descriptor):
+        as_descriptor = self._table._read.blob_as_descriptor
         read_table = self._table.copy({
             CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true" if as_descriptor else "false"
         })
         read_builder = self._apply_filters(read_table.new_read_builder())
         # TableRead adds any filter-only fields to the scan and removes them from the output.
-        scalar_indices, blob_indices = self._project_blob_columns(read_builder, blob_cols)
+        scalar_indices, blob_indices = self._project_blob_columns(read_builder, names)
         if self._limit is not None:
             read_builder = read_builder.with_limit(self._limit)
 

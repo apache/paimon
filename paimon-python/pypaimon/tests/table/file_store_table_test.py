@@ -129,7 +129,8 @@ class FileStoreTableTest(unittest.TestCase):
             with self.subTest(selector=selector):
                 selected = self.table.copy({selector: '1,2'})
                 pinned = selected._copy_with_snapshot(None)
-                self.assertIsNone(pinned._read_snapshot)
+                self.assertTrue(pinned.is_snapshot_pinned())
+                self.assertIsNone(pinned.resolve_snapshot())
                 self.assertEqual([], pinned.new_read_builder().new_scan().plan().splits())
                 self.assertIn(selector, selected.table_schema.options)
 
@@ -139,8 +140,10 @@ class FileStoreTableTest(unittest.TestCase):
             for copy in (pinned.copy, pinned.copy_without_time_travel):
                 with self.subTest(selector=selector, copy=copy.__name__):
                     selected = copy({selector: '1,2'})
-                    self.assertFalse(hasattr(selected, '_read_snapshot'))
-        self.assertIsNone(pinned.copy({'read.batch-size': '1'})._read_snapshot)
+                    self.assertFalse(selected.is_snapshot_pinned())
+        copied = pinned.copy({'read.batch-size': '1'})
+        self.assertTrue(copied.is_snapshot_pinned())
+        self.assertIsNone(copied.resolve_snapshot())
 
     def test_consumer_manager(self):
         """Test that FileStoreTable has consumer_manager method."""

@@ -392,6 +392,7 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/native/catalog/rest_catalog.py",
             "pypaimon/execution/native/rest_catalog.py",
             "pypaimon/multimodal/primary_key_batch_lookup.py",
+            "pypaimon/execution/native/read/builder.py",
             "pypaimon/execution/native/read/file_scan.py",
             "pypaimon/manifest/manifest_file_manager.py",
             "pypaimon/manifest/manifest_list_manager.py",

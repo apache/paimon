@@ -26,7 +26,7 @@ import pytest
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
-from pypaimon.execution.native.read import builder as native_builder
+from pypaimon.execution.native import read as native_builder
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.execution.python.read.scanner.file_scanner import FileScanner, apply_push_down_limit
 from pypaimon.read.read_builder import ReadBuilder
@@ -75,7 +75,7 @@ def test_scan_copy_and_empty_selection_are_independent_of_input_edits():
     assert scan._request.shard is None
     assert copied._request.row_ranges == ()
     assert copied._request.shard == (1, 2)
-    with patch('pypaimon.execution.native.read.plan.create_scan', side_effect=[object(), object()]):
+    with patch('pypaimon.execution.native.read.create_scan', side_effect=[object(), object()]):
         assert copied._execution is not scan._execution
 
 
@@ -100,11 +100,13 @@ def test_invalid_changes_do_not_replace_a_configured_request():
 
 def test_planner_receives_limit_and_selection_once_per_plan():
     scan = _builder().new_scan().with_shard(1, 3).with_row_ranges([Range(1, 3)])
-    with patch('pypaimon.execution.native.read.plan.create_scan') as native:
+    with patch('pypaimon.execution.native.read.create_scan') as native:
         assert scan.plan() is native.return_value.plan.return_value
+        before = native.call_args.args[0]._request
         scan.with_row_ranges([]).with_shard(0, 2)
         assert scan.plan() is native.return_value.plan.return_value
-    before, after = [call[0][1] for call in native.call_args_list]
+    assert native.call_count == 2
+    after = native.call_args.args[0]._request
     assert before.row_ranges == ((1, 3),) and before.shard == (1, 3)
     assert after.row_ranges == () and after.shard == (0, 2)
     assert before.read_limit == after.read_limit == 10

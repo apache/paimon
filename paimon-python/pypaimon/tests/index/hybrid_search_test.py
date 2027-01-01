@@ -30,7 +30,6 @@ from pypaimon.execution.python.rest.api_response import ErrorResponse, GetTableS
 from pypaimon.multimodal.table import MultimodalTable, text_route, vector_route
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilderImpl
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult, ScoredGlobalIndexResult
@@ -336,7 +335,7 @@ def test_core_binding_rejects_invalid_configuration_before_empty_search(rest_cat
          .add_full_text_route('content', match_query('paimon'), 2, options={'unknown': '1'}))
     pb = table.new_read_builder().new_predicate_builder()
     with pytest.raises(Exception, match='Partition filter must reference only partition keys'):
-        native.new_hybrid_search_builder().with_partition_filter(_predicate_to_native(pb.equal('id', 1)))
+        native.new_hybrid_search_builder().with_partition_filter(pb.equal('id', 1))
     assert indexes._ids(table) == []
     # Java parses DSL only when evaluating a nonempty corpus.
     indexes._append(table, _rows(), schema=SCHEMA)
@@ -462,7 +461,7 @@ def test_sdk_route_mutations_affect_route_execute_and_keep_the_captured_view(res
     # A commit after route capture must not enter either reconfigured query.
     indexes._append(table, _rows(8, 4), schema=SCHEMA)
     pb = table.new_read_builder().new_predicate_builder()
-    keep = _predicate_to_native(pb.greater_than('id', 4))
+    keep = pb.greater_than('id', 4)
     vector.with_query_vector([6., 0.]).with_limit(1).with_filter(keep)
     text.with_query('content', match_query('lake')).with_limit(1).with_filter(keep)
     vector_result, text_result = vector_route.execute(), text_route.execute()
@@ -515,7 +514,7 @@ def test_public_route_uses_mutated_search_builder(rest_catalog):
     vector, text = vector_route.search_builder(), text_route.search_builder()
     indexes._append(table, _rows(8, 4), schema=SCHEMA)
     pb = table.new_read_builder().new_predicate_builder()
-    keep = _predicate_to_native(pb.greater_than('id', 4))
+    keep = pb.greater_than('id', 4)
     vector.with_query_vector([6., 0.]).with_limit(1).with_filter(keep)
     text.with_query('content', match_query('lake')).with_limit(1).with_filter(keep)
     assert set(_scores(vector_route.execute())) == {6}

@@ -256,8 +256,7 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
             frame_offsets={"value": [-1, 0], "payload": [-1, 0]},
             boundary="pad", pad_values={"value": -7})
 
-        builder = dataset._table._read
-        with patch.object(builder, "plan_windows", side_effect=AssertionError("replanned windows")):
+        with patch.object(dataset._table._data.WindowIndex, "plan", side_effect=AssertionError("replanned windows")):
             samples = dataset.__getitems__([2, 1, 0, 2])
             self.assertEqual([[-7, 100], [0, 1], [-7, 0], [-7, 100]],
                              [sample["value"] for sample in samples])

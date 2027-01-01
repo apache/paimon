@@ -118,7 +118,7 @@ def test_reads_use_the_owned_table_and_keep_split_files_lazy(source):
         split = source.new_read_builder().new_scan().plan().splits()[0]
     assert isinstance(snapshot, Snapshot)
     pinned = source.copy_with_snapshot(snapshot)
-    assert pinned.resolve_snapshot() is snapshot
+    assert pinned.resolve_snapshot().to_dict() == snapshot.to_dict()
     # The value file and BLOB file cover the same logical row.
     assert split.row_count() == 2
     assert split.total_size() > 0
@@ -209,13 +209,12 @@ def test_branch_and_read_options_do_not_reuse_another_view(source):
 
 @native_required
 def test_warm_table_does_not_authorize_caller_supplied_query_auth(source):
-    from pypaimon.execution.native.read.builder import _native_read_builder
 
     assert _read(source)[0] == 1
     # Enter Core directly so Python's catalog rejection cannot hide reuse of
     # a native table constructed without query authorization.
     with pytest.raises(Exception, match='(?i)authoriz|query.auth'):
-        _native_read_builder(source.copy({'query-auth.enabled': 'true'})).new_scan().plan()
+        source.copy({'query-auth.enabled': 'true'}).new_read_builder().new_scan().plan()
 
 
 @pytest.mark.parametrize('path, options', [
