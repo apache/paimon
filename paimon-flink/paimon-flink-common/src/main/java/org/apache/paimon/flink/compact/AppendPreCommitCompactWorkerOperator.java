@@ -19,6 +19,7 @@
 package org.apache.paimon.flink.compact;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.append.AppendCompactTask;
 import org.apache.paimon.flink.sink.Committable;
 import org.apache.paimon.fs.FileIO;
@@ -107,15 +108,22 @@ public class AppendPreCommitCompactWorkerOperator extends AbstractStreamOperator
             fileIO.deleteQuietly(dataFilePathFactory.toPath(meta));
         }
 
-        return new CommitMessageImpl(
-                message.partition(),
-                message.bucket(),
-                message.totalBuckets(),
-                new DataIncrement(
-                        message.compactIncrement().compactAfter(),
-                        Collections.emptyList(),
-                        Collections.emptyList()),
-                CompactIncrement.emptyIncrement());
+        CommitMessageImpl append =
+                new CommitMessageImpl(
+                        message.partition(),
+                        message.bucket(),
+                        message.totalBuckets(),
+                        new DataIncrement(
+                                message.compactIncrement().compactAfter(),
+                                Collections.emptyList(),
+                                Collections.emptyList()),
+                        CompactIncrement.emptyIncrement());
+        if (table.coreOptions().commitDiscardDuplicateFiles() && append.isPlainAppend()) {
+            Long latest = table.snapshotManager().latestSnapshotId();
+            return append.withCheckFromSnapshot(
+                    latest == null ? Snapshot.FIRST_SNAPSHOT_ID - 1 : latest);
+        }
+        return append;
     }
 
     @Override

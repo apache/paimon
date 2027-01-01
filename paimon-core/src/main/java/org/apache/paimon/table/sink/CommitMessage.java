@@ -44,8 +44,8 @@ public interface CommitMessage extends Serializable {
     Integer totalBuckets();
 
     /**
-     * Writer's base snapshot, or the operation's read snapshot for a Data Evolution row-id conflict
-     * check.
+     * Base snapshot ID for DV compaction, read snapshot ID for Data Evolution row-id checks, or
+     * snapshot ID at prepare time for append replay (zero if no snapshot exists).
      */
     @Nullable
     default Long checkFromSnapshot() {

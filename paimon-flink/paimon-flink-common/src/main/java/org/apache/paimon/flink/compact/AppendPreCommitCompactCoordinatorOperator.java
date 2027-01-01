@@ -40,7 +40,9 @@ import org.apache.flink.types.Either;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 /**
@@ -62,6 +64,8 @@ public class AppendPreCommitCompactCoordinatorOperator
     private final int totalBuckets;
 
     private transient AppendPreCommitCompactCoordinator coordinator;
+    // A buffered file can pass through unchanged if it is alone at the barrier.
+    private transient Map<BinaryRow, Long> bufferedSnapshots;
     private transient long checkpointId;
 
     public AppendPreCommitCompactCoordinatorOperator(CoreOptions options) {
@@ -75,6 +79,7 @@ public class AppendPreCommitCompactCoordinatorOperator
         super.open();
 
         coordinator = new AppendPreCommitCompactCoordinator(targetFileSize);
+        bufferedSnapshots = new HashMap<>();
         checkpointId = Long.MIN_VALUE;
     }
 
@@ -98,7 +103,12 @@ public class AppendPreCommitCompactCoordinatorOperator
 
             Optional<Pair<BinaryRow, List<DataFileMeta>>> optionalPair =
                     coordinator.addFile(partition, meta);
-            if (optionalPair.isPresent()) {
+            if (!optionalPair.isPresent()) {
+                if (message.checkFromSnapshot() != null) {
+                    bufferedSnapshots.putIfAbsent(partition, message.checkFromSnapshot());
+                }
+            } else {
+                bufferedSnapshots.remove(partition);
                 Pair<BinaryRow, List<DataFileMeta>> p = optionalPair.get();
                 Preconditions.checkArgument(!p.getValue().isEmpty());
                 if (p.getValue().size() > 1) {
@@ -126,7 +136,8 @@ public class AppendPreCommitCompactCoordinatorOperator
                                 message.newFilesIncrement().changelogFiles(),
                                 message.newFilesIncrement().newIndexFiles(),
                                 message.newFilesIncrement().deletedIndexFiles()),
-                        message.compactIncrement());
+                        message.compactIncrement(),
+                        message.checkFromSnapshot());
         if (!newMessage.isEmpty()) {
             Committable newCommittable = new Committable(committable.checkpointId(), newMessage);
             output.collect(new StreamRecord<>(Either.Left(newCommittable)));
@@ -163,10 +174,12 @@ public class AppendPreCommitCompactCoordinatorOperator
                                         Collections.singletonList(p.getValue().get(0)),
                                         Collections.emptyList(),
                                         Collections.emptyList()),
-                                CompactIncrement.emptyIncrement());
+                                CompactIncrement.emptyIncrement(),
+                                bufferedSnapshots.get(p.getKey()));
                 output.collect(
                         new StreamRecord<>(Either.Left(new Committable(checkpointId, message))));
             }
         }
+        bufferedSnapshots.clear();
     }
 }

@@ -381,6 +381,49 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     }
 
     @Override
+    public ManifestCommittable filterReplacedAppends(ManifestCommittable committable) {
+        List<CommitMessage> messages = committable.fileCommittables();
+        if (!discardDuplicateAppends()
+                || messages.stream()
+                        .noneMatch(m -> ((CommitMessageImpl) m).appendSnapshot() != null)) {
+            return committable;
+        }
+
+        ManifestEntryChanges changes = collectChanges(messages);
+        if (conflictDetection.shouldBeOverwriteCommit(
+                changes.appendTableFiles, changes.appendIndexFiles)) {
+            return committable;
+        }
+        return appendChangesProvider(appendChanges(changes), committable, false)
+                .filterForRecovery(committable);
+    }
+
+    private boolean discardDuplicateAppends() {
+        return options.commitDiscardDuplicateFiles()
+                && !(conflictDetection instanceof PrimaryKeyConflictDetection);
+    }
+
+    private static CommitChanges appendChanges(ManifestEntryChanges changes) {
+        return new CommitChanges(
+                changes.appendTableFiles, changes.appendChangelog, changes.appendIndexFiles);
+    }
+
+    private AppendChangesProvider appendChangesProvider(
+            CommitChanges append, ManifestCommittable committable, boolean hasCompaction) {
+        return new AppendChangesProvider(
+                append,
+                committable,
+                hasCompaction,
+                options.bucket(),
+                partitionType,
+                pathFactory,
+                snapshotManager,
+                manifestList,
+                manifestFile,
+                tableName);
+    }
+
+    @Override
     public int commit(
             ManifestCommittable committable,
             boolean checkAppendFiles,
@@ -406,8 +449,17 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         try {
             List<SimpleFileEntry> appendSimpleEntries =
                     SimpleFileEntry.from(changes.appendTableFiles);
+            boolean hasCompaction =
+                    !changes.compactTableFiles.isEmpty()
+                            || !changes.compactChangelog.isEmpty()
+                            || !changes.compactIndexFiles.isEmpty();
+            // After replay filtering, a pending compaction can record the checkpoint itself.
+            boolean commitEmptyAppend =
+                    committable instanceof AppendChangesProvider.RecoveredAppend
+                            ? !hasCompaction
+                            : !ignoreEmptyCommit;
             if (refreshState != null
-                    || !ignoreEmptyCommit
+                    || commitEmptyAppend
                     || !changes.appendTableFiles.isEmpty()
                     || !changes.appendChangelog.isEmpty()
                     || !changes.appendIndexFiles.isEmpty()) {
@@ -436,15 +488,24 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                     checkAppendFiles = true;
                 }
 
+                CommitChanges append = appendChanges(changes);
+                AppendChangesProvider replay = null;
+                CommitChangesProvider provider;
+                if (commitKind == CommitKind.APPEND
+                        && discardDuplicateAppends()
+                        && !append.tableFiles.isEmpty()) {
+                    replay =
+                            appendChangesProvider(
+                                    append, committable, hasCompaction && refreshState == null);
+                    provider = replay;
+                } else {
+                    provider =
+                            dataEvolutionChangesProvider(
+                                    append, commitKind, Collections.emptySet());
+                }
                 attempts +=
                         tryCommit(
-                                dataEvolutionChangesProvider(
-                                        new CommitChanges(
-                                                changes.appendTableFiles,
-                                                changes.appendChangelog,
-                                                changes.appendIndexFiles),
-                                        commitKind,
-                                        Collections.emptySet()),
+                                provider,
                                 emptyMap(),
                                 committable.identifier(),
                                 committable.watermark(),
@@ -454,12 +515,12 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                 allowRollback,
                                 checkAppendFiles,
                                 null);
-                generatedSnapshot += 1;
+                if (replay == null || !replay.skipped()) {
+                    generatedSnapshot += 1;
+                }
             }
 
-            if (!changes.compactTableFiles.isEmpty()
-                    || !changes.compactChangelog.isEmpty()
-                    || !changes.compactIndexFiles.isEmpty()) {
+            if (hasCompaction) {
                 CommitChangesProvider compactProvider =
                         compactChangesProvider(changes, materializedBuckets, commitMessages);
                 attempts +=
@@ -804,12 +865,20 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         DataFilePathFactories dataFactories = new DataFilePathFactories(pathFactory);
         IndexFilePathFactories indexFactories = new IndexFilePathFactories(pathFactory);
         List<Path> filesToDelete = new ArrayList<>();
+        boolean appendTable = !(conflictDetection instanceof PrimaryKeyConflictDetection);
+        boolean discardDuplicates = appendTable && options.commitDiscardDuplicateFiles();
         for (CommitMessage message : commitMessages) {
+            CommitMessageImpl commitMessage = (CommitMessageImpl) message;
+            // Even an untagged append may already be live when the committer deduplicates.
+            if (appendTable
+                    && (discardDuplicates || commitMessage.checkFromSnapshot() != null)
+                    && commitMessage.isPlainAppend()) {
+                continue;
+            }
             DataFilePathFactory dataPathFactory =
                     dataFactories.get(message.partition(), message.bucket());
             IndexPathFactory indexPathFactory =
                     indexFactories.get(message.partition(), message.bucket());
-            CommitMessageImpl commitMessage = (CommitMessageImpl) message;
             List<DataFileMeta> dataFilesToDelete = new ArrayList<>();
             dataFilesToDelete.addAll(commitMessage.newFilesIncrement().newFiles());
             dataFilesToDelete.addAll(commitMessage.newFilesIncrement().changelogFiles());
@@ -958,6 +1027,11 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         Long checkFromSnapshot = null;
         for (CommitMessage message : commitMessages) {
             Long snapshotId = message.checkFromSnapshot();
+            // Plain appends may have different replay baselines within one commit.
+            if (rowIdCheck == RowIdCheck.DEFAULT
+                    && ((CommitMessageImpl) message).appendSnapshot() != null) {
+                continue;
+            }
             if (snapshotId == null) {
                 continue;
             }
@@ -1558,6 +1632,12 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                 }
                 throw exception.get();
             }
+        }
+        // Live-file deduplication can remove the last append after recovery filtered history.
+        // Only the pending COMPACT may record the checkpoint in that case.
+        if (changesProvider instanceof AppendChangesProvider
+                && ((AppendChangesProvider) changesProvider).skipAfterFiltering(deltaFiles)) {
+            return new SuccessCommitResult();
         }
         if (latestSnapshot != null) {
             conflictDetection.checkRetainedGlobalIndexes(

@@ -18,6 +18,7 @@
 
 package org.apache.paimon.table;
 
+import org.apache.paimon.AppendOnlyFileStore;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.append.AppendCompactTask;
@@ -46,6 +47,7 @@ import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFile;
 import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.manifest.ManifestList;
+import org.apache.paimon.operation.AppendOnlyFileStoreScan;
 import org.apache.paimon.operation.BaseAppendFileStoreWrite;
 import org.apache.paimon.operation.FileStoreWrite;
 import org.apache.paimon.options.MemorySize;
@@ -70,6 +72,7 @@ import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.StreamTableCommit;
 import org.apache.paimon.table.sink.StreamTableWrite;
+import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
@@ -135,6 +138,10 @@ import static org.apache.paimon.testutils.assertj.PaimonAssertions.anyCauseMatch
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 /** Tests for {@link AppendOnlyFileStoreTable}. */
 public class AppendOnlySimpleTableTest extends SimpleTableTestBase {
@@ -499,6 +506,71 @@ public class AppendOnlySimpleTableTest extends SimpleTableTestBase {
         thread2.join();
 
         assertThat(exception.get()).isNull();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testCompactedReplaySkipsDuplicateScan(boolean recovery) throws Exception {
+        FileStoreTable table =
+                createFileStoreTable(
+                        options -> {
+                            options.set(BUCKET, -1);
+                            options.set(CoreOptions.COMMIT_DISCARD_DUPLICATE_FILES, true);
+                        });
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        List<CommitMessage> original;
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            write.write(rowData(1, 10, 100L));
+            original = write.prepareCommit();
+            commit.commit(original);
+        }
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            for (int pt = 1; pt <= 6; pt++) {
+                write.write(rowData(pt, 20, 200L));
+            }
+            commit.commit(write.prepareCommit());
+        }
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            List<ManifestEntry> inputs =
+                    table.store().newScan().plan().files().stream()
+                            .filter(e -> e.partition().getInt(0) == 1)
+                            .collect(Collectors.toList());
+            assertThat(inputs).hasSize(2);
+            CommitMessage compact =
+                    new AppendCompactTask(
+                                    inputs.get(0).partition(),
+                                    inputs.stream()
+                                            .map(ManifestEntry::file)
+                                            .collect(Collectors.toList()))
+                            .doCompact(
+                                    table,
+                                    (BaseAppendFileStoreWrite) ((TableWriteImpl) write).getWrite());
+            commit.commit(Collections.singletonList(compact));
+        }
+
+        // An empty partition filter would scan every partition.
+        AppendOnlyFileStore store = spy((AppendOnlyFileStore) table.store());
+        AppendOnlyFileStoreScan scan = spy(store.newScan());
+        doReturn(scan).when(store).newScan();
+        AppendOnlyFileStoreTable replayTable = spy((AppendOnlyFileStoreTable) table);
+        doReturn(store).when(replayTable).store();
+        try (TableCommitImpl commit = replayTable.newCommit("replay")) {
+            if (recovery) {
+                long before = table.snapshotManager().latestSnapshotId();
+                assertThat(commit.filterAndCommit(Collections.singletonMap(1L, original)))
+                        .isEqualTo(1);
+                assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(before + 1);
+                assertThat(commit.filterAndCommit(Collections.singletonMap(1L, original))).isZero();
+                assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(before + 1);
+            } else {
+                commit.commit(original);
+            }
+        }
+        verify(scan, never()).readSimpleEntries();
+        assertThat(table.store().newScan().plan().files()).hasSize(6);
     }
 
     @Test

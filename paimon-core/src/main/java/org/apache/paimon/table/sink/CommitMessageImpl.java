@@ -106,6 +106,21 @@ public class CommitMessageImpl implements CommitMessage {
         return compactIncrement;
     }
 
+    @Nullable
+    public Long appendSnapshot() {
+        return checkFromSnapshot != null && isPlainAppend() ? checkFromSnapshot : null;
+    }
+
+    public boolean isPlainAppend() {
+        return !dataIncrement.newFiles().isEmpty()
+                && dataIncrement.deletedFiles().isEmpty()
+                && dataIncrement.changelogFiles().isEmpty()
+                && dataIncrement.newIndexFiles().isEmpty()
+                && dataIncrement.deletedIndexFiles().isEmpty()
+                && compactIncrement.isEmpty()
+                && dataIncrement.newFiles().stream().allMatch(file -> file.firstRowId() == null);
+    }
+
     public boolean isEmpty() {
         return dataIncrement.isEmpty() && compactIncrement.isEmpty();
     }

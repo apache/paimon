@@ -22,17 +22,26 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.append.AppendCompactTask;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryRowWriter;
+import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.flink.sink.Committable;
 import org.apache.paimon.flink.sink.CommittableTypeInfo;
 import org.apache.paimon.flink.sink.CompactionTaskTypeInfo;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.schema.FileSystemSchemaManager;
+import org.apache.paimon.schema.Schema;
 import org.apache.paimon.stats.SimpleStats;
 import org.apache.paimon.table.BucketMode;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.FileStoreTableFactory;
+import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.CommitMessageImpl;
+import org.apache.paimon.types.DataTypes;
 
 import org.apache.flink.api.common.ExecutionConfig;
 import org.apache.flink.api.common.serialization.SerializerConfigImpl;
@@ -46,6 +55,9 @@ import org.apache.flink.streaming.util.OneInputStreamOperatorTestHarness;
 import org.apache.flink.types.Either;
 import org.apache.flink.util.Preconditions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -178,6 +190,41 @@ public class AppendPreCommitCompactCoordinatorOperatorTest {
         testHarness.close();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testCompactedAppendBaseline(boolean enabled, @TempDir java.nio.file.Path dir)
+            throws Exception {
+        Path root = new Path(dir.toUri());
+        LocalFileIO io = LocalFileIO.create();
+        new FileSystemSchemaManager(io, root)
+                .createTable(
+                        Schema.newBuilder()
+                                .column("id", DataTypes.INT())
+                                .option("commit.discard-duplicate-files", Boolean.toString(enabled))
+                                .build());
+        FileStoreTable table = FileStoreTableFactory.create(io, root);
+        List<DataFileMeta> files = new ArrayList<>();
+        for (int i = 0; i < 2; i++) {
+            try (BatchTableWrite writer = table.newBatchWriteBuilder().newWrite()) {
+                writer.write(GenericRow.of(i));
+                CommitMessageImpl msg = (CommitMessageImpl) writer.prepareCommit().get(0);
+                files.addAll(msg.newFilesIncrement().newFiles());
+            }
+        }
+        try (OneInputStreamOperatorTestHarness<
+                        Either<Committable, Tuple2<Long, AppendCompactTask>>, Committable>
+                harness =
+                        new OneInputStreamOperatorTestHarness<>(
+                                new AppendPreCommitCompactWorkerOperator(table))) {
+            harness.setup(new CommittableTypeInfo().createSerializer(new ExecutionConfig()));
+            harness.open();
+            AppendCompactTask task = new AppendCompactTask(BinaryRow.EMPTY_ROW, files);
+            harness.processElement(new StreamRecord<>(Either.Right(Tuple2.of(1L, task))));
+            Committable output = harness.extractOutputValues().get(0);
+            assertThat(output.commitMessage().checkFromSnapshot()).isEqualTo(enabled ? 0L : null);
+        }
+    }
+
     @SuppressWarnings("unchecked")
     private void assertCommittable(Object o, long checkpointId, BinaryRow partition, int... mbs) {
         StreamRecord<Either<Committable, Tuple2<Long, AppendCompactTask>>> record =
@@ -187,6 +234,7 @@ public class AppendPreCommitCompactCoordinatorOperatorTest {
         assertThat(committable.checkpointId()).isEqualTo(checkpointId);
         CommitMessageImpl message = (CommitMessageImpl) committable.commitMessage();
         assertThat(message.partition()).isEqualTo(partition);
+        assertThat(message.checkFromSnapshot()).isEqualTo(16L + checkpointId);
         assertThat(message.newFilesIncrement().deletedFiles()).isEmpty();
         assertThat(message.newFilesIncrement().changelogFiles()).isEmpty();
         assertThat(message.compactIncrement().isEmpty()).isTrue();
@@ -228,7 +276,7 @@ public class AppendPreCommitCompactCoordinatorOperatorTest {
                                 Collections.emptyList(),
                                 Collections.emptyList()),
                         CompactIncrement.emptyIncrement());
-        return new Committable(checkpointId, message);
+        return new Committable(checkpointId, message.withCheckFromSnapshot(16L + checkpointId));
     }
 
     private DataFileMeta createDataFileMetaOfSize(int mb) {

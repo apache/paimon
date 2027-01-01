@@ -96,6 +96,9 @@ import static org.apache.paimon.table.materialized.MaterializedTableFields.SOURC
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.entry;
+import static org.mockito.Mockito.anyMap;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
 
 /** End-to-end tests for a Data Evolution projection materialized in ROW files. */
 public class DataEvolutionMaterializedTableRefreshTest {
@@ -372,6 +375,26 @@ public class DataEvolutionMaterializedTableRefreshTest {
         assertThat(readTarget(target))
                 .containsOnly(entry(0L, 100F), entry(1L, 110F), entry(2L, 140F));
         assertProgress(appended);
+    }
+
+    @Test
+    void testAbortInvalidAlignedFiles() throws Exception {
+        target = createAlignedTarget();
+        append(source, event(10, 100, true));
+        refresh(this::project).refresh();
+        Set<String> files = targetFiles();
+        append(source, event(11, 110, true), event(12, 120, true));
+
+        // Force two output files for a single row ID range.
+        FileStoreTable smallFiles =
+                target.copyWithoutTimeTravel(
+                        Collections.singletonMap(CoreOptions.TARGET_FILE_ROW_NUM.key(), "1"));
+        target = spy((AppendOnlyFileStoreTable) target);
+        doReturn(smallFiles).when(target).copyWithoutTimeTravel(anyMap());
+        assertThatThrownBy(() -> refresh(this::project).refresh())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Expected one data file");
+        assertThat(targetFiles()).isEqualTo(files);
     }
 
     @Test
