@@ -657,6 +657,37 @@ class SchemaEvolutionReadTest(unittest.TestCase):
             {'b': 'b1', 'k': 1, 'a': 'a1'},
             {'b': 'b2', 'k': 2, 'a': 'a2'}])
 
+    @pytest.mark.usefixtures("python_catalog")
+    def test_snapshot_file_pruning_after_column_reorder(self):
+        name = 'default.evo_position_filter'
+        data = pa.table({
+            'id': [1, 2],
+            's': ['app-east', None],
+            'other': ['K4-west', 'K4-west'],
+        })
+        schema = Schema.from_pyarrow_schema(data.schema, options={'file.format': 'parquet'})
+        self.catalog.create_table(name, schema, False)
+        self._write(self.catalog.get_table(name), data)
+
+        self.catalog.alter_table(
+            name, [SchemaChange.update_column_position(Move.after('other', 'id'))], False)
+        current = self.catalog.get_table(name)
+        snapshot = current.copy({'scan.snapshot-id': '1'})
+
+        for source, index in [(current, 2), (snapshot, 1)]:
+            pb = source.new_read_builder().new_predicate_builder()
+            for predicate, files, ids in [
+                (pb.equal('s', 'app-east'), 1, [1]),
+                (pb.is_null('s'), 1, [2]),
+                (pb.equal('s', 'K4-west'), 0, []),
+            ]:
+                with self.subTest(index=index, predicate=predicate):
+                    read = snapshot.new_read_builder().with_filter(predicate)
+                    splits = self._scan_table(read)
+                    self.assertEqual(sum(len(split.files) for split in splits), files)
+                    self.assertEqual(read.new_read().to_arrow(splits)['id'].to_pylist(), ids)
+                    self.assertEqual(predicate.index, index)
+
     def test_evolution_multi_version_chain(self):
         # A8: chain schema versions (add + type promotion), writing one batch
         # per version then reading across all of them. Rename across versions
