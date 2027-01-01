@@ -880,8 +880,9 @@ def test_append_preserves_source_episode_stats(setup):
         dataset.close()
 
 
+@pytest.mark.parametrize("combined", [False, True])
 @pytest.mark.parametrize("complete", [False, True])
-def test_episode_stats_require_full_coverage(setup, complete):
+def test_episode_stats_require_full_coverage(setup, complete, combined):
     from pypaimon.multimodal.lerobot import dataset as dataset_module
 
     pytest.importorskip("datasets")
@@ -901,7 +902,9 @@ def test_episode_stats_require_full_coverage(setup, complete):
                                            pa.array([column[0].as_py(), None], type=column.type))
     pq.write_table(episodes, path)
     conn.load_from_lerobot("robot", sources[0])
-    with closing(pm.PaimonLeRobotDataset(conn.get_table("robot_frames"), dataset_index=0)) as reader:
+    table = conn.get_table("robot_frames")
+    dataset = LegacyMultiDataset(table) if combined else pm.PaimonLeRobotDataset(table, dataset_index=0)
+    with closing(dataset) as reader:
         with patch.object(dataset_module, "_local_frame_control_stats",
                           wraps=dataset_module._local_frame_control_stats) as scan:
             actual = reader.meta.stats["index"]
@@ -911,7 +914,8 @@ def test_episode_stats_require_full_coverage(setup, complete):
 
 
 @pytest.mark.parametrize("second_id", [10, 17])
-def test_combined_single_source_sparse_task_stats(setup, second_id):
+@pytest.mark.parametrize("missing_index", [False, True])
+def test_combined_single_source_sparse_task_stats(setup, second_id, missing_index):
     from pypaimon.multimodal.lerobot import dataset as dataset_module
 
     pytest.importorskip("datasets")
@@ -925,6 +929,8 @@ def test_combined_single_source_sparse_task_stats(setup, second_id):
     pq.write_table(frames.set_column(frames.schema.get_field_index("task_index"), "task_index", pa.array(ids)), path)
     path = root / "meta/stats.json"
     stats = json.loads(path.read_text())
+    if missing_index:
+        del stats["index"]
     stats["task_index"] = _batch_stats(ids)
     path.write_text(json.dumps(stats))
     conn.load_from_lerobot("robot", sources[0])
@@ -933,7 +939,8 @@ def test_combined_single_source_sparse_task_stats(setup, second_id):
         assert actual == [0, 0, 1, 1, 1]
         with patch.object(dataset_module, "_frame_control_stats", wraps=dataset_module._frame_control_stats) as scan:
             summary = reader.meta.stats["task_index"]
-            assert scan.call_count == int(second_id != 10)
+            assert scan.call_count == int(missing_index or second_id != 10)
+            np.testing.assert_allclose(reader.meta.stats["index"]["mean"], [2.0])
         for key, value in _batch_stats(actual).items():
             np.testing.assert_allclose(summary[key], value)
 

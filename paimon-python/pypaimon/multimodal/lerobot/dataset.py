@@ -1339,6 +1339,8 @@ def _load_dataset(table, tag_name):
     metadata._source_vocabulary_maps = source_vocabulary_maps
     if merge_stats:
         metadata._stats_loader = partial(_merged_source_stats, source_rows, frames, source_vocabulary_maps)
+    elif source_local_layout and stats is not None and _missing_control_stats(info, stats):
+        metadata._stats_loader = partial(_local_source_stats, source_rows[0], episodes_table, frames)
     metadata._compress_episodes = True
     return frames, metadata
 
@@ -1418,12 +1420,16 @@ def _load_source_dataset(table, tag_name, dataset_index, dataset_id, _group=None
     return frames, metadata
 
 
+def _missing_control_stats(info, stats):
+    return [name for name in _CONTROLS if name in info["features"] and name not in stats]
+
+
 def _local_source_stats(source, episodes_table, frames_table=None):
     if source["stats"] is None:
         return None
     stats = json.loads(source["stats"])
     info = json.loads(source["info"])
-    missing = [name for name in _CONTROLS if name in info["features"] and name not in stats]
+    missing = _missing_control_stats(info, stats)
     # Without a subtask vocabulary only Frames reliably carry the raw IDs.
     episode_fields = [name for name in missing if name != "subtask_index" or source.get("subtasks")]
     if episode_fields and {"dataset_id", "length", "stats"}.issubset(_target_schema(episodes_table).names):
@@ -1668,7 +1674,7 @@ def _merged_source_stats(sources, frames_table, vocabulary_maps):
 
     scan = {}
     for name, shifts in offsets.items():
-        if shifts == [0]:
+        if shifts == [0] and name in merged:
             continue
         parts = []
         for stats, shift, (info, *_) in zip(decoded, shifts, ranges):
