@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from contextlib import ExitStack
 from copy import copy
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -333,25 +334,47 @@ class ScanQuery:
 
         Unresolved blob-view columns are not supported and raise ``ValueError``.
         """
-        builder, scalar, blobs = self._blob_read_builder(columns)
-        read = builder.new_read()
-        batch = read.to_arrow(builder.new_scan().plan(), blob_parallelism=parallelism)
-        return batch.select(scalar), read._execution.materialize_blobs(batch, blobs, parallelism=parallelism)
+        result, = self._iter_blobs(*self._blob_read_builder(columns), parallelism, streaming=False)
+        return result
 
     def stream_blobs(self, columns=None, *, parallelism: int = 64):
         """Memory-bounded streaming variant of :meth:`read_blobs`, with the same
         return shape per Arrow batch and one-batch peak memory.
         """
         # Validate eagerly so a bad column raises here, not on the first next().
-        builder, scalar, blobs = self._blob_read_builder(columns)
-        return self._iter_blobs(builder, scalar, blobs, parallelism)
+        return self._iter_blobs(*self._blob_read_builder(columns), parallelism, streaming=True)
 
-    @staticmethod
-    def _iter_blobs(builder, scalar, blobs, parallelism):
+    def _iter_blobs(self, builder, scalar, blobs, parallelism, *, streaming):
+        from pypaimon.multimodal.blob_read import fetch_blob_bodies, read_payloads
+        from pypaimon.utils.arrow_utils import as_array
+
+        table = builder.table
         read = builder.new_read()
-        with read._to_managed_arrow_batch_reader(builder.new_scan().plan(), blob_parallelism=parallelism) as reader:
-            for batch in reader:
-                yield batch.select(scalar), read._execution.materialize_blobs(batch, blobs, parallelism=parallelism)
+        plan = builder.new_scan().plan()
+        descriptors = table._read.blob_as_descriptor
+        if descriptors:
+            maps, arrays = self._nested_blob_columns()
+            known = table.options.blob_descriptor_fields()
+        else:
+            # Native payload reads leave only video frames as descriptors.
+            videos = table.options.video_frame_fields().intersection(blobs)
+
+        with ExitStack() as stack:
+            if streaming:
+                batches = stack.enter_context(read._to_managed_arrow_batch_reader(plan, blob_parallelism=parallelism))
+            else:
+                batches = (read.to_arrow(plan, blob_parallelism=parallelism),)
+            for batch in batches:
+                columns = {name: batch.column(index) for name, index in blobs.items()}
+                if descriptors:
+                    bodies = fetch_blob_bodies(table.file_io, columns, list(columns), parallelism,
+                                               maps, arrays, descriptor_cols=known)
+                else:
+                    frames = {name: as_array(columns.pop(name)) for name in videos}
+                    bodies = {name: column.to_pylist() for name, column in columns.items()}
+                    if frames:
+                        bodies.update(read_payloads(table.file_io, frames, parallelism))
+                yield batch.select(scalar), bodies
 
     def _descriptor_scan(self):
         table = self._table.copy({CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true"})

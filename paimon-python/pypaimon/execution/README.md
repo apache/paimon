@@ -422,8 +422,11 @@ captured group once and return references to the deletion batches.
 
 Native primary-key batch searches pass all selections to Rust. Compatible
 lookups share reads of overlapping files and retain per-query row limits.
-Native BLOB batches pass Arrow ARRAYs and MAPs to FileIO with scalar columns.
-The backend reads visible children and restores row boundaries and MAP keys.
+Native multimodal scans read ordinary BLOB payloads directly from Arrow,
+including ARRAY and MAP values. Video frames remain descriptors. Both batch
+and streaming reads fetch those frames together through `FileIO.read_blobs()`.
+Python execution fetches descriptor columns in one batch and restores row
+boundaries and MAP keys.
 
 Both backends plan a single lightweight `SystemSplit`. Its row count of one
 represents a task. The reader materializes the metadata and applies filters

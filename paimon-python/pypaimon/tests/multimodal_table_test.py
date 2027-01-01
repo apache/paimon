@@ -186,6 +186,13 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertEqual([b"image-0", b"image-1", b"image-2", b"image-3"], images["image"])
         _, videos = table.scan().where("id < 2").read_blobs("video")
         self.assertEqual([b"complete-video-payload"] * 2, videos["video"])
+        # Payload scans still return video descriptors. Ordinary BLOBs must
+        # retain their bytes when both kinds of column are read together.
+        mixed = table.scan().where("id < 2")
+        for scalars, bodies in [mixed.read_blobs(), *mixed.stream_blobs()]:
+            ids = scalars.column("id").to_pylist()
+            self.assertEqual([("image-%d" % i).encode() for i in ids], bodies["image"])
+            self.assertEqual([b"complete-video-payload"] * len(ids), bodies["video"])
         for options in ({"scan.snapshot-id": str(snapshot.id)}, {"scan.tag-name": "after_old_append"}):
             with self.subTest(options=options):
                 historical = table.raw_table.copy(options)

@@ -194,8 +194,17 @@ class TestStreamFactory:
         with patch.object(mock_scan_table, '_native_table', create=True) as native_table:
             configured = native_table.return_value.new_read_builder.return_value.with_read_type.return_value
             configured.new_stream_scan.return_value = native
-            scan = StreamReadBuilder(mock_scan_table).new_streaming_scan()
+            bucket_filter = MagicMock(return_value=True)
+            scan = (StreamReadBuilder(mock_scan_table)
+                    .with_poll_interval_ms(250)
+                    .with_bucket_filter(bucket_filter)
+                    .with_consumer_id("reader")
+                    .new_streaming_scan())
             assert scan is native
+            configured.new_stream_scan.assert_called_once_with()
+            assert scan.poll_interval == 0.25
+            native.with_bucket_filter.assert_called_once_with(bucket_filter)
+            native.with_consumer_id.assert_called_once_with("reader")
         with patch('pypaimon.execution.python.read.streaming_table_scan.FileScanner') as python_planner:
             with pytest.raises(LookupError) as caught:
                 scan.plan()

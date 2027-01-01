@@ -64,8 +64,13 @@ def stream_scan(table, *, predicate, read_type, poll_interval_ms, bucket_filter,
         builder = table._native_table().new_read_builder().with_read_type(read_type)
         if predicate is not None:
             builder.with_filter(predicate)
-        return builder.new_stream_scan(poll_interval_ms=poll_interval_ms, bucket_filter=bucket_filter,
-                                       consumer_id=consumer_id)
+        scan = builder.new_stream_scan()
+        scan.poll_interval = poll_interval_ms / 1000.0
+        if bucket_filter is not None:
+            scan.with_bucket_filter(bucket_filter)
+        if consumer_id is not None:
+            scan.with_consumer_id(consumer_id)
+        return scan
     except Exception as error:
         runtime.propagate_fork_safety_error(error)
         raise
