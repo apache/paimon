@@ -1019,20 +1019,23 @@ def test_combined_control_stats_use_source_offsets_without_scan(setup, monkeypat
         reader.close()
 
 
-@pytest.mark.parametrize("missing_index", [False, True])
-def test_reader_control_stats_are_lazy_cached_and_snapshot_bound(setup, monkeypatch, tmp_path, missing_index):
+@pytest.mark.parametrize("case", ["reordered_tasks", "missing_index", "null_min"])
+def test_reader_control_stats_are_lazy_cached_and_snapshot_bound(setup, monkeypatch, tmp_path, case):
     pytest.importorskip("datasets")
     pytest.importorskip("torch")
     from pypaimon.multimodal.lerobot import dataset as dataset_module
 
     conn, sources = setup
-    if missing_index:
+    if case == "reordered_tasks":
+        sources[1] = source(tmp_path / "reordered", tasks=("place", "pick"))
+    else:
         path = tmp_path / "b/meta/stats.json"
         summary = json.loads(path.read_text())
-        del summary["index"]
+        if case == "missing_index":
+            del summary["index"]
+        else:
+            summary["index"]["min"] = None
         path.write_text(json.dumps(summary))
-    else:
-        sources[1] = source(tmp_path / "reordered", tasks=("place", "pick"))
     conn.load_from_lerobot("robot", sources, tag_name="before")
     original = dataset_module._frame_control_stats
     scans = []
@@ -1051,9 +1054,10 @@ def test_reader_control_stats_are_lazy_cached_and_snapshot_bound(setup, monkeypa
         stats = reader.meta.stats
         assert stats["index"]["mean"] == pytest.approx([4.5])
         assert stats["index"]["count"].tolist() == [10]
+        assert stats["index"]["min"].tolist() == [0]
         assert reader.meta.stats is stats
-        assert scans == [["index" if missing_index else "task_index"]]
-        assert stats["task_index"]["mean"] == pytest.approx([1.1 if missing_index else 0.5])
+        assert scans == [["task_index" if case == "reordered_tasks" else "index"]]
+        assert stats["task_index"]["mean"] == pytest.approx([0.5 if case == "reordered_tasks" else 1.1])
         assert "_stats_loader" not in reader.meta.__getstate__()
         assert len(scans) == 1
     finally:

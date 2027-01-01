@@ -1685,7 +1685,8 @@ def _merged_source_stats(sources, frames_table, vocabulary_maps):
             if name not in info["features"]:
                 continue
             summary = stats.get(name)
-            if (shift is None or not isinstance(summary, dict) or not all(k in summary for k in _STATS)
+            if (shift is None or not isinstance(summary, dict)
+                    or any(summary.get(key) is None for key in _STATS)
                     or summary["count"] != [info["total_frames"]]):
                 if name in vocabulary_maps:
                     scan[name] = _vocabulary_lookup(vocabulary_maps[name])
