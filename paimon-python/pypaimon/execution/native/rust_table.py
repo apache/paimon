@@ -47,10 +47,6 @@ class RustTable(SchemaTable):
             # REST can omit the object columns. Rust supplies the fixed metadata schema.
             self._set_schema(self._native_table().schema())
 
-    def _set_schema(self, schema):
-        super()._set_schema(schema)
-        self._public_schema = None
-
     @property
     def table_schema(self):
         # Python field consumers expect DataField.type and logical bucket keys.
@@ -61,7 +57,8 @@ class RustTable(SchemaTable):
 
     @table_schema.setter
     def table_schema(self, schema):
-        self._set_schema(schema)
+        self._schema = schema
+        self._public_schema = None
 
     def _arrow_schema(self):
         from pypaimon_rust import TableSchema

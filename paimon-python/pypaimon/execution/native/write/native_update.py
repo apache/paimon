@@ -18,6 +18,7 @@
 """Native row-ID updates for data-evolution tables."""
 
 from pypaimon.common.projection_parser import parse_projection
+from pypaimon.common.read_projection import table_read_fields
 from pypaimon.execution.common.merge_inputs import check_merge_backend, _is_table_like
 from pypaimon.execution.common.write import BatchUpdate, StreamUpdate
 from pypaimon.execution.native.write.builder import prepare_native
@@ -43,7 +44,12 @@ def worker_update(table, commit_user, plan, *, columns=None, stream=False):
 def shard_updator(table, update, projection, shard, shard_count):
     if projection is None:
         return update.new_shard_updator(shard, shard_count).with_pyarrow_reader()
-    # Use the reader's nullable runtime fields even for top-level nested columns.
+    if isinstance(projection, (list, tuple)):
+        names = set(projection)
+        if len(names) == len(projection) and names.issubset(field.name for field in table_read_fields(table)):
+            return update.new_shard_updator(shard, shard_count, projection=projection).with_pyarrow_reader()
+
+    # Aliases, repeated columns and nested paths need a separate output mapping.
     fields, output = parse_projection(table, projection)
     return update.new_shard_updator(shard, shard_count, read_type=fields).with_pyarrow_reader(output.columns)
 
