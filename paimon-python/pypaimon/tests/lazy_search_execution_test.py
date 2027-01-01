@@ -403,9 +403,14 @@ def test_native_search_passes_sdk_handles_through_unchanged(search_table, family
 @pytest.mark.parametrize('family', ['vector', 'batch', 'text'])
 def test_sdk_handles_transport_without_importing_python_execution(search_table, family):
     sdk = pytest.importorskip('pypaimon_rust')
-    scan_factory, read_factory = _factories(_builder(search_table, family), family)
+    request = _builder(search_table, family)
+    scan_factory, read_factory = _factories(request, family)
     with _forbid_python_execution():
         scan, reader = pickle.loads(pickle.dumps((scan_factory(), read_factory())))
+        restored = pickle.loads(pickle.dumps(request))
+        assert restored._execution is None
+        _, restored_read = _factories(restored, family)
+        assert type(restored_read()) is type(reader)
         assert type(scan) is (sdk.FullTextScan if family == 'text' else sdk.VectorScan)
         assert type(reader) is {'text': sdk.FullTextRead, 'batch': sdk.BatchVectorRead,
                                 'vector': sdk.VectorRead}[family]

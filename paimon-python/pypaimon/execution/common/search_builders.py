@@ -38,6 +38,10 @@ class SearchFilters:
 
     _execution = None
 
+    def __getstate__(self):
+        # Workers rebuild the local SDK builder from the captured request.
+        return {key: value for key, value in vars(self).items() if key != '_execution'}
+
     def _changed(self):
         # Previously issued scans and readers keep their captured configuration.
         self._execution = None
