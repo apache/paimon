@@ -19,6 +19,7 @@
 package org.apache.paimon.hive.clone;
 
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.client.ClientPool;
 import org.apache.paimon.factories.FactoryUtil;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.partition.PartitionPredicate;
@@ -27,6 +28,7 @@ import org.apache.paimon.types.RowType;
 import org.apache.hadoop.hive.metastore.IMetaStoreClient;
 import org.apache.hadoop.hive.metastore.api.FieldSchema;
 import org.apache.hadoop.hive.metastore.api.Table;
+import org.apache.thrift.TException;
 
 import javax.annotation.Nullable;
 
@@ -41,6 +43,17 @@ public interface HiveCloneExtractor {
     List<FieldSchema> extractSchema(
             IMetaStoreClient client, Table hiveTable, String database, String table)
             throws Exception;
+
+    /** Borrows a client for the duration of schema extraction. */
+    default List<FieldSchema> extractSchema(
+            ClientPool<IMetaStoreClient, TException> clients,
+            Table hiveTable,
+            String database,
+            String table)
+            throws Exception {
+        return HiveCloneUtils.runExtractor(
+                clients, client -> extractSchema(client, hiveTable, database, table));
+    }
 
     List<HivePartitionFiles> extractFiles(
             Map<String, String> catalogOptions,
@@ -82,6 +95,58 @@ public interface HiveCloneExtractor {
                 partitionRowType,
                 defaultPartitionName,
                 predicate);
+    }
+
+    default List<HivePartitionFiles> extractFiles(
+            Map<String, String> catalogOptions,
+            ClientPool<IMetaStoreClient, TException> clients,
+            Table table,
+            FileIO fileIO,
+            Identifier identifier,
+            RowType partitionRowType,
+            String defaultPartitionName,
+            @Nullable PartitionPredicate predicate)
+            throws Exception {
+        return extractFiles(
+                catalogOptions,
+                clients,
+                table,
+                fileIO,
+                identifier,
+                partitionRowType,
+                defaultPartitionName,
+                predicate,
+                false);
+    }
+
+    /**
+     * Borrows a client for the entire call to the original extractor. Override this method to
+     * release the client before listing files.
+     */
+    default List<HivePartitionFiles> extractFiles(
+            Map<String, String> catalogOptions,
+            ClientPool<IMetaStoreClient, TException> clients,
+            Table table,
+            FileIO fileIO,
+            Identifier identifier,
+            RowType partitionRowType,
+            String defaultPartitionName,
+            @Nullable PartitionPredicate predicate,
+            boolean recursive)
+            throws Exception {
+        return HiveCloneUtils.runExtractor(
+                clients,
+                client ->
+                        extractFiles(
+                                catalogOptions,
+                                client,
+                                table,
+                                fileIO,
+                                identifier,
+                                partitionRowType,
+                                defaultPartitionName,
+                                predicate,
+                                recursive));
     }
 
     List<String> extractPartitionKeys(Table table);

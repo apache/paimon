@@ -23,6 +23,8 @@ import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.hive.HiveCatalog;
+import org.apache.paimon.hive.pool.TestingHiveClientPool;
+import org.apache.paimon.migrate.Migrator;
 import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.Options;
 
@@ -82,22 +84,18 @@ class HiveMigratorTest {
 
             HiveCatalog spyCatalog = spy(catalog);
             IMetaStoreClient spyClient = spy(client);
-            doReturn(spyClient).when(spyCatalog).getHmsClient();
+            doReturn(new TestingHiveClientPool(spyClient)).when(spyCatalog).clients();
 
-            new HiveMigrator(
-                            spyCatalog,
-                            DATABASE,
-                            TABLE,
-                            DATABASE,
-                            TABLE + "_paimon",
-                            1,
-                            new HashMap<>())
-                    .executeMigrate();
+            List<Migrator> migrators =
+                    HiveMigrator.databaseMigrators(spyCatalog, DATABASE, new HashMap<>(), 1);
+            assertThat(migrators).hasSize(1);
+            migrators.get(0).executeMigrate();
 
             // a max_parts of Short.MAX_VALUE would silently drop partitions beyond 32767
             verify(spyClient).listPartitions(eq(DATABASE), eq(TABLE), eq((short) -1));
             verify(spyClient, never()).listPartitions(eq(DATABASE), eq(TABLE), eq(Short.MAX_VALUE));
-            assertThat(catalog.getTable(Identifier.create(DATABASE, TABLE + "_paimon")))
+            assertThat(client.tableExists(DATABASE, TABLE)).isFalse();
+            assertThat(catalog.getTable(Identifier.create(DATABASE, TABLE + "_paimon_")))
                     .isNotNull();
         }
     }

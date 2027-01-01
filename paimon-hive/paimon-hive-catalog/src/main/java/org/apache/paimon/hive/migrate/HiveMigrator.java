@@ -21,6 +21,7 @@ package org.apache.paimon.hive.migrate;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.client.ClientPool;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryWriter;
 import org.apache.paimon.fs.FileIO;
@@ -40,7 +41,6 @@ import org.apache.paimon.types.RowType;
 import org.apache.hadoop.hive.metastore.IMetaStoreClient;
 import org.apache.hadoop.hive.metastore.api.FieldSchema;
 import org.apache.hadoop.hive.metastore.api.Partition;
-import org.apache.hadoop.hive.metastore.api.PrimaryKeysRequest;
 import org.apache.hadoop.hive.metastore.api.Table;
 import org.apache.thrift.TException;
 import org.slf4j.Logger;
@@ -58,8 +58,10 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.PARTITION_DEFAULT_NAME;
+import static org.apache.paimon.hive.HiveTableUtils.checkPrimaryKey;
 import static org.apache.paimon.hive.HiveTypeUtils.toPaimonType;
 import static org.apache.paimon.hive.clone.HiveCloneUtils.HIDDEN_PATH_FILTER;
+import static org.apache.paimon.hive.clone.HiveCloneUtils.defaultPartitionName;
 import static org.apache.paimon.hive.clone.HiveCloneUtils.parseFormat;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.ThreadPoolUtils.createCachedThreadPool;
@@ -74,7 +76,6 @@ public class HiveMigrator implements Migrator {
 
     private final FileIO fileIO;
     private final HiveCatalog hiveCatalog;
-    private final IMetaStoreClient client;
     private final String sourceDatabase;
     private final String sourceTable;
     private final String targetDatabase;
@@ -93,7 +94,6 @@ public class HiveMigrator implements Migrator {
             Map<String, String> options) {
         this.hiveCatalog = hiveCatalog;
         this.fileIO = hiveCatalog.fileIO();
-        this.client = hiveCatalog.getHmsClient();
         this.sourceDatabase = sourceDatabase;
         this.sourceTable = sourceTable;
         this.targetDatabase = targetDatabase;
@@ -107,9 +107,10 @@ public class HiveMigrator implements Migrator {
             String sourceDatabase,
             Map<String, String> options,
             Integer parallelism) {
-        IMetaStoreClient client = hiveCatalog.getHmsClient();
         try {
-            return client.getAllTables(sourceDatabase).stream()
+            List<String> tables =
+                    hiveCatalog.clients().run(client -> client.getAllTables(sourceDatabase));
+            return tables.stream()
                     .map(
                             sourceTable ->
                                     new HiveMigrator(
@@ -123,6 +124,9 @@ public class HiveMigrator implements Migrator {
                     .collect(Collectors.toList());
         } catch (TException e) {
             throw new RuntimeException(e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("Interrupted in call to getAllTables " + sourceDatabase, e);
         }
     }
 
@@ -133,13 +137,14 @@ public class HiveMigrator implements Migrator {
 
     @Override
     public void executeMigrate() throws Exception {
-        if (!client.tableExists(sourceDatabase, sourceTable)) {
+        ClientPool<IMetaStoreClient, TException> clients = hiveCatalog.clients();
+        if (!clients.run(client -> client.tableExists(sourceDatabase, sourceTable))) {
             throw new RuntimeException("Source hive table does not exist");
         }
 
-        Table sourceHiveTable = client.getTable(sourceDatabase, sourceTable);
+        Table sourceHiveTable = clients.run(client -> client.getTable(sourceDatabase, sourceTable));
         Map<String, String> properties = new HashMap<>(sourceHiveTable.getParameters());
-        checkPrimaryKey();
+        clients.execute(client -> checkPrimaryKey(client, sourceDatabase, sourceTable));
 
         // create paimon table if not exists
         Identifier identifier = Identifier.create(targetDatabase, targetTable);
@@ -148,12 +153,10 @@ public class HiveMigrator implements Migrator {
         try {
             hiveCatalog.getTable(identifier);
         } catch (Catalog.TableNotExistException e) {
-            String defaultPartitionName =
-                    client.getConfigValue(
-                            "hive.exec.default.partition.name", "__HIVE_DEFAULT_PARTITION__");
+            String defaultPartitionName = defaultPartitionName(hiveCatalog);
             Schema schema =
                     from(
-                            client.getSchema(sourceDatabase, sourceTable),
+                            clients.run(client -> client.getSchema(sourceDatabase, sourceTable)),
                             sourceHiveTable.getPartitionKeys(),
                             properties,
                             defaultPartitionName);
@@ -175,7 +178,10 @@ public class HiveMigrator implements Migrator {
                                 fileIO, sourceHiveTable, paimonTable, rollBack));
             } else {
                 List<Partition> partitions =
-                        client.listPartitions(sourceDatabase, sourceTable, (short) -1);
+                        clients.run(
+                                client ->
+                                        client.listPartitions(
+                                                sourceDatabase, sourceTable, (short) -1));
                 if (!partitions.isEmpty()) {
                     tasks.addAll(
                             importPartitionedTableTask(
@@ -222,7 +228,7 @@ public class HiveMigrator implements Migrator {
 
         // if all success, drop the origin table according the delete field
         if (deleteOriginTable) {
-            client.dropTable(sourceDatabase, sourceTable, true, true);
+            clients.execute(client -> client.dropTable(sourceDatabase, sourceTable, true, true));
         }
     }
 
@@ -232,18 +238,6 @@ public class HiveMigrator implements Migrator {
         Identifier sourceTableId = Identifier.create(sourceDatabase, sourceTable);
         LOG.info("Last step: rename {} to {}.", targetTableId, sourceTableId);
         hiveCatalog.renameTable(targetTableId, sourceTableId, ignoreIfNotExists);
-    }
-
-    private void checkPrimaryKey() throws Exception {
-        PrimaryKeysRequest primaryKeysRequest = new PrimaryKeysRequest(sourceDatabase, sourceTable);
-        try {
-            if (!client.getPrimaryKeys(primaryKeysRequest).isEmpty()) {
-                throw new IllegalArgumentException("Can't migrate primary key table yet.");
-            }
-        } catch (Exception e) {
-            LOG.warn(
-                    "Your Hive version is low which not support get_primary_keys, skip primary key check firstly!");
-        }
     }
 
     private void checkPaimonTable(FileStoreTable paimonTable) {

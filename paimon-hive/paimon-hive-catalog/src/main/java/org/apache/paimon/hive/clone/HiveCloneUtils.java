@@ -19,23 +19,23 @@
 package org.apache.paimon.hive.clone;
 
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.client.ClientPool;
 import org.apache.paimon.fs.FileStatus;
 import org.apache.paimon.hive.HiveCatalog;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.Either;
 
 import org.apache.commons.collections.CollectionUtils;
 import org.apache.hadoop.hive.metastore.IMetaStoreClient;
 import org.apache.hadoop.hive.metastore.api.Database;
 import org.apache.hadoop.hive.metastore.api.FieldSchema;
 import org.apache.hadoop.hive.metastore.api.Partition;
-import org.apache.hadoop.hive.metastore.api.PrimaryKeysRequest;
 import org.apache.hadoop.hive.metastore.api.SerDeInfo;
 import org.apache.hadoop.hive.metastore.api.StorageDescriptor;
 import org.apache.hadoop.hive.metastore.api.Table;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import org.apache.thrift.TException;
 
 import javax.annotation.Nullable;
 
@@ -49,12 +49,11 @@ import java.util.Set;
 import java.util.function.Predicate;
 
 import static org.apache.paimon.CoreOptions.PARTITION_DEFAULT_NAME;
+import static org.apache.paimon.hive.HiveTableUtils.checkPrimaryKey;
 import static org.apache.paimon.hive.HiveTypeUtils.toPaimonType;
 
 /** Utils for cloning Hive table to Paimon table. */
 public class HiveCloneUtils {
-
-    private static final Logger LOG = LoggerFactory.getLogger(HiveCloneUtils.class);
 
     public static final Predicate<FileStatus> HIDDEN_PATH_FILTER =
             p -> !p.getPath().getName().startsWith("_") && !p.getPath().getName().startsWith(".");
@@ -63,8 +62,7 @@ public class HiveCloneUtils {
 
     public static Map<String, String> getDatabaseOptions(
             HiveCatalog hiveCatalog, String databaseName) throws Exception {
-        IMetaStoreClient client = hiveCatalog.getHmsClient();
-        Database database = client.getDatabase(databaseName);
+        Database database = hiveCatalog.clients().run(client -> client.getDatabase(databaseName));
         Map<String, String> paimonOptions = new HashMap<>();
         if (database.getDescription() != null) {
             paimonOptions.put("comment", database.getDescription());
@@ -85,10 +83,10 @@ public class HiveCloneUtils {
         if (CollectionUtils.isNotEmpty(excludedTables)) {
             excludedTableSet.addAll(excludedTables);
         }
-        IMetaStoreClient client = hiveCatalog.getHmsClient();
+        ClientPool<IMetaStoreClient, TException> clients = hiveCatalog.clients();
         List<Identifier> results = new ArrayList<>();
-        for (String database : client.getAllDatabases()) {
-            for (String table : client.getAllTables(database)) {
+        for (String database : clients.run(IMetaStoreClient::getAllDatabases)) {
+            for (String table : clients.run(client -> client.getAllTables(database))) {
                 Identifier identifier = Identifier.create(database, table);
                 if (excludedTableSet.contains(identifier.getFullName())) {
                     continue;
@@ -116,9 +114,8 @@ public class HiveCloneUtils {
         if (CollectionUtils.isNotEmpty(excludedTables)) {
             excludedTableSet.addAll(excludedTables);
         }
-        IMetaStoreClient client = hiveCatalog.getHmsClient();
         List<Identifier> results = new ArrayList<>();
-        for (String table : client.getAllTables(database)) {
+        for (String table : hiveCatalog.clients().run(client -> client.getAllTables(database))) {
             Identifier identifier = Identifier.create(database, table);
             if (excludedTableSet.contains(identifier.getFullName())) {
                 continue;
@@ -142,11 +139,10 @@ public class HiveCloneUtils {
      */
     public static void checkCopyFilesSupported(
             HiveCatalog hiveCatalog, List<Identifier> identifiers) throws Exception {
-        IMetaStoreClient client = hiveCatalog.getHmsClient();
         List<String> errors = new ArrayList<>();
         for (Identifier identifier : identifiers) {
             Table hiveTable =
-                    client.getTable(identifier.getDatabaseName(), identifier.getObjectName());
+                    getTable(hiveCatalog, identifier.getDatabaseName(), identifier.getObjectName());
             try {
                 HiveCloneExtractor.getExtractor(hiveTable).extractOptions(hiveTable, true);
             } catch (UnsupportedOperationException e) {
@@ -163,8 +159,12 @@ public class HiveCloneUtils {
     /** The partition value Hive uses for null. */
     public static String defaultPartitionName(HiveCatalog hiveCatalog) throws Exception {
         return hiveCatalog
-                .getHmsClient()
-                .getConfigValue("hive.exec.default.partition.name", "__HIVE_DEFAULT_PARTITION__");
+                .clients()
+                .run(
+                        client ->
+                                client.getConfigValue(
+                                        "hive.exec.default.partition.name",
+                                        "__HIVE_DEFAULT_PARTITION__"));
     }
 
     /**
@@ -178,21 +178,13 @@ public class HiveCloneUtils {
         String database = identifier.getDatabaseName();
         String table = identifier.getObjectName();
 
-        IMetaStoreClient client = hiveCatalog.getHmsClient();
         // check primary key
-        PrimaryKeysRequest primaryKeysRequest = new PrimaryKeysRequest(database, table);
-        try {
-            if (!client.getPrimaryKeys(primaryKeysRequest).isEmpty()) {
-                throw new IllegalArgumentException("Can't migrate primary key table yet.");
-            }
-        } catch (Exception e) {
-            LOG.warn(
-                    "Your Hive version is low which not support get_primary_keys, skip primary key check firstly!");
-        }
+        hiveCatalog.clients().execute(client -> checkPrimaryKey(client, database, table));
 
-        Table hiveTable = client.getTable(database, table);
+        Table hiveTable = getTable(hiveCatalog, database, table);
         HiveCloneExtractor extractor = HiveCloneExtractor.getExtractor(hiveTable);
-        List<FieldSchema> fields = extractor.extractSchema(client, hiveTable, database, table);
+        List<FieldSchema> fields =
+                extractor.extractSchema(hiveCatalog.clients(), hiveTable, database, table);
         List<String> partitionKeys = extractor.extractPartitionKeys(hiveTable);
         Map<String, String> options = extractor.extractOptions(hiveTable, copyFiles);
         if (hiveTable.isSetPartitionKeys()) {
@@ -240,13 +232,12 @@ public class HiveCloneUtils {
             @Nullable PartitionPredicate predicate,
             boolean recursive)
             throws Exception {
-        IMetaStoreClient client = hiveCatalog.getHmsClient();
         Table sourceTable =
-                client.getTable(identifier.getDatabaseName(), identifier.getTableName());
+                getTable(hiveCatalog, identifier.getDatabaseName(), identifier.getTableName());
         return HiveCloneExtractor.getExtractor(sourceTable)
                 .extractFiles(
                         hiveCatalog.options(),
-                        hiveCatalog.getHmsClient(),
+                        hiveCatalog.clients(),
                         sourceTable,
                         hiveCatalog.fileIO(),
                         identifier,
@@ -254,6 +245,31 @@ public class HiveCloneUtils {
                         defaultPartitionName,
                         predicate,
                         recursive);
+    }
+
+    // Legacy extractors may throw checked exceptions beyond the pool's TException.
+    static <T> T runExtractor(
+            ClientPool<IMetaStoreClient, TException> clients,
+            ClientPool.Action<T, IMetaStoreClient, Exception> action)
+            throws Exception {
+        Either<Exception, T> result =
+                clients.run(
+                        client -> {
+                            try {
+                                return Either.right(action.run(client));
+                            } catch (Exception e) {
+                                return Either.left(e);
+                            }
+                        });
+        if (result.isLeft()) {
+            throw result.getLeft();
+        }
+        return result.getRight();
+    }
+
+    private static Table getTable(HiveCatalog hiveCatalog, String database, String table)
+            throws TException, InterruptedException {
+        return hiveCatalog.clients().run(client -> client.getTable(database, table));
     }
 
     @Nullable
