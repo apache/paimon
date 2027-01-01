@@ -151,12 +151,13 @@ class CliTagTest(unittest.TestCase):
         self.assertIn("Snapshot ID: 2", out)
 
     def test_get_json_format(self):
-        self._run('tag', 'create', 'db.t', 'v1')
+        self._run('tag', 'create', 'db.t', 'v1', '--snapshot-id', '1')
         out, _, code = self._run(
             'tag', 'get', 'db.t', 'v1', '--format', 'json')
         self.assertEqual(0, code)
         parsed = json.loads(out)
         self.assertEqual("v1", parsed["tagName"])
+        self.assertEqual(1, parsed["snapshot"]["id"])
 
     def test_get_not_exists(self):
         _, err, code = self._run('tag', 'get', 'db.t', 'absent')
