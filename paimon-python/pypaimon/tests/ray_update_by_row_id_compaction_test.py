@@ -423,7 +423,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
     def _check_recovery_deadline(self, expire):
         from pypaimon.ray import row_id_conflict_rewriter as rewriter
         from pypaimon.ray.update_by_row_id import _commit_update_messages
-        from pypaimon.execution.common.write import BatchWriteBuilder
+        from pypaimon.execution.python.write.builder import PythonBatchWriteBuilder
 
         target = self._create_table()
         self._write(target, self._source(ids=(1, 2)))
@@ -443,7 +443,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         clock = Mock()
         clock.monotonic.return_value = 0.0
         clock.time.side_effect = clock.monotonic
-        original, original_commit = rewriter._rewrite_group, BatchWriteBuilder.new_commit
+        original, original_commit = rewriter._rewrite_group, PythonBatchWriteBuilder.new_commit
         rewritten = []
         timeouts = []
 
@@ -462,7 +462,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         with patch.object(rewriter, 'time', clock), patch.object(
             rewriter, '_rewrite_group', side_effect=slow_rewrite,
         ) as rewrite, patch.object(
-            BatchWriteBuilder, 'new_commit', autospec=True, side_effect=open_publisher,
+            PythonBatchWriteBuilder, 'new_commit', autospec=True, side_effect=open_publisher,
         ) as publisher:
             if expire:
                 with self.assertRaisesRegex(TimeoutError, 'before snapshot publication'):
@@ -791,7 +791,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
 
     def test_row_id_update_rebases_again_after_second_compaction(self):
         from pypaimon.ray import row_id_conflict_rewriter as rewriter_module
-        from pypaimon.execution.common.write import BatchWriteBuilder
+        from pypaimon.execution.python.write.builder import PythonBatchWriteBuilder
 
         update_module = importlib.import_module('pypaimon.ray.update_by_row_id')
         target = self._create_table({
@@ -802,7 +802,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         table = self.catalog.get_table(target)
         real_apply = update_module.distributed_update_apply
         real_rewrite = rewriter_module._rewrite_updates
-        real_new_commit = BatchWriteBuilder.new_commit
+        real_new_commit = PythonBatchWriteBuilder.new_commit
         commit_users = []
         rewrites = []
 
@@ -831,7 +831,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
             rewriter_module, '_rewrite_updates', side_effect=miss_precommit_race,
         ), patch.object(
             rewriter_module, '_retry_wait', side_effect=compact_before_first_retry,
-        ), patch.object(BatchWriteBuilder, 'new_commit', new=track_commit_user):
+        ), patch.object(PythonBatchWriteBuilder, 'new_commit', new=track_commit_user):
             result = update_by_row_id(
                 target, pa.table({'_ROW_ID': [1], 'age': [99]}), self.catalog_options,
                 update_cols=['age'], num_partitions=2,

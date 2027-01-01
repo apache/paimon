@@ -31,6 +31,7 @@ from ray.data.extensions import ArrowTensorArray
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.schema.data_types import AtomicType, DataField, MultisetType
+from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.ray.datasink import PaimonDatasink
 from pypaimon.ray.write import _consume_write_results
@@ -583,14 +584,10 @@ class RaySinkTest(unittest.TestCase):
         empty = CommitMessage(partition=(), bucket=0, new_files=[])
         commit = datasink._writer_builder.new_commit()
         with patch.object(datasink._writer_builder, 'new_commit', return_value=commit), \
-                patch.object(commit, 'publisher') as publisher, \
+                patch.object(commit, '_publish') as publish, \
                 patch.object(commit, 'close', wraps=commit.close) as close:
             datasink.on_write_complete(_write_result(tasks + [[empty]]))
-            published = publisher.return_value.commit
-            published.assert_called_once()
-            messages = published.call_args[0][0]
-            self.assertEqual(len(messages), 2)
-            self.assertEqual(messages, tasks[0] + tasks[1])
+            publish.assert_called_once_with(tasks[0] + tasks[1], BATCH_COMMIT_IDENTIFIER, None)
             close.assert_called_once_with()
 
         # Test commit failure: abort should not be called

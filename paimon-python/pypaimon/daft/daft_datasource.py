@@ -132,6 +132,14 @@ def _options_to_dict(options: Any) -> dict[str, Any]:
     return dict(options.to_map())
 
 
+def _raw_file_reader(table: Table, columns: list[str] | None):
+    # Format, object and system tables use PyPaimon's split reader.
+    backend = getattr(table, "_read", None)
+    if backend is None:
+        return lambda split: None
+    return backend.raw_file_reader(table, columns)
+
+
 def _extract_catalog_options(table: Table) -> dict[str, Any]:
     # Every FileIO exposes catalog properties via ``properties`` (CachingFileIO
     # delegates to its wrapped FileIO), so no per-implementation handling needed.
@@ -515,7 +523,7 @@ class PaimonDataSource(DataSource):
         plan = read_builder.new_scan().plan()
 
         pv_cache: dict[tuple[tuple[str, Any], ...], RecordBatch | None] = {}
-        raw_files = read_table._read.raw_file_reader(read_table, read_pushdowns.task_columns)
+        raw_files = _raw_file_reader(read_table, read_pushdowns.task_columns)
 
         partitions = plan.partition_values() if self._table.partition_keys and is_native_plan(plan) else None
         if partitions is not None:
@@ -592,7 +600,7 @@ class PaimonDataSource(DataSource):
 
         from pypaimon.diagnostics.read_explain import explain_with_splits
         paimon_scan, sources = explain_with_splits(read_builder)
-        raw_files = read_table._read.raw_file_reader(read_table, read_pushdowns.task_columns)
+        raw_files = _raw_file_reader(read_table, read_pushdowns.task_columns)
 
         native_split_count = 0
         native_file_count = 0

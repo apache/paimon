@@ -38,7 +38,7 @@ class BinaryRow(InternalRow):
         self.row_kind = RowKind(self.actual_data[0])
 
     def get_field(self, index: int) -> Any:
-        from pypaimon.execution.common.generic_row_codec import GenericRowDeserializer
+        from pypaimon.common.generic_row_codec import GenericRowDeserializer
         """Get field value by index."""
         if index >= self.arity or index < 0:
             raise IndexError(f"Field index {index} out of range [0, {self.arity})")

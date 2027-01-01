@@ -69,7 +69,7 @@ class RustTablePaths(TablePaths):
         self._table = table
 
     def _partition_bytes(self, partition):
-        from pypaimon.execution.common.generic_row_codec import GenericRowSerializer
+        from pypaimon.common.generic_row_codec import GenericRowSerializer
         from pypaimon.table.row.generic_row import GenericRow
         fields = self._table.partition_keys_fields
         if len(fields) != len(partition):
@@ -86,7 +86,7 @@ class RustTablePaths(TablePaths):
 
 class RustTableMetadata(TableMetadataReader):
     def partition_spec(self, partition):
-        from pypaimon.execution.common.generic_row_codec import GenericRowSerializer
+        from pypaimon.common.generic_row_codec import GenericRowSerializer
         return dict(self._table._native_table().partition_spec(GenericRowSerializer.to_bytes(partition)))
 
     def load_system_table(self, name):
