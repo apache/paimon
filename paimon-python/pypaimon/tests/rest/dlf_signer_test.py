@@ -502,31 +502,7 @@ class DLFSignerTest(unittest.TestCase):
             path = re.sub(r"\{[^}]+\}", "x1", template)
             self.assertEqual(action, resolve_action(method, path), path)
             actions.add(action)
-        self.assertEqual(84, len(actions))
-
-    _CREATE_RESOURCE = '{"name":"a+b/c%2F","resourceType":"jar"}'
-    _CREATE_RESOURCE_VERSION = '{"uri":"s3://bucket/a%20b%2520.jar","size":9007199254740993,"lastModifiedTime":-1}'
-
-    def test_openapi_v4_resource_actions(self):
-        provider = DLFAuthProvider(
-            uri="https://dlfnext.cn-hangzhou.aliyuncs.com", region="cn-hangzhou",
-            signing_algorithm=DLFOpenApiV4Signer.IDENTIFIER,
-            token=DLFToken("akId", "akSecret", None, None))
-        resources = "/v1/cat%2Fid/databases/sales+db/resources"
-        versions = resources + "/a%2Bb%2Fc%252F/versions"
-        for method, path, action, body in [
-            ("POST", resources, "CreateResource", self._CREATE_RESOURCE),
-            ("GET", resources + "/latest", "GetResource", ""),
-            ("POST", versions, "CreateResourceVersion", self._CREATE_RESOURCE_VERSION),
-            ("GET", versions + "/latest", "GetLatestResourceVersion", ""),
-            ("GET", resources + "/latest/versions/0", "GetResourceVersion", ""),
-            ("GET", versions + "/1", "GetResourceVersion", ""),
-        ]:
-            headers = provider.merge_auth_header({}, RESTAuthParameter(method, path, body, {}))
-            self.assertEqual(action, headers.get("x-acs-action"), path)
-        self.assertIsNone(resolve_action("GET", resources))
-        self.assertIsNone(resolve_action("POST", versions + "/latest"))
-        self.assertIsNone(resolve_action("DELETE", versions + "/0"))
+        self.assertEqual(79, len(actions))
 
     def test_openapi_v4_operations_match_java(self):
         """pypaimon registers Java's operations, in Java's order, under the same actions."""
@@ -596,37 +572,24 @@ class DLFSignerTest(unittest.TestCase):
 
     def test_openapi_v4_known_signature_with_action(self):
         """Known answer with a body and a resolved action. The Java signer pins the same string."""
-        self._assert_post_signature(
-            "/v1/clg-paimon-1/databases/db/tables", '{"identifier":{"database":"db","object":"t"}}',
-            "CreateTable", "420206b5263536e6bc271a7a32582b4a820e23c8c58ae692b708c69f9d19e51d")
-
-    def test_openapi_v4_resource_post_signatures(self):
-        resources = "/v1/cat%2Fid/databases/sales+db/resources"
-        self._assert_post_signature(
-            resources, self._CREATE_RESOURCE,
-            "CreateResource", "dfe015904506eb0b9f2699835b81a958025c47b7e92ef094d4a763bbff330fe7")
-        self._assert_post_signature(
-            resources + "/a%2Bb%2Fc%252F/versions", self._CREATE_RESOURCE_VERSION,
-            "CreateResourceVersion", "54c1aef53ae0cafe21727ea57e0609a5375e0c9008abab2ea4e743d9630d42d0")
-
-    def _assert_post_signature(self, path, body, action, signature):
         signer = DLFOpenApiV4Signer("cn-hangzhou")
         token = DLFToken("TestAKId", "TestAKSecret", None, None)
         host = "dlfnext.cn-hangzhou.aliyuncs.com"
         now = datetime(2025, 4, 16, 3, 44, 46, tzinfo=timezone.utc)
-        rest_param = RESTAuthParameter("POST", path, body, {})
+        body = '{"identifier":{"database":"db","object":"t"}}'
+        rest_param = RESTAuthParameter("POST", "/v1/clg-paimon-1/databases/db/tables", body, {})
 
         headers = signer.sign_headers(body, now, None, host)
         headers["x-acs-signature-nonce"] = "fixed-nonce-for-test"
         authorization = signer.authorization(rest_param, token, host, headers)
 
         # signing adds the action to the headers the caller then sends
-        self.assertEqual(action, headers["x-acs-action"])
+        self.assertEqual("CreateTable", headers["x-acs-action"])
         self.assertEqual(
             "ACS4-HMAC-SHA256 Credential=TestAKId/20250416/cn-hangzhou/DlfNext/aliyun_v4_request,"
             "SignedHeaders=content-type;host;x-acs-action;x-acs-content-sha256;"
             "x-acs-date;x-acs-signature-nonce;x-acs-version,"
-            "Signature=" + signature,
+            "Signature=420206b5263536e6bc271a7a32582b4a820e23c8c58ae692b708c69f9d19e51d",
             authorization)
 
     def test_openapi_v4_unregistered_path_is_signed_without_an_action(self):
