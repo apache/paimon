@@ -2443,8 +2443,8 @@ public class FieldAggregatorTest {
                                                     "fields.fieldName.count-limit", "-2")),
                                     "fieldName");
             Object negAcc =
-                    negativeAgg.agg(null, new GenericArray(new Object[] {one, null, null, two}));
-            assertThat(unnest((InternalArray) negAcc, elementGetter)).containsExactly(null, two);
+                    negativeAgg.agg(null, new GenericArray(new Object[] {one, two, null, null}));
+            assertThat(unnest((InternalArray) negAcc, elementGetter)).containsExactly(two, null);
         }
     }
 
