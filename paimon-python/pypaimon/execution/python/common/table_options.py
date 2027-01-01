@@ -550,6 +550,12 @@ LOCAL_CACHE_WHITELIST = ConfigOption(
         "Comma-separated list of file types to cache. Supported values: meta, global-index, "
         "bucket-index, data, structured-data, file-index, or * for all of them."))
 
+LOCAL_CACHE_SHARED = ConfigOption(
+    "local-cache.shared", bool, default_value=False,
+    description=(
+        "Whether to share local disk block cache across processes on one node; "
+        "requires local-cache.dir and local-cache.max-size."))
+
 READ_BATCH_SIZE = ConfigOption(
     "read.batch-size", int, default_value=1024,
     description="Read batch size for any file format if it supports.")

@@ -39,6 +39,7 @@ from typing import Optional
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.file_io import FileIO, supports_pread, pread
 from pypaimon.execution.python.file_io import PythonFileIO
+from pypaimon.execution.python.filesystem.shared_disk_cache import SharedLocalDiskCacheManager
 from pypaimon.execution.python.utils.file_type import FileType
 
 
@@ -514,6 +515,12 @@ class CachingFileIO(PythonFileIO):
         cache_dir = opts.get(py_options.LOCAL_CACHE_DIR)
         max_size_opt = opts.get(py_options.LOCAL_CACHE_MAX_SIZE)
         block_size = opts.get(py_options.LOCAL_CACHE_BLOCK_SIZE).get_bytes()
+        if opts.get(py_options.LOCAL_CACHE_SHARED):
+            if cache_dir is None:
+                raise ValueError("Shared local cache requires local-cache.dir")
+            if max_size_opt is None:
+                raise ValueError("Shared local cache requires local-cache.max-size")
+            return SharedLocalDiskCacheManager(cache_dir, max_size_opt.get_bytes(), block_size)
         if cache_dir is not None:
             max_size = (max_size_opt.get_bytes() if max_size_opt is not None
                         else CachingFileIO._DEFAULT_DISK_CACHE_MAX_SIZE)
@@ -582,8 +589,11 @@ class CachingFileIO(PythonFileIO):
     def invalidate_cache(self, paths) -> None:
         """Discard cached blocks and sizes before a non-concurrent metadata replacement."""
         if self._cache is not None:
-            for path in paths:
-                self._cache.invalidate(path)
+            if hasattr(self._cache, "invalidate_paths"):
+                self._cache.invalidate_paths(paths)
+            else:
+                for path in paths:
+                    self._cache.invalidate(path)
 
     def get_file_status(self, path: str):
         return self._delegate.get_file_status(path)
