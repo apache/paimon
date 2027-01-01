@@ -55,16 +55,23 @@ public class RenamingSnapshotCommit extends SnapshotCommit {
             String branch,
             List<PartitionStatistics> statistics)
             throws Exception {
-        Path newSnapshotPath =
+        SnapshotManager target =
                 snapshotManager.branch().equals(branch)
-                        ? snapshotManager.snapshotPath(snapshot.id())
-                        : snapshotManager.copyWithBranch(branch).snapshotPath(snapshot.id());
+                        ? snapshotManager
+                        : snapshotManager.copyWithBranch(branch);
+        Path newSnapshotPath = target.snapshotPath(snapshot.id());
 
         Callable<Boolean> callable =
                 () -> {
+                    String json = snapshot.toJson();
+                    Long latest = target.latestSnapshotIdFromFileSystem();
+                    if (latest != null && latest >= snapshot.id()) {
+                        return false;
+                    }
+                    ensureValid();
                     boolean committed;
                     try {
-                        committed = fileIO.tryToWriteAtomic(newSnapshotPath, snapshot.toJson());
+                        committed = fileIO.tryToWriteAtomic(newSnapshotPath, json);
                     } catch (IOException e) {
                         // the rename may have succeeded even if the file system reports an
                         // error, check the snapshot file below
@@ -88,7 +95,7 @@ public class RenamingSnapshotCommit extends SnapshotCommit {
                     }
 
                     if (committed) {
-                        snapshotManager.commitLatestHint(snapshot.id());
+                        target.commitLatestHint(snapshot.id());
                     }
                     return committed;
                 };
@@ -97,8 +104,6 @@ public class RenamingSnapshotCommit extends SnapshotCommit {
         if (fileIO.exists(newSnapshotPath)) {
             return false;
         }
-        // Checking existence may outlast the lease, so check it again before writing.
-        ensureValid();
         return callable.call();
     }
 }

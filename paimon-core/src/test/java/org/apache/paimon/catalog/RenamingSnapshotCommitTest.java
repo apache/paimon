@@ -23,13 +23,16 @@ import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.operation.Lock;
+import org.apache.paimon.options.ExpireConfig;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.CatalogEnvironment;
+import org.apache.paimon.table.ExpireSnapshotsImpl;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.sink.BatchTableCommit;
@@ -37,17 +40,22 @@ import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.utils.FileStorePathFactory;
 import org.apache.paimon.utils.HintFileUtils;
 import org.apache.paimon.utils.SnapshotManager;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import javax.annotation.Nullable;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -63,6 +71,115 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
  * false while the target file is actually created, and to verify failure when target is missing.
  */
 public class RenamingSnapshotCommitTest {
+
+    private enum Expiration {
+        NONE,
+        BEFORE_PUBLISH,
+        WITH_DELAYED_HINT,
+        DURING_RETRY
+    }
+
+    @ParameterizedTest
+    @EnumSource(Expiration.class)
+    public void testConcurrentPublishDuringManifestPreparation(
+            Expiration expiration, @TempDir java.nio.file.Path tmp) throws Exception {
+        Path tablePath = new Path(tmp.toUri());
+        FileIO plain = new LocalFileIO();
+        new FileSystemSchemaManager(plain, tablePath)
+                .createTable(Schema.newBuilder().column("id", DataTypes.INT()).build());
+        FileStoreTable fast = FileStoreTableFactory.create(plain, tablePath);
+        commitRow(fast, 1);
+        SnapshotManager manager = fast.snapshotManager();
+        AtomicBoolean paused = new AtomicBoolean();
+        boolean expireBeforePublish =
+                expiration == Expiration.BEFORE_PUBLISH
+                        || expiration == Expiration.WITH_DELAYED_HINT;
+        FileIO delayed =
+                new LocalFileIO() {
+                    @Override
+                    public PositionOutputStream newOutputStream(Path path, boolean overwrite)
+                            throws IOException {
+                        if (path.getName().startsWith(FileStorePathFactory.MANIFEST_LIST_PREFIX)
+                                && paused.compareAndSet(false, true)) {
+                            for (int id = 2; id <= 12; id++) {
+                                commitRow(fast, id);
+                            }
+                            if (expireBeforePublish) {
+                                expireWithDefaultRetention(fast);
+                                if (expiration == Expiration.WITH_DELAYED_HINT) {
+                                    manager.commitLatestHint(1L);
+                                }
+                            }
+                            assertThat(manager.snapshotExists(2)).isEqualTo(!expireBeforePublish);
+                        }
+                        return super.newOutputStream(path, overwrite);
+                    }
+
+                    @Override
+                    public String readFileUtf8(Path path) throws IOException {
+                        if (expiration == Expiration.DURING_RETRY
+                                && path.equals(manager.snapshotPath(2L))
+                                && manager.snapshotExists(2L)) {
+                            expireWithDefaultRetention(fast);
+                        }
+                        return super.readFileUtf8(path);
+                    }
+                };
+        commitRow(FileStoreTableFactory.create(delayed, tablePath), 13);
+        assertThat(paused.get()).isTrue();
+        assertThat(readIds(FileStoreTableFactory.create(plain, tablePath)))
+                .containsExactlyInAnyOrder(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13);
+        assertThat(manager.latestSnapshotId()).isEqualTo(13L);
+        assertThat(manager.snapshotExists(2)).isEqualTo(expiration == Expiration.NONE);
+        assertThat(HintFileUtils.readHint(plain, HintFileUtils.LATEST, manager.snapshotDirectory()))
+                .isEqualTo(13L);
+    }
+
+    private static void expireWithDefaultRetention(FileStoreTable table) {
+        ExpireSnapshotsImpl expiration = (ExpireSnapshotsImpl) table.newExpireSnapshots();
+        expiration.config(table.coreOptions().expireConfig());
+        long now =
+                table.snapshotManager().snapshot(12L).timeMillis()
+                        + Duration.ofMinutes(65).toMillis();
+        expiration.setCurrentTimeMillis(() -> now);
+        expiration.expire();
+        assertThat(table.snapshotManager().earliestSnapshotId()).isEqualTo(3L);
+    }
+
+    @Test
+    public void testUnknownOutcomeAfterExpirationDoesNotAppendTwice(@TempDir java.nio.file.Path tmp)
+            throws Exception {
+        Path tablePath = new Path(tmp.toUri());
+        FileIO plain = new LocalFileIO();
+        new FileSystemSchemaManager(plain, tablePath)
+                .createTable(Schema.newBuilder().column("id", DataTypes.INT()).build());
+        FileStoreTable fast = FileStoreTableFactory.create(plain, tablePath);
+        commitRow(fast, 1);
+        FileIO delayed =
+                new LocalFileIO() {
+                    @Override
+                    public boolean rename(Path src, Path dst) throws IOException {
+                        boolean renamed = super.rename(src, dst);
+                        if (renamed && dst.equals(fast.snapshotManager().snapshotPath(2))) {
+                            commitRow(fast, 3);
+                            expireAllButLatest(fast);
+                            throw new IOException("Lost rename response");
+                        }
+                        return renamed;
+                    }
+                };
+        FileStoreTable slow = FileStoreTableFactory.create(delayed, tablePath);
+        assertThatThrownBy(() -> commitRow(slow, 2))
+                .hasRootCauseInstanceOf(FileNotFoundException.class);
+        assertThat(fast.snapshotManager().latestSnapshotId()).isEqualTo(3L);
+        assertThat(readIds(fast)).containsExactlyInAnyOrder(1, 2, 3);
+    }
+
+    private static void expireAllButLatest(FileStoreTable table) {
+        table.newExpireSnapshots()
+                .config(ExpireConfig.builder().snapshotRetainMax(1).snapshotRetainMin(1).build())
+                .expire();
+    }
 
     /**
      * Simulate the object storage scenario where rename actually succeeds but returns false, which

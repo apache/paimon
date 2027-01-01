@@ -23,6 +23,7 @@ import org.apache.paimon.RefreshState;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.Snapshot.CommitKind;
 import org.apache.paimon.annotation.VisibleForTesting;
+import org.apache.paimon.catalog.RenamingSnapshotCommit;
 import org.apache.paimon.catalog.SnapshotCommit;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
@@ -104,6 +105,7 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
+import java.io.FileNotFoundException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -1419,7 +1421,23 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                 startCheckSnapshot = commitFailRetry.latestSnapshot.id() + 1;
             }
             for (long i = startCheckSnapshot; i <= latestSnapshot.id(); i++) {
-                Snapshot snapshot = snapshotCache.computeIfAbsent(i, snapshotManager::snapshot);
+                Snapshot snapshot;
+                try {
+                    snapshot = snapshotCache.computeIfAbsent(i, snapshotManager::snapshot);
+                } catch (RuntimeException e) {
+                    if (!(e.getCause() instanceof FileNotFoundException)
+                            || !(snapshotCommit instanceof RenamingSnapshotCommit)
+                            || commitFailRetry.exception != null) {
+                        throw e;
+                    }
+                    Long earliest = snapshotManager.earliestSnapshotId();
+                    if (earliest == null || earliest <= i || earliest > latestSnapshot.id()) {
+                        throw e;
+                    }
+                    retryResult = null;
+                    i = earliest - 1;
+                    continue;
+                }
                 hasOverwriteSinceLastAttempt |= snapshot.commitKind() == CommitKind.OVERWRITE;
                 if (snapshot.commitUser().equals(commitUser)
                         && snapshot.commitIdentifier() == identifier
