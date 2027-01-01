@@ -594,6 +594,7 @@ class ReaderBasicTest(unittest.TestCase):
         table_with_stats = catalog.get_table("test_db.test_value_stats_cols_schema_match")
         self._test_append_only_schema_match_case(table_with_stats, pa_schema)
 
+    @pytest.mark.usefixtures("python_catalog")
     def test_value_stats_cols_use_file_schema_after_schema_evolution(self):
         table_name = 'default.test_value_stats_schema_evolution'
         schema = Schema.from_pyarrow_schema(pa.schema([

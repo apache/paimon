@@ -19,24 +19,7 @@
 
 from typing import List
 
-from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.table.system.system_table import SystemTable
-
-
-TABLE_TYPE = RowType(False, [
-    DataField(0, "partition", AtomicType("STRING", nullable=True)),
-    DataField(1, "record_count", AtomicType("BIGINT", nullable=False)),
-    DataField(2, "file_size_in_bytes", AtomicType("BIGINT", nullable=False)),
-    DataField(3, "file_count", AtomicType("BIGINT", nullable=False)),
-    DataField(4, "last_update_time", AtomicType("TIMESTAMP(3)", nullable=True)),
-    DataField(5, "created_at", AtomicType("TIMESTAMP(3)", nullable=True)),
-    DataField(6, "created_by", AtomicType("STRING", nullable=True)),
-    DataField(7, "updated_by", AtomicType("STRING", nullable=True)),
-    DataField(8, "options", AtomicType("STRING", nullable=True)),
-    DataField(9, "total_buckets", AtomicType("INT", nullable=False)),
-    DataField(10, "done", AtomicType("BOOLEAN", nullable=False)),
-    DataField(11, "deleted_record_count", AtomicType("BIGINT", nullable=True)),
-])
 
 
 class PartitionsTable(SystemTable):
@@ -50,8 +33,6 @@ class PartitionsTable(SystemTable):
 
     def system_table_name(self) -> str:
         return "partitions"
-
-    _schema = TABLE_TYPE
 
     def _primary_keys(self) -> List[str]:
         return ["partition"]

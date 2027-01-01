@@ -126,7 +126,7 @@ def test_table_types_share_builders(tmp_path):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     fields = pa.schema([('id', pa.int64())])
-    assert RustTable.__bases__ == (Table,)
+    assert issubclass(RustTable, Table)
     for name, kind, schema in [
             ('plain', TableType.TABLE, Schema.from_pyarrow_schema(fields)),
             ('materialized', TableType.MATERIALIZED_TABLE, Schema.from_pyarrow_schema(

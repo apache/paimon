@@ -26,7 +26,6 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.source.split import split_files
-from pypaimon.execution.python.read.table_scan import PythonTableScan
 
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import Move, SchemaChange
@@ -386,8 +385,9 @@ class SchemaEvolutionReadTest(unittest.TestCase):
         ])
         options = {'metadata.stats-mode': 'full'}
         schema = Schema.from_pyarrow_schema(pa_schema, partition_keys=['dt'], options=options)
-        self.catalog.create_table('default.test_schema_evolution1', schema, False)
-        table1 = self.catalog.get_table('default.test_schema_evolution1')
+        name = 'default.test_schema_evolution1'
+        self.catalog.create_table(name, schema, False)
+        table1 = self.catalog.get_table(name)
         write_builder = table1.new_batch_write_builder()
         table_write = write_builder.new_write()
         table_commit = write_builder.new_commit()
@@ -409,10 +409,11 @@ class SchemaEvolutionReadTest(unittest.TestCase):
             ('behavior', pa.string()),
             ('dt', pa.string())
         ])
-        schema2 = Schema.from_pyarrow_schema(pa_schema, partition_keys=['dt'])
-        self.catalog.create_table('default.test_schema_evolution2', schema2, False)
-        table2 = self.catalog.get_table('default.test_schema_evolution2')
-        table2.table_schema.id = 1
+        self.catalog.alter_table(name, [
+            SchemaChange.add_column('behavior', AtomicType('STRING'), move=Move.before('behavior', 'dt'))
+        ], False)
+        table2 = self.catalog.get_table(name)
+        self.assertEqual(table1.schema().id + 1, table2.schema().id)
         write_builder = table2.new_batch_write_builder()
         table_write = write_builder.new_write()
         table_commit = write_builder.new_commit()
@@ -428,18 +429,14 @@ class SchemaEvolutionReadTest(unittest.TestCase):
         table_write.close()
         table_commit.close()
 
-        # write schema-0 and schema-1 to table2
-        schema_manager = SchemaManager(table2.file_io, table2.table_path)
-        schema_manager.commit(TableSchema.from_schema(schema_id=0, schema=schema))
-        schema_manager.commit(TableSchema.from_schema(schema_id=1, schema=schema2))
-        # scan filter for schema evolution
-        latest_snapshot = table1.snapshot_manager().get_latest_snapshot()
-        table2.table_path = table1.table_path
-        predicate = table2.new_read_builder().new_predicate_builder().less_than('user_id', 3)
-        scanner = PythonTableScan(table2, read_predicate=predicate)._file_scanner()
-        manifest_files = scanner.manifest_list_manager.read_all(latest_snapshot)
-        entries = scanner.read_manifest_entries(manifest_files)
-        self.assertEqual(1, len(entries))  # verify scan filter success for schema evolution
+        # Only the old p1 file contains user IDs below 3. The new column is absent there.
+        reader = table2.new_read_builder()
+        reader.with_filter(reader.new_predicate_builder().less_than('user_id', 3))
+        splits = self._scan_table(reader)
+        self.assertEqual(1, sum(len(split_files(split)) for split in splits))
+        result = reader.new_read().to_arrow(splits)
+        self.assertEqual([1, 2], sorted(result['user_id'].to_pylist()))
+        self.assertEqual([None, None], result['behavior'].to_pylist())
 
     @pytest.mark.usefixtures("python_catalog")
     def test_schema_evolution_with_read_filter(self):

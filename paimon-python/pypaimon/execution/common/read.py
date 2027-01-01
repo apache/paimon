@@ -23,7 +23,7 @@ from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.common.predicate_utils import (
     ReadPredicateBuilder, normalize_filter, partition_selector, validate_map_key_filter, validate_predicate_paths)
 from pypaimon.diagnostics.explain import ExplainResult
-from pypaimon.common.read_projection import OutputProjection, output_fields
+from pypaimon.common.read_projection import OutputProjection, output_fields, table_arrow_schema
 from pypaimon.common.projection_parser import parse_projection
 from pypaimon.schema.data_types import DataField
 from pypaimon.table import source
@@ -107,6 +107,9 @@ class ReadBuilder(_ReadOptions, source.ReadBuilder):
 
     _partition_filter: Optional[Union[Predicate, dict]] = None
     _row_ranges = None
+
+    def arrow_schema(self):
+        return table_arrow_schema(self.table, None if self._read_type is None else self.read_type())
 
     def with_partition_filter(self, partition_filter: Optional[Union[Predicate, dict]]) -> 'ReadBuilder':
         """Restrict scan partitions independently of the row filter.

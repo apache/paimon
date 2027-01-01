@@ -42,6 +42,8 @@ def _add_row_kind_to_schema(schema: pa.Schema, column_name=ROW_KIND_COLUMN) -> p
 def table_arrow_schema(table, fields=None, *, runtime=False):
     """Resolve fields on the selected backend without opening a reader or planning a scan."""
     from pypaimon.table.source import ReadBuilder
+    if fields is None and not runtime and hasattr(type(table), '_arrow_schema'):
+        return table._arrow_schema()
     builder = getattr(table, '_read', ReadBuilder)
     return builder.schema_for_fields(table.fields if fields is None else fields, runtime=runtime)
 

@@ -150,13 +150,14 @@ def test_invalid_specs_do_not_publish_or_delete(rest_catalog, operation, spec):
     catalog, server = rest_catalog
     table, _ = _table(catalog, pa.int32(), [1, 2])
     builder = table.new_batch_write_builder()
-    commit = None
+    if operation == 'overwrite':
+        builder.overwrite(spec)
     before = _files(table)
+    commit = None
     try:
         with patch.object(server, '_table_commit_handle', wraps=server._table_commit_handle) as publish:
             with pytest.raises((ValueError, RuntimeError)):
-                if operation == 'overwrite':
-                    builder.overwrite(spec)
+                # Native builders validate the overwrite spec when binding the committer.
                 commit = builder.new_commit()
                 if operation == 'truncate':
                     commit.truncate_partitions([spec])

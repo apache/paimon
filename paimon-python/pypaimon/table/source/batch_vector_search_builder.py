@@ -19,10 +19,6 @@
 
 from abc import ABC, abstractmethod
 
-from pypaimon.table.source.vector_search_builder import (
-    AbstractVectorSearchBuilderImpl,
-)
-
 
 class BatchVectorSearchBuilder(ABC):
     """Builder to build batch vector search; result ``i`` matches vector ``i``."""
@@ -87,33 +83,3 @@ class BatchVectorSearchBuilder(ABC):
         return self.new_batch_vector_search_read().read_batch_plan(
             self.new_vector_search_scan().scan()
         )
-
-
-class BatchVectorSearchBuilderImpl(AbstractVectorSearchBuilderImpl,
-                                   BatchVectorSearchBuilder):
-    """Implementation for BatchVectorSearchBuilder."""
-
-    _native_batch_search = True
-
-    def __init__(self, table):
-        super().__init__(table)
-        self._query_vectors = None
-
-    def with_query_vectors(self, vectors):
-        # type: (list) -> BatchVectorSearchBuilder
-        self._query_vectors = vectors
-        return self
-
-    def execute_batch_local(self):
-        return self._table._search.execute_batch_vector(self)
-
-    def new_batch_vector_search_read(self):
-        search = self._table._search
-        if self._limit <= 0:
-            raise ValueError("Limit must be positive, set via with_limit()")
-        if self._vector_column is None:
-            raise ValueError("Vector column must be set via with_vector_column()")
-        if not self._query_vectors:
-            raise ValueError(
-                "Query vectors must be set via with_query_vectors()")
-        return search.new_batch_vector_read(self)

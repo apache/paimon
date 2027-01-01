@@ -31,10 +31,11 @@ from pypaimon.common.options.options import Options
 from pypaimon.execution.python.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.bucket_mode import BucketMode
+from pypaimon.execution.common.schema_table import SchemaTable
 from pypaimon.table.table import Table
 
 
-class FileStoreTable(Table):
+class FileStoreTable(SchemaTable):
     from pypaimon.execution.python.read.raw_files import raw_file_reader
     from pypaimon.execution.python.manifest.diagnostics import inspect_manifest, list_manifests
 

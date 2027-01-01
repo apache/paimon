@@ -31,8 +31,9 @@ def _native_table(table):
     native = table._native
     if native is None:
         return _from_schema(table)
-    if table._native_schema != (table.table_schema, table.table_schema.options):
-        return native.copy_with_resolved_schema(_resolved_schema_json(table))
+    schema = table.schema()
+    if table._native_schema != (schema, schema.options):
+        return native.copy_with_resolved_schema(schema_json(schema))
     return native
 
 
