@@ -148,6 +148,8 @@ class HybridSearchRouteBuilder:
     def execute_local(self):
         return self.search_builder.execute_local()
 
+    execute = execute_local
+
 
 class HybridSearchBuilder(ABC):
     """Builder to build hybrid search."""

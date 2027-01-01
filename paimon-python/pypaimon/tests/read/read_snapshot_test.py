@@ -158,7 +158,7 @@ def test_search_and_lookup_use_one_view_across_commit(rest_catalog, family, chan
     assert latest != expected
     for rows in (latest if family == 'batch' else [latest]):
         assert 1 not in {row['id'] for row in rows}
-    assert not hasattr(query._table, '_read_snapshot')
+    assert not query._table.is_snapshot_pinned()
 
 
 @pytest.mark.parametrize('family', ['scan', 'vector', 'batch', 'text'])
@@ -186,7 +186,7 @@ def test_captured_view_skips_rest_snapshot_lookup_and_keeps_cache_isolated(rest_
     # The cached REST Table is a base view. Pinning copies cannot change it.
     assert hybrid.indexes._ids(table) == list(range(12))
     changed = fixed.copy({'scan.snapshot-id': None, 'scan.mode': 'default'})
-    assert not hasattr(changed, '_read_snapshot')
+    assert not changed.is_snapshot_pinned()
     assert hybrid.indexes._ids(changed) == list(range(12))
 
 
@@ -229,10 +229,12 @@ def test_metadata_full_read_preserves_window_and_shared_table(rest_catalog):
     table = hybrid._table(catalog).copy({'scan.file-creation-time-millis': '4102444800000'})
     snapshot = table.latest_snapshot()
     window = table.copy_with_snapshot(snapshot)
-    _, full = table.metadata_reader().snapshot_view(snapshot.id)
-    restored = pickle.loads(pickle.dumps(full))
+    _, full = table.snapshot_view(snapshot.id)
+    restored = pickle.loads(pickle.dumps(full.copy({'read.batch-size': '2'})))
 
-    assert window._native_table() is full._native_table() is table._native_table()
+    assert window.file_io is full.file_io is table.file_io
+    assert window.is_snapshot_pinned() and full.is_snapshot_pinned()
+    assert not table.is_snapshot_pinned()
     assert full.schema().options == table.schema().options
     assert hybrid.indexes._ids(window) == []
     assert hybrid.indexes._ids(full) == list(range(8))
@@ -241,8 +243,6 @@ def test_metadata_full_read_preserves_window_and_shared_table(rest_catalog):
 
 
 def test_snapshot_selection_is_local_to_each_read(rest_catalog):
-    from pypaimon.execution.native.read.builder import _native_read_builder
-
     catalog, _ = rest_catalog
     table = hybrid._table(catalog)
     head = table.latest_snapshot()
@@ -251,10 +251,15 @@ def test_snapshot_selection_is_local_to_each_read(rest_catalog):
     hybrid.indexes._append(table, hybrid._rows(8, 4), schema=hybrid.SCHEMA)
 
     native = table._native_table()
-    assert fixed._native_table() is native
-    assert empty._native_table() is native
-    assert _native_read_builder(fixed).new_scan().plan().snapshot_id() == head.id
-    assert _native_read_builder(empty).new_scan().plan().snapshot_id() is None
+    assert fixed.is_snapshot_pinned() and empty.is_snapshot_pinned()
+    assert fixed._native_table() is empty._native_table() is native
+    assert fixed.resolve_snapshot() is head
+    assert not table.is_snapshot_pinned()
+    for view in (fixed, pickle.loads(pickle.dumps(fixed))):
+        assert plan_snapshot_id(view.new_read_builder().new_scan().plan()) == head.id
+    for view in (empty, pickle.loads(pickle.dumps(empty))):
+        assert view.is_snapshot_pinned()
+        assert plan_snapshot_id(view.new_read_builder().new_scan().plan()) is None
     assert native.new_read_builder().new_scan().plan().snapshot_id() > head.id
 
 

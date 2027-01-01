@@ -143,7 +143,9 @@ def test_computes_java_hashes_for_multiple_batches(tmp_path, streaming, partitio
     # Restored hashes and indexes remain readable by Python's assigner.
     from pypaimon.execution.python.write.row_key_extractor import DynamicBucketRowKeyExtractor
 
-    extractor = DynamicBucketRowKeyExtractor(table.table_schema, table=table)
+    from pypaimon.tests.table_utils import python_table
+    restored = python_table(table)
+    extractor = DynamicBucketRowKeyExtractor(restored.table_schema, table=restored)
     assert extractor.extract_partition_bucket_batch(_batch([1, 2, 3], ['a', 'b', 'c']))[1] == [12, 12, 12]
 
 

@@ -33,6 +33,7 @@ from pypaimon.catalog.catalog_exception import (
 from pypaimon.catalog.catalog_utils import get_table_if_exists
 from pypaimon.catalog.catalog_exception import is_native_catalog_error
 from pypaimon.common.identifier import Identifier
+from pypaimon.write.commit_callback import SnapshotIdRecorder
 from pypaimon.multimodal.lerobot.loader import _nonnegative_integer, _validate_video_timestamp_range
 from pypaimon.multimodal.table import _target_schema
 
@@ -399,8 +400,6 @@ def _overwrite_arrow(table, data, snapshot_properties=None):
 
 
 def _append_arrow_tables(table, tables, allow_empty=False):
-    from pypaimon.execution.common.commit import SnapshotIdRecorder
-
     if allow_empty:
         table = table.copy({"snapshot.ignore-empty-commit": "false"})
     builder = table.new_batch_write_builder()

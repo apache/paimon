@@ -128,7 +128,7 @@ def test_native_table_keeps_schema_until_public_field_access(tmp_path, monkeypat
         guard.setattr(DataField, 'to_dict', unexpected)
         table = catalog.get_table('db.events')
         assert isinstance(table, Table)
-        assert isinstance(table._schema, pypaimon_rust.TableSchema)
+        assert isinstance(table.schema(), pypaimon_rust.TableSchema)
         assert table.full_name() == 'db.events'
         assert table.field_names == ['dt', 'id', 'payload']
         assert table.partition_keys == ['dt']
@@ -142,8 +142,8 @@ def test_native_table_keeps_schema_until_public_field_access(tmp_path, monkeypat
         assert table_arrow_schema(copied).equals(table_arrow_schema(table), check_metadata=True)
 
     restored = pickle.loads(pickle.dumps(copied))
-    assert isinstance(restored.schema(), TableSchema)
-    assert isinstance(restored.schema().to_schema(), Schema)
+    assert isinstance(restored.schema(), pypaimon_rust.TableSchema)
+    assert restored.schema().to_schema() == copied.schema().to_schema()
     assert restored.row_type().fields == table.fields
     assert restored.fields[1].type == AtomicType('BIGINT', False)
     assert restored.primary_keys_fields == restored.fields[:2]
@@ -152,7 +152,7 @@ def test_native_table_keeps_schema_until_public_field_access(tmp_path, monkeypat
 
     with monkeypatch.context() as guard:
         guard.setattr(TableSchema, 'from_json', unexpected)
-        guard.setattr('pypaimon.execution.native.catalog.rust_catalog.json_array', unexpected)
+        assert isinstance(table.schema_manager, pypaimon_rust.SchemaManager)
         catalog.alter_table('db.events', [SchemaChange.add_column('score', AtomicType('INT'))])
         latest = table.copy_with_latest_schema()
         assert latest.field_names[-1] == 'score'
@@ -168,10 +168,11 @@ def test_native_table_keeps_schema_until_public_field_access(tmp_path, monkeypat
         assert latest.schema_manager.latest() == changed
 
 
-def test_native_append_schema_preserves_public_bucket_keys(tmp_path):
+def test_native_append_schema_has_no_primary_keys(tmp_path):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True})
     catalog.create_database('db', True)
     catalog.create_table('db.t', Schema.from_pyarrow_schema(pa.schema([('id', pa.int32())])), False)
     table = catalog.get_table('db.t')
-    assert table.schema().bucket_keys == []
-    assert table.schema().logical_bucket_key_fields == []
+    assert table.primary_keys == table.trimmed_primary_keys == []
+    assert table.primary_keys_fields == table.trimmed_primary_keys_fields == []
+    assert not table.is_primary_key_table

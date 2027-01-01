@@ -23,16 +23,6 @@ from pypaimon.table import sink
 from pypaimon.write.commit_callback import CommitCallback
 
 
-class SnapshotIdRecorder(CommitCallback):
-    """Coordinator result for the exact snapshot acknowledged by the publisher."""
-
-    def __init__(self):
-        self.snapshot_id = None
-
-    def call(self, context):
-        self.snapshot_id = context.snapshot_id
-
-
 def conflict_baseline(message):
     # Java v14 stores a nullable long. Reject values a Python encoder could
     # silently coerce, including bool, before a publisher or reader is opened.

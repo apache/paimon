@@ -464,7 +464,7 @@ def test_explain_scan_reports_data_evolution_fallback(catalog_options, monkeypat
         },
     )
 
-    monkeypatch.setattr(table._read, "raw_file_reader", lambda *args: lambda split: None)
+    monkeypatch.setattr(type(table), "raw_file_reader", lambda *args: lambda split: None)
     monkeypatch.setattr("pypaimon.diagnostics.read_explain.explain_with_splits",
                         lambda builder: _single_split_explain(
                             table_identifier="test_db.explain_data_evolution_fallback",
@@ -616,7 +616,7 @@ def test_explain_scan_reports_deletion_vector_fallback(catalog_options, monkeypa
         options={"bucket": "-1", "file.format": "parquet"},
     )
 
-    monkeypatch.setattr(table._read, "raw_file_reader", lambda *args: lambda split: None)
+    monkeypatch.setattr(type(table), "raw_file_reader", lambda *args: lambda split: None)
     monkeypatch.setattr("pypaimon.diagnostics.read_explain.explain_with_splits",
                         lambda builder: _single_split_explain(
                             table_identifier="test_db.explain_deletion_vector_fallback",
@@ -647,7 +647,7 @@ def test_explain_scan_reports_auth_fallback(catalog_options, monkeypatch):
         options={"bucket": "-1", "file.format": "parquet"},
     )
 
-    monkeypatch.setattr(table._read, "raw_file_reader", lambda *args: lambda split: None)
+    monkeypatch.setattr(type(table), "raw_file_reader", lambda *args: lambda split: None)
     monkeypatch.setattr("pypaimon.diagnostics.read_explain.explain_with_splits",
                         lambda builder: _single_split_explain(
                             table_identifier="test_db.explain_auth_fallback",

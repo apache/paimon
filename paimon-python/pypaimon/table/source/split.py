@@ -19,13 +19,13 @@ import sys
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, List, Optional, Union
 
-from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.source.deletion_file import DeletionFile
 from pypaimon.utils.range import Range
 
 
 if TYPE_CHECKING:
+    from pypaimon.manifest.schema.data_file_meta import DataFileMeta
     from pypaimon_rust import Split as NativeSplit
 
 
@@ -65,7 +65,7 @@ class Split(ABC):
 
     @property
     @abstractmethod
-    def files(self) -> List[DataFileMeta]:
+    def files(self) -> List['DataFileMeta']:
         """Return the data files in this split."""
         pass
 
@@ -102,7 +102,7 @@ class _DelegatingSplit(Split):
         return split_metadata(self._split).row_count
 
     @property
-    def files(self) -> List[DataFileMeta]:
+    def files(self) -> List['DataFileMeta']:
         return split_metadata(self._split).files
 
     @property
@@ -157,7 +157,7 @@ class DataSplit(Split):
 
     def __init__(
         self,
-        files: List[DataFileMeta],
+        files: List['DataFileMeta'],
         partition: GenericRow,
         bucket: int,
         raw_convertible: bool = False,
@@ -183,7 +183,7 @@ class DataSplit(Split):
         self.total_buckets = total_buckets
 
     @property
-    def files(self) -> List[DataFileMeta]:
+    def files(self) -> List['DataFileMeta']:
         return self._files
 
     @property
@@ -225,7 +225,7 @@ class DataSplit(Split):
         return rows - sum(d.cardinality for d in deletions if d is not None)
 
     @staticmethod
-    def row_count_before_deletions(files: List[DataFileMeta]) -> int:
+    def row_count_before_deletions(files: List['DataFileMeta']) -> int:
         """Count rows on disk, counting overlapping column files only once."""
         ranges = []
         for file in files:

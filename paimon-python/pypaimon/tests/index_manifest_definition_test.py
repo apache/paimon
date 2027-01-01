@@ -29,7 +29,7 @@ from pypaimon.execution.python.index.data_evolution_index_source_meta import Dat
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.execution.python.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourceFile
 from pypaimon.execution.python.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
-from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+from pypaimon.execution.python.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.table.row.generic_row import GenericRow
 

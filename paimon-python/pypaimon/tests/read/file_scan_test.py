@@ -125,7 +125,7 @@ def test_partition_metadata_ignores_result_transforms_and_never_loads_the_other_
     builder = table.new_read_builder().with_projection(['id']).with_limit(0)
     scan = builder.new_scan().with_shard(0, 2)
     target = ('pypaimon.execution.python.read.table_scan.FileScanner' if isinstance(table, RustTable)
-              else 'pypaimon.execution.native.read.builder._native_read_builder')
+              else 'pypaimon.execution.native.rust_table.RustTable._native_table')
     with patch(target, side_effect=AssertionError('Entered the other execution backend')):
         assert sorted(row['partition'] for row in partition_rows(table)) == ['pt=a', 'pt=b']
         assert builder.new_read().to_arrow(scan.plan()).num_rows == 0
@@ -176,7 +176,7 @@ def test_incremental_facade_retains_level_zero(tmp_path):
     selected = table.copy({'incremental-between-timestamp': '0,9223372036854775807'})
     scan = selected.new_read_builder().new_scan()
     if isinstance(table, RustTable):
-        with patch('pypaimon.execution.native.read.plan.create_scan', side_effect=OSError('planning failed')):
+        with patch('pypaimon.execution.native.read.create_scan', side_effect=OSError('planning failed')):
             with pytest.raises(OSError, match='planning failed'):
                 scan.plan()
     plan = scan.plan()

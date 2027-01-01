@@ -29,11 +29,11 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
-from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
+from pypaimon.execution.python.manifest.manifest_file_meta import ManifestFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.schema.data_types import AtomicType, DataField
-from pypaimon.snapshot.snapshot_commit import PartitionStatistics
+from pypaimon.catalog.metadata import PartitionStatistics
 from pypaimon.table.row.binary_row import BinaryRow
 from pypaimon.table.row.generic_row import GenericRow, GenericRowSerializer
 from pypaimon.execution.python.write.commit.row_id_conflict_rewriter import RowIdRewriteResult

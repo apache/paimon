@@ -24,6 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.table_utils import python_schema, python_table
 from pypaimon import Schema
 from pypaimon_rust.datafusion import BucketRouter
 from pypaimon_rust import PostponeBucketPlanner as NativePostponeBucketPlanner
@@ -53,7 +54,7 @@ def test_ray_bucket_hashes_match_writer_for_reordered_subset(rest_client, bucket
     table = _table(rest_client, schema, {
         'bucket': '7', 'bucket-function.type': bucket_function})
     batch = pa.record_batch([['west', 'east', 'west', 'east'], [-9, 0, 11, -(1 << 63)]], names=['p', 'id'])
-    expected = FixedBucketInputRouter(table.table_schema).extract_partition_bucket_batch(batch)[1]
+    expected = FixedBucketInputRouter(python_schema(table)).extract_partition_bucket_batch(batch)[1]
     with patch.object(FixedBucketInputRouter, '_extract_partitions_batch',
                       side_effect=AssertionError('Python partitions')), \
             patch.object(FixedBucketInputRouter, '_binary_row_hash_code', side_effect=AssertionError('Python hashes')):
@@ -101,7 +102,7 @@ def test_postpone_statistics_inference_and_routing_skip_python(rest_client):
         assert plan_counts(plan) == expected
         assert plan_counts(restored.current_plan()) == expected
         assert restored.input_statistics(batch).num_rows == 0
-    reference_router = PostponeFixedBucketInputRouter(table, expected)
+    reference_router = PostponeFixedBucketInputRouter(python_table(table), expected)
     expected_buckets = reference_router.extract_partition_bucket_batch(batch)[1]
     with patch.object(PostponeFixedBucketInputRouter, 'extract_partition_bucket_batch',
                       side_effect=AssertionError('Python postpone hashes')):
@@ -140,7 +141,7 @@ def test_nullable_noncompact_bucket_keys_match_java(rest_client, key_type, value
         pa.array([None, value, None], type=key_type),
         pa.array(['abcdefghijk'] * 3), pa.array(['west'] * 3),
     ], schema=schema)
-    expected = FixedBucketInputRouter(table.table_schema).extract_partition_bucket_batch(batch)[1]
+    expected = FixedBucketInputRouter(python_schema(table)).extract_partition_bucket_batch(batch)[1]
     # Current Java hashes [NULL, "abcdefghijk"] as 1558048601 for DECIMAL
     # and -684602128 for noncompact TIMESTAMP/LTZ; Java abs(hash % 100) follows.
     assert expected[0] == expected[2] == null_bucket
@@ -172,7 +173,8 @@ def test_postpone_fixed_binary_partition_slices_match_python(rest_client):
     assert expected_stats == {(b'abcd',): (3, 160), (None,): (2, 128), (b'efgh',): (2, 128)}
     expected_plan = reference.plan(expected_stats)
     assert expected_plan == {(b'abcd',): 2, (None,): 1, (b'efgh',): 1}
-    expected_buckets = PostponeFixedBucketInputRouter(table, expected_plan).extract_partition_bucket_batch(batch)[1]
+    router = PostponeFixedBucketInputRouter(python_table(table), expected_plan)
+    expected_buckets = router.extract_partition_bucket_batch(batch)[1]
 
     with patch.object(PythonPostponeBucketPlanner, 'input_partition_stats',
                       side_effect=AssertionError('Python statistics')), \

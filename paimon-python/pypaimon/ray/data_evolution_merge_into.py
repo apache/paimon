@@ -208,7 +208,7 @@ def _prepare(
     # Mutations always route against the complete target, even when the catalog
     # table also served as a windowed source.
     if windowed:
-        table = table.copy_without_time_travel(full_snapshot_options(table.options(), None))
+        table = table.copy_without_time_travel(full_snapshot_options(table.options()))
 
     return _PrepareCtx(
         target=target,

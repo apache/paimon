@@ -27,7 +27,7 @@ from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.execution.python.rest.api_response import ErrorResponse, GetTableSnapshotResponse
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.snapshot.table_snapshot import TableSnapshot
+from pypaimon.catalog.metadata import TableSnapshot
 from pypaimon.table.row.blob import BlobViewStruct
 
 
@@ -69,14 +69,13 @@ def test_catalog_snapshot_controls_native_plan(rest_source, response):
 
 @pytest.mark.parametrize('code', [403, 404, 500, 501, 503])
 def test_catalog_snapshot_failure_never_reads_disk(rest_source, code):
-    from pypaimon.execution.native.read.plan import create_scan
     table, server, _ = rest_source
     reply = ErrorResponse('TABLE', 't', 'snapshot unavailable', code)
     with patch.object(server, '_table_snapshot_handle', return_value=server._mock_response(reply, code)):
         # Test the binding directly too: a native error must not become a stale
         # filesystem plan before TableScan gets a chance to fall back.
         with pytest.raises(Exception, match='snapshot unavailable|does not exist|permission'):
-            create_scan(table).plan()
+            table._native_table().new_read_builder().new_scan().plan()
         with pytest.raises(Exception):
             table.new_read_builder().new_scan().plan()
 
@@ -99,7 +98,6 @@ def test_rest_branch_keeps_catalog_snapshot_and_schema(rest_source, rest_catalog
 
 @pytest.mark.parametrize('from_tag', [False, True], ids=['empty-branch', 'tagged-branch'])
 def test_dynamic_branch_uses_native_catalog(rest_source, rest_catalog, from_tag):
-    from pypaimon.execution.native.read.plan import create_scan
     table, server, _ = rest_source
     catalog, _ = rest_catalog
     if from_tag:
@@ -107,7 +105,7 @@ def test_dynamic_branch_uses_native_catalog(rest_source, rest_catalog, from_tag)
     catalog.create_branch(table.identifier, 'dev', tag_name='first' if from_tag else None)
     branch = table.copy({'branch': 'dev'})
     with patch.object(server, '_table_snapshot_handle', wraps=server._table_snapshot_handle) as load:
-        plan = create_scan(branch).plan()
+        plan = branch._native_table().new_read_builder().new_scan().plan()
         load.assert_called()
         assert all(call.args[2] == 'dev' for call in load.call_args_list)
     assert plan_snapshot_id(plan) == (1 if from_tag else None)
@@ -263,13 +261,10 @@ def test_reused_rest_environment_sees_new_snapshot(rest_source):
 @pytest.mark.parametrize('recorded_sizes', [True, False], ids=['recorded', 'legacy'])
 def test_repeated_plans_reuse_remote_file_sizes(rest_source, rest_catalog, tmp_path, recorded_sizes):
     from collections import Counter
-    from dataclasses import replace
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from pathlib import Path
     from threading import Thread
     from urllib.parse import urlparse
-
-    from pypaimon.execution.native.read.plan import create_scan
 
     table, _, _ = rest_source
     catalog, catalog_server = rest_catalog
@@ -278,7 +273,7 @@ def test_repeated_plans_reuse_remote_file_sizes(rest_source, rest_catalog, tmp_p
     if recorded_sizes:
         assert snapshot.base_manifest_list_size > 0 and snapshot.delta_manifest_list_size > 0
     else:
-        snapshot = replace(snapshot, base_manifest_list_size=None, delta_manifest_list_size=None)
+        snapshot = snapshot.from_dict(dict(snapshot.to_dict(), baseManifestListSize=None, deltaManifestListSize=None))
     reply = GetTableSnapshotResponse(
         TableSnapshot(snapshot, snapshot.total_record_count, 0, 0, snapshot.time_millis))
     requests = Counter()
@@ -326,9 +321,9 @@ def test_repeated_plans_reuse_remote_file_sizes(rest_source, rest_catalog, tmp_p
         table = CatalogFactory.create(options).get_table(table.identifier)
         with patch.object(catalog_server, '_table_snapshot_handle',
                           return_value=catalog_server._mock_response(reply, 200)):
-            first = create_scan(table).plan()
+            first = table._native_table().new_read_builder().new_scan().plan()
             initial = requests.copy()
-            second = create_scan(table.copy({'read.batch-size': '1'})).plan()
+            second = table.copy({'read.batch-size': '1'})._native_table().new_read_builder().new_scan().plan()
         manifest_lists = ['/bucket/t/manifest/' + name
                           for name in (snapshot.base_manifest_list, snapshot.delta_manifest_list)]
         assert all(initial['GET', path] > 0 for path in manifest_lists), initial

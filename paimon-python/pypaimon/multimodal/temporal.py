@@ -717,7 +717,7 @@ def _metadata_batches(query, on, by, batch_size, plan=None):
             yield metadata
 
     try:
-        for batch in read.table._read.batches().rebatch(validated(), batch_size):
+        for batch in read.table._data.rebatch(validated(), batch_size):
             yield pa.Table.from_batches([batch])
     finally:
         reader.close()

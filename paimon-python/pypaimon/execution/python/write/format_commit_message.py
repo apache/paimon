@@ -15,24 +15,25 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import NamedTuple, Optional, Tuple
+from dataclasses import dataclass, field
+from typing import List, Optional
 
-from pypaimon.table.row.generic_row import GenericRow
+from pypaimon.table.sink import BatchCommitMessage, WrittenFile
+
+# TEXT files omit partition columns, so only the writer can disambiguate a
+# null directory from an old literal value equal to partition.default-name.
+NULL_TEXT_FILE_PREFIX = "data-null-"
 
 
-class FileEntry:
-    """File identity shared by manifest entries and their deletion records."""
+@dataclass
+class FormatTableCommitMessage(BatchCommitMessage):
+    written_paths: List[str]
+    file_stats: List[WrittenFile] = field(default_factory=list)
+    overwrite_partition: Optional[dict] = None
+    staged: bool = False
 
-    class Identifier(NamedTuple):
-        partition: GenericRow
-        bucket: int
-        level: int
-        file_name: str
-        extra_files: Tuple[str, ...]
-        embedded_index: Optional[bytes]
-        external_path: Optional[str]
+    def written_files(self) -> List[WrittenFile]:
+        return self.file_stats
 
-    def identifier(self):
-        file = self.file
-        return self.Identifier(self.partition, self.bucket, file.level, file.file_name,
-                               tuple(file.extra_files or ()), file.embedded_index, file.external_path)
+    def is_empty(self) -> bool:
+        return not self.written_paths

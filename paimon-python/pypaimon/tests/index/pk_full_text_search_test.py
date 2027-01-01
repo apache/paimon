@@ -45,7 +45,7 @@ def source(rest_catalog, golden_catalog):
     schema = golden.table_schema
     options = {key: value for key, value in schema.options.items() if key != 'path'}
     catalog.create_table('default.pk_text', Schema(
-        schema.fields, schema.partition_keys, schema.primary_keys, options), False)
+        golden.fields, schema.partition_keys, schema.primary_keys, options), False)
     destination = Path(server.data_path) / server.warehouse / 'default' / 'pk_text'
     for directory in ('bucket-0', 'index', 'manifest', 'snapshot'):
         shutil.copytree(str(Path(golden.table_path) / directory), str(destination / directory))

@@ -21,7 +21,7 @@ from pypaimon.execution.python.manifest.index_manifest_file import IndexManifest
 from pypaimon.execution.python.globalindex.index_file_utils import index_field_ids
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.execution.python.write.global_index_update_checker import build_index_delete_msgs
-from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+from pypaimon.execution.python.manifest.index_manifest_entry import IndexManifestEntry
 
 
 def build_global_index_drop(self, partition_filter):

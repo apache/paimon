@@ -131,11 +131,10 @@ for view in (table, Table.from_path(table.location(), {'native.enabled': sys.arg
              table.copy({}), pickle.loads(pickle.dumps(table))):
     assert type(view) is expected
     assert is_rust_table(view) == native
-    metadata = view.metadata_reader()
-    assert metadata.latest_schema().id == table.schema().id
-    assert metadata.snapshot(1).id == 1
-    assert metadata.path_factory().manifest_path() == table.path_factory().manifest_path()
-    assert metadata.path_factory().relative_bucket_path(('a/b',), 0) == 'pt=a%2Fb/bucket-0'
+    assert view.schema_manager.latest().id == table.schema().id
+    assert view.snapshot(1).id == 1
+    assert view.path_factory().manifest_path() == table.path_factory().manifest_path()
+    assert view.path_factory().relative_bucket_path(('a/b',), 0) == 'pt=a%2Fb/bucket-0'
 
 class CustomTable(expected):
     pass

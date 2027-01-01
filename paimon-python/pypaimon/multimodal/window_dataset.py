@@ -464,7 +464,7 @@ class ContiguousWindowDataset(Dataset):
         # Legacy windows schedule the entire horizon even for anchor-only columns.
         if self.window_size is not None:
             maximum = max(maximum, self.window_size - 1)
-        self._window_index = self._table._read.plan_windows(
+        self._window_index = self._table._data.WindowIndex.plan(
             index, (minimum, maximum), stride=self.stride, boundary=self.boundary,
             anchor_row_ids=None if anchor_row_ids is None else as_array(_anchor_ids(anchor_row_ids)))
         self._anchor_indices = slice(None)

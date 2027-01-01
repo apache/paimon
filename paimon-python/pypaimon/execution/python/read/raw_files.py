@@ -190,7 +190,7 @@ def _has_incompatible_file_schema(
             file_schema = (
                 current_schema
                 if schema_id == current_schema.id
-                else table.metadata_reader().schema(schema_id)
+                else table.schema_manager.get_schema(schema_id)
             )
             cache[schema_id] = any(
                 file_schema.options.get(f"fields.{f.name}.map.storage-layout", "").lower() == "shared-shredding"

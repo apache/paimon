@@ -29,7 +29,7 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
-from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+from pypaimon.execution.python.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.schema.data_types import DataField
 from pypaimon.table.row.generic_row import GenericRow

@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import List, Optional, Union
 
-from pypaimon.common.json_util import json_field
+from pypaimon.common.json_util import JSON, json_field
 from pypaimon.schema.data_types import DataType
 
 
@@ -44,6 +44,9 @@ def _field_names(field_name: Union[str, List[str]]) -> List[str]:
 
 
 class SchemaChange(ABC):
+    def to_dict(self):
+        return JSON.dataclass_to_dict(self)
+
     def __post_init__(self):
         if self.action is None:
             self.action = type(self).action

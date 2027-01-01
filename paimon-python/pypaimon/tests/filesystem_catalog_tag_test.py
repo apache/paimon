@@ -36,12 +36,12 @@ import pytest
 
 from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.python.rest.api_response import GetTagResponse, PagedList
+from pypaimon.catalog.metadata import PagedList
 from pypaimon.catalog.catalog_exception import (TableNotExistException,
                                                 TagAlreadyExistException,
                                                 TagNotExistException)
 from pypaimon.common.identifier import Identifier
-from pypaimon.snapshot.snapshot import Snapshot
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 
 
 class FileSystemCatalogTagCRUDTest(unittest.TestCase):
@@ -115,6 +115,11 @@ class FileSystemCatalogTagCRUDTest(unittest.TestCase):
     def test_create_and_get_tag(self):
         self.catalog.create_tag(self.identifier, "t1")
         response = self.catalog.get_tag(self.identifier, "t1")
+        if isinstance(self.catalog, RustCatalog):
+            from pypaimon_rust import GetTagResponse, Snapshot
+        else:
+            from pypaimon.catalog.metadata import GetTagResponse
+            from pypaimon.snapshot.snapshot import Snapshot
         self.assertIsInstance(response, GetTagResponse)
         self.assertEqual(response.tag_name, "t1")
         self.assertIsInstance(response.snapshot, Snapshot)

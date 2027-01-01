@@ -15,26 +15,31 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from dataclasses import dataclass, field
+from abc import ABC, abstractmethod
 from typing import List, Optional
 
-from pypaimon.table.sink import BatchCommitMessage, WrittenFile
-
-# TEXT files omit partition columns, so only the writer can disambiguate a
-# null directory from an old literal value equal to partition.default-name.
-NULL_TEXT_FILE_PREFIX = "data-null-"
+from pypaimon.catalog.metadata import PartitionStatistics
+from pypaimon.snapshot.snapshot import Snapshot
 
 
-@dataclass
-class FormatTableCommitMessage(BatchCommitMessage):
-    written_paths: List[str]
-    file_stats: List[WrittenFile] = field(default_factory=list)
-    overwrite_partition: Optional[dict] = None
-    staged: bool = False
-    _native_messages: Optional[list] = field(default=None, repr=False, compare=False)
+class SnapshotCommit(ABC):
+    """Interface to commit snapshot atomically."""
 
-    def written_files(self) -> List[WrittenFile]:
-        return self.file_stats
+    @abstractmethod
+    def commit(
+            self,
+            base_snapshot_uuid: Optional[str],
+            snapshot: Snapshot,
+            statistics: List[PartitionStatistics],
+    ) -> bool:
+        """Publish the snapshot if its base is still current."""
 
-    def is_empty(self) -> bool:
-        return not self.written_paths
+    @abstractmethod
+    def close(self):
+        """Release resources held by the publisher."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()

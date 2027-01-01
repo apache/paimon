@@ -183,7 +183,7 @@ def test_native_update_reuses_builder_and_isolates_each_projection(tmp_path, str
     table = _table(tmp_path, {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}, native=True)
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     expected = StreamTableUpdate if stream else BatchTableUpdate
-    sdk_builder = builder._context.builder
+    sdk_builder = builder._context
     with patch.object(type(sdk_builder), 'new_update', wraps=sdk_builder.new_update) as construct:
         update = builder.new_update().with_update_type(['value', 'value'])
         first = update._update
@@ -231,7 +231,9 @@ def test_native_simple_shard_projects_in_core(tmp_path):
     update = builder.new_update()
     update.with_update_type(['value'])
     update.with_read_projection(['_ROW_ID', 'id'])
-    with patch.object(table, 'new_read_builder', side_effect=AssertionError('Python projection')):
+    with patch.object(table, 'new_read_builder', side_effect=AssertionError('Python projection')), \
+            patch('pypaimon.execution.native.write.native_update.parse_projection',
+                  side_effect=AssertionError('Resolved simple column names in Python')):
         shard = update.new_shard_updator(0, 1)
         try:
             assert shard.arrow_reader().read_all().to_pydict() == {'_ROW_ID': [0], 'id': [7]}

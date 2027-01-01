@@ -212,7 +212,7 @@ def _pk_sorted_index(catalog, index_type, covered=True, bucket_index=True):
     from pypaimon.index.index_file_meta import IndexFileMeta
     from pypaimon.execution.python.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourceFile
     from pypaimon.execution.python.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
-    from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+    from pypaimon.execution.python.manifest.index_manifest_entry import IndexManifestEntry
     from pypaimon.execution.python.common.external_path_provider import IndexPathProvider
     from pypaimon.execution.python.globalindex.btree.btree_index_writer import BTreeIndexWriter
     from pypaimon.execution.python.globalindex.key_serializer import create_serializer

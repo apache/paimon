@@ -32,6 +32,7 @@ import pyarrow as pa
 
 from pypaimon.multimodal import video_options
 from pypaimon.multimodal.arrow_utils import strict_arrow_table
+from pypaimon.write.commit_callback import SnapshotIdRecorder
 from pypaimon.multimodal.lerobot.schema import _feature_shape
 from pypaimon.multimodal.table import _target_schema
 
@@ -90,8 +91,6 @@ def _write_dataset(
 
 
 def _commit_messages(table_commit, messages, *, snapshot_properties=None):
-    from pypaimon.execution.common.commit import SnapshotIdRecorder
-
     snapshot_recorder = SnapshotIdRecorder()
     table_commit.add_commit_callback(snapshot_recorder)
     table_commit.commit(messages, snapshot_properties=snapshot_properties)

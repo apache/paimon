@@ -78,7 +78,7 @@ def test_raw_scope_clears_cached_query_rules(table, restriction):
     scan.plan()
     source = scan._execution._file_scanner()
     state['rules'] = None
-    with patch('pypaimon.execution.native.read.plan.create_scan', return_value=None) as native:
+    with patch('pypaimon.execution.native.read.create_scan', return_value=None) as native:
         entries = scan._execution.plan_files()
     assert {tuple(entry.partition.values) for entry in entries} == (
         {('a',)} if restriction == 'mask' else {('a',), ('b',)})
@@ -98,7 +98,7 @@ def test_restricted_raw_scope_does_not_clear_cached_rules(table, operation):
     prior_partition_filter = source.auth_partition_predicate
     assert prior_partition_filter is not None
     with patch.object(source, 'plan_files', side_effect=AssertionError('Unauthorized file access')), \
-            patch('pypaimon.execution.native.read.plan.create_scan',
+            patch('pypaimon.execution.native.read.create_scan',
                   side_effect=AssertionError('Unauthorized Native file access')) as native:
         with pytest.raises(TableNoPermissionException):
             if operation == 'raw-files':

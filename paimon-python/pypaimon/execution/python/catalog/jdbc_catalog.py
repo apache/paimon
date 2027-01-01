@@ -49,8 +49,7 @@ from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.execution.python.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot import Snapshot
-from pypaimon.snapshot.snapshot_commit import PartitionStatistics
-from pypaimon.snapshot.table_snapshot import TableSnapshot
+from pypaimon.catalog.metadata import PartitionStatistics, TableSnapshot
 from pypaimon.table.table import Table
 
 

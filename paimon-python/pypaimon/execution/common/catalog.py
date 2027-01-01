@@ -31,7 +31,7 @@ def load_table(identifier, load_data_table) -> Table:
     base = load_data_table(Identifier.create(
         identifier.get_database_name(), identifier.get_table_name(), branch=identifier.get_branch_name()))
     try:
-        base.metadata_reader()
+        base._require_file_store("system tables")
     except NotImplementedError:
         raise TableNotExistException(identifier) from None
     table = system_table_loader.load(identifier.get_system_table_name(), base)

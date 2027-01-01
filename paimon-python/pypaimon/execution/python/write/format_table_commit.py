@@ -27,7 +27,7 @@ from pypaimon.execution.python.read.format_table_read import _partition_key_type
 from pypaimon.execution.python.read.format_table_scan import (
     _is_data_file_name, _is_reserved_dir_name, _partition_token,
 )
-from pypaimon.table.format.format_commit_message import FormatTableCommitMessage, NULL_TEXT_FILE_PREFIX
+from pypaimon.execution.python.write.format_commit_message import FormatTableCommitMessage, NULL_TEXT_FILE_PREFIX
 from pypaimon.execution.python.table.format.format_data_split import FormatDataSplit
 
 
@@ -60,7 +60,7 @@ class PythonFormatTableCommit:
         return True
 
     def commit(self, commit_messages: List[FormatTableCommitMessage]) -> None:
-        if any(msg._native_messages is not None for msg in commit_messages):
+        if any(not isinstance(msg, FormatTableCommitMessage) for msg in commit_messages):
             raise ValueError("Native format messages require a native committer")
         if self._committed:
             raise RuntimeError("FormatTableCommit supports only one commit.")
@@ -239,7 +239,7 @@ class PythonFormatTableCommit:
         raise ValueError(f"Cannot overwrite ambiguous partition.default-name in {path}")
 
     def abort(self, commit_messages: List[FormatTableCommitMessage]) -> None:
-        if any(msg._native_messages is not None for msg in commit_messages):
+        if any(not isinstance(msg, FormatTableCommitMessage) for msg in commit_messages):
             raise ValueError("Native format messages require a native committer")
         for msg in commit_messages:
             for path in msg.written_paths:

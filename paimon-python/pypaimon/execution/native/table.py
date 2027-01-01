@@ -31,9 +31,25 @@ def _native_table(table):
     native = table._native
     if native is None:
         return _from_schema(table)
-    if table._native_schema != (table._schema, table._schema.options):
+    if table._native_schema != (table.table_schema, table.table_schema.options):
         return native.copy_with_resolved_schema(_resolved_schema_json(table))
     return native
+
+
+def new_read_builder(table, *, predicate=None, limit=None, update_read=False):
+    """Bind only this read. An explicitly empty snapshot must stay empty."""
+    builder = table._native_table().new_read_builder()
+    if table.is_snapshot_pinned():
+        builder.with_snapshot(table.resolve_snapshot())
+        if table._read_full_scan:
+            builder.with_full_scan()
+    if update_read:
+        builder.for_update()
+    if predicate is not None:
+        builder.with_filter(predicate)
+    if limit is not None:
+        builder.with_limit(limit)
+    return builder
 
 
 def _from_schema(table):

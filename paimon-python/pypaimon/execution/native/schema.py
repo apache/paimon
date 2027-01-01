@@ -17,9 +17,7 @@
 
 """Translate logical fields for Rust readers and writers."""
 
-from pypaimon.schema.arrow_schema import runtime_read_type
-from pypaimon.schema.data_types import DataField, DataTypeParser, RowType
-from pypaimon.schema.table_schema import TableSchema
+from pypaimon.schema.data_types import DataField, DataTypeParser
 
 
 def data_fields(fields):
@@ -27,24 +25,8 @@ def data_fields(fields):
                       f.description, f.default_value) for f in fields]
 
 
-def public_schema(schema):
-    """Materialize the documented Python values only at a metadata boundary."""
-    if schema is None or isinstance(schema, TableSchema):
-        return schema
-    return TableSchema(version=schema.version, id=schema.id, fields=data_fields(schema.fields),
-                       highest_field_id=schema.highest_field_id, partition_keys=schema.partition_keys,
-                       primary_keys=schema.primary_keys, options=schema.options, comment=schema.comment,
-                       time_millis=schema.time_millis)
-
-
-def read_fields(fields):
-    """Read projections and shard updates use the same nullable nested fields."""
-    return [field.to_dict() for field in runtime_read_type(RowType(True, fields)).fields]
-
-
 def arrow_schema(fields, *, runtime=False):
     """Use Core's Arrow layout for the declared fields or the nullable read view."""
     from pypaimon_rust.data import read_arrow_schema, to_arrow_schema
-    if runtime:
-        return read_arrow_schema(read_fields(fields))
-    return to_arrow_schema(field.to_dict() for field in fields)
+    convert = read_arrow_schema if runtime else to_arrow_schema
+    return convert(fields)

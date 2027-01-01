@@ -18,7 +18,7 @@
 from typing import List, Optional
 
 from pypaimon.table.sink import BatchTableCommit
-from pypaimon.table.format.format_commit_message import FormatTableCommitMessage
+from pypaimon.execution.python.write.format_commit_message import FormatTableCommitMessage
 from pypaimon.execution.python.table.format.format_table import FormatTable
 
 

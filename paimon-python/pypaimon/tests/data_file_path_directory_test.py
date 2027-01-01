@@ -121,8 +121,8 @@ class DataFilePathDirectoryTest(unittest.TestCase):
                         return_value=adapter) as prepare:
             writer = builder.new_write()
         self.assertIs(writer, adapter)
-        prepare.assert_called_once_with(table, builder._context, None)
-        self.assertEqual(prepare.call_args[0][0].options.to_map()['data-file.path-directory'], 'data')
+        prepare.assert_called_once_with(builder, builder._context)
+        self.assertEqual(prepare.call_args[0][0].table.options.to_map()['data-file.path-directory'], 'data')
         batch = pa.record_batch(
             [pa.array([1], type=pa.int32()), ['a']], names=['id', 'v'])
         try:
