@@ -33,7 +33,7 @@ from pypaimon.schema.arrow_schema import arrow_schemas_compatible
 from pypaimon.multimodal.arrow_utils import strict_arrow_table
 from pypaimon.write.commit_callback import SnapshotIdRecorder
 from pypaimon.multimodal.lerobot.aggregate import (
-    _DATASETS_SCHEMA,
+    _DATASETS_SCHEMA, _READ_CONTROL_STATS_COLUMN, _READ_CONTROL_STATS_DESCRIPTION,
     _next_dataset_uuid,
 )
 from pypaimon.multimodal.lerobot.metadata import (
@@ -77,9 +77,14 @@ _NEXT_EPISODE_INDEX = _STATE_PREFIX + "next-episode-index"
 _STATS_CONVENTION = _STATE_PREFIX + "stats-convention"
 _WRITER_FORMAT_COLUMN = "writer_format_version"
 _WRITER_FORMAT_DESCRIPTION = "pypaimon.lerobot.writer-format-version"
-_WRITER_DATASETS_SCHEMA = _DATASETS_SCHEMA.append(pa.field(
+# Older writers require this nullable column to resume unversioned recordings.
+_LEGACY_DATASETS_SCHEMA = _DATASETS_SCHEMA.append(pa.field(
+    _READ_CONTROL_STATS_COLUMN, pa.string(),
+    metadata={b"description": _READ_CONTROL_STATS_DESCRIPTION.encode("utf-8")}))
+_WRITER_FORMAT_FIELD = pa.field(
     _WRITER_FORMAT_COLUMN, pa.int32(),
-    metadata={b"description": _WRITER_FORMAT_DESCRIPTION.encode("utf-8")}))
+    metadata={b"description": _WRITER_FORMAT_DESCRIPTION.encode("utf-8")})
+_WRITER_DATASETS_SCHEMA = _DATASETS_SCHEMA.append(_WRITER_FORMAT_FIELD)
 _STAT_NAMES = (
     "min", "max", "mean", "std", "count",
     "q01", "q10", "q50", "q90", "q99",
@@ -379,7 +384,7 @@ class PaimonLeRobotWriter:
             "episodes_schema": _episode_schema(features).append(
                 pa.field("dataset_id", pa.string(), nullable=False)),
             "datasets_table": pa.Table.from_pylist([], schema=(
-                _WRITER_DATASETS_SCHEMA if _stats_convention() == "0.7" else _DATASETS_SCHEMA)),
+                _WRITER_DATASETS_SCHEMA if _stats_convention() == "0.7" else _LEGACY_DATASETS_SCHEMA)),
         }
 
     @staticmethod
@@ -397,7 +402,14 @@ class PaimonLeRobotWriter:
         }
         for name, table in tables.items():
             actual = _target_schema(table)
-            supported = (_DATASETS_SCHEMA, _WRITER_DATASETS_SCHEMA) if name == "datasets" else (expected[name],)
+            supported = (expected[name],)
+            if name == "datasets":
+                supported = (_DATASETS_SCHEMA, _WRITER_DATASETS_SCHEMA)
+                if _READ_CONTROL_STATS_COLUMN in actual.names:
+                    field = actual.field(_READ_CONTROL_STATS_COLUMN)
+                    if (field.metadata or {}).get(b"description") != _READ_CONTROL_STATS_DESCRIPTION.encode("utf-8"):
+                        raise ValueError("LeRobot control statistics column is not managed by PyPaimon.")
+                    supported = (_LEGACY_DATASETS_SCHEMA, _LEGACY_DATASETS_SCHEMA.append(_WRITER_FORMAT_FIELD))
             if not any(arrow_schemas_compatible(actual, schema) for schema in supported):
                 raise ValueError(
                     "LeRobot %s companion schema does not match "

@@ -365,6 +365,37 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
         self.assertEqual(
             2, table.raw_table.snapshot_manager().get_latest_snapshot().id)
 
+    def test_resume_with_legacy_control_stats_column(self):
+        from pypaimon.multimodal.lerobot import writer
+        from pypaimon.multimodal.lerobot.aggregate import _READ_CONTROL_STATS_COLUMN, _READ_CONTROL_STATS_DESCRIPTION
+        from pypaimon.schema.schema_change import SchemaChange
+
+        features = {"action": {"dtype": "float32", "shape": (1,), "names": None}}
+        field = pa.field(_READ_CONTROL_STATS_COLUMN, pa.string(), metadata={
+            b"description": _READ_CONTROL_STATS_DESCRIPTION.encode("utf-8")})
+        legacy = writer._WRITER_DATASETS_SCHEMA.insert(len(writer._DATASETS_SCHEMA), field)
+        with patch.object(writer, "_WRITER_DATASETS_SCHEMA", legacy):
+            first = PaimonLeRobotWriter(self.connection, "legacy", fps=10, features=features)
+            first.add_frame({"action": np.array([1], np.float32), "task": "pick"})
+            first.save_episode()
+            first.finalize()
+
+        before = _dataset_row(self.connection, "legacy")
+        self.assertIn(_READ_CONTROL_STATS_COLUMN, before)
+        resumed = PaimonLeRobotWriter(self.connection, "legacy", fps=10, features=features)
+        resumed.add_frame({"action": np.array([2], np.float32), "task": "pick"})
+        resumed.save_episode()
+        resumed.finalize()
+        after = _dataset_row(self.connection, "legacy")
+        self.assertEqual(before["id"], after["id"])
+        self.assertEqual(2, json.loads(after["info"])["total_frames"])
+        self.assertIsNone(after[_READ_CONTROL_STATS_COLUMN])
+
+        self.connection.catalog.alter_table(self.connection._identifier("legacy_datasets"), [
+            SchemaChange.update_column_comment(_READ_CONTROL_STATS_COLUMN, "user data")])
+        with self.assertRaisesRegex(ValueError, "not managed"):
+            PaimonLeRobotWriter(self.connection, "legacy", fps=10, features=features)
+
     def test_existing_table_resumes_global_and_task_indices(self):
         features = {
             "action": {

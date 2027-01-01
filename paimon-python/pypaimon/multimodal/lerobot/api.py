@@ -106,8 +106,9 @@ def load_from_lerobot(
             raise ValueError("dataset_name must contain one non-empty name per source.")
         dataset_name = [name.strip() for name in dataset_name]
     if extra_dataset_fields is not None:
-        from pypaimon.multimodal.lerobot.aggregate import _DATASETS_SCHEMA
-        extra_dataset_fields = _validated_text_fields(extra_dataset_fields, _DATASETS_SCHEMA.names)
+        from pypaimon.multimodal.lerobot.aggregate import _DATASETS_SCHEMA, _READ_CONTROL_STATS_COLUMN
+        extra_dataset_fields = _validated_text_fields(
+            extra_dataset_fields, _DATASETS_SCHEMA.names + [_READ_CONTROL_STATS_COLUMN])
     if not isinstance(source, (list, tuple)):
         source = [source]
     if not source:

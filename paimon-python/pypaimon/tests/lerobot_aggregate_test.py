@@ -1089,6 +1089,9 @@ def test_legacy_internal_cache_is_ignored_and_append_keeps_schema(setup, monkeyp
         old_writer.setattr(aggregate, "_plan_merge", legacy_plan)
         conn.load_from_lerobot("robot", sources[0], tag_name="before")
 
+    (Path(sources[1][7:]) / "notes.txt").write_text("ordinary text")
+    with pytest.raises(ValueError, match="reserved extra_dataset_fields"):
+        conn.append_to_lerobot("robot", sources[1], extra_dataset_fields={name: "notes.txt"})
     conn.append_to_lerobot("robot", sources[1], tag_name="after")
     datasets = rows(conn, "robot_datasets").sort_by("id")
     assert datasets[name].to_pylist() == ["invalid legacy cache", None]
@@ -1127,11 +1130,14 @@ def test_user_read_control_stats_remains_text(setup):
 
 
 def test_append_rejects_legacy_user_column_named_internal_stats(setup):
+    from pypaimon.schema.schema_change import SchemaChange
+
     conn, sources = setup
     path = Path(sources[0][7:]) / "notes.txt"
     path.write_text("ordinary text")
     name = aggregate._READ_CONTROL_STATS_COLUMN
-    conn.load_from_lerobot("robot", sources[0], extra_dataset_fields={name: "notes.txt"})
+    conn.load_from_lerobot("robot", sources[0], extra_dataset_fields={"notes": "notes.txt"})
+    conn.catalog.alter_table("default.robot_datasets", [SchemaChange.rename_column("notes", name)])
 
     with pytest.raises(ValueError, match="existing column is user-defined"):
         conn.append_to_lerobot("robot", sources[1])
@@ -3331,6 +3337,7 @@ def test_extra_dataset_supported_text_suffixes(setup, suffix):
 
 
 @pytest.mark.parametrize("fields", [
+    {aggregate._READ_CONTROL_STATS_COLUMN: "notes.txt"},
     [], {"info": "notes.txt"}, {"name": "notes.txt"}, {"": "notes.txt"},
     {1: "notes.txt"}, {"notes": None}, {"notes": "../notes.txt"},
     {"notes": "/notes.txt"}, {"notes": "notes.bin"},
