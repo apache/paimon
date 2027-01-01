@@ -29,6 +29,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pypaimon.common.read_support import managed_arrow_reader
 from pypaimon.catalog.catalog_utils import get_table_if_exists
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.multimodal.lerobot.aggregate import (
@@ -330,8 +331,8 @@ def _prepare_episodes(table, sources, batch_size, stack):
     builder = table.copy({"read.batch-size": str(batch_size)}).new_read_builder()
     builder.with_filter(builder.new_predicate_builder().is_in("dataset_id", list(ordinals)))
     try:
-        with database, builder.new_read()._to_managed_arrow_batch_reader(
-                builder.new_scan().plan(), parallelism=1) as batches:
+        with database, managed_arrow_reader(
+                builder.new_read(), builder.new_scan().plan(), parallelism=1) as batches:
             for batch in batches:
                 for offset in range(0, batch.num_rows, batch_size):
                     database.executemany("INSERT INTO episodes VALUES (?, ?, ?, ?, ?, ?)", (

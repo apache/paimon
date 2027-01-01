@@ -245,7 +245,7 @@ def test_de_scored_results_align_scores_in_core(vector_table, selection):
     result = DictBasedScoredIndexResult({4: 0.2, 0: 0.9, 3: 0.7} if selection != 'empty' else {})
     scan = table.new_read_builder().new_scan().with_global_index_result(result)
     if selection == 'slice':
-        scan.with_slice(3, 5)
+        scan.with_row_position_slice(3, 5)
     elif selection == 'shard':
         scan.with_shard(1, 2)
     with patch.object(FileScanner, 'scan', side_effect=AssertionError('Python scan ran')):

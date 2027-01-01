@@ -274,9 +274,16 @@ Each backend accepts plans and explicit splits. Rust consumes SDK plans directly
 Python decodes SDK splits inside selectors and resolves nested selections
 before applying authorization. Each stream retains its original row kind.
 
-`TableScan` captures the builder's filters, projection, limit and update mode.
-A scan captures inclusive row range endpoints when configured. An empty list
-selects no rows. A shallow copy preserves the selection and opens its own scan.
+Both scans capture the builder's filters, projection and limit. Native scans
+also retain update mode. Row ID ranges include both endpoints. An empty list
+selects no rows. Positional slices use half-open bounds. A shallow copy
+preserves the selection and opens its own scan.
+
+PyPaimon requests balanced append shards explicitly. Primary-key tables
+distribute buckets and shuffled scans distribute whole chunks. Native scans
+retain the projection during shuffle so unused column files can be pruned.
+Ray chooses the range count and uses the SDK plan to group native splits.
+Native explain reads the summary and counters from the same plan.
 
 Python captures a single `ScanRequest` for authorization and file planning.
 A restricted query can read authorized splits but cannot list raw file metadata or run
@@ -744,10 +751,10 @@ including the bucket plan for postponed assignment.
 
 The operation protocols do not imply identical backend capabilities. Python
 Data Evolution reads still reject nested ROW field projections supported by
-Rust. `Plan.stats()` is optional: ordinary Python planning returns no counters,
-while Native planning always records lightweight counters. Python's explicit
-`scan_with_stats()` / explain pass collects additional bookkeeping and can
-change planning concurrency, so it is not enabled by ordinary `plan()` calls.
+Rust. Native plans expose their counters directly through `Plan.stats()`.
+Python collects counters and partition and bucket identities only during
+`scan_with_stats()` and explain. Ordinary Python planning skips this extra
+work to preserve planning concurrency.
 
 ## Failure and resource boundaries
 

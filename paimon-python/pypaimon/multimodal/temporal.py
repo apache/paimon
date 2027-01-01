@@ -27,6 +27,7 @@ from threading import Event
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pypaimon.common.read_support import managed_arrow_reader
 from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.utils.arrow_utils import as_array
 from pypaimon.snapshot import time_travel_util
@@ -708,7 +709,7 @@ def _metadata_batches(query, on, by, batch_size, plan=None):
     if getattr(query, "_temporal_empty", False):
         return
     read = read_builder.new_read()
-    reader = read._to_managed_arrow_batch_reader(splits)
+    reader = managed_arrow_reader(read, splits)
 
     def validated():
         for batch in reader:
@@ -717,7 +718,7 @@ def _metadata_batches(query, on, by, batch_size, plan=None):
             yield metadata
 
     try:
-        for batch in read.table._data.rebatch(validated(), batch_size):
+        for batch in read_builder.table._data.rebatch(validated(), batch_size):
             yield pa.Table.from_batches([batch])
     finally:
         reader.close()

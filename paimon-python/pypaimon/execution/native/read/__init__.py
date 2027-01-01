@@ -19,7 +19,6 @@
 
 from copy import copy
 
-from pypaimon.diagnostics.scan_stats import ScanStats
 from pypaimon.execution.common.read import ReadBuilder, StreamReadBuilder
 from pypaimon.execution.native.read import torch_read as torch
 from pypaimon.execution.native.read.plan import FrameReader as frame_reader, restore_scan
@@ -40,8 +39,6 @@ blob_as_descriptor = False
 class NativeReadBuilder(ReadBuilder):
     schema_for_fields = staticmethod(schema_for_fields)
 
-    scan_stats = staticmethod(ScanStats.from_native)
-
     def new_scan(self):
         builder = new_read_builder(
             self.table, predicate=self._validated_filter(), limit=self._limit, update_read=self._update_read)
@@ -56,7 +53,7 @@ class NativeReadBuilder(ReadBuilder):
             builder.with_row_ranges(self._row_ranges)
         context = copy(self)
         context._row_ranges = None
-        return builder.new_scan(context=context)
+        return builder.new_scan(context=context, balanced_shards=True)
 
     def index_result(self, result):
         from pypaimon.execution.native.read.search_result import to_native_index_result
@@ -88,3 +85,22 @@ class NativeStreamReadBuilder(StreamReadBuilder):
         except Exception as error:
             runtime.propagate_fork_safety_error(error)
             raise
+
+
+def explain(scan):
+    plan = scan.plan()
+    summary = plan.summary().to_dict()
+    summary.update(native_planned=True, planning_counters=plan.stats().to_dict())
+    return plan, summary
+
+
+def group_by_bucket(scan):
+    return scan.plan().group_by_bucket()
+
+
+def range_input(scan, key):
+    return scan.plan()
+
+
+def group_by_range(left, right, key, other_key, count):
+    return left.group_by_range(right, key, other_key, count)

@@ -70,7 +70,6 @@ class PythonTableScan(source.TableScan):
     read_limit: Optional[int] = None
     partition_filter: Optional[Union[Predicate, dict]] = None
     read_type: Optional[Tuple[DataField, ...]] = None
-    update_read: bool = False
     shard: Optional[Tuple[int, int]] = None
     row_slice: Optional[Tuple[int, int]] = None
     chunk_shuffle: Optional[Tuple[int, int]] = None
@@ -84,22 +83,22 @@ class PythonTableScan(source.TableScan):
         if (options.get("chunk_shuffle", self.chunk_shuffle) is not None and
                 any(options.get(key, getattr(self, key)) is not None
                     for key in ("row_slice", "row_ranges", "global_index_result"))):
-            raise ValueError("chunk_shuffle cannot combine with row ranges, global index results or with_slice")
+            raise ValueError("chunk_shuffle cannot combine with row ranges, index results or positional selection")
         vars(self).update(options)
         return self
 
     def with_shard(self, idx_of_this_subtask, number_of_para_subtasks):
         validate_shard(idx_of_this_subtask, number_of_para_subtasks)
         if self.row_slice is not None:
-            raise ValueError("with_shard and with_slice cannot be used simultaneously")
+            raise ValueError("with_shard and with_row_position_slice cannot be used simultaneously")
         return self._configure(shard=(idx_of_this_subtask, number_of_para_subtasks))
 
-    def with_slice(self, start_pos, end_pos):
+    def with_row_position_slice(self, start_pos, end_pos):
         validate_slice(start_pos, end_pos)
         if self.table.is_primary_key_table:
-            raise NotImplementedError("Primary key tables do not support with_slice(); use with_shard instead")
+            raise NotImplementedError("Primary key tables do not support positional slices; use with_shard instead")
         if self.shard is not None:
-            raise ValueError("with_slice and with_shard cannot be used simultaneously")
+            raise ValueError("with_row_position_slice and with_shard cannot be used simultaneously")
         return self._configure(row_slice=(start_pos, end_pos))
 
     def with_global_index_result(self, result):
@@ -304,15 +303,6 @@ class PythonTableScan(source.TableScan):
             buckets.setdefault(split.bucket, []).append(split)
         return {bucket: plan._with_splits(splits) for bucket, splits in buckets.items()}
 
-    def group_by_range(self, other, key, other_key, count, maximum):
-        from pypaimon.execution.python.read.range_distribution import group_by_range
-        left, right = self.ranged_splits(key), other.ranged_splits(other_key)
-        return group_by_range(left, right, min(maximum, count or max(len(left), len(right))))
-
     def ranged_splits(self, column):
         from pypaimon.execution.python.read.split_min_max import split_min_max
         return split_min_max(self.table, self.plan(), column)
-
-    def explain(self):
-        from pypaimon.execution.python.read.explain import explain
-        return explain(self)

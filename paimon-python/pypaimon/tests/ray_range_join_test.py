@@ -117,7 +117,9 @@ class RayRangeJoinTest(unittest.TestCase):
 
         left = scan("default.rj_cut_left", "k")
         right = scan("default.rj_cut_right", "fk")
-        groups = left.group_by_range(right, "k", "fk", 2, 512)
+        from pypaimon.ray.range_join import _group_by_range
+        backend = self.catalog.get_table("default.rj_cut_left")._read
+        groups = _group_by_range(backend, left, right, "k", "fk", 2)
         self.assertEqual([(g.lower, g.upper) for g in groups], [(None, 2), (2, None)])
         for group in groups:
             self.assertEqual((len(group.left), len(group.right)), (1, 1))

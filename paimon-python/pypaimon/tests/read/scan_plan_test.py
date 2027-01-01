@@ -23,6 +23,7 @@ from unittest.mock import Mock, patch
 
 import pyarrow
 import pytest
+from pypaimon.tests.split_utils import scan_with_stats
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalogLoader, _options_to_native
@@ -507,7 +508,7 @@ def test_sdk_selection_preserves_snapshot_stats_and_split_identity(tmp_path, ran
     builder = table.new_read_builder()
     scan = builder.new_scan().with_row_ranges(ranges)
     assert type(scan) is TableScan
-    plan, stats = scan.scan_with_stats()
+    plan, stats = scan_with_stats(scan)
     assert type(plan) is Plan
     assert plan.snapshot_id() == 1
     assert stats is not None

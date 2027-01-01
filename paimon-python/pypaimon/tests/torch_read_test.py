@@ -75,6 +75,10 @@ class _LabeledDataset(TorchDataset):
 
 
 class _EmptyTableRead:
+    @property
+    def _read_options(self):
+        return self
+
     table = FileStoreTable
     read_type = []
 
@@ -599,7 +603,7 @@ class TorchReadTest(unittest.TestCase):
             commit.close()
         builder = table.new_read_builder().with_projection(['payload.value', 'id', 'id'])
         read, splits = builder.new_read(), builder.new_scan().plan().splits()
-        self.assertEqual([field.name for field in read.read_type], ['payload', 'id'])
+        self.assertEqual([field.name for field in read._read_options.read_type], ['payload', 'id'])
         expected = [{'payload_value': 10, 'id': 1, 'id__0': 1},
                     {'payload_value': None, 'id': 2, 'id__0': 2}]
         for streaming in (False, True):
@@ -841,7 +845,7 @@ class TorchReadTest(unittest.TestCase):
         expected = read.to_arrow(splits).to_pylist()
         self.assertEqual(b'', expected[3]['image'])
         self.assertIsNone(expected[7]['image'])
-        reader = read.table._read.torch
+        reader = read._read_options.table._read.torch
         with patch.object(reader, 'read_cached_blobs', wraps=reader.read_cached_blobs) as fetch:
             dataset = read.to_torch(splits, cache_blob_descriptors=True, blob_parallelism=8)
             self.addCleanup(dataset.close)

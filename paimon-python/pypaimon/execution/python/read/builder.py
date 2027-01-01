@@ -46,7 +46,7 @@ class PythonReadBuilder(ReadBuilder):
         from pypaimon.execution.python.read.scan_config import validate_scan_options
         validate_scan_options(self.table)
         return PythonTableScan(
-            self.table, read_predicate=self._validated_filter(), read_limit=self._limit, update_read=self._update_read,
+            self.table, read_predicate=self._validated_filter(), read_limit=self._limit,
             partition_filter=self._partition_filter, row_ranges=self._row_ranges, read_type=self._read_type)
 
 
@@ -72,7 +72,8 @@ def load_system_table(table, name):
 
 
 def system_table_type(table):
-    return table._schema
+    from pypaimon.execution.python.read.system.definitions import SYSTEM_SCHEMAS
+    return SYSTEM_SCHEMAS[table.system_table_name()]
 
 
 def read_system_table(read, splits):
@@ -83,3 +84,17 @@ def read_system_table(read, splits):
 def frame_reader(table, snapshot, columns):
     from pypaimon.execution.python.read.lerobot import frame_reader
     return frame_reader(table, snapshot, columns)
+
+
+def explain(scan):
+    from pypaimon.execution.python.read.explain import explain
+    return explain(scan)
+
+
+group_by_bucket = PythonTableScan.group_by_bucket
+range_input = PythonTableScan.ranged_splits
+
+
+def group_by_range(left, right, key, other_key, count):
+    from pypaimon.execution.python.read.range_distribution import group_by_range
+    return group_by_range(left, right, count)

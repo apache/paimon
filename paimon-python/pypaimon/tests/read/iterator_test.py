@@ -113,7 +113,7 @@ def test_iterator_uses_native_read(tmp_path, mode, projection, limit):
 
 
 @pytest.mark.parametrize('method_name', [
-    'to_arrow', 'to_arrow_batch_reader', '_to_managed_arrow_batch_reader',
+    'to_arrow', 'to_arrow_batch_reader',
 ])
 def test_arrow_modes_share_limit_and_materialized_keeps_split_prefix(tmp_path, method_name):
     table, _ = _table(tmp_path)

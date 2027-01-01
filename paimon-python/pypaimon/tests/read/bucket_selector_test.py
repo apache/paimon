@@ -23,6 +23,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.split_utils import scan_with_stats
 from pypaimon.tests.split_utils import split_bucket
 from pypaimon.table.source.split import split_files, split_partition
 from pypaimon.execution.native.rust_table import RustTable
@@ -56,9 +57,9 @@ def _selected(table, predicate, stats=True, partition_filter=None, limit=None):
                 side_effect=AssertionError('Native read fell back')
             ))
         if stats:
-            plan, counters = scan.scan_with_stats()
+            plan, counters = scan_with_stats(scan)
             if isinstance(table, RustTable):
-                assert plan.stats().to_dict() == counters.planning_counters
+                assert plan.stats().to_dict() == counters.to_dict()
             else:
                 assert plan.stats() is counters
         else:
@@ -106,19 +107,18 @@ def test_bucket_selection_matches_java_compatible_python(rest_catalog, primary_k
     actual_files, actual, native = _selected(table, predicate)
     assert actual == expected
     assert actual_files == files
-    assert native.entries_potential_total is None
-    assert native.entries_total <= python.entries_total
-    assert native.planning_counters['manifest_entries_after_entry_pruning'] == python.entries_after_bucket
-    assert native.planning_counters['manifest_entries_after_manifest_filters'] == python.entries_after_stats
+    assert native.manifest_entries_read <= python.entries_total
+    assert native.manifest_entries_after_entry_pruning == python.entries_after_bucket
+    assert native.manifest_entries_after_manifest_filters == python.entries_after_stats
     assert _selected(table, predicate, stats=False)[:2] == (actual_files, actual)
     if case == 'partition-or':
-        assert native.planning_counters['manifest_entries_after_entry_pruning'] == 2
+        assert native.manifest_entries_after_entry_pruning == 2
     elif case == 'unconstrained-branch':
-        assert native.planning_counters['manifest_entries_after_entry_pruning'] == 5
+        assert native.manifest_entries_after_entry_pruning == 5
     elif case in ('unsafe-or', 'contradiction'):
-        assert native.planning_counters['manifest_entries_after_entry_pruning'] == 8
+        assert native.manifest_entries_after_entry_pruning == 8
     else:
-        assert native.planning_counters['manifest_entries_after_entry_pruning'] < 8
+        assert native.manifest_entries_after_entry_pruning < 8
 
 
 @pytest.mark.parametrize('case', ['one-key-or', 'intersection', 'mixed-or'])
@@ -138,12 +138,12 @@ def test_composite_bucket_keys_preserve_java_clause_boundaries(rest_catalog, cas
     files, expected, python = _selected(python_table(table), predicate)
     actual_files, actual, native = _selected(table, predicate)
     assert (actual_files, actual) == (files, expected)
-    assert native.planning_counters['manifest_entries_after_entry_pruning'] == python.entries_after_bucket
-    assert native.planning_counters['manifest_entries_after_manifest_filters'] == python.entries_after_stats
+    assert native.manifest_entries_after_entry_pruning == python.entries_after_bucket
+    assert native.manifest_entries_after_manifest_filters == python.entries_after_stats
     if case == 'mixed-or':
-        assert native.planning_counters['manifest_entries_after_entry_pruning'] == 16
+        assert native.manifest_entries_after_entry_pruning == 16
     else:
-        assert native.planning_counters['manifest_entries_after_entry_pruning'] <= 4
+        assert native.manifest_entries_after_entry_pruning <= 4
 
 
 @pytest.mark.parametrize('explicit', [False, True])
@@ -183,7 +183,7 @@ def test_explicit_partition_filter_does_not_replace_partition_values_in_bucket_p
     actual_files, actual, native = _selected(table, predicate, partition_filter=selector)
     assert (actual_files, actual) == (files, expected)
     assert actual == [{'pt': 2, 'id': 7, 'value': 7}]
-    assert native.planning_counters['manifest_entries_after_entry_pruning'] == python.entries_after_bucket == 1
+    assert native.manifest_entries_after_entry_pruning == python.entries_after_bucket == 1
 
 
 @pytest.mark.parametrize('masked', ['pt', 'value'])
@@ -214,7 +214,7 @@ def test_bucket_specialization_excludes_masked_inputs_and_keeps_safe_conjuncts(r
     assert (actual_files, actual) == (files, expected)
     assert [row['id'] for row in actual] == [3, 3]
     assert all(row[masked] == 'visible' for row in actual)
-    selected_entries = native.planning_counters['manifest_entries_after_entry_pruning']
+    selected_entries = native.manifest_entries_after_entry_pruning
     assert selected_entries == python.entries_after_bucket == (8 if masked == 'pt' else 2)
     assert _selected(table, predicate, stats=False)[:2] == (actual_files, actual)
 
@@ -227,9 +227,8 @@ def test_correlated_bucket_statistics_preserve_limit(rest_catalog, limit):
     _append(table, [{'pt': pt, 'id': index, 'value': index} for pt in [1, 2] for index in range(64)], schema)
     predicate = _predicate(table.new_read_builder().new_predicate_builder(), 'partition-or')
     files, actual, stats = _selected(table, predicate, limit=limit)
-    assert stats.entries_potential_total is None
-    assert stats.planning_counters['manifest_entries_read'] == (0 if limit == 0 else 8)
-    assert stats.planning_counters['manifest_entries_after_entry_pruning'] == (0 if limit == 0 else 2)
+    assert stats.manifest_entries_read == (0 if limit == 0 else 8)
+    assert stats.manifest_entries_after_entry_pruning == (0 if limit == 0 else 2)
     assert len(actual) == limit
     matches = [{'pt': 1, 'id': 3, 'value': 3}, {'pt': 2, 'id': 7, 'value': 7}]
     assert all(row in matches for row in actual)
@@ -263,6 +262,6 @@ def test_incremental_bucket_specialization_preserves_physical_events(rest_catalo
     actual_files, actual, native = _selected(table, predicate)
     assert (actual_files, actual) == (files, expected)
     assert len(actual) == 4
-    assert native.planning_counters['manifest_entries_after_entry_pruning'] == python.entries_after_bucket == 4
-    assert native.planning_counters['manifest_entries_after_manifest_filters'] == python.entries_after_stats
+    assert native.manifest_entries_after_entry_pruning == python.entries_after_bucket == 4
+    assert native.manifest_entries_after_manifest_filters == python.entries_after_stats
     assert _selected(table, predicate, stats=False)[:2] == (actual_files, actual)

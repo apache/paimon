@@ -120,7 +120,7 @@ def test_variant_iterator_matches_arrow(variant_builder, limit):
         expected = expected[:limit]
     assert _rows(read.to_iterator(splits)) == expected
     arrow = read.to_arrow(splits, parallelism=1)
-    assert arrow.column_names == [alias for alias, _ in read.output_projection.columns]
+    assert arrow.column_names == [alias for alias, _ in read._read_options.output_projection.columns]
     assert arrow.schema.field('score').type == pa.float32()
     assert list(zip(*(column.to_pylist() for column in arrow.columns))) == expected
     with read.to_arrow_batch_reader(splits, parallelism=1) as batches:

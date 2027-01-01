@@ -111,7 +111,7 @@ class _DistributionFixture:
         if shard is not None:
             scan.with_shard(*shard)
         if slice_ is not None:
-            scan.with_slice(*slice_)
+            scan.with_row_position_slice(*slice_)
         if row_ranges is not None:
             scan.with_row_ranges(row_ranges)
         with ExitStack() as stack:
@@ -452,17 +452,17 @@ class PlanDistributionTest(_DistributionFixture, unittest.TestCase):
                     table_copy.new_read_builder().new_scan().with_shard(*shard)
             for bounds in ((-1, 2), (0, 0), (2, 1), (0.5, 2), (0, 2.5)):
                 with self.subTest(table_type=type(table_copy), bounds=bounds), self.assertRaises(ValueError):
-                    table_copy.new_read_builder().new_scan().with_slice(*bounds)
+                    table_copy.new_read_builder().new_scan().with_row_position_slice(*bounds)
             with self.assertRaisesRegex(ValueError, 'simultaneously'):
-                table_copy.new_read_builder().new_scan().with_shard(0, 2).with_slice(0, 1)
+                table_copy.new_read_builder().new_scan().with_shard(0, 2).with_row_position_slice(0, 1)
             with self.assertRaisesRegex(ValueError, 'simultaneously'):
-                table_copy.new_read_builder().new_scan().with_slice(0, 1).with_shard(0, 2)
+                table_copy.new_read_builder().new_scan().with_row_position_slice(0, 1).with_shard(0, 2)
 
     def test_primary_key_slice_remains_unsupported(self):
         table = self._create('pk_slice', {'bucket': '1'}, primary_keys=['k'])
         self._write(table, [{'k': 1, 'v': 'a'}])
         for view in (python_table(table), table):
-            with self.assertRaisesRegex(NotImplementedError, 'Primary key'):
+            with self.assertRaisesRegex(NotImplementedError, 'Primary key|append tables'):
                 self._read(view, slice_=(0, 1))
 
 

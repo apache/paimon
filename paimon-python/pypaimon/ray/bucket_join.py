@@ -59,7 +59,7 @@ def _plan_splits_by_bucket(table, projection, expected_total_buckets):
         return {}, schema_id
     rb = table.new_read_builder()
     scan = (rb.with_projection(projection) if projection is not None else rb).new_scan()
-    return scan.group_by_bucket(), schema_id
+    return table._read.group_by_bucket(scan), schema_id
 
 
 def _read_splits(table_id, catalog_options, projection, splits, schema_id):

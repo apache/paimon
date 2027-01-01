@@ -170,7 +170,7 @@ def builder(tmp_path, request):
 @pytest.mark.parametrize('limit', [0, 1, 4, None])
 def test_read_applies_one_limit_in_input_order(builder, parallelism, limit):
     scan = builder.new_scan()
-    splits = [split for i in (2, 0, 1) for split in scan.with_slice(i, i + 1).plan().splits()]
+    splits = [split for i in (2, 0, 1) for split in scan.with_row_position_slice(i, i + 1).plan().splits()]
     if limit is not None:
         builder.with_limit(limit)
     read = builder.new_read()

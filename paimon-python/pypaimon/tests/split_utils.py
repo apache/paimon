@@ -31,8 +31,15 @@ from pypaimon.utils.range import Range
 SCAN_PLANS = (
     pytest.param(lambda scan: scan.plan(), id='plan'),
     pytest.param(lambda scan: scan.plan(all_files=True), id='all_files'),
-    pytest.param(lambda scan: scan.scan_with_stats()[0], id='scan_with_stats'),
 )
+
+
+def scan_with_stats(scan):
+    from pypaimon.execution.python.read.table_scan import PythonTableScan
+    if isinstance(scan, PythonTableScan):
+        return scan.scan_with_stats()
+    plan = scan.plan()
+    return plan, plan.stats()
 
 
 def mock_native_split(file_name='data.parquet', file_size=1):
@@ -104,7 +111,7 @@ def observe_reads(reader_type=None, methods=None):
         return counted
 
     with ExitStack() as stack:
-        for name in methods or ('to_arrow', 'to_arrow_batch_reader', '_row_batches', '_to_managed_arrow_batch_reader'):
+        for name in methods or ('to_arrow', 'to_arrow_batch_reader', '_row_batches'):
             stack.enter_context(patch.object(reader_type, name, observe(getattr(reader_type, name))))
         yield calls
 

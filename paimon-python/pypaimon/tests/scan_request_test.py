@@ -83,9 +83,9 @@ def test_scan_keeps_arrow_chunks_until_execution():
 
 
 def test_invalid_changes_do_not_replace_a_configured_request():
-    scan = _builder().new_scan().with_slice(0, 1).with_global_index_result(object())
+    scan = _builder().new_scan().with_row_position_slice(0, 1).with_global_index_result(object())
     request = vars(scan).copy()
-    with pytest.raises(ValueError, match='with_shard and with_slice'):
+    with pytest.raises(ValueError, match='with_shard and with_row_position_slice'):
         scan.with_shard(0, 2)
     with pytest.raises(ValueError, match='mutually exclusive'):
         scan.with_row_ranges([])

@@ -22,7 +22,6 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List, Optional, Union
 
 if TYPE_CHECKING:
-    from pypaimon.diagnostics.scan_stats import ScanStats
     from pypaimon.table.source.split import Split
     from pypaimon_rust import Plan as NativePlan
 
@@ -32,7 +31,7 @@ class SplitPlan:
     """Materialized split list shared by system tables and Python scans."""
     _splits: List['Split']
     snapshot_id: Optional[int] = None
-    _scan_stats: Optional['ScanStats'] = field(default=None, repr=False, compare=False)
+    _scan_stats: Optional[object] = field(default=None, repr=False, compare=False)
 
     def splits(self):
         return self._splits

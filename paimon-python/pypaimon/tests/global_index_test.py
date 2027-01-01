@@ -22,6 +22,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.split_utils import scan_with_stats
 from pypaimon.execution.python.common.index_options import IndexOptions
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchMode
@@ -377,7 +378,7 @@ class GlobalIndexScalarFallbackTest(unittest.TestCase):
             plan = read_builder.new_scan().with_global_index_result(index_plan).plan()
 
             stats_scan = read_builder.new_scan().with_global_index_result(index_plan)
-            stats_plan, stats = stats_scan.scan_with_stats()
+            stats_plan, stats = scan_with_stats(stats_scan)
 
             self.assertEqual(
                 10,

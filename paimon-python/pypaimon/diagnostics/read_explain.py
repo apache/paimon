@@ -35,8 +35,7 @@ def explain(builder, verbose: bool = False) -> ExplainResult:
 def explain_with_splits(builder, verbose=True):
     """Return the execution inputs alongside diagnostics from a single planning pass."""
     table = builder.table
-    scan = builder.new_scan()
-    plan, summary = scan.explain()
+    plan, summary = table._read.explain(builder.new_scan())
     snapshot_id = plan_snapshot_id(plan)
     projection = None
     if builder.output_projection() is not None or builder.read_type() != table.fields:

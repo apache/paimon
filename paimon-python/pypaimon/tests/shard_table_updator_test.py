@@ -497,9 +497,9 @@ class ShardTableUpdatorTest(unittest.TestCase):
 
         rb_slice = table.new_read_builder()
         tr_slice = rb_slice.new_read()
-        slice_0 = rb_slice.new_scan().with_slice(0, 10).plan().splits()
+        slice_0 = rb_slice.new_scan().with_row_position_slice(0, 10).plan().splits()
         result_slice_0 = tr_slice.to_arrow(slice_0)
-        self.assertEqual(result_slice_0.num_rows, 10, "with_slice(0, 10) should return 10 rows")
+        self.assertEqual(result_slice_0.num_rows, 10, "with_row_position_slice(0, 10) should return 10 rows")
         d_s0 = result_slice_0.column('d')
         for i in range(10):
             self.assertEqual(
@@ -507,18 +507,18 @@ class ShardTableUpdatorTest(unittest.TestCase):
                 (i + 1) * 100 + (i + 1) * 10 - (i + 1),
                 "Slice [0,10) row %d: d should be c+b-a" % i,
             )
-        slice_1 = rb_slice.new_scan().with_slice(10, 21).plan().splits()
+        slice_1 = rb_slice.new_scan().with_row_position_slice(10, 21).plan().splits()
         result_slice_1 = tr_slice.to_arrow(slice_1)
-        self.assertEqual(result_slice_1.num_rows, 11, "with_slice(10, 21) should return 11 rows")
+        self.assertEqual(result_slice_1.num_rows, 11, "with_row_position_slice(10, 21) should return 11 rows")
         d_s1 = result_slice_1.column('d')
         for i in range(11):
             self.assertIsNone(d_s1[i].as_py(), "Slice [10,21) row %d: d should be null" % i)
 
-        cross_slice = rb_slice.new_scan().with_slice(5, 16).plan().splits()
+        cross_slice = rb_slice.new_scan().with_row_position_slice(5, 16).plan().splits()
         result_cross = tr_slice.to_arrow(cross_slice)
         self.assertEqual(
             result_cross.num_rows, 11,
-            "Cross-shard with_slice(5, 16) should return 11 rows (5 from file1 + 6 from file2)",
+            "Cross-shard with_row_position_slice(5, 16) should return 11 rows (5 from file1 + 6 from file2)",
         )
         a_cross = result_cross.column('a')
         d_cross = result_cross.column('d')

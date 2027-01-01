@@ -17,6 +17,7 @@
 
 """Java batch changelog packing and sharding through the Native planner."""
 
+from pypaimon.tests.split_utils import scan_with_stats
 from pypaimon.common.read_support import copy_reader
 import json
 from contextlib import ExitStack
@@ -113,7 +114,7 @@ def _read(table, window=(0, 300), shard=None, predicate=None,
                 stack.enter_context(patch(
                     'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.' + method,
                     side_effect=AssertionError('batch changelog planning used Python')))
-        plan = scan.scan_with_stats()[0] if with_stats else scan.plan()
+        plan = scan_with_stats(scan)[0] if with_stats else scan.plan()
     read = builder.new_read()
     read = copy_reader(read, include_row_kind=True)
     with ExitStack() as stack:

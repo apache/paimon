@@ -93,8 +93,6 @@ def read_split_batch(query, results):
     plans = [builder.new_scan().with_global_index_result(result).plan() for result in results]
     tables = []
     for reader in read.read_plans(plans):
-        if read.output_projection is not None:
-            reader.project(read.output_projection.columns)
         with pa.RecordBatchReader.from_stream(reader) as batches:
             tables.append(batches.read_all())
     return tables

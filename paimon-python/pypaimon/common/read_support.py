@@ -42,10 +42,21 @@ class ReadOptions:
     limit: Optional[int] = None
     update_read: bool = False
 
+    @property
+    def _read_options(self):
+        return self
+
+
+def managed_arrow_reader(read, splits, **options):
+    """Python streams also own their generator. Native Arrow streams own all resources."""
+    open_reader = getattr(read, '_to_managed_arrow_batch_reader', None) or read.to_arrow_batch_reader
+    return open_reader(splits, **options)
+
 
 def read_options(read):
     """Capture constructor fields without copying the table or any process-local handles."""
-    return {field.name: getattr(read, field.name) for field in fields(ReadOptions)}
+    options = read._read_options
+    return {field.name: getattr(options, field.name) for field in fields(ReadOptions)}
 
 
 def close_read_source(source, primary_error=None):
@@ -64,7 +75,7 @@ def close_read_source(source, primary_error=None):
 def copy_reader(read, **changes):
     options = read_options(read)
     options.update(changes)
-    return read.table._read.reader_type(**options)
+    return options["table"]._read.reader_type(**options)
 
 
 def close_read_sources(*sources, primary_error=None):

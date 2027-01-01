@@ -223,18 +223,17 @@ def test_merge_discards_unselected_episode_rows(tmp_path):
     episodes = rows(conn, "stored_episodes")
     episode_table = conn.get_table("stored_episodes").raw_table
     episode_id = episode_table.identifier
-    TableRead = type(episode_table.new_read_builder().new_read())
-    stream = TableRead._to_managed_arrow_batch_reader
+    stream = merge_module.managed_arrow_reader
 
     @contextmanager
     def pruning_only(read, *args, **kwargs):
-        if read.table.identifier == episode_id:
+        if read._read_options.table.identifier == episode_id:
             yield iter(episodes.to_batches(max_chunksize=1))
         else:
             with stream(read, *args, **kwargs) as batches:
                 yield batches
 
-    with patch.object(TableRead, "_to_managed_arrow_batch_reader", pruning_only):
+    with patch.object(merge_module, "managed_arrow_reader", pruning_only):
         conn.merge_lerobot_datasets("merged", "stored", dataset_ids=ids[1:])
     assert rows(conn, "merged_frames").num_rows == 5
     assert rows(conn, "merged_episodes").num_rows == 2
@@ -384,8 +383,7 @@ def test_merge_subset_filters_and_batches_episode_metadata(tmp_path):
     target = rows(conn, "stored_datasets").sort_by("id")["id"][1].as_py()
     episode_table = conn.get_table("stored_episodes").raw_table
     episode_id = episode_table.identifier
-    TableRead = type(episode_table.new_read_builder().new_read())
-    read_all, stream = merge_module._read_arrow, TableRead._to_managed_arrow_batch_reader
+    read_all, stream = merge_module._read_arrow, merge_module.managed_arrow_reader
     observed = []
 
     def reject_full_read(table, *args, **kwargs):
@@ -397,15 +395,15 @@ def test_merge_subset_filters_and_batches_episode_metadata(tmp_path):
         with stream(read, *args, **kwargs) as batches:
             def counted():
                 for batch in batches:
-                    if read.table.identifier == episode_id:
-                        assert read.predicate is not None
+                    if read._read_options.table.identifier == episode_id:
+                        assert read._read_options.predicate is not None
                         assert batch.num_rows <= 1
                         observed.extend(batch["dataset_id"].to_pylist())
                     yield batch
             yield counted()
 
     with patch.object(merge_module, "_read_arrow", reject_full_read), \
-            patch.object(TableRead, "_to_managed_arrow_batch_reader", observed_stream), \
+            patch.object(merge_module, "managed_arrow_reader", observed_stream), \
             patch("tempfile.tempdir", str(tmp_path)):
         conn.merge_lerobot_datasets("subset", "stored", dataset_ids=[target], batch_size=1)
     assert observed == [target] * 2

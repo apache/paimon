@@ -209,21 +209,21 @@ def test_streaming_variant_closes_native_streams(variant_builder, row_options, s
 def _assert_map_indexing(read, splits):
     arrow = read.to_arrow(splits, parallelism=1)
     expected = arrow.to_pylist()
-    lazy = read.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
+    lazy = read._read_options.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
     with observe_reads(methods=['to_arrow']) as fetch:
         dataset = read.to_torch(splits, streaming=False, batch_format='row')
         assert len(dataset) == len(expected)
         if lazy:
             assert dataset._data is None and dataset._row_ids is not None
-            if read.predicate is None:
+            if read._read_options.predicate is None:
                 fetch.assert_not_called()
             else:
                 # Only the matching IDs are needed to establish Dataset positions.
                 fetch.assert_called_once()
-                assert [f.name for f in fetch.call_args[0][0].read_type] == ['_ROW_ID']
+                assert [f.name for f in fetch.call_args[0][0]._read_options.read_type] == ['_ROW_ID']
         else:
             assert dataset._row_ids is None
-            assert dataset._data.column_names == [alias for alias, _ in read.output_projection.columns]
+            assert dataset._data.column_names == [alias for alias, _ in read._read_options.output_projection.columns]
             assert dataset._data.schema == arrow.schema
         assert dataset.__getitems__([]) == []
         if expected:

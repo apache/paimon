@@ -423,7 +423,7 @@ class StreamReadBuilderNestedProjectionTest(_ReadBuilderTestBase):
             stream._output_projection.predicate_paths(),
         )
         table_read = stream.with_include_row_kind().new_read()
-        self.assertEqual(batch._output_projection, table_read.output_projection)
+        self.assertEqual(batch._output_projection, table_read._read_options.output_projection)
         self.assertTrue(table_read.include_row_kind)
 
         # Exercise the configured scan through its public iterator. Native

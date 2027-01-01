@@ -180,7 +180,7 @@ def test_nested_map_variant_share_read_type(tmp_path, mode, shredded, stream):
     # still verify snapshot merging, independent of changelog policy.
     splits = table.new_read_builder().new_scan().plan().splits()
     read = builder.new_read()
-    assert read.read_type == requested
+    assert read._read_options.read_type == requested
     expected = [{'score': 7, 'overflow': 20, 'empty_key': 30, 'missing': None,
                  'ratio': values[0]['payload']['ratio'], 'id_copy': 1, 'id': 1},
                 {'score': None, 'overflow': None, 'empty_key': None, 'missing': None,
@@ -198,7 +198,7 @@ def test_nested_map_variant_share_read_type(tmp_path, mode, shredded, stream):
             assert read.to_arrow(splits, parallelism=parallelism).sort_by('id').to_pylist() == expected
             result = read.to_arrow_batch_reader(splits, parallelism=parallelism).read_all()
             assert result.sort_by('id').to_pylist() == expected
-    assert read.read_type == requested
+    assert read._read_options.read_type == requested
 
 
 @pytest.mark.parametrize('mode', ['append', 'de', 'pk'])
@@ -235,7 +235,8 @@ def test_builder_replacement_and_ray_provider_use_one_read_type(tmp_path):
                   'ratio': "try_variant_get(payload, '$.ratio', 'float')"}
     builder = table.new_read_builder().with_projection(selections)
     read = builder.new_read()
-    provider = PreResolvedSplitProvider(table, [], read.read_type, output_projection=read.output_projection)
+    options = read._read_options
+    provider = PreResolvedSplitProvider(table, [], options.read_type, output_projection=options.output_projection)
     catalog = CatalogSplitProvider('default.t', {'warehouse': str(tmp_path)}, projection=selections)
     assert provider.read_type() == catalog.read_type() == builder.read_type()
     assert provider.output_projection() == catalog.output_projection() == builder._output_projection

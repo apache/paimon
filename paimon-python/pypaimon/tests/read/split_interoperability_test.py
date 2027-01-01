@@ -750,7 +750,7 @@ class PlanIntegrationTest(unittest.TestCase):
             if shard is not None:
                 scan.with_shard(*shard)
             if slice_ is not None:
-                scan.with_slice(*slice_)
+                scan.with_row_position_slice(*slice_)
             if native:
                 with patch(
                         'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',

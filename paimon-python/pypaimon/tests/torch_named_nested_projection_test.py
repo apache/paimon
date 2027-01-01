@@ -93,7 +93,7 @@ def _assert_materialized_indexing(read, splits):
     fetch.assert_called_once()
     assert dataset._data is not None and dataset._row_ids is None
     assert len(dataset) == len(expected) == 5
-    assert all(list(row) == [alias for alias, _ in read.output_projection.columns] for row in expected)
+    assert all(list(row) == [alias for alias, _ in read._read_options.output_projection.columns] for row in expected)
     indices = [3, 1, 3, -1, -len(dataset)]
     with patch.object(type(read), 'to_arrow', side_effect=AssertionError('Read after materialization')):
         assert dataset[0] == expected[0]

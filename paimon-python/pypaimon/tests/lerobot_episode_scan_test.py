@@ -317,8 +317,8 @@ def test_local_episode_scan(group, monkeypatch):
 def test_stream_close_releases_metadata_reader(group, monkeypatch, legacy_arrow):
     from contextlib import contextmanager
     _, opts, _, episodes, _, dataset_id = group
-    TableRead = type(episodes.new_read_builder().new_read())
-    original = TableRead._to_managed_arrow_batch_reader
+    from pypaimon.multimodal.lerobot import episode_scan
+    original = episode_scan.managed_arrow_reader
     closed = []
 
     @contextmanager
@@ -327,10 +327,10 @@ def test_stream_close_releases_metadata_reader(group, monkeypatch, legacy_arrow)
             with original(read, *args, **kwargs) as reader:
                 yield reader
         finally:
-            if read.table.identifier == episodes.identifier:
+            if read._read_options.table.identifier == episodes.identifier:
                 closed.append(True)
 
-    monkeypatch.setattr(TableRead, "_to_managed_arrow_batch_reader", observe)
+    monkeypatch.setattr(episode_scan, "managed_arrow_reader", observe)
     scan = connect(options=opts).scan_lerobot_episodes("robot", dataset_id=dataset_id)
     if legacy_arrow:
         from types import SimpleNamespace

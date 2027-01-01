@@ -323,7 +323,7 @@ class MultimodalTemporalTest(unittest.TestCase):
 
         builder = mock.Mock()
         from pypaimon.execution.python.read.batches import _sized_record_batches
-        builder.new_read.return_value.table._data.rebatch = _sized_record_batches
+        builder.table._data.rebatch = _sized_record_batches
         builder.new_read.return_value._to_managed_arrow_batch_reader.return_value = Reader()
         query = mock.Mock(_temporal_empty=False)
         with mock.patch.object(temporal, "_metadata_builders", return_value=(

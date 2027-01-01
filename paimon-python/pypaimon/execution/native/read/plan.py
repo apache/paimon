@@ -31,7 +31,7 @@ def restore_scan(builder, ranges, result, shuffle, shard, row_slice):
     if shard is not None:
         scan.with_shard(*shard[:2], balanced=shard[2])
     if row_slice is not None:
-        scan.with_slice(*row_slice)
+        scan.with_row_position_slice(*row_slice)
     return scan
 
 

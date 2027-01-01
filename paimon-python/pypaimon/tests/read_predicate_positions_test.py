@@ -76,7 +76,7 @@ class ReadPredicatePositionsTest(unittest.TestCase):
                 shard1 = self._read(rb, rb.new_scan().with_shard(1, 2))
                 self.assertEqual([8], shard1.column('a').to_pylist())
 
-                result = self._read(rb, rb.new_scan().with_slice(0, 5))
+                result = self._read(rb, rb.new_scan().with_row_position_slice(0, 5))
                 # row 8 lies outside the slice [0, 5)
                 self.assertEqual([2], result.column('a').to_pylist())
 

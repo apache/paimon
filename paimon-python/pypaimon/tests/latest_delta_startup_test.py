@@ -132,7 +132,7 @@ def test_latest_delta_blob_only_positions(tmp_path):
             pa.table({'_ROW_ID': [0, 1], 'image': pa.array([b'x', b'y'], pa.large_binary())}), ['image']))
     reader = table.copy({'scan.mode': 'latest-delta'}).new_read_builder().with_projection(
         ['_ROW_ID', 'image'])
-    for scan, row_id in [(reader.new_scan().with_slice(0, 1), 0), (reader.new_scan().with_shard(1, 2), 1)]:
+    for scan, row_id in [(reader.new_scan().with_row_position_slice(0, 1), 0), (reader.new_scan().with_shard(1, 2), 1)]:
         assert reader.new_read().to_arrow(scan.plan().splits()).to_pydict() == {
             '_ROW_ID': [row_id], 'image': [[b'x', b'y'][row_id]]}
 

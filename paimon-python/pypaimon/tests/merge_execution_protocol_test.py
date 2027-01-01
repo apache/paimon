@@ -560,7 +560,7 @@ def test_ray_merge_binds_condition_before_source_projection(tmp_path, source_mod
             'default.t', 'default.src', options,
             [WhenMatched.update({'value': 5}, 's.key > 0 AND/*tag*/s.flag = 1 /* s.unused */')],
             [], {'id': 'key'})
-    read = load.call_args.args[0]
+    read = load.call_args.args[0]._read_options
     assert read.table.is_snapshot_pinned()
     assert read.update_read == (source_mode == 'latest-full')
     assert {f.name for f in read.read_type} == {'key', 'flag'}
@@ -591,7 +591,7 @@ def test_ray_merge_projects_each_join_before_reading_source(tmp_path):
              WhenMatched.delete('s.flag = 0'), WhenMatched.update({'a': 42})],
             [WhenNotMatched({'a': SourceColumnRef('new_val')}, 's.key > 0')], {'id': 'key'})
 
-    assert [f.name for f in load.call_args.args[0].read_type] == ['key', 'flag', 'val', 'new_val']
+    assert [f.name for f in load.call_args.args[0]._read_options.read_type] == ['key', 'flag', 'val', 'new_val']
     assert ctx.plan.updates.output_schema.names == ['_ROW_ID', 'a', 'b']
     assert ctx.plan.updates.target_columns == ['_ROW_ID', 'id', 'a', 'b', 'floor']
     assert ctx.plan.updates.source_columns == ['key', 'flag', 'val']

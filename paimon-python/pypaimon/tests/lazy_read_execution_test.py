@@ -60,7 +60,6 @@ def test_scan_does_not_construct_python_executors(table, plan_scan):
         scan.with_shard(1, 3).with_row_ranges([Range(1, 4), Range(3, 8)])
         plan = plan_scan(scan)
     assert plan.splits() == []
-    assert scan.shard == (1, 3)
 
 
 def test_preparation_failure_does_not_construct_python_scanner(table):
@@ -86,10 +85,12 @@ def test_timestamp_scan_delegates_snapshot_selection_and_authorization(table, pl
             plan_scan(table.new_read_builder().new_scan())
 
 
-def test_scan_forwards_slice_and_row_ids_to_native(table):
-    scan = table.new_read_builder().new_scan().with_slice(2, 9).with_row_ranges([Range(20, 30)])
-    assert scan.row_slice == (2, 9)
-    assert scan.row_ranges == [(20, 30)]
+def test_scan_forwards_slice_and_row_ids_to_native(tmp_path):
+    from pypaimon.tests.read_execution_protocol_test import _table
+    builder = _table(tmp_path, True, options={
+        'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true'}).new_read_builder()
+    scan = builder.new_scan().with_row_position_slice(1, 3).with_row_ranges([Range(0, 1)])
+    assert builder.new_read().to_arrow(scan.plan()).to_pydict() == {'id': [2]}
 
 
 @pytest.mark.parametrize('end', ['close', 'error'])
@@ -167,9 +168,9 @@ def test_setup_failure_does_not_allocate_python_resources(table):
 
 @pytest.mark.parametrize('configure', [
     lambda scan: scan.with_shard(1, 1),
-    lambda scan: scan.with_slice(-1, 3),
-    lambda scan: scan.with_shard(0, 2).with_slice(0, 2),
-    lambda scan: scan.with_slice(0, 2).with_shard(0, 2),
+    lambda scan: scan.with_row_position_slice(-1, 3),
+    lambda scan: scan.with_shard(0, 2).with_row_position_slice(0, 2),
+    lambda scan: scan.with_row_position_slice(0, 2).with_shard(0, 2),
     lambda scan: scan.with_chunk_shuffle('seed', 2),
     lambda scan: scan.with_chunk_shuffle(1, 0),
     lambda scan: scan.with_row_ranges(None),

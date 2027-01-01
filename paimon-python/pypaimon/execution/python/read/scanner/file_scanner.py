@@ -44,7 +44,6 @@ from pypaimon.execution.python.read.plan import Plan
 from pypaimon.execution.python.read.push_down import exclude_predicate_with_fields, remove_row_id_filter
 from pypaimon.common.predicate_utils import (
     bind_key_predicate, predicate_field_names, predicate_for_physical_fields, predicate_matches_physical_names)
-from pypaimon.diagnostics.scan_stats import ScanStats
 from pypaimon.execution.python.read.scan_request import ScanRequest
 from pypaimon.execution.python.read.scanner.append_table_split_generator import \
     AppendTableSplitGenerator
@@ -69,8 +68,22 @@ from pypaimon.utils.range import Range
 
 
 @dataclass
-class PythonScanStats(ScanStats):
+class ScanStats:
     """Only the Python scanner tracks identities while filtering manifests."""
+
+    manifest_files_total: int = 0
+    manifest_files_after_partition: int = 0
+
+    # ``entries_potential_total`` is the row count we would have processed if no
+    # filtering occurred — derived from manifest-file metadata before the
+    # manifest-level partition skip. ``entries_total`` is what actually reached
+    # ``_filter_manifest_entry``; the gap between the two captures
+    # manifest-level pruning.
+    entries_potential_total: int = 0
+    entries_total: int = 0
+    entries_after_partition: int = 0
+    entries_after_bucket: int = 0
+    entries_after_stats: int = 0
 
     partition_keys_before: Set[Tuple] = field(default_factory=set)
     partition_keys_after: Set[Tuple] = field(default_factory=set)
@@ -745,7 +758,7 @@ class FileScanner:
         manifest reads. Restore ordinary planning even when a hook fails.
         """
         previous = self.scan_stats
-        self.scan_stats = stats = PythonScanStats()
+        self.scan_stats = stats = ScanStats()
         try:
             plan = self.scan()
             plan._scan_stats = stats

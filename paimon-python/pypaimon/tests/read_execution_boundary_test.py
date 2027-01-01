@@ -122,7 +122,7 @@ def test_read_scan_and_stream_preparation_do_not_import_python_execution():
             assert type(builder.new_scan()) is TableScan
             assert type(builder.new_read()) is TableRead
             assert not builder.new_scan().plan(all_files=True)
-            assert not builder.new_scan().scan_with_stats()[0]
+            assert plan.stats().final_splits == 0
             reader = builder.new_read()
             assert reader.to_arrow([]).num_rows == 0
             batches = reader.to_arrow_batch_reader([])

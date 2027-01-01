@@ -21,7 +21,7 @@ from typing import List, Optional
 
 from pypaimon.diagnostics.explain import PruningStat
 from pypaimon.table.source.query_auth_split import QueryAuthSplit
-from pypaimon.diagnostics.scan_stats import ScanStats
+from pypaimon.execution.python.read.scanner.file_scanner import ScanStats
 from pypaimon.table.source.split import Split
 from pypaimon.execution.python.read.table_scan import PythonTableScan as TableScan
 

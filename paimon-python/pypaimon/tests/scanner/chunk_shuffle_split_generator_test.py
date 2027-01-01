@@ -766,13 +766,13 @@ class ChunkShuffleCompatibilityTest(unittest.TestCase):
         scan.with_chunk_shuffle(seed=1, chunk_size=100)
         self.assertEqual(scan.plan().splits(), [])
 
-    def test_with_slice_then_chunk_shuffle_rejected(self):
+    def test_with_row_position_slice_then_chunk_shuffle_rejected(self):
         table = self._append_table('cs_slice')
         scan = table.new_read_builder().new_scan()
-        scan.with_slice(0, 100)
-        with self.assertRaisesRegex(ValueError, "with_slice|positional selection"):
+        scan.with_row_position_slice(0, 100)
+        with self.assertRaisesRegex(ValueError, "with_row_position_slice|positional selection"):
             scan.with_chunk_shuffle(seed=1, chunk_size=100)
-        self.assertEqual(scan.row_slice, (0, 100))
+        self.assertEqual(scan.plan().splits(), [])
 
     def test_limit_with_chunk_shuffle_rejected(self):
         table = self._append_table('cs_limit')
@@ -1238,7 +1238,7 @@ class DataEvolutionChunkShuffleEndToEndTest(unittest.TestCase):
         scan = table.new_read_builder().new_scan().with_row_ranges([Range(0, 0)])
         with self.assertRaisesRegex(ValueError, "row ranges"):
             scan.with_chunk_shuffle(seed=1, chunk_size=10)
-        self.assertEqual(list(scan.row_ranges), [(0, 0)])
+        self.assertEqual(scan.plan().splits(), [])
 
     def test_deterministic_plan_across_calls(self):
         table, pa_schema = self._create_de_table('cs_de_determinism')

@@ -17,6 +17,7 @@
 
 """Compare committed timestamp windows, including cross-snapshot change events."""
 
+from pypaimon.tests.split_utils import scan_with_stats
 from pypaimon.common.read_support import copy_reader
 import json
 from contextlib import ExitStack, closing
@@ -101,7 +102,7 @@ def _read(table, window, predicate=None, limit=None, shard=None,
     if shard is not None:
         scan.with_shard(*shard)
     if slice_ is not None:
-        scan.with_slice(*slice_)
+        scan.with_row_position_slice(*slice_)
     if row_ranges is not None:
         scan.with_row_ranges(row_ranges)
     with ExitStack() as stack:
@@ -109,7 +110,7 @@ def _read(table, window, predicate=None, limit=None, shard=None,
             stack.enter_context(patch(
                 'pypaimon.execution.python.read.table_scan.FileScanner', side_effect=AssertionError(
                     'incremental native plan fell back to Python')))
-        plan = scan.scan_with_stats()[0] if with_stats else scan.plan()
+        plan = scan_with_stats(scan)[0] if with_stats else scan.plan()
     with ExitStack() as stack:
         if isinstance(table, RustTable):
             assert all(

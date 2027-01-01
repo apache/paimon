@@ -1520,7 +1520,8 @@ class ReaderBasicTest(unittest.TestCase):
         table_read = read_builder.new_read()
         splits = read_builder.new_scan().plan().splits()
 
-        with table_read._to_managed_arrow_batch_reader(splits) as reader:
+        from pypaimon.common.read_support import managed_arrow_reader
+        with managed_arrow_reader(table_read, splits) as reader:
             batch_sizes = [batch.num_rows for batch in reader]
         self.assertEqual(sum(batch_sizes), 50)
         self.assertGreater(len(batch_sizes), 1)

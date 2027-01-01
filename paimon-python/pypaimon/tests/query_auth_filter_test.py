@@ -22,6 +22,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.split_utils import scan_with_stats
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.common.predicate_builder import PredicateBuilder
@@ -90,7 +91,7 @@ def read(table, predicate, projection=None, limit=None, method='arrow'):
     splits = builder.new_scan().plan().splits()
     reader = builder.new_read()
     if method == 'iterator':
-        return [tuple(row.get_field(i) for i in range(len(reader.read_type)))
+        return [tuple(row.get_field(i) for i in range(len(builder.read_type())))
                 for row in reader.to_iterator(splits)]
     if method == 'batches':
         return arrow_rows(reader.to_arrow_batch_reader(splits).read_all())
@@ -282,7 +283,7 @@ def test_explain_keeps_masked_filter_candidates(table):
     authorize(table, rules())
     predicate = PredicateBuilder(table.fields).is_null('secret')
     builder = table.new_read_builder().with_filter(predicate)
-    plan, _ = builder.new_scan().scan_with_stats()
+    plan, _ = scan_with_stats(builder.new_scan())
     rows = arrow_rows(builder.new_read().to_arrow(plan.splits()))
     assert sorted(row['id'] for row in rows) == [1, 2, 3]
 
