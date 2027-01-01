@@ -210,7 +210,7 @@ public class ConsumersTable implements ReadonlyTable {
                     // optimize for IN filter
                     // Use the listing for nullable IN. Path lookup can match a different name.
                     InPredicateVisitor.extractInElements(predicate, leafName)
-                            .filter(values -> values.size() == compoundPredicate.children().size())
+                            .filter(values -> !values.contains(null))
                             .ifPresent(
                                     leafs ->
                                             leafs.forEach(

@@ -209,6 +209,17 @@ public class ManifestsTableTest extends TableTestBase {
     }
 
     @Test
+    public void testFilterBySchemaIdInWithNull() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(manifestsTable.rowType());
+        int id = builder.indexOf("schema_id");
+
+        assertThat(readWithFilter(manifestsTable, builder.in(id, Arrays.asList(0L, null))))
+                .containsExactlyElementsOf(getExpectedResult(2L));
+        assertThat(readWithFilter(manifestsTable, builder.in(id, Arrays.asList(999L, null))))
+                .isEmpty();
+    }
+
+    @Test
     public void testFilterBySchemaIdInNoMatch() throws Exception {
         PredicateBuilder builder = new PredicateBuilder(ManifestsTable.TABLE_TYPE);
         Predicate predicate = builder.in(4, Arrays.asList(998L, 999L));

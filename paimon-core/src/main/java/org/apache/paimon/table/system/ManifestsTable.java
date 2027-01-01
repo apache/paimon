@@ -75,6 +75,7 @@ import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 
@@ -225,13 +226,10 @@ public class ManifestsTable implements ReadonlyTable {
                 // optimize for IN filter
                 if ((compoundPredicate.function()) instanceof Or) {
                     InPredicateVisitor.extractInElements(predicate, LEAF_NAME)
-                            .ifPresent(
-                                    leafs ->
-                                            leafs.forEach(
-                                                    leaf ->
-                                                            schemaIds.add(
-                                                                    Long.parseLong(
-                                                                            leaf.toString()))));
+                            .orElse(Collections.emptyList()).stream()
+                            .filter(Objects::nonNull)
+                            .map(value -> Long.parseLong(value.toString()))
+                            .forEach(schemaIds::add);
                 }
             } else {
                 handleLeafPredicate(predicate, LEAF_NAME);

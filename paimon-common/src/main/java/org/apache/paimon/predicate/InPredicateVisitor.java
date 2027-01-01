@@ -28,7 +28,7 @@ import java.util.Set;
 public class InPredicateVisitor {
 
     /**
-     * Extracts non-null lookup keys from an IN predicate. A null literal cannot match any row.
+     * Method for handling with In CompoundPredicate.
      *
      * @param predicate CompoundPredicate to traverse handle
      * @param leafName LeafPredicate name
@@ -46,10 +46,7 @@ public class InPredicateVisitor {
             if (leaf instanceof LeafPredicate
                     && (((LeafPredicate) leaf).function() instanceof Equal)
                     && leaf.visit(LeafPredicateExtractor.INSTANCE).get(leafName) != null) {
-                Object literal = ((LeafPredicate) leaf).literals().get(0);
-                if (literal != null) {
-                    leafValues.add(literal);
-                }
+                leafValues.add(((LeafPredicate) leaf).literals().get(0));
             } else {
                 return Optional.empty();
             }

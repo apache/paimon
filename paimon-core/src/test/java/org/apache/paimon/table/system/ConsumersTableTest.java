@@ -130,6 +130,16 @@ public class ConsumersTableTest extends TableTestBase {
     }
 
     @Test
+    public void testInFilterWithDuplicateConsumerIds() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(consumersTable.rowType());
+        BinaryString id = BinaryString.fromString("id1");
+        Predicate predicate = builder.in(0, Arrays.asList(id, id));
+
+        assertThat(readWithFilter(consumersTable, predicate))
+                .containsExactly(GenericRow.of(id, 5L));
+    }
+
+    @Test
     public void testNullableConsumerNames() throws Exception {
         PredicateBuilder builder = new PredicateBuilder(consumersTable.rowType());
         Predicate alias = builder.in(0, Arrays.asList(BinaryString.fromString("id1/"), null));
