@@ -880,6 +880,64 @@ def test_append_preserves_source_episode_stats(setup):
         dataset.close()
 
 
+@pytest.mark.parametrize("complete", [False, True])
+def test_episode_stats_require_full_coverage(setup, complete):
+    from pypaimon.multimodal.lerobot import dataset as dataset_module
+
+    pytest.importorskip("datasets")
+    pytest.importorskip("torch")
+    conn, sources = setup
+    root = Path(sources[0][7:])
+    path = root / "meta/stats.json"
+    stats = json.loads(path.read_text())
+    del stats["index"]
+    path.write_text(json.dumps(stats))
+    path = root / "meta/episodes/chunk-000/file-000.parquet"
+    episodes = pq.read_table(path)
+    for name in episodes.column_names:
+        if not complete and name.startswith("stats/index/"):
+            column = episodes[name]
+            episodes = episodes.set_column(episodes.schema.get_field_index(name), name,
+                                           pa.array([column[0].as_py(), None], type=column.type))
+    pq.write_table(episodes, path)
+    conn.load_from_lerobot("robot", sources[0])
+    with closing(pm.PaimonLeRobotDataset(conn.get_table("robot_frames"), dataset_index=0)) as reader:
+        with patch.object(dataset_module, "_local_frame_control_stats",
+                          wraps=dataset_module._local_frame_control_stats) as scan:
+            actual = reader.meta.stats["index"]
+            assert scan.call_count == int(not complete)
+        for key, value in _batch_stats(list(range(5))).items():
+            np.testing.assert_allclose(actual[key], value)
+
+
+@pytest.mark.parametrize("second_id", [10, 17])
+def test_combined_single_source_sparse_task_stats(setup, second_id):
+    from pypaimon.multimodal.lerobot import dataset as dataset_module
+
+    pytest.importorskip("datasets")
+    pytest.importorskip("torch")
+    conn, sources = setup
+    root = Path(sources[0][7:])
+    ids = [9] * 2 + [second_id] * 3
+    pq.write_table(pa.table({"task_index": [9, second_id], "task": ["pick", "place"]}), root / "meta/tasks.parquet")
+    path = root / "data/chunk-000/file-000.parquet"
+    frames = pq.read_table(path)
+    pq.write_table(frames.set_column(frames.schema.get_field_index("task_index"), "task_index", pa.array(ids)), path)
+    path = root / "meta/stats.json"
+    stats = json.loads(path.read_text())
+    stats["task_index"] = _batch_stats(ids)
+    path.write_text(json.dumps(stats))
+    conn.load_from_lerobot("robot", sources[0])
+    with closing(LegacyMultiDataset(conn.get_table("robot_frames"))) as reader:
+        actual = [int(reader[i]["task_index"]) for i in range(len(reader))]
+        assert actual == [0, 0, 1, 1, 1]
+        with patch.object(dataset_module, "_frame_control_stats", wraps=dataset_module._frame_control_stats) as scan:
+            summary = reader.meta.stats["task_index"]
+            assert scan.call_count == int(second_id != 10)
+        for key, value in _batch_stats(actual).items():
+            np.testing.assert_allclose(summary[key], value)
+
+
 @pytest.mark.parametrize("has_stats", [False, True])
 @pytest.mark.parametrize("tag_name", [None, "train"])
 def test_single_source_uses_stored_stats_without_frame_scan(setup, monkeypatch, has_stats, tag_name):

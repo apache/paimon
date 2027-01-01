@@ -1326,9 +1326,9 @@ def _load_dataset(table, tag_name):
 
     info = (_merged_source_info(source_rows, tasks, subtasks, _target_schema(frames))
             if source_local_layout else json.loads(source_rows[0]["info"]))
-    multiple_sources = source_local_layout and len(source_rows) > 1
+    merge_stats = source_local_layout and (len(source_rows) > 1 or _vocabulary_offset(task_maps[0]) != 0)
     stats = None
-    if not multiple_sources:
+    if not merge_stats:
         value = source_rows[0]["stats"]
         stats = _numpy_stats(json.loads(value)) if value is not None else None
     for feature in info.get("features", {}).values():
@@ -1337,7 +1337,7 @@ def _load_dataset(table, tag_name):
         str(table.identifier), tag_name, info, stats, episodes, tasks,
         subtasks, datasets)
     metadata._source_vocabulary_maps = source_vocabulary_maps
-    if multiple_sources:
+    if merge_stats:
         metadata._stats_loader = partial(_merged_source_stats, source_rows, frames, source_vocabulary_maps)
     metadata._compress_episodes = True
     return frames, metadata
@@ -1422,12 +1422,12 @@ def _local_source_stats(source, episodes_table, frames_table=None):
     if source["stats"] is None:
         return None
     stats = json.loads(source["stats"])
-    features = json.loads(source["info"])["features"]
-    missing = [name for name in _CONTROLS if name in features and name not in stats]
+    info = json.loads(source["info"])
+    missing = [name for name in _CONTROLS if name in info["features"] and name not in stats]
     # Without a subtask vocabulary only Frames reliably carry the raw IDs.
     episode_fields = [name for name in missing if name != "subtask_index" or source.get("subtasks")]
-    if episode_fields and {"dataset_id", "stats"}.issubset(_target_schema(episodes_table).names):
-        builder = episodes_table.new_read_builder().with_projection(["dataset_id", "stats"])
+    if episode_fields and {"dataset_id", "length", "stats"}.issubset(_target_schema(episodes_table).names):
+        builder = episodes_table.new_read_builder().with_projection(["dataset_id", "length", "stats"])
         builder.with_filter(builder.new_predicate_builder().equal("dataset_id", source["id"]))
         parts = {name: [] for name in episode_fields}
         for row in builder.new_read().to_arrow(builder.new_scan().plan()).to_pylist():
@@ -1437,10 +1437,12 @@ def _local_source_stats(source, episodes_table, frames_table=None):
             summary = (GenericVariant.from_arrow_struct(raw).to_python()
                        if isinstance(raw, dict) else json.loads(raw))
             for name in episode_fields:
-                if (summary.get(name) or {}).get("count") is not None:
-                    parts[name].append(summary[name])
+                part = summary.get(name)
+                if (isinstance(part, dict) and part.get("count") == [row["length"]]
+                        and all(part.get(key) is not None for key in _STATS)):
+                    parts[name].append(part)
         for name, values in parts.items():
-            if values:
+            if len(values) == info["total_episodes"] and sum(v["count"][0] for v in values) == info["total_frames"]:
                 stats[name] = _merge_stats(values)
         missing = [name for name in missing if name not in stats]
     if missing and frames_table is not None:
@@ -1658,8 +1660,7 @@ def _merged_source_stats(sources, frames_table, vocabulary_maps):
                 "or read a group tag with complete statistics."
                 % _dataset_stats_label(source, index))
     decoded = [json.loads(value) for value in values]
-    merged = ({name: summary for name, summary in decoded[0].items() if name not in _CONTROLS}
-              if len(decoded) == 1 else _merge_dataset_feature_stats(sources, decoded))
+    merged = decoded[0] if len(decoded) == 1 else _merge_dataset_feature_stats(sources, decoded)
     ranges = _source_dataset_ranges(sources)
     offsets = {"index": [r[3] for r in ranges], "episode_index": [r[1] for r in ranges]}
     for name, maps in vocabulary_maps.items():
@@ -1667,6 +1668,8 @@ def _merged_source_stats(sources, frames_table, vocabulary_maps):
 
     scan = {}
     for name, shifts in offsets.items():
+        if shifts == [0]:
+            continue
         parts = []
         for stats, shift, (info, *_) in zip(decoded, shifts, ranges):
             if name not in info["features"]:
