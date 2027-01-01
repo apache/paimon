@@ -18,10 +18,12 @@
 
 package org.apache.paimon.spark
 
+import org.apache.paimon.CoreOptions
 import org.apache.paimon.CoreOptions.{BUCKET, DATA_EVOLUTION_ENABLED, DELETION_VECTORS_ENABLED, MATERIALIZED_TABLE_DEFINITION_QUERY, ROW_TRACKING_ENABLED, TYPE}
 import org.apache.paimon.TableType
 import org.apache.paimon.catalog.Catalog.ViewNotExistException
 import org.apache.paimon.data.InternalRow
+import org.apache.paimon.options.{CatalogOptions, ConfigOption, Options}
 import org.apache.paimon.predicate.{Predicate => PaimonPredicate}
 import org.apache.paimon.spark.catalog.SupportView
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
@@ -65,6 +67,32 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     Set(Inner, LeftOuter, RightOuter, FullOuter, LeftSemi, LeftAnti)
   // SQL variables were introduced in Spark 4. Keep this check compatible with Spark 3.
   private val VariableReferencePattern = TreePattern.values.find(_.toString == "VARIABLE_REFERENCE")
+
+  private val ForbiddenPropertyKeys = Set(
+    TableCatalog.PROP_PROVIDER,
+    TableCatalog.PROP_COMMENT,
+    TableCatalog.PROP_LOCATION,
+    TableCatalog.PROP_OWNER,
+    TableCatalog.PROP_EXTERNAL,
+    TableCatalog.PROP_IS_MANAGED_LOCATION
+  ) ++ Seq[ConfigOption[_]](
+    CoreOptions.PRIMARY_KEY,
+    CoreOptions.PARTITION,
+    CoreOptions.BUCKET_KEY,
+    CoreOptions.BRANCH,
+    CoreOptions.PATH,
+    CatalogOptions.TABLE_TYPE,
+    TYPE,
+    CoreOptions.BLOB_FIELD,
+    CoreOptions.BLOB_DESCRIPTOR_FIELD,
+    CoreOptions.BLOB_VIEW_FIELD,
+    CoreOptions.BLOB_AS_DESCRIPTOR,
+    CoreOptions.VECTOR_FIELD,
+    CoreOptions.PARTITION_EXPIRATION_TIME,
+    CoreOptions.SCAN_FALLBACK_SNAPSHOT_BRANCH,
+    CoreOptions.SCAN_FALLBACK_DELTA_BRANCH
+  ).flatMap(option => option.key() +: option.fallbackKeys().asScala.toSeq.map(_.getKey))
+
   private lazy val compoundPlanner =
     ServiceLoader.load(classOf[SparkMaterializedViewPlanner]).iterator().asScala.toSeq.headOption
 
@@ -74,7 +102,9 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       identifier: Identifier,
       definition: String,
       partitionColumns: Seq[String],
-      ifNotExists: Boolean): Unit = {
+      ifNotExists: Boolean,
+      comment: Option[String] = None,
+      properties: Map[String, String] = Map.empty): Unit = {
     if (catalog.tableExists(identifier) || viewExists(catalog, identifier)) {
       if (ifNotExists) return
       throw new TableAlreadyExistsException(identifier)
@@ -97,18 +127,15 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     }
     require(partitionNames.distinct.size == partitionNames.size, "Duplicate partition columns.")
     val partitions = partitionNames.map(PaimonUtils.identityTransform).toArray
-    val properties = Map(
+    val normalizedProperties = validateAndNormalizeProperties(properties)
+    val tableProperties = normalizedProperties ++ Map(
       TableCatalog.PROP_PROVIDER -> SparkSource.NAME,
       TYPE.key() -> TableType.MATERIALIZED_TABLE.toString,
-      BUCKET.key() -> "-1",
-      ROW_TRACKING_ENABLED.key() -> "true",
-      DATA_EVOLUTION_ENABLED.key() -> "true",
-      DELETION_VECTORS_ENABLED.key() -> "true",
       MATERIALIZED_TABLE_DEFINITION_QUERY.key() -> definition
-    )
+    ) ++ comment.map(TableCatalog.PROP_COMMENT -> _).toMap
     val staged =
       try {
-        catalog.stageCreate(identifier, query.backingSchema, partitions, properties.asJava)
+        catalog.stageCreate(identifier, query.backingSchema, partitions, tableProperties.asJava)
       } catch {
         case _: TableAlreadyExistsException if ifNotExists => return
       }
@@ -731,6 +758,42 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
               case node => node.prettyName == "aes_encrypt"
             }),
       "The materialized table definition requires deterministic built-in expressions over source columns."
+    )
+  }
+
+  private[spark] def validateAndNormalizeProperties(
+      properties: Map[String, String]): Map[String, String] = {
+    properties.keysIterator.foreach(validatePropertyKey)
+    val tmp = Options.fromMap(properties.asJava)
+    def fixed[T](option: ConfigOption[T])(expected: T): (String, String) = {
+      require(
+        !tmp.contains(option) || tmp.get(option) == expected,
+        s"The materialized table target requires '${option.key()}' to be $expected.")
+      option.key() -> expected.toString
+    }
+
+    val fixedProperties = Map(
+      fixed(BUCKET)(-1),
+      fixed(ROW_TRACKING_ENABLED)(true),
+      fixed(DATA_EVOLUTION_ENABLED)(true),
+      fixed(DELETION_VECTORS_ENABLED)(true))
+    CoreOptions.setDefaultValues(tmp)
+    val options = new CoreOptions(tmp)
+    DataEvolutionMaterializedTableRefresh.validateTargetFileFormat(options)
+    DataEvolutionMaterializedTableRefresh.validateReadOptions(options, "target")
+    properties ++ fixedProperties
+  }
+
+  private def validatePropertyKey(key: String): Unit = {
+    CoreOptions.validateSchemaOption(key)
+    val fieldPrefix = "field."
+    val vectorDimensionSuffix = ".vector-dim"
+    val vectorDimension = key.startsWith(fieldPrefix) && key.endsWith(vectorDimensionSuffix) &&
+      key.length > fieldPrefix.length + vectorDimensionSuffix.length
+    require(
+      !ForbiddenPropertyKeys.contains(key) && !key.startsWith("materialized-table.") &&
+        !vectorDimension,
+      s"The materialized table target does not support property '$key'."
     )
   }
 

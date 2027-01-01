@@ -63,6 +63,14 @@ class OptionsUtils:
             raise ValueError(f"Cannot convert {type(value)} to boolean")
 
     @staticmethod
+    def is_enabled(value: Any) -> bool:
+        """Treat missing or unrecognized option values as disabled."""
+        try:
+            return value is not None and OptionsUtils.convert_to_boolean(value)
+        except ValueError:
+            return False
+
+    @staticmethod
     def convert_to_int(value: Any) -> int:
         """Convert value to integer."""
         if isinstance(value, int):

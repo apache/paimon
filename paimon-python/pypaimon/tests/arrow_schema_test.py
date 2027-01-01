@@ -28,11 +28,43 @@ from parameterized import parameterized
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.schema.arrow_schema import normalize_arrow_strings
 from pypaimon.schema.arrow_schema import arrow_schemas_compatible, cast_arrow_read_table
-from pypaimon.write.table_write import TableWrite
 from pypaimon.execution.python.write.table_write import PythonTableWrite
 
 
+def test_native_declared_fields_keep_nested_comments(tmp_path):
+    import pytest
+    pytest.importorskip("pypaimon_rust.datafusion")
+    leaf = pa.field("name", pa.string(), nullable=False, metadata={b"description": b"person name"})
+    person = pa.struct([leaf])
+    schema = pa.schema([pa.field("person", person, metadata={b"description": b"parent"}),
+                        ("people", pa.list_(person)), ("by_id", pa.map_(pa.int32(), person))])
+    catalog = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": True})
+    catalog.create_database("db", True)
+    catalog.create_table("db.people", Schema.from_pyarrow_schema(schema), False)
+    table = catalog.get_table("db.people")
+    declared = table.new_read_builder().arrow_schema()
+    assert declared[0].metadata == schema[0].metadata
+    for child in (declared[0].type[0], declared[1].type.value_type[0], declared[2].type.item_type[0]):
+        assert child.equals(leaf, check_metadata=True)
+    from pypaimon.common.read_projection import output_schema
+    read = table.new_read_builder().with_projection(["person.name"]).new_read()
+    assert output_schema(declared, read.output_projection)[0].metadata == leaf.metadata
+
+
 class ArrowSchemaTest(unittest.TestCase):
+    def test_cast_read_table_applies_declared_metadata(self):
+        physical = pa.field("ts", pa.int64(), metadata={b"PARQUET:field_id": b"1"})
+        declared = pa.schema([physical.with_metadata({b"description": b"event time"})])
+        table = pa.table({"ts": [1, 2]}, schema=pa.schema([physical]))
+        result = cast_arrow_read_table(table, declared)
+        self.assertTrue(result.schema.equals(declared, check_metadata=True))
+        self.assertEqual(table.column(0).chunk(0).buffers()[1].address,
+                         result.column(0).chunk(0).buffers()[1].address)
+        empty_projection = pa.schema([], metadata={b"name": b"events"})
+        projected = cast_arrow_read_table(table.select([]), empty_projection)
+        self.assertEqual(projected.num_rows, 2)
+        self.assertTrue(projected.schema.equals(empty_projection, check_metadata=True))
+
     def test_cast_read_table_validates_visible_children_and_casts_other_columns(self):
         nested = pa.struct([pa.field("x", pa.int64(), nullable=False)])
         schema = pa.schema([("calibration", nested), pa.field("id", pa.int64(), nullable=False)])
@@ -153,28 +185,26 @@ class ArrowSchemaTest(unittest.TestCase):
 
     @parameterized.expand([('table',), ('batch',)])
     def test_schema_only_writer_normalizes_input(self, entry):
-        writer = object.__new__(TableWrite)
-        writer._execution = PythonTableWrite()
-        writer._execution.file_store_write = Mock(write_cols=None)
-        writer._execution.table_pyarrow_schema = pa.schema([('text', pa.string())])
+        writer = object.__new__(PythonTableWrite)
+        writer.file_store_write = Mock(write_cols=None)
+        writer.table_pyarrow_schema = pa.schema([('text', pa.string())])
         source = pa.Table.from_pydict({'text': ['中文', None]}, schema=pa.schema([('text', pa.large_string())]))
         if entry == 'batch':
             source = source.to_batches()[0]
 
-        result = writer._execution._prepare_arrow_data(source)
+        result = writer._prepare_arrow_data(source)
 
         self.assertIsInstance(result, type(source))
-        self.assertEqual(result.schema, writer._execution.table_pyarrow_schema)
+        self.assertEqual(result.schema, writer.table_pyarrow_schema)
         self.assertEqual(result.to_pydict(), source.to_pydict())
-        writer._execution.file_store_write.write.assert_not_called()
+        writer.file_store_write.write.assert_not_called()
 
     @parameterized.expand([('table',), ('batch',)])
     def test_normalization_failure_fails_before_routing(self, entry):
-        writer = object.__new__(TableWrite)
-        writer._execution = PythonTableWrite()
-        writer._execution.file_store_write = Mock(write_cols=None)
-        writer._execution.row_key_extractor = Mock()
-        writer._execution.table_pyarrow_schema = pa.schema([('text', pa.string())])
+        writer = object.__new__(PythonTableWrite)
+        writer.file_store_write = Mock(write_cols=None)
+        writer.row_key_extractor = Mock()
+        writer.table_pyarrow_schema = pa.schema([('text', pa.string())])
         source = pa.Table.from_pydict({'text': ['中文']}, schema=pa.schema([('text', pa.large_string())]))
         error = ValueError('Cannot convert large_string input to string')
         with patch('pypaimon.execution.python.write.table_write.normalize_arrow_strings', side_effect=error):
@@ -184,16 +214,15 @@ class ArrowSchemaTest(unittest.TestCase):
                 else:
                     writer.write_arrow(source)
         self.assertIs(raised.exception, error)
-        writer._execution.row_key_extractor.extract_partition_bucket_groups.assert_not_called()
-        writer._execution.file_store_write.write.assert_not_called()
+        writer.row_key_extractor.extract_partition_bucket_groups.assert_not_called()
+        writer.file_store_write.write.assert_not_called()
 
     @unittest.skipUnless(int(pa.__version__.split('.')[0]) == 6, 'Arrow 6 lacks struct cast kernels')
     def test_unsupported_nested_cast_fails_before_routing(self):
-        writer = object.__new__(TableWrite)
-        writer._execution = PythonTableWrite()
-        writer._execution.file_store_write = Mock(write_cols=None)
-        writer._execution.row_key_extractor = Mock()
-        writer._execution.table_pyarrow_schema = pa.schema([('nested', pa.struct([('text', pa.string())]))])
+        writer = object.__new__(PythonTableWrite)
+        writer.file_store_write = Mock(write_cols=None)
+        writer.row_key_extractor = Mock()
+        writer.table_pyarrow_schema = pa.schema([('nested', pa.struct([('text', pa.string())]))])
         source = pa.Table.from_pydict(
             {'nested': [{'text': '中文'}]},
             schema=pa.schema([('nested', pa.struct([('text', pa.large_string())]))]),
@@ -202,5 +231,5 @@ class ArrowSchemaTest(unittest.TestCase):
             writer.write_arrow(source)
         with self.assertRaisesRegex(ValueError, 'Cannot convert large_string input to string'):
             writer.write_arrow_batch(source.to_batches()[0])
-        writer._execution.row_key_extractor.extract_partition_bucket_groups.assert_not_called()
-        writer._execution.file_store_write.write.assert_not_called()
+        writer.row_key_extractor.extract_partition_bucket_groups.assert_not_called()
+        writer.file_store_write.write.assert_not_called()

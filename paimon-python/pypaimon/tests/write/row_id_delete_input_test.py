@@ -25,10 +25,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.write.row_id_conflict import message_snapshot
+from pypaimon.execution.common.row_id import message_snapshot
 from pypaimon.execution.common.row_id import capture_row_id_plan
-from pypaimon.write.row_input import normalize_row_ids
-from pypaimon.write.table_delete import TableDeleteByRowId
 
 _SCHEMA = pa.schema([('id', pa.int32()), ('v', pa.int32())])
 
@@ -69,17 +67,18 @@ def _ids(table):
     return sorted(read.new_read().to_arrow(read.new_scan().plan().splits())['id'].to_pylist())
 
 
-@pytest.mark.parametrize('entry', ['direct', 'batch', 'stream'])
+@pytest.mark.parametrize('entry', ['planned', 'batch', 'stream'])
 @pytest.mark.parametrize('layout', ['sequence', 'slice', 'chunked'])
 def test_row_id_delete_inputs_are_idempotent(table, entry, layout):
     worker_table = table
     row_ids = {
-        'sequence': [1, '3', 1.9],
+        'sequence': [1, 3, 1],
         'slice': pa.array([99, 1, 3, 1, 99], type=pa.uint32()).slice(1, 3),
         'chunked': pa.chunked_array([[], [1, 3], [], [1]], type=pa.int16()),
     }[layout]
-    if entry == 'direct':
-        messages = TableDeleteByRowId(worker_table).delete(row_ids)
+    if entry == 'planned':
+        plan = capture_row_id_plan(worker_table)
+        messages = worker_table._write.delete_planned_rows(worker_table, plan, row_ids)
     else:
         builder = (worker_table.new_stream_write_builder() if entry == 'stream'
                    else worker_table.new_batch_write_builder())
@@ -88,7 +87,7 @@ def test_row_id_delete_inputs_are_idempotent(table, entry, layout):
     assert messages and all(message_snapshot(message) == 1 for message in messages)
     _commit(table, messages)
     assert _ids(table) == [0, 2]
-    assert TableDeleteByRowId(worker_table).delete(row_ids) == []
+    assert worker_table.new_batch_write_builder().new_update().delete_by_row_id(row_ids) == []
 
 
 @pytest.mark.parametrize('row_ids,error', [
@@ -112,14 +111,14 @@ def test_invalid_arrow_ids_cannot_stage_a_partial_delete(table, row_ids, error):
 
 def test_captured_arrow_delete_preserves_other_anchors_and_new_appends(table):
     _append(table, [4, 5])
-    _commit(table, TableDeleteByRowId(table).delete([0]))
+    _commit(table, table.new_batch_write_builder().new_update().delete_by_row_id([0]))
     worker_table = table
     captured = capture_row_id_plan(worker_table)
     captured = captured.for_split(next(split for start, _, split in captured.groups() if start == 4))
     _append(table, [6])
-    with patch('pypaimon.read.table_scan.TableScan.plan_all', side_effect=AssertionError('worker replanned')):
-        messages = TableDeleteByRowId(worker_table, captured).delete(
-            pa.chunked_array([[4], [], [4]], type=pa.int32()))
+    with patch('pypaimon.read.table_scan.TableScan.plan', side_effect=AssertionError('worker replanned')):
+        messages = worker_table._write.delete_planned_rows(
+            worker_table, captured, pa.chunked_array([[4], [], [4]], type=pa.int32()))
     assert all(message_snapshot(message) == 3 for message in messages)
     assert sum(message.deleted_index_count() for message in messages) == 1
     _commit(table, messages)
@@ -129,10 +128,10 @@ def test_captured_arrow_delete_preserves_other_anchors_and_new_appends(table):
 @pytest.mark.parametrize('row_ids', [pa.array([], type=pa.int32()), pa.chunked_array([], type=pa.int64()), []])
 @pytest.mark.execution_defaults
 def test_empty_delete_keeps_native_execution_selected(table, row_ids):
-    from pypaimon.execution.native.write.native_update import create_native_update
 
-    with patch('pypaimon.execution.native.write.native_update.create_native_update',
-               wraps=create_native_update) as select, \
+    update = table.new_batch_write_builder().new_update()
+    with patch('pypaimon_rust.BatchTableUpdate.delete_by_row_id',
+               wraps=update._update.delete_by_row_id) as select, \
             patch('pypaimon.execution.python.write.table_update.PythonTableUpdate',
                   side_effect=AssertionError('Python loaded')):
         assert table.new_batch_write_builder().new_update().delete_by_row_id(row_ids) == []
@@ -155,10 +154,11 @@ def test_native_delete_preserves_arrow_chunks_and_buffer_ownership(table, dtype)
             visited.append(commit_identifier)
             return []
 
-    with patch('pypaimon.execution.native.write.native_update.create_native_update',
-               return_value=ArrowOnlyDelete()):
+    with patch('pypaimon.execution.native.write.native_update.worker_update', return_value=ArrowOnlyDelete()), \
+            patch('pypaimon_rust.BatchTableUpdate.delete_by_row_id', ArrowOnlyDelete().delete_by_row_id), \
+            patch('pypaimon_rust.StreamTableUpdate.delete_by_row_id', ArrowOnlyDelete().delete_by_row_id):
+        assert table._write.delete_planned_rows(table, object(), original) == []
         assert table.new_batch_write_builder().new_update().delete_by_row_id(original) == []
-        assert TableDeleteByRowId(table).delete(original) == []
         assert table.new_stream_write_builder().new_update().delete_by_row_id(original, 7) == []
     assert visited == [None, None, 7]
 
@@ -175,7 +175,7 @@ def test_stream_row_id_operations_keep_commit_identifiers_after_pickle(table, co
         data = pa.table({'_ROW_ID': [1], 'v': pa.array([42], type=pa.int32())})
         commit.commit(worker.update_by_arrow_with_row_id(data, 7), 7)
         assert table.snapshot_manager().get_latest_snapshot().commit_identifier == 7
-        commit.commit(worker.delete_by_row_id(['2'], 8), 8)
+        commit.commit(worker.delete_by_row_id([2], 8), 8)
         assert table.snapshot_manager().get_latest_snapshot().commit_identifier == 8
     finally:
         commit.close()
@@ -184,7 +184,26 @@ def test_stream_row_id_operations_keep_commit_identifiers_after_pickle(table, co
     assert rows.to_pydict() == {'id': [0, 1, 3], 'v': [0, 42, 3]}
 
 
-def test_sequence_callers_keep_integer_coercion():
-    assert normalize_row_ids([1, '2', 3.9, True]) == [1, 2, 3, 1]
-    with pytest.raises(ValueError, match='must not be null'):
-        normalize_row_ids([0, None])
+@pytest.mark.parametrize('entry', ['planned', 'batch', 'stream'])
+def test_invalid_iterable_cannot_stage_a_partial_delete(table, entry):
+    if entry == 'planned':
+        plan = capture_row_id_plan(table)
+
+        def delete(ids):
+            return table._write.delete_planned_rows(table, plan, ids)
+    elif entry == 'stream':
+        update = table.new_stream_write_builder().new_update()
+
+        def delete(ids):
+            return update.delete_by_row_id(ids, 7)
+    else:
+        delete = table.new_batch_write_builder().new_update().delete_by_row_id
+
+    before = set(Path(table.table_path).rglob('*'))
+    for invalid, error in [('1', TypeError), (1.9, TypeError), (False, TypeError), (None, ValueError),
+                           (1 << 63, OverflowError), (-(1 << 63) - 1, OverflowError)]:
+        with pytest.raises(error):
+            delete(iter([0, invalid]))
+        assert set(Path(table.table_path).rglob('*')) == before
+    _commit(table, delete(iter([1, 1, 3])))
+    assert _ids(table) == [0, 2]

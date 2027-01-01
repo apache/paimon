@@ -27,6 +27,7 @@ import org.apache.paimon.spark.utils.SparkProcedureUtils
 import org.apache.paimon.table.{AppendOnlyFileStoreTable, BucketMode, FileStoreTable}
 import org.apache.paimon.table.sink.{CommitMessage, CommitMessageImpl}
 import org.apache.paimon.table.source.snapshot.SnapshotReader
+import org.apache.paimon.utils.Range
 
 import org.apache.spark.sql.Row
 
@@ -89,6 +90,129 @@ class PlanCompactionProcedureTest extends PaimonSparkTestBase {
       Row(true))
     assert(table.latestSnapshot().get().id() == snapshot.id() + 1)
     assert(before.diff(activeFiles) == inputs.map(_.fileName()).toSet)
+  }
+
+  test("plan compaction previews Data Evolution column versions and respects partition filters") {
+    sql("""
+          |CREATE TABLE T (id INT, value INT, pt STRING) PARTITIONED BY (pt)
+          |TBLPROPERTIES (
+          |  'bucket'='-1',
+          |  'file.format'='avro',
+          |  'write-only'='true',
+          |  'row-tracking.enabled'='true',
+          |  'data-evolution.enabled'='true',
+          |  'compaction.min.file-num'='2')
+          |""".stripMargin)
+    val plan = "CALL sys.plan_compaction(table => 'T'"
+    checkAnswer(sql(s"$plan)"), Seq.empty)
+    sql("INSERT INTO T VALUES (1, 10, 'p0')")
+    sql("""
+          |MERGE INTO T USING (SELECT 1 AS id, 11 AS value) S
+          |ON T.pt = 'p0' AND T.id = S.id
+          |WHEN MATCHED THEN UPDATE SET T.value = S.value
+          |""".stripMargin)
+    sql("INSERT INTO T VALUES (2, 20, 'p1')")
+    sql("INSERT INTO T VALUES (3, 30, 'p1')")
+    sql("INSERT INTO T VALUES (4, 40, 'p2')")
+
+    val table = loadTable("T")
+    val snapshot = table.latestSnapshot().get()
+    def activeFiles = table
+      .newSnapshotReader()
+      .readFileIterator()
+      .asScala
+      .toList
+      .groupBy(_.partition().getString(0).toString)
+      .map { case (partition, entries) => partition -> entries.map(_.file()) }
+
+    val before = activeFiles
+    val paths = tableFiles(table)
+    val p0 = before("p0")
+    assert(p0.size == 2)
+    assert(p0.map(_.nonNullRowIdRange()).distinct.size == 1)
+    assert(p0.exists(file => Option(file.writeCols()).exists(_.asScala.toSeq == Seq("value"))))
+    assert(before("p1").size == 2)
+    assert(before("p2").size == 1)
+    def expected(partition: String): Row = {
+      val inputs = before(partition)
+      Row(
+        snapshot.id(),
+        s"{$partition}",
+        1L,
+        inputs.size.toLong,
+        inputs.map(_.fileSize()).sum,
+        1L,
+        null,
+        Map("pt" -> partition))
+    }
+
+    checkAnswer(sql(s"$plan)"), Seq(expected("p0"), expected("p1")))
+    checkAnswer(sql(s"$plan, partitions => 'pt=p0')"), expected("p0"))
+    checkAnswer(sql(s"""$plan, where => 'pt = "p1"')"""), expected("p1"))
+    checkAnswer(sql(s"$plan, partitions => 'pt=missing')"), Seq.empty)
+    checkAnswer(sql(s"$plan, partitions => 'pt=p0', partition_idle_time => '1 d')"), Seq.empty)
+    assert(table.latestSnapshot().get().id() == snapshot.id())
+    assert(tableFiles(table) == paths)
+
+    checkAnswer(
+      sql("CALL sys.compact(table => 'T', partitions => 'pt=p0', partition_idle_time => '1 d')"),
+      Row(true))
+    assert(table.latestSnapshot().get().id() == snapshot.id())
+    checkAnswer(sql("CALL sys.compact(table => 'T', partitions => 'pt=p0')"), Row(true))
+    assert(table.latestSnapshot().get().id() == snapshot.id() + 1)
+    val after = activeFiles
+    assert(after("p0").size == 1)
+    assert(after("p0").head.nonNullRowIdRange() == p0.head.nonNullRowIdRange())
+    assert(after("p0").forall(file => !p0.exists(_.fileName() == file.fileName())))
+    for (partition <- Seq("p1", "p2")) {
+      assert(after(partition).map(_.fileName()).toSet == before(partition).map(_.fileName()).toSet)
+    }
+    checkAnswer(
+      sql("SELECT * FROM T"),
+      Seq(Row(1, 11, "p0"), Row(2, 20, "p1"), Row(3, 30, "p1"), Row(4, 40, "p2")))
+  }
+
+  test("plan compaction counts Data Evolution output row-ID ranges when splitting a large file") {
+    sql("""
+          |CREATE TABLE T (id BIGINT, value STRING)
+          |TBLPROPERTIES (
+          |  'bucket'='-1',
+          |  'file.format'='avro',
+          |  'write-only'='true',
+          |  'row-tracking.enabled'='true',
+          |  'data-evolution.enabled'='true')
+          |""".stripMargin)
+    sql("INSERT INTO T SELECT /*+ REPARTITION(1) */ id, concat('value-', id) FROM range(10)")
+    val table = loadTable("T")
+    def activeFiles =
+      table.newSnapshotReader().readFileIterator().asScala.map(_.file()).toList
+    val snapshot = table.latestSnapshot().get()
+    val paths = tableFiles(table)
+    val before = activeFiles
+    assert(before.size == 1)
+    val file = before.head
+    val targetSize = file.fileSize() * 27 / 100
+    val optionsArg =
+      s"""options_map => map(
+         |  'target-file-size', '$targetSize b',
+         |  'compaction.min.file-num', '10',
+         |  'data-evolution.compaction.split-large-files', 'true')""".stripMargin
+
+    // Ten rows split into ranges of two rows, yielding five files.
+    checkAnswer(
+      sql(s"CALL sys.plan_compaction(table => 'T', $optionsArg)"),
+      Row(snapshot.id(), "{}", 1L, 1L, file.fileSize(), 5L, null, Map.empty[String, String]))
+    assert(table.latestSnapshot().get().id() == snapshot.id())
+    assert(tableFiles(table) == paths)
+
+    checkAnswer(sql(s"CALL sys.compact(table => 'T', $optionsArg)"), Row(true))
+    assert(table.latestSnapshot().get().id() == snapshot.id() + 1)
+    val after = activeFiles
+    assert(after.forall(_.fileName() != file.fileName()))
+    assert(
+      after.map(_.nonNullRowIdRange()).sortBy(_.from) ==
+        (0L until 10L by 2L).map(start => new Range(start, start + 1)))
+    checkAnswer(sql("SELECT * FROM T"), (0L until 10L).map(id => Row(id, s"value-$id")))
   }
 
   test("only execution rechecks partition idle time after a concurrent append") {
@@ -279,7 +403,6 @@ class PlanCompactionProcedureTest extends PaimonSparkTestBase {
     Seq(
       "'bucket'='1', 'bucket-key'='id'",
       "'bucket'='1', 'primary-key'='id'",
-      "'bucket'='-1', 'row-tracking.enabled'='true', 'data-evolution.enabled'='true'",
       "'bucket'='-1', 'clustering.incremental'='true', 'clustering.columns'='id'"
     ).zipWithIndex.foreach {
       case (properties, index) =>
@@ -289,25 +412,79 @@ class PlanCompactionProcedureTest extends PaimonSparkTestBase {
           val error = intercept[UnsupportedOperationException] {
             sql(s"CALL sys.plan_compaction(table => '$name')").collect()
           }
-          assert(error.getMessage.contains("only supports ordinary bucket-unaware append tables"))
+          assert(error.getMessage.contains("only supports bucket-unaware append tables"))
+        }
+    }
+  }
+
+  test("plan compaction requires the current branch head for Data Evolution") {
+    sql("""
+          |CREATE TABLE T (id INT)
+          |TBLPROPERTIES (
+          |  'bucket'='-1', 'row-tracking.enabled'='true', 'data-evolution.enabled'='true')
+          |""".stripMargin)
+    sql("INSERT INTO T VALUES (1)")
+    val snapshotId = loadTable("T").latestSnapshot().get().id()
+    sql("ALTER TABLE T ADD COLUMN value INT")
+    sql("INSERT INTO T VALUES (2, 20)")
+
+    def assertRejected(statement: String): Unit = {
+      val error = intercept[IllegalArgumentException](sql(statement).collect())
+      assert(error.getMessage.contains("requires the current branch head for Data Evolution"))
+    }
+    assertRejected(
+      s"CALL sys.plan_compaction(table => 'T', options_map => map('scan.snapshot-id', '$snapshotId'))")
+    withSparkSQLConf("spark.paimon.scan.snapshot-id" -> snapshotId.toString) {
+      assertRejected("CALL sys.plan_compaction(table => 'T')")
+    }
+  }
+
+  test("plan compaction rejects Data Evolution blob and vector compaction") {
+    Seq("blob-compaction.enabled", "vector-compaction.enabled").foreach {
+      option =>
+        withTable("T") {
+          sql("""
+                |CREATE TABLE T (id INT)
+                |TBLPROPERTIES (
+                |  'bucket'='-1', 'row-tracking.enabled'='true', 'data-evolution.enabled'='true')
+                |""".stripMargin)
+          val overrideError = intercept[UnsupportedOperationException] {
+            sql(s"CALL sys.plan_compaction(table => 'T', options_map => map('$option', 'true'))")
+              .collect()
+          }
+          assert(overrideError.getMessage.contains(option))
+
+          sql(s"ALTER TABLE T SET TBLPROPERTIES ('$option'='true')")
+          val storedError = intercept[UnsupportedOperationException] {
+            sql("CALL sys.plan_compaction(table => 'T')").collect()
+          }
+          assert(storedError.getMessage.contains(option))
         }
     }
   }
 
   test("plan compaction rejects query-authorized tables before reading a snapshot") {
-    sql("""
-          |CREATE TABLE T (id INT)
-          |TBLPROPERTIES ('bucket'='-1', 'query-auth.enabled'='true')
-          |""".stripMargin)
     Seq(
-      "table => 'T'",
-      "table => 'T', options_map => map('query-auth.enabled', 'false')"
+      "",
+      ", 'row-tracking.enabled'='true', 'data-evolution.enabled'='true'"
     ).foreach {
-      arguments =>
-        val error = intercept[UnsupportedOperationException] {
-          sql(s"CALL sys.plan_compaction($arguments)").collect()
+      properties =>
+        withTable("T") {
+          sql(s"""
+                 |CREATE TABLE T (id INT)
+                 |TBLPROPERTIES ('bucket'='-1', 'query-auth.enabled'='true'$properties)
+                 |""".stripMargin)
+          Seq(
+            "table => 'T'",
+            "table => 'T', options_map => map('query-auth.enabled', 'false')"
+          ).foreach {
+            arguments =>
+              val error = intercept[UnsupportedOperationException] {
+                sql(s"CALL sys.plan_compaction($arguments)").collect()
+              }
+              assert(error.getMessage.contains("plan_compaction requires query-auth.enabled=false"))
+          }
         }
-        assert(error.getMessage.contains("plan_compaction requires query-auth.enabled=false"))
     }
   }
 
@@ -383,7 +560,7 @@ class PlanCompactionProcedureTest extends PaimonSparkTestBase {
         val error = intercept[UnsupportedOperationException] {
           sql(s"CALL sys.plan_compaction($arguments)").collect()
         }
-        assert(error.getMessage.contains("only supports ordinary bucket-unaware append tables"))
+        assert(error.getMessage.contains("only supports bucket-unaware append tables"))
     }
   }
 

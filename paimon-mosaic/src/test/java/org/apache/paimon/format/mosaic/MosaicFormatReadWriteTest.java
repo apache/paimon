@@ -186,7 +186,7 @@ class MosaicFormatReadWriteTest extends FormatReadWriteTest {
         List<String> mapSummary = new ArrayList<>();
         try (RecordReader<InternalRow> reader =
                 fileFormat()
-                        .createReaderFactory(rowType, rowType, new ArrayList<>())
+                        .createReaderFactory(() -> rowType, rowType, new ArrayList<>())
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, file, fileIO.getFileSize(file), null, null))) {

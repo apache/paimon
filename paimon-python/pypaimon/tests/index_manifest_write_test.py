@@ -21,6 +21,8 @@ import tempfile
 import unittest
 import uuid
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pyarrow as pa
 
@@ -28,7 +30,7 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta, GlobalIndexMeta
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
-from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+from pypaimon.execution.python.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.table.row.generic_row import GenericRow
 
@@ -74,6 +76,32 @@ class IndexManifestWriteTest(unittest.TestCase):
             ),
         )
         return IndexManifestEntry(kind=0, partition=partition, bucket=0, index_file=index_file)
+
+    def test_read_snapshot_uses_only_the_selected_manifest(self):
+        table = self._table()
+        manifest = IndexManifestFile(table)
+        entries = [self._entry("first", 0), self._entry("second", 1)]
+        snapshot = SimpleNamespace(index_manifest=manifest.write(entries))
+        with patch.object(table, "latest_snapshot", side_effect=AssertionError("unexpected head lookup")):
+            self.assertEqual([], manifest.read_snapshot(None))
+            self.assertEqual([], manifest.read_snapshot(SimpleNamespace(index_manifest=None)))
+            with self.assertRaises(FileNotFoundError):
+                manifest.read_snapshot(SimpleNamespace(index_manifest="missing"))
+            self.assertEqual(entries, manifest.read_snapshot(snapshot))
+            selected = manifest.read_snapshot(snapshot, lambda e: e.index_file.file_name == "second")
+            self.assertEqual(entries[1:], selected)
+
+    def test_varint_lengths_cover_offsets_and_row_ids(self):
+        from pypaimon.execution.python.globalindex.index_file_utils import var_len_int_size, write_var_len_int
+        from pypaimon.execution.python.globalindex.key_serializer import _read_var_len_int
+
+        for value in (0, 1, 127, 128, 16383, 16384, 2 ** 31, 2 ** 63 - 1):
+            encoded = write_var_len_int(value)
+            self.assertEqual(len(encoded), var_len_int_size(value))
+            self.assertEqual((value, len(encoded)), _read_var_len_int(encoded))
+        for operation in (write_var_len_int, var_len_int_size):
+            with self.assertRaises(ValueError):
+                operation(-1)
 
     def test_index_keys_keep_order_but_exclude_centroid_filters(self):
         from pypaimon.execution.python.globalindex.index_file_utils import index_field_ids
@@ -169,6 +197,35 @@ class IndexManifestWriteTest(unittest.TestCase):
         files = {replace(index, dv_ranges=ranges)}
         self.assertIn(replace(index, dv_ranges=dict(ranges)), files)
         self.assertNotIn(replace(index, dv_ranges={'data': replace(ranges['data'], cardinality=2)}), files)
+
+    def test_duplicate_global_add_is_idempotent_but_reassignment_is_rejected(self):
+        manifest = IndexManifestFile(self._table())
+        first = self._entry("part-1", 1)
+        second = self._entry("part-2", 1)
+        name = manifest.combine_changes(None, [first, first, second], [])
+        self.assertEqual([first, second], manifest.read(name))
+        with self.assertRaisesRegex(RuntimeError, "metadata does not match"):
+            manifest.combine_changes(None, [first, replace(first, bucket=1)], [])
+        with self.assertRaisesRegex(RuntimeError, "metadata does not match"):
+            manifest.combine_changes(name, [self._entry("part-1", 2)], [])
+        self.assertIsNone(manifest.combine_deletes(name, [replace(e, kind=1) for e in (first, second)]))
+
+    def test_legacy_duplicate_adds_are_normalized_before_deleting(self):
+        manifest = IndexManifestFile(self._table())
+        entry = self._entry('part-1', 1)
+        name = manifest.write([entry, entry])
+        self.assertEqual([entry], manifest.read(name))
+        delete = replace(entry, kind=1)
+        self.assertIsNone(manifest.combine_deletes(name, [delete]))
+        with self.assertRaisesRegex(RuntimeError, 'does not exist'):
+            manifest.combine_deletes(name, [delete, delete])
+
+        for other in (replace(entry, bucket=1), delete):
+            conflict = manifest.write([entry, other])
+            with self.assertRaisesRegex(RuntimeError, 'metadata does not match'):
+                manifest.read(conflict)
+            with self.assertRaisesRegex(RuntimeError, 'metadata does not match'):
+                manifest.combine_deletes(conflict, [delete])
 
     def test_write_read_roundtrip(self):
         imf = IndexManifestFile(self._table())

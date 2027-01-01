@@ -19,6 +19,7 @@
 from typing import Callable, Dict, List
 
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.table.source.split import is_native_split
 from pypaimon.utils.range import Range
 
 __all__ = ["process_row_id_ranges"]
@@ -57,7 +58,7 @@ def process_row_id_ranges(
 
     pending_ranges = []
     pending_rows = 0
-    for row_id_range in table.new_read_builder().new_scan().file_group_ranges():
+    for row_id_range in _plan_ranges(table):
         pending_ranges.append(row_id_range)
         pending_rows += row_id_range.count()
         if pending_rows >= rows_per_commit:
@@ -67,6 +68,20 @@ def process_row_id_ranges(
 
     if pending_ranges:
         processor(pending_ranges)
+
+
+def _plan_ranges(table) -> List[Range]:
+    plan = table.new_read_builder().new_scan().plan(all_files=True)
+    # A split can pack adjacent groups, and a dedicated column file can span groups.
+    ranges = []
+    for split in plan.splits():
+        files = split.data_files() if is_native_split(split) else split.files
+        for file in files:
+            start = file.first_row_id
+            if start is None:
+                raise ValueError(f"First row id of '{file.file_name}' should not be null.")
+            ranges.append(Range(start, start + file.row_count - 1))
+    return Range.sort_and_merge_overlap(ranges, adjacent=False)
 
 
 def _validate_arguments(rows_per_commit, processor) -> None:

@@ -42,7 +42,7 @@ def _add_row_kind_to_schema(schema: pa.Schema, column_name=ROW_KIND_COLUMN) -> p
 def table_arrow_schema(table, fields=None, *, runtime=False):
     """Resolve fields on the selected backend without opening a reader or planning a scan."""
     from pypaimon.table.source import ReadBuilder
-    builder = getattr(table, '_read_builder_type', ReadBuilder)
+    builder = getattr(table, '_read', ReadBuilder)
     return builder.schema_for_fields(table.fields if fields is None else fields, runtime=runtime)
 
 
@@ -172,6 +172,23 @@ def descriptor_field_names_for_table(table) -> Set[str]:
     if table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR):
         names |= CoreOptions.blob_view_fields(table.options)
     return names
+
+
+def blob_output_indices(table, fields):
+    """Classify row values by source ID, including aliases and repeated columns."""
+    options = table.options
+    views = CoreOptions.blob_view_fields(options)
+    # Only video frames remain descriptors after payload materialization.
+    descriptors = (descriptor_field_names_for_table(table) if options.get(CoreOptions.BLOB_AS_DESCRIPTOR)
+                   else CoreOptions.video_frame_fields(options))
+    if not views and not descriptors:
+        return set(), set()
+
+    def positions(names):
+        ids = {field.id for field in table.fields if field.name in names}
+        return {i for i, field in enumerate(fields) if field.id in ids}
+
+    return positions(descriptors), positions(views)
 
 
 def descriptor_field_indices_for_table(table, fields: List[DataField]) -> Set[int]:

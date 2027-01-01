@@ -53,7 +53,7 @@ def _batch(rows, rowkind=False):
 def _rows(table):
     builder = table.new_read_builder()
     # Java first-row scans hide un-compacted L0 files; a write scan includes them.
-    splits = builder.new_scan().plan_all().splits()
+    splits = builder.new_scan().plan(all_files=True).splits()
     reader = builder.new_read()
     if isinstance(table, RustTable):
         with patch(

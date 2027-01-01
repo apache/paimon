@@ -37,6 +37,7 @@ import org.apache.paimon.globalindex.UnionGlobalIndexReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.predicate.BatchVectorSearch;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.FullTextSearch;
 import org.apache.paimon.predicate.VectorSearch;
@@ -69,6 +70,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -1620,6 +1622,58 @@ class ESIndexGlobalIndexE2ETest {
                 new org.apache.paimon.fs.Path(entry.filePath()),
                 Files.size(Paths.get(entry.filePath())),
                 entry.meta());
+    }
+
+    @Test
+    void emptyVectorFilterSkipsIndexLoading(@TempDir java.nio.file.Path tmp) throws Exception {
+        List<DataField> fields =
+                List.of(new DataField(0, "embedding", DataTypes.VECTOR(2, DataTypes.FLOAT())));
+        ESIndexOptions options = new ESIndexOptions(fields, new Options());
+        GlobalIndexIOMeta meta;
+        try (ESIndexGlobalIndexWriter writer =
+                new ESIndexGlobalIndexWriter(new LocalDirWriter(tmp), fields, options)) {
+            writer.write(new float[] {1f, 0f}, 0L);
+            writer.write(new float[] {0f, 1f}, 1L);
+            meta = ioMeta(writer.finish().get(0));
+        }
+
+        BlockingCountingFileReader fileReader = new BlockingCountingFileReader();
+        fileReader.releaseOpen();
+        ESIndexGlobalIndexReader reader =
+                new ESIndexGlobalIndexReader(fileReader, List.of(meta), fields, options);
+        BatchVectorSearch batch =
+                new BatchVectorSearch(new float[][] {{1f, 0f}, {0f, 1f}}, 1, "embedding")
+                        .withIncludeRowIds(new RoaringNavigableMap64());
+        VectorSearch emptyFilter = batch.forIndex(0);
+        try {
+            assertEquals(Optional.empty(), reader.visitVectorSearch(emptyFilter).join());
+            assertEquals(
+                    List.of(Optional.empty(), Optional.empty()),
+                    reader.visitBatchVectorSearch(batch).join());
+
+            VectorSearch invalid =
+                    new VectorSearch(new float[] {1f}, 1, "embedding")
+                            .withIncludeRowIds(new RoaringNavigableMap64());
+            CompletableFuture<?> failed = reader.visitVectorSearch(invalid);
+            assertThatThrownBy(failed::join)
+                    .isInstanceOf(CompletionException.class)
+                    .hasCauseInstanceOf(IllegalArgumentException.class);
+            assertEquals(0, fileReader.openCount());
+
+            VectorSearch query = new VectorSearch(new float[] {1f, 0f}, 1, "embedding");
+            assertTrue(reader.visitVectorSearch(query).join().orElseThrow().results().contains(0L));
+            RoaringNavigableMap64 ids = new RoaringNavigableMap64();
+            ids.add(1L);
+            query.withIncludeRowIds(ids);
+            assertTrue(reader.visitVectorSearch(query).join().orElseThrow().results().contains(1L));
+        } finally {
+            reader.close();
+        }
+
+        CompletableFuture<?> closed = reader.visitVectorSearch(emptyFilter);
+        assertThatThrownBy(closed::join)
+                .isInstanceOf(CompletionException.class)
+                .hasRootCauseMessage("Reader already closed");
     }
 
     @Test

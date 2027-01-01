@@ -60,6 +60,25 @@ def _rows(table):
                   key=lambda row: row['id'])
 
 
+@pytest.mark.parametrize('use_native', [False, pytest.param(True, marks=native)])
+@pytest.mark.parametrize('change_before_commit_creation', [True, False])
+def test_overwrite_captures_static_partition_at_configuration(tmp_path, use_native, change_before_commit_creation):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': use_native})
+    table = _table(tmp_path, catalog).copy({'dynamic-partition-overwrite': 'false'})
+    _write(table, [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}])
+    spec = {'pt': 'a'}
+    builder = table.new_batch_write_builder().overwrite(spec)
+    if change_before_commit_creation:
+        spec['pt'] = 'b'
+    commit = builder.new_commit()
+    spec.clear()
+    try:
+        commit.commit([])
+    finally:
+        commit.close()
+    assert _rows(table) == [{'id': 2, 'pt': 'b'}]
+
+
 @pytest.mark.parametrize('operation,args', [
     ('truncate_table', ()), ('truncate_partitions', ([{'pt': 'a'}],)),
 ])
@@ -70,7 +89,7 @@ def test_truncate_publication_error_never_retries_or_aborts(tmp_path, operation,
     cause = RuntimeError('snapshot may have published before response failed')
     getattr(native_commit, operation).side_effect = cause
     try:
-        with patch.object(commit, '_prepare', return_value=(native_commit, [])), \
+        with patch.object(commit, 'publisher', return_value=native_commit), \
                 patch('pypaimon.execution.python.write.file_store_commit.'
                       'FileStoreCommit.truncate_table') as truncate, \
                 patch('pypaimon.execution.python.write.file_store_commit.'
@@ -108,7 +127,7 @@ def test_abort_then_truncate_partitions_then_commit_keeps_batch_lifecycle(tmp_pa
         batch.close.assert_not_called()
         batch.truncate_partitions.assert_called_once_with([{'pt': 'a'}])
         batch.commit.assert_called_once_with([])
-        create.assert_called_once_with(table, commit.commit_user, None, batch=True, context=commit._write_context)
+        create.assert_called_once_with(table, commit.commit_user, None, batch=True, context=commit._context)
         fallback.assert_not_called()
         with pytest.raises(RuntimeError, match='one-time'):
             commit.commit([])
@@ -185,6 +204,26 @@ def _merge_table(tmp_path):
     return table
 
 
+@native
+@pytest.mark.parametrize('stream', [False, True])
+def test_predicate_update_preserves_user_exception(tmp_path, stream):
+    class AssignmentError(NotImplementedError):
+        pass
+
+    cause = AssignmentError('unsupported user input')
+
+    def fail(batch):
+        raise cause
+
+    table = _merge_table(tmp_path)
+    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+    args = {'commit_identifier': 1} if stream else {}
+    with pytest.raises(AssignmentError) as caught:
+        builder.new_update().update_by_predicate(None, {'value': fail}, read_columns=['value'], **args)
+    assert caught.value is cause
+    assert [row['value'] for row in _rows(table)] == [10, 20]
+
+
 @pytest.mark.parametrize('source_key', ['id', 'source_id'])
 @pytest.mark.parametrize('dictionary_key', [False, True])
 def test_merge_callable_reads_target_source_and_coalesced_keys(tmp_path, source_key, dictionary_key):
@@ -223,10 +262,11 @@ def test_merge_callable_reads_target_source_and_coalesced_keys(tmp_path, source_
                                's.' + source_key, 's.delta', 's.label'])
 
 
-def test_merge_callable_is_lazy_and_failure_preserves_committed_rows(tmp_path):
+@pytest.mark.parametrize('error_type', [RuntimeError, NotImplementedError])
+def test_merge_callable_is_lazy_and_failure_preserves_committed_rows(tmp_path, error_type):
     from pypaimon.table.data_evolution_merge_into import WhenMatched
     table = _merge_table(tmp_path)
-    cause = RuntimeError('callable failure')
+    cause = error_type('callable failure')
     calls = []
 
     def fail(batch):
@@ -238,7 +278,7 @@ def test_merge_callable_is_lazy_and_failure_preserves_committed_rows(tmp_path):
     assert update.merge_into(pa.table({'id': pa.array([99], pa.int32())}), on=['id'],
                              when_matched=clause, when_not_matched=[]) == []
     assert calls == []
-    with pytest.raises(RuntimeError) as error:
+    with pytest.raises(error_type) as error:
         update.merge_into(pa.table({'id': pa.array([1], pa.int32())}), on=['id'],
                           when_matched=clause, when_not_matched=[])
     assert error.value is cause
@@ -275,7 +315,7 @@ def test_merge_callable_validates_complete_clause_result(tmp_path, result_kind):
 
 
 def test_merge_callback_aliases_use_coalesced_key_type():
-    from pypaimon.execution.common.merge_arrow import _merge_callable_input
+    from pypaimon.execution.python.write.merge_assignment import _merge_callable_input
     dictionary = pa.array([1, 2], pa.int32()).dictionary_encode()
     batch = pa.table({'t.id': pa.array([1, 2], pa.int32()), 's.source_id': dictionary,
                       's.value': [10, 20], '_scratch': [0, 0]})
@@ -288,15 +328,44 @@ def test_merge_callback_aliases_use_coalesced_key_type():
 
 
 def test_explicit_callable_read_columns_keep_self_merge_projection_narrow():
-    from pypaimon.execution.python.write.merge_transform import plan_merge
-    from pypaimon.write.merge_types import _NormalizedClause
+    from pypaimon.execution.python.write.merge_transform import MergeActions
+    from pypaimon.execution.python.write.merge_inputs import _NormalizedClause
     clauses = [_NormalizedClause({'value': lambda rows: rows['value']})]
     fields = ['id', 'value', 'large_blob']
     schema = pa.schema([(field, pa.int64()) for field in fields])
-    plan = plan_merge(schema, None, {'_ROW_ID': '_ROW_ID'}, clauses, [], ['value'])
+    actions = MergeActions(schema, [('_ROW_ID', '_ROW_ID')], clauses, self_merge=True, read_columns=('value',))
+    plan = actions.plan()
     assert plan.updates.target_columns == ['_ROW_ID', 'value']
-    plan = plan_merge(schema, fields, {'id': 'id'}, clauses, [])
+    plan = MergeActions(schema, [('id', 'id')], clauses).plan(fields)
     assert plan.updates.target_columns == ['_ROW_ID'] + fields
+
+
+@pytest.mark.parametrize('use_native', [False, pytest.param(True, marks=native)])
+@pytest.mark.parametrize('explicit', [False, True])
+def test_postpone_write_arrow_keyword_and_partition_plan(tmp_path, use_native, explicit):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': use_native})
+    catalog.create_database('default', True)
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(
+        _SCHEMA, primary_keys=['id', 'pt'], partition_keys=['pt'],
+        options={'bucket': '-2', 'postpone.default-bucket-num': '2'}), False)
+    table = catalog.get_table('default.t')
+    builder = table.new_postpone_fixed_bucket_write_builder()
+    if explicit:
+        counts = {('a',): 3, ('b',): 5}
+        builder = builder.with_bucket_plan(counts)
+        counts.clear()  # The builder must retain the layout it was given.
+    rows = [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}]
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        writer.write_arrow(data=pa.Table.from_pylist(rows, schema=_SCHEMA))
+        messages = writer.prepare_commit()
+        expected = {('a',): 3, ('b',): 5} if explicit else {('a',): 2, ('b',): 2}
+        assert {m.partition: m.total_buckets for m in python_messages(messages)} == expected
+        commit.commit(messages)
+    finally:
+        writer.close()
+        commit.close()
+    assert _rows(table) == rows
 
 
 def test_automatic_postpone_plan_counts_all_batches_per_partition(tmp_path):

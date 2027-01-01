@@ -262,7 +262,7 @@ def test_batch_lookup_matches_independent_scans(tmp_path, projection, deleted, p
     table = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": "true"}).get_table(
         "default.test_pk_vector_golden").copy({"read.batch-size": str(batch_size)})
     plan = source_plan(table)
-    source = python_split(plan.splits()[0].data_split)
+    source = python_split(plan.splits()[0].data_split())
     if deleted:
         vector = BitmapDeletionVector()
         vector.delete(1)
@@ -270,7 +270,8 @@ def test_batch_lookup_matches_independent_scans(tmp_path, projection, deleted, p
         path = tmp_path / "deleted.dv"
         path.write_bytes(data)
         source.data_deletion_files = [DeletionFile(str(path), 0, len(data) - 8, 1)]
-    results = [result(plan.snapshot_id, source, rows) for rows in ([0, 2], [1, 2], [], [0, 2])]
+    snapshot_id = plan.snapshot().id
+    results = [result(snapshot_id, source, rows) for rows in ([0, 2], [1, 2], [], [0, 2])]
     execution = query(table, projection=projection, limit=1)
     if predicate is not None:
         execution = execution.where(predicate)

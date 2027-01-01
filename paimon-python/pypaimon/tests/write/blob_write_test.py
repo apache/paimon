@@ -70,6 +70,55 @@ def _read(table):
         return sorted(read.to_arrow(plan.splits()).to_pylist(), key=lambda row: row['id'])
 
 
+@pytest.mark.parametrize('native', [False, True])
+def test_payload_with_blob_view_prefix_is_opaque(tmp_path, native):
+    if native:
+        pytest.importorskip('pypaimon_rust.datafusion')
+    from pypaimon.common.identifier import Identifier
+    from pypaimon.table.row.blob import BlobViewStruct
+
+    _table(tmp_path, {'blob-as-descriptor': 'false'})
+    table = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse'),
+                                   'native.enabled': native}).get_table('db.t')
+    view = BlobViewStruct(Identifier.from_string('db.source'), 7, 15).serialize()
+    data = pa.table({'id': [1, 2], 'large': [view, view[:9]], 'small': [None, b'']}, schema=_SCHEMA)
+    builder = table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        writer.write_arrow(data)
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+    read = table.new_read_builder().with_projection(['large', 'id', 'large'])
+    result = {row.get_field(1): (row.get_blob(0).to_data(), row.get_blob(2).to_data())
+              for row in read.new_read().to_iterator(read.new_scan().plan())}
+    assert result == {1: (view, view), 2: (view[:9], view[:9])}
+
+
+def test_native_view_without_catalog_preserves_unresolved_references(tmp_path):
+    pytest.importorskip('pypaimon_rust.datafusion')
+    from contextlib import closing
+    from pypaimon.common.identifier import Identifier
+    from pypaimon.table.row.blob import BlobViewStruct
+    from pypaimon.table.table import Table
+
+    table = _table(tmp_path, {'blob-view-field': 'large'})
+    view = BlobViewStruct(Identifier.from_string('db.source'), 7, 15)
+    data = pa.table({'id': [1], 'large': [view.serialize()], 'small': [None]}, schema=_SCHEMA)
+    builder = table.new_batch_write_builder()
+    with closing(builder.new_write()) as writer, closing(builder.new_commit()) as commit:
+        writer.write_arrow(data)
+        commit.commit(writer.prepare_commit())
+    standalone = Table.from_path(table.location(), {'native.enabled': True})
+    for descriptor in ('true', 'false'):
+        read = standalone.copy({'blob-as-descriptor': descriptor}).new_read_builder()
+        read.with_projection(['large', 'id', 'large'])
+        with closing(read.new_read().to_iterator(read.new_scan().plan())) as rows:
+            row = next(rows)
+            assert row.get_blob(0).view_struct == row.get_blob(2).view_struct == view
+
+
 @pytest.mark.parametrize('method_name', ['to_arrow', 'to_arrow_batch_reader'])
 @pytest.mark.parametrize('split_count, blob_parallelism', [
     (1, None), (16, None), (128, None), (1, 1), (16, 8),
@@ -77,7 +126,6 @@ def _read(table):
 def test_blob_default_and_overrides_reach_core(
         tmp_path, method_name, split_count, blob_parallelism):
     from unittest.mock import Mock
-    from pypaimon.execution.native.read import builder as native_builder
 
     table = _table(tmp_path)
     builder = table.new_batch_write_builder()
@@ -94,29 +142,20 @@ def test_blob_default_and_overrides_reach_core(
     # Repeated real splits exercise Core grouping with fewer/more splits than
     # its BLOB worker budget, without manufacturing storage metadata.
     splits = splits * split_count
-    configured = []
-    configure = native_builder._configure_native_read_builder
-
-    def observe_builder(*args, **kwargs):
-        builder = Mock(wraps=configure(*args, **kwargs))
-        configured.append(builder)
-        return builder
-
-    with patch.object(native_builder, '_configure_native_read_builder', side_effect=observe_builder), \
+    read = read_builder.new_read()
+    execution = Mock(wraps=read._execution)
+    with patch.object(read, '_execution', execution), \
             patch('pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                   side_effect=AssertionError('Python fallback')):
-        result = getattr(read_builder.new_read(), method_name)(
+        result = getattr(read, method_name)(
             splits, parallelism=128, blob_parallelism=blob_parallelism)
         if method_name != 'to_arrow':
             result = result.read_all()
     expected = _data().to_pylist() * split_count
     assert sorted(result.to_pylist(), key=lambda row: row['id']) == sorted(
         expected, key=lambda row: row['id'])
-    assert len(configured) == 1
-    if blob_parallelism is None:
-        configured[0].with_blob_parallelism.assert_not_called()
-    else:
-        configured[0].with_blob_parallelism.assert_called_once_with(blob_parallelism)
+    execution.read_arrow.assert_called_once()
+    assert execution.read_arrow.call_args[1]['blob_parallelism'] == blob_parallelism
 
 
 def _physical_files(tmp_path):
@@ -662,10 +701,13 @@ def test_iterator_blob_keeps_table_storage_after_reader_closes(tmp_path):
     with closing(builder.new_read().to_iterator(splits)) as rows:
         blob = next(rows).get_blob(1)
     assert blob.to_descriptor().length == 40
-    with patch('pypaimon.common.uri_reader.FileUriReader.new_input_stream',
-               side_effect=AssertionError('reopened a native BLOB through Python FileIO')):
+    from pypaimon.execution.native.file_io import RustFileIO
+    assert isinstance(blob.uri_reader.file_io, RustFileIO)
+    with patch.object(RustFileIO, 'open_blob', autospec=True,
+                      side_effect=RustFileIO.open_blob) as open_blob:
         assert blob.to_data() == bytes([1]) * 40
         descriptor = blob.to_descriptor()
+        open_blob.assert_called_once_with(blob.uri_reader.file_io, descriptor)
         with blob.uri_reader.new_input_stream(descriptor.uri) as stream:
             stream.seek(descriptor.offset)
             assert stream.read(40) == bytes([1]) * 40

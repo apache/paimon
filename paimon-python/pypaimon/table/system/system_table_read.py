@@ -23,6 +23,7 @@ import pyarrow
 
 from pypaimon.table.source import TableRead
 from pypaimon.common.predicate import Predicate
+from pypaimon.table.source.plan import resolve_read_input
 from pypaimon.table.source.split import Split
 from pypaimon.schema.data_types import DataField
 from pypaimon.table.system.system_table_scan import SystemSplit
@@ -53,14 +54,8 @@ class SystemTableRead(TableRead):
         return self._materialise(splits)
 
     def to_iterator(self, splits: List[Split]) -> Iterator[dict]:
-        arrow_table = self.to_arrow(splits)
-        column_names = arrow_table.schema.names
-        for batch in arrow_table.to_batches():
-            py_columns = [batch.column(i).to_pylist()
-                          for i in range(batch.num_columns)]
-            for row_idx in range(batch.num_rows):
-                yield {column_names[c]: py_columns[c][row_idx]
-                       for c in range(batch.num_columns)}
+        for batch in self.to_arrow(splits).to_batches(max_chunksize=512):
+            yield from batch.to_pylist()
 
     def to_record_batch_iterator(
         self, splits: List[Split]
@@ -85,9 +80,10 @@ class SystemTableRead(TableRead):
         if predicate is not None and not isinstance(predicate, Predicate):
             raise NotImplementedError(_PREDICATE_NOT_SUPPORTED)
 
+        splits = resolve_read_input(splits)
         if splits and (len(splits) != 1 or not isinstance(splits[0], SystemSplit)):
             raise TypeError("SystemTableRead expects one SystemSplit")
-        return self.system_table.base_table._read_builder_type.read_system_table(self, splits)
+        return self.system_table.base_table._read.read_system_table(self, splits)
 
     def _base_table(self, split):
         table = self.system_table.base_table

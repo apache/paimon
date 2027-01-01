@@ -20,13 +20,13 @@
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Optional, Sequence
 
 import pyarrow as pa
 
 from pypaimon.common.options.config_option import ConfigOption
-from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
+from pypaimon.execution.common.merge_inputs import _has_selected_read_view
 from pypaimon.ray.data_evolution_merge_join import (
     _resolve_matched_num_partitions,
     build_matched_ds,
@@ -40,8 +40,7 @@ from pypaimon.ray.data_evolution_merge_join import (
     distributed_update_apply,
     distributed_write_collect_msgs,
 )
-from pypaimon.write.merge_types import OnSpec, WhenMatched, WhenNotMatched
-from pypaimon.write.update_validation import check_update_access
+from pypaimon.table.data_evolution_merge_into import OnSpec, WhenMatched, WhenNotMatched
 from pypaimon.ray.partitioning import (
     _default_hash_shuffle_parallelism,
     _estimate_dataset_size_bytes,
@@ -60,14 +59,19 @@ DATA_EVOLUTION_MERGE_INTO_FILE_PRUNING: ConfigOption[bool] = ConfigOption(
 
 @dataclass(frozen=True)
 class _PrepareCtx:
-    """Bag of values _prepare hands to _build_datasets."""
-    target_on_cols: List[str]
-    source_on_cols: List[str]
+    """Driver-side MERGE inputs pinned to one target snapshot."""
+    target: str
+    table: Any
+    source_ds: Any
+    base_snapshot: Any
+    actions: Any
     plan: Any
     catalog_options: Dict[str, str]
-    is_self_merge: bool = False
     self_merge_scan_predicate: Optional[Predicate] = None
-    read_columns: Tuple[str, ...] = ()
+
+    @property
+    def is_self_merge(self):
+        return self.actions.self_merge
 
 
 def merge_into(
@@ -86,15 +90,14 @@ def merge_into(
     _require_ray_join()
     requested_num_partitions = num_partitions
 
-    table, source_ds, matched_specs, not_matched_specs, ctx = _prepare(
+    ctx = _prepare(
         target, source, catalog_options,
         list(when_matched), list(when_not_matched), on,
         read_columns,
     )
-    materialize_matched_before_routing = (
-        _has_upstream_join_or_shuffle(source_ds)
-    )
-    base_snapshot = table.latest_snapshot()
+    source_ds = ctx.source_ds
+    materialize_matched_before_routing = _has_upstream_join_or_shuffle(source_ds)
+    base_snapshot = ctx.base_snapshot
     target_empty = _is_target_empty(base_snapshot)
     estimated_size_bytes = None
     if num_partitions is None:
@@ -123,8 +126,7 @@ def merge_into(
     )
 
     update_ds, delete_ds, insert_ds = _build_datasets(
-        table, target, source_ds, matched_specs, not_matched_specs,
-        ctx, base_snapshot, source_num_partitions, ray_remote_args,
+        ctx, source_num_partitions, ray_remote_args,
         requested_num_partitions=requested_num_partitions,
         estimated_size_bytes=estimated_size_bytes,
     )
@@ -145,7 +147,7 @@ def merge_into(
             )
 
     return _execute_and_commit(
-        table, update_ds, delete_ds, insert_ds, ctx.plan.updates,
+        ctx.table, update_ds, delete_ds, insert_ds, ctx.plan.updates,
         base_snapshot, source_num_partitions,
         ray_remote_args, concurrency,
         update_num_partitions=update_num_partitions,
@@ -157,108 +159,82 @@ def merge_into(
 def _prepare(
     target, source, catalog_options, when_matched, when_not_matched, on,
     read_columns=None,
-):
+) -> _PrepareCtx:
     from pypaimon.catalog.catalog_factory import CatalogFactory
 
     catalog = CatalogFactory.create(catalog_options)
     table = catalog.get_table(target)
-    check_update_access(table)
+    table._write.check_update_access(table)
     transforms = table._write.merge_transforms()
-    target_on_cols, source_on_cols = transforms.normalize_on(on)
-    if not table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
-        raise ValueError(
-            f"merge_into requires 'data-evolution.enabled' = 'true' on '{target}'."
-        )
-    if not table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
-        raise ValueError(
-            f"merge_into requires 'row-tracking.enabled' = 'true' on '{target}'."
-        )
-    if any(c.delete for c in when_matched) and not (
-        table.options.get(CoreOptions.DELETION_VECTORS_ENABLED)
-    ):
-        raise ValueError(
-            f"merge_into DELETE requires 'deletion-vectors.enabled' = "
-            f"'true' on '{target}'."
-        )
+    windowed = _has_selected_read_view(table)
+    if windowed:
+        from pypaimon.snapshot.time_travel_util import TIME_TRAVEL_KEYS, full_snapshot_options
+        if table.is_snapshot_pinned() or any(key in table.options() for key in TIME_TRAVEL_KEYS):
+            raise ValueError("MERGE target must be the branch head.")
+    source_table = None
+    if isinstance(source, str):
+        source_table = table if source == target else catalog.get_table(source)
+        if source_table is not table:
+            source_table._write.check_update_access(source_table)
+    actions = transforms.resolve_merge(
+        table, on, when_matched, when_not_matched,
+        source_table=source_table, read_columns=read_columns or ())
 
-    full_target_field_names = list(table.field_names)
-    is_self_merge = _is_self_merge(target, source, target_on_cols, source_on_cols)
-    read_columns = tuple(dict.fromkeys(read_columns or ()))
-    matched_specs, not_matched_specs, required = transforms.prepare_clauses(
-        table, when_matched, when_not_matched, target_on_cols, source_on_cols, is_self_merge, read_columns,
-    )
-    has_callable = any(
-        callable(value) and not isinstance(value, type)
-        for clause in when_matched if not clause.delete and clause.update != '*'
-        for value in clause.update.values()
-    )
-    if read_columns and not has_callable:
-        raise ValueError("read_columns requires a callable SET value.")
-    if has_callable:
-        for col in read_columns:
-            if col not in full_target_field_names:
-                raise ValueError(
-                    f"Read column {col!r} is not in target '{target}'."
-                )
+    if actions.self_merge:
+        plan = actions.plan()
+        source_ds = None
+    elif source_table is None:
+        # Discovering a Dataset schema can run the pipeline. Resolve the target first.
+        source_ds = _normalize_source(source)
+        plan = actions.plan(list(_source_schema_or_raise(source_ds).names))
+    else:
+        from pypaimon.table.special_fields import SpecialFields
 
-    # Ray may execute the source pipeline to discover its schema.
-    source_ds = source_table = source_names = None
-    if not is_self_merge:
-        if isinstance(source, str):
-            source_table = catalog.get_table(source)
-            check_update_access(source_table)
-            source_names = list(source_table.field_names)
-        else:
-            source_ds = _normalize_source(source, catalog_options)
-            source_names = list(_source_schema_or_raise(source_ds).names)
-    transforms.validate_source_columns(table, source_names, source_on_cols, required)
+        # Update reads require a full snapshot. Check for a source window before
+        # pinning, since pinning itself marks the table as a selected view.
+        source_windowed = _has_selected_read_view(source_table)
+        source_table = source_table.pin_read_view()
+        source_names = list(source_table.field_names)
+        if SpecialFields.ROW_ID.name in actions.source_keys:
+            source_names.append(SpecialFields.ROW_ID.name)
+        plan = actions.plan(source_names)
+        reader = source_table.new_read_builder()
+        if not source_windowed:
+            reader.for_update()
+        if plan.source_projection is not None:
+            reader.with_projection(plan.source_projection)
+        source_ds = reader.new_read().to_ray(reader.new_scan().plan())
 
-    from pypaimon.common.read_projection import table_arrow_schema
-    full_pa_schema = table_arrow_schema(table)
-    plan = transforms.plan_merge(
-        full_pa_schema, source_names, dict(zip(target_on_cols, source_on_cols)),
-        matched_specs, not_matched_specs, read_columns,
-    )
-    if source_table is not None:
-        snapshot = source_table.latest_snapshot()
-        source_ds = _normalize_source(
-            source, catalog_options, source_snapshot_id=snapshot.id if snapshot is not None else None,
-            projection=plan.source_projection,
-        )
+    # Mutations always route against the complete target, even when the catalog
+    # table also served as a windowed source.
+    if windowed:
+        table = table.copy_without_time_travel(full_snapshot_options(table.options()))
 
-    ctx = _PrepareCtx(
-        target_on_cols=target_on_cols,
-        source_on_cols=source_on_cols,
+    return _PrepareCtx(
+        target=target,
+        table=table,
+        source_ds=source_ds,
+        base_snapshot=table.latest_snapshot(),
+        actions=actions,
         plan=plan,
         catalog_options=catalog_options,
-        is_self_merge=is_self_merge,
         self_merge_scan_predicate=(
             transforms.scan_predicate(plan, table.fields)
-            if is_self_merge and table.options.get(DATA_EVOLUTION_MERGE_INTO_FILE_PRUNING) else None
+            if actions.self_merge and table.options.get(DATA_EVOLUTION_MERGE_INTO_FILE_PRUNING) else None
         ),
-        read_columns=read_columns,
     )
-    return table, source_ds, matched_specs, not_matched_specs, ctx
-
-
-def _is_self_merge(target, source, target_on_cols, source_on_cols) -> bool:
-    from pypaimon.table.special_fields import SpecialFields
-    row_id_name = SpecialFields.ROW_ID.name
-    return (isinstance(source, str)
-            and source == target
-            and target_on_cols == [row_id_name]
-            and source_on_cols == [row_id_name])
 
 
 def _build_datasets(
-    table, target, source_ds, matched_specs, not_matched_specs,
-    ctx: "_PrepareCtx", base_snapshot, source_num_partitions, ray_remote_args,
+    ctx: _PrepareCtx, source_num_partitions, ray_remote_args, *,
     requested_num_partitions: Optional[int] = None,
     estimated_size_bytes: Optional[int] = None,
 ):
     # Pin every target read to base_snapshot so all branches see the same
     # snapshot the caller observed; otherwise concurrent commits in between
     # would mix data from different snapshots.
+    table, target, source_ds = ctx.table, ctx.target, ctx.source_ds
+    base_snapshot = ctx.base_snapshot
     base_snapshot_id = base_snapshot.id if base_snapshot is not None else None
 
     update_ds = None
@@ -266,23 +242,21 @@ def _build_datasets(
     insert_ds = None
     plan = ctx.plan
     target_empty = _is_target_empty(base_snapshot)
-    transforms = table._write.merge_transforms()
     updates = None if target_empty else plan.updates
     deletes = None if target_empty else plan.deletes
 
     if ctx.is_self_merge:
         if updates is not None:
             update_ds = build_self_merge_update_plan(
-                table=table, clauses=matched_specs, projection=updates,
+                table=table, projection=updates, transform=plan.self_merge_execution,
                 snapshot_id=base_snapshot_id, scan_predicate=ctx.self_merge_scan_predicate,
-                read_columns=ctx.read_columns,
             )
         elif deletes is not None:
             delete_ds = build_self_merge_delete_ds(
-                target_identifier=target, clauses=matched_specs, projection=deletes,
+                target_identifier=target, projection=deletes, transform=plan.self_merge_execution,
                 catalog_options=ctx.catalog_options, snapshot_id=base_snapshot_id,
                 scan_predicate=ctx.self_merge_scan_predicate,
-                ray_remote_args=ray_remote_args, transforms=transforms,
+                ray_remote_args=ray_remote_args,
             )
         return update_ds, delete_ds, insert_ds
 
@@ -291,13 +265,15 @@ def _build_datasets(
     def matched_ds(projection, transform):
         return build_matched_ds(
             target_identifier=target, source_ds=source_ds,
-            target_on=ctx.target_on_cols, source_on=ctx.source_on_cols,
+            target_on=ctx.actions.target_keys, source_on=ctx.actions.source_keys,
             projection=projection, transform=transform, catalog_options=ctx.catalog_options,
             num_partitions=requested_num_partitions, estimated_size_bytes=estimated_size_bytes,
             snapshot_id=base_snapshot_id, ray_remote_args=ray_remote_args,
         )
 
-    on_pairs = list(zip(ctx.source_on_cols, ctx.target_on_cols))
+    transforms = table._write.merge_transforms()
+    matched_specs = ctx.actions.matched
+    on_pairs = ctx.actions.source_to_target
     if updates is not None and deletes is not None:
         update_ds = _MatchedJoin(matched_ds(updates, None),
                                  transforms.for_matched(matched_specs, on_pairs, updates.output_schema))
@@ -307,8 +283,8 @@ def _build_datasets(
         delete_ds = matched_ds(deletes, transforms.for_deletes(matched_specs, on_pairs, deletes.output_schema))
     if plan.inserts is not None:
         insert_ds = build_not_matched_insert_ds(
-            target_identifier=target, source_ds=source_ds, source_on=ctx.source_on_cols,
-            clauses=not_matched_specs, projection=plan.inserts, catalog_options=ctx.catalog_options,
+            target_identifier=target, source_ds=source_ds, source_on=ctx.actions.source_keys,
+            clauses=ctx.actions.inserts, projection=plan.inserts, catalog_options=ctx.catalog_options,
             num_partitions=source_num_partitions, snapshot_id=base_snapshot_id,
             target_empty=target_empty, ray_remote_args=ray_remote_args, transforms=transforms,
         )
@@ -481,24 +457,11 @@ def _reraise_inner(err: BaseException) -> None:
     raise inner from err
 
 
-def _normalize_source(
-    source: Any,
-    catalog_options: Dict[str, str],
-    source_snapshot_id: Optional[int] = None,
-    projection: Optional[List[str]] = None,
-):
+def _normalize_source(source: Any):
     import ray.data
 
     if isinstance(source, ray.data.Dataset):
         return source
-    if isinstance(source, str):
-        from pypaimon.ray.ray_paimon import read_paimon
-        read_kwargs = {}
-        if source_snapshot_id is not None:
-            read_kwargs["snapshot_id"] = source_snapshot_id
-        if projection is not None:
-            read_kwargs["projection"] = projection
-        return read_paimon(source, catalog_options, _for_merge=True, **read_kwargs)
     if isinstance(source, pa.Table):
         return ray.data.from_arrow(source)
     try:

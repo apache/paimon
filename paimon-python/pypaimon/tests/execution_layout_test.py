@@ -24,6 +24,11 @@ import sys
 import pytest
 
 
+def test_public_write_package_contains_only_callbacks():
+    root = Path(__file__).resolve().parents[1] / 'write'
+    assert {path.name for path in root.glob('*.py')} == {'__init__.py', 'commit_callback.py'}
+
+
 def test_execution_package_layout():
     root = Path(__file__).resolve().parents[1] / 'execution'
     modules = {path.name for path in root.iterdir() if path.is_file() and path.suffix == '.py'}
@@ -49,10 +54,11 @@ sys.meta_path.insert(0, RejectExecution())
 modules = [
     'pypaimon.read.table_read', 'pypaimon.common.read_support',
     'pypaimon.diagnostics.read_explain', 'pypaimon.table.source.vector_search_builder',
-    'pypaimon.write.write_builder',
-    'pypaimon.write.table_update', 'pypaimon.write.input_adapter', 'pypaimon.globalindex.vindex_options',
+    'pypaimon.write.commit_callback',
+    'pypaimon.table.data_evolution_merge_into',
+    'pypaimon.globalindex.index_types',
     'pypaimon.table.system.system_table_read', 'pypaimon.table.system.system_table_scan',
-    'pypaimon.manifest.reader', 'pypaimon.manifest.schema.manifest_entry',
+    'pypaimon.manifest.schema.data_file_meta', 'pypaimon.manifest.schema.simple_stats',
     'pypaimon.catalog.catalog_utils', 'pypaimon.catalog.catalog_factory',
     'pypaimon.catalog.catalog_context', 'pypaimon.catalog.metadata',
     'pypaimon.multimodal.query', 'pypaimon.multimodal.temporal',
@@ -64,7 +70,7 @@ modules = [
     'pypaimon.changelog.changelog_manager', 'pypaimon.branch.branch_manager',
     'pypaimon.snapshot.time_travel_util',
     'pypaimon.schema.arrow_schema', 'pypaimon.schema.data_types',
-    'pypaimon.schema.schema_manager', 'pypaimon.table.paths', 'pypaimon.table.simple_table',
+    'pypaimon.schema.table_schema', 'pypaimon.table.simple_table',
     'pypaimon.common.auth_transform',
     'pypaimon.common.predicate',
     'pypaimon.common.uri_reader', 'pypaimon.table.format',
@@ -77,15 +83,6 @@ for name in modules:
 
 from pypaimon.table.table_factory import is_rust_table
 assert not is_rust_table(object())
-from pypaimon.table.paths import TablePaths
-from types import SimpleNamespace
-from pypaimon.common.options import CoreOptions
-paths = TablePaths('/warehouse', CoreOptions.from_dict({}))
-index = SimpleNamespace(file_name='existing', external_path=None)
-assert paths.index_file_path(index) == '/warehouse/index/existing'
-assert paths.bucket_index_path(('x',), 0, index) == '/warehouse/index/existing'
-index.external_path = '/external/existing'
-assert paths.index_file_path(index) == paths.bucket_index_path(('x',), 0, index) == index.external_path
 assert not any(name == 'pypaimon.execution' or name.startswith('pypaimon.execution.')
                for name in sys.modules)
 """
@@ -126,10 +123,10 @@ from pypaimon.data.timestamp import Timestamp
 from pypaimon.execution.python.manifest.partition_listing import partition_entries
 from pypaimon.execution.python.utils.temporal_utils import metadata_local_millis
 from pypaimon.table.row.generic_row import GenericRow
-table = SimpleNamespace(metadata_reader=lambda: SimpleNamespace(partition_spec=lambda row: {}))
 file = SimpleNamespace(creation_time=Timestamp(metadata_local_millis(1700000000123)), file_size=8, row_count=1)
 entry = SimpleNamespace(partition=GenericRow([], []), file=file, total_buckets=1)
-stats, = partition_entries(table, [entry])
+stats, = partition_entries([entry])
+assert stats.partition is entry.partition
 assert stats.last_file_creation_time == 1700000000123
 assert not any(name.startswith("pypaimon.execution.python.read.system") for name in sys.modules)
 """

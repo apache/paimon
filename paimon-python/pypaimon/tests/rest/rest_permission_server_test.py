@@ -21,6 +21,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.rest.api_response import ConfigResponse
 from pypaimon.execution.python.rest.auth import BearTokenAuthProvider
 from pypaimon.execution.python.rest.rest_exception import (
@@ -73,20 +74,55 @@ def rest(tmp_path):
         server.shutdown()
 
 
-def test_listing_validates_the_resolved_resource_once(rest):
+def test_listing_uses_the_validated_permission_target(rest):
     catalog, _ = rest
+    permissions = catalog.permission_management()
+    permissions.grant_permission(PermissionAssignment(_table('users'), 'SELECT', 'analyst'))
 
-    class ViewRequest(ListPermissionsRequest):
-        calls = 0
-
+    class Request(ListPermissionsRequest):
         def resource(self):
-            self.calls += 1
             return PermissionResource(ResourceType.VIEW, 'default', view='recent')
 
-    request = ViewRequest(ResourceType.TABLE, 'default', table='users', access='update')
-    with pytest.raises(ValueError, match='not valid for VIEW'):
-        catalog.permission_management().list_permissions(request)
-    assert request.calls == 1
+        def get_access(self):
+            return 'UPDATE'
+
+    request = Request(ResourceType.TABLE, 'default', table='users', access='select')
+    grants = permissions.list_permissions(request).elements
+    assert [(g.get_resource(), g.get_access(), g.get_principal()) for g in grants] == [
+        (_table('users'), 'SELECT', 'analyst')]
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.skipif(not native_runtime_available(), reason="pypaimon-rust not installed")
+def test_native_management_accepts_sdk_values_but_requires_public_list_requests(rest):
+    import pypaimon_rust as sdk
+
+    catalog, _ = rest
+    permissions = catalog.permission_management()
+    resource = sdk.PermissionResource(sdk.ResourceType.TABLE, 'default', 'users')
+    # SDK constructors coerce True to 1 and cannot preserve the public pagination contract.
+    with pytest.raises(TypeError, match='ListPermissionsRequest'):
+        permissions.list_permissions(sdk.ListPermissionsRequest(resource, max_results=True))
+    request = ListPermissionsRequest(ResourceType.TABLE, 'default', 'users', access='SELECT', max_results=1)
+    permissions.grant_permission(sdk.PermissionAssignment(resource, 'SELECT', 'analyst'))
+    page = permissions.list_permissions(request)
+    assert [(grant.get_resource(), grant.get_principal()) for grant in page.elements] == [
+        (_table('users'), 'analyst')]
+    permissions.revoke_permission(resource, 'SELECT', 'analyst')
+    assert not permissions.list_permissions(request).elements
+
+    policies = catalog.policy_management()
+    kind = sdk.PolicyType.COLUMN_MASKING
+    with pytest.raises(TypeError, match='ListPoliciesRequest'):
+        policies.list_policies(sdk.ListPoliciesRequest(resource, kind, max_results=True))
+    query = ListPoliciesRequest(_table('users'), PolicyType.COLUMN_MASKING, max_results=1)
+    mask = sdk.ColumnMask('email', STARS_MASK)
+    policies.create_policy(sdk.DataPolicy(resource, 'analyst', column_mask=mask))
+    policy, = policies.list_policies(query).elements
+    assert policy.get_resource() == _table('users')
+    assert json.loads(policy.get_column_mask().get_transform()) == json.loads(STARS_MASK)
+    policies.drop_policy(resource, kind, 'analyst', 'email', False)
+    assert not policies.list_policies(query).elements
 
 
 def _table(name):
@@ -237,10 +273,10 @@ def test_permission_listings_are_paged(rest):
     for principal in ('analyst', 'auditor'):
         catalog.permission_management().grant_permission(PermissionAssignment(_table('users'), 'SELECT', principal))
 
-    first = catalog.permission_management().list_permissions(
-        ListPermissionsRequest(ResourceType.TABLE, 'default', 'users', max_results=1))
-    second = catalog.permission_management().list_permissions(ListPermissionsRequest(
-        ResourceType.TABLE, 'default', 'users', page_token=first.next_page_token, max_results=1))
+    request = ListPermissionsRequest(ResourceType.TABLE, 'default', 'users', access='select', max_results=1)
+    first = catalog.permission_management().list_permissions(request)
+    second = catalog.permission_management().list_permissions(request.with_page_token(first.next_page_token))
+    assert request.get_page_token() is None
     assert [len(first.elements), len(second.elements), second.next_page_token] == [1, 1, None]
     assert [first.elements[0].get_principal(), second.elements[0].get_principal()] == ['analyst', 'auditor']
 
@@ -398,8 +434,9 @@ def test_policies_need_query_auth_and_existing_columns(rest):
 def test_schema_changes_cannot_orphan_policies(rest, policy, column, other):
     catalog, _ = rest
     catalog.policy_management().create_policy(policy)
-    schema = catalog.get_table('default.users').table_schema
-    column_type = next(field.type for field in schema.fields if field.name == column)
+    table = catalog.get_table('default.users')
+    schema = table.schema()
+    column_type = table.field_dict[column].type
     for changes in ([SchemaChange.set_option('query-auth.enabled', 'false')],
                     [SchemaChange.remove_option('query-auth.enabled')],
                     [SchemaChange.rename_column(column, 'renamed')],
@@ -477,7 +514,7 @@ def test_float_literals_block_widening_unless_exact(rest):
     policies.create_policy(DataPolicy.row_filter(
         _table('metrics'), _row_filter('FIELD_REF', 'v', 'FLOAT', literal=1.5), 'analyst'))
     catalog.alter_table('default.metrics', widen)
-    assert [field.type.type for field in catalog.get_table('default.metrics').table_schema.fields] == ['DOUBLE']
+    assert [field.type.type for field in catalog.get_table('default.metrics').fields] == ['DOUBLE']
 
 
 def test_instants_take_a_leap_second_only_at_the_end_of_a_day(rest):
@@ -528,7 +565,11 @@ def test_policy_listings_are_paged(rest):
     for principal in principals:
         catalog.policy_management().create_policy(_mask('email', STARS_MASK, principal))
 
-    first = catalog.policy_management().list_policies(ListPoliciesRequest(_table('users'), max_results=1))
+    request = ListPoliciesRequest(_table('users'), max_results=1)
+    first = catalog.policy_management().list_policies(request)
+    following = catalog.policy_management().list_policies(request.with_page_token(first.next_page_token))
+    assert [policy.get_principal() for policy in following.elements] == principals[1:2]
+    assert request.get_page_token() is None
     second = catalog.policy_management().list_policies(
         ListPoliciesRequest(_table('users'), page_token=first.next_page_token, max_results=1000))
     assert [len(first.elements), len(second.elements), second.next_page_token] == [1, 101, None]

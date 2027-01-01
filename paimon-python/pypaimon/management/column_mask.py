@@ -20,9 +20,6 @@ from pypaimon.common.java_string import is_blank, utf8_length
 class ColumnMask:
     MAX_TRANSFORM_BYTES = 60 * 1024
 
-    FIELD_ON_COLUMN = "onColumn"
-    FIELD_TRANSFORM = "transform"
-
     def __init__(self, on_column: str, transform: str):
         if is_blank(on_column):
             raise ValueError("onColumn cannot be empty.")

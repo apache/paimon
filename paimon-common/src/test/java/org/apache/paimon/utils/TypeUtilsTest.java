@@ -92,6 +92,49 @@ public class TypeUtilsTest {
     }
 
     @Test
+    public void testDecimalArrayFromJson() {
+        GenericArray array =
+                (GenericArray)
+                        TypeUtils.castFromString(
+                                "[9999999999999999.99, null]",
+                                DataTypes.ARRAY(DataTypes.DECIMAL(18, 2)));
+        assertThat(array.isNullAt(0)).isFalse();
+        assertThat(array.getDecimal(0, 18, 2).toBigDecimal())
+                .isEqualTo(new BigDecimal("9999999999999999.99"));
+        assertThat(array.isNullAt(1)).isTrue();
+    }
+
+    @Test
+    public void testDecimalMapFromJson() {
+        GenericMap map =
+                (GenericMap)
+                        TypeUtils.castFromString(
+                                "{\"k\":1234567890123456.78}",
+                                DataTypes.MAP(DataTypes.STRING(), DataTypes.DECIMAL(18, 2)));
+        assertThat(map.valueArray().getDecimal(0, 18, 2).toBigDecimal())
+                .isEqualTo(new BigDecimal("1234567890123456.78"));
+    }
+
+    @Test
+    public void testNestedDecimalFromCdcJson() {
+        DataType type =
+                DataTypes.ROW(
+                        new DataField(0, "prices", DataTypes.ARRAY(DataTypes.DECIMAL(18, 2))),
+                        new DataField(1, "label", DataTypes.STRING()),
+                        new DataField(
+                                2, "tags", DataTypes.MAP(DataTypes.STRING(), DataTypes.STRING())));
+        GenericRow row =
+                (GenericRow)
+                        TypeUtils.castFromCdcValueString(
+                                "{\"prices\":[1234567890123456.78],\"label\":1000.0,\"tags\":{\"k\":1e0}}",
+                                type);
+        assertThat(row.getString(1).toString()).isEqualTo("1000.0");
+        assertThat(row.getMap(2).valueArray().getString(0).toString()).isEqualTo("1.0");
+        assertThat(row.getArray(0).getDecimal(0, 18, 2).toBigDecimal())
+                .isEqualTo(new BigDecimal("1234567890123456.78"));
+    }
+
+    @Test
     public void testStringCastFromString() {
         String value = "value";
         Object result = TypeUtils.castFromString(value, DataTypes.STRING());

@@ -35,8 +35,9 @@ from pypaimon.table.row.blob import (
     BlobConsumer,
     video_payload_descriptor,
 )
-from pypaimon.execution.common.row_input import inline_blob_value, require_columns, row_to_named_values
-from pypaimon.execution.python.write.row_utils import row_values_to_arrow_table
+from pypaimon.execution.python.write.row_utils import (
+    inline_blob_value, require_columns, row_to_named_values, row_values_to_arrow_table,
+)
 from pypaimon.execution.python.write.writer.composite_data_writer import CompositeDataWriter
 from pypaimon.execution.python.write.writer.video_group import VideoGroupRollingPolicy
 

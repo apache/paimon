@@ -21,7 +21,6 @@ import json
 import time
 import unittest
 import uuid
-from dataclasses import replace
 from unittest.mock import Mock, patch
 
 import pyarrow as pa
@@ -37,7 +36,7 @@ from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 from pypaimon.snapshot.snapshot import Snapshot
-from pypaimon.snapshot.snapshot_commit import PartitionStatistics
+from pypaimon.catalog.metadata import PartitionStatistics
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 
@@ -75,7 +74,7 @@ class TestRESTCatalogCommitSnapshot(unittest.TestCase):
 
         # Create test statistics
         self.test_statistics = [
-            PartitionStatistics.create({"partition": "2024-01-01"}, 1000, 5)
+            PartitionStatistics(spec={"partition": "2024-01-01"}, record_count=1000, file_count=5)
         ]
 
     def test_rest_catalog_supports_version_management(self):
@@ -263,11 +262,8 @@ class TestRESTCommit(RESTBaseTest):
 
     def test_commit_snapshot_checks_base_uuid(self):
         latest = self.table.snapshot_manager().get_latest_snapshot()
-        next_snapshot = replace(
-            latest,
-            id=latest.id + 1,
-            uuid=str(uuid.uuid4()),
-        )
+        next_snapshot = JSON.from_dict(
+            dict(JSON.to_dict(latest), id=latest.id + 1, uuid=str(uuid.uuid4())), type(latest))
         table_uuid = self.table.uuid()
 
         self.assertFalse(
@@ -347,13 +343,13 @@ class TestRESTCommit(RESTBaseTest):
         tw.write_arrow(data)
         cm = tw.prepare_commit()
 
-        real_commit = python_commit(tc).file_store_commit.snapshot_commit.commit
+        real_commit = python_commit(tc).snapshot_commit.commit
 
         def commit_then_raise(base_snapshot_uuid, sn, st):
             real_commit(base_snapshot_uuid, sn, st)
             raise RuntimeError("simulated")
 
-        with patch.object(python_commit(tc).file_store_commit.snapshot_commit, 'commit', side_effect=commit_then_raise):
+        with patch.object(python_commit(tc).snapshot_commit, 'commit', side_effect=commit_then_raise):
             with self.assertRaises(RuntimeError):
                 tc.commit(cm)
         tw.close()

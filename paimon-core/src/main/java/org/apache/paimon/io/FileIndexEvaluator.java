@@ -34,10 +34,10 @@ import org.apache.paimon.utils.RoaringBitmap32;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
-import java.util.stream.Collectors;
 
 import static org.apache.paimon.utils.ListUtils.isNullOrEmpty;
 
@@ -209,6 +209,32 @@ public class FileIndexEvaluator {
         return selection;
     }
 
+    /**
+     * Returns whether {@code file} carries either an embedded file index or an external {@code
+     * .index} sidecar in {@link DataFileMeta#extraFiles()}.
+     */
+    public static boolean hasFileIndex(@Nullable DataFileMeta file) {
+        if (file == null) {
+            return false;
+        }
+        if (file.embeddedIndex() != null) {
+            return true;
+        }
+        List<String> extraFiles = file.extraFiles();
+        if (extraFiles != null) {
+            for (int i = 0; i < extraFiles.size(); i++) {
+                if (isIndexFile(extraFiles.get(i))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean isIndexFile(@Nullable String fileName) {
+        return fileName != null && fileName.endsWith(DataFilePathFactory.INDEX_PATH_SUFFIX);
+    }
+
     @Nullable
     private static FileIndexPredicate createFileIndexPredicate(
             FileIO fileIO,
@@ -216,29 +242,38 @@ public class FileIndexEvaluator {
             DataFilePathFactory dataFilePathFactory,
             DataFileMeta file)
             throws IOException {
-        FileIndexPredicate predicate;
         byte[] embeddedIndex = file.embeddedIndex();
         if (embeddedIndex != null) {
-            predicate = new FileIndexPredicate(embeddedIndex, dataSchema.logicalRowType());
-        } else {
-            List<String> indexFiles =
-                    file.extraFiles().stream()
-                            .filter(name -> name.endsWith(DataFilePathFactory.INDEX_PATH_SUFFIX))
-                            .collect(Collectors.toList());
-            if (indexFiles.isEmpty()) {
-                return null;
-            }
-            if (indexFiles.size() > 1) {
-                throw new RuntimeException(
-                        "Found more than one index file for one data file: "
-                                + String.join(" and ", indexFiles));
-            }
-            predicate =
-                    new FileIndexPredicate(
-                            dataFilePathFactory.toAlignedPath(indexFiles.get(0), file),
-                            fileIO,
-                            dataSchema.logicalRowType());
+            return new FileIndexPredicate(embeddedIndex, dataSchema.logicalRowType());
         }
-        return predicate;
+        String indexFile = null;
+        List<String> extraFiles = file.extraFiles();
+        if (extraFiles != null) {
+            for (int i = 0; i < extraFiles.size(); i++) {
+                String name = extraFiles.get(i);
+                if (isIndexFile(name)) {
+                    if (indexFile != null) {
+                        List<String> indexFiles = new ArrayList<>();
+                        for (int j = 0; j < extraFiles.size(); j++) {
+                            String extraFile = extraFiles.get(j);
+                            if (isIndexFile(extraFile)) {
+                                indexFiles.add(extraFile);
+                            }
+                        }
+                        throw new RuntimeException(
+                                "Found more than one index file for one data file: "
+                                        + String.join(" and ", indexFiles));
+                    }
+                    indexFile = name;
+                }
+            }
+        }
+        if (indexFile == null) {
+            return null;
+        }
+        return new FileIndexPredicate(
+                dataFilePathFactory.toAlignedPath(indexFile, file),
+                fileIO,
+                dataSchema.logicalRowType());
     }
 }

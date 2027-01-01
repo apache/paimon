@@ -251,6 +251,7 @@ public class KeyValueFileStore extends AbstractFileStore<KeyValue> {
                 options.changelogProducer(),
                 options.fileIndexReadEnabled() && options.deletionVectorsEnabled(),
                 options.fileIndexReadIgnoreUnknownType(),
+                options.pkClusteringOverride(),
                 tableName);
     }
 

@@ -28,6 +28,7 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.common.uri_utils import table_relative_path
 from pypaimon.schema.data_types import PyarrowFieldParser, is_blob_type
+from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.table.row.blob import Blob, BlobData, BlobDescriptor
 from pypaimon.table.special_fields import SpecialFields
 
@@ -362,7 +363,8 @@ class BlobStore:
         write_builder = self._raw_table.new_batch_write_builder()
         table_commit = write_builder.new_commit()
         try:
-            updater = write_builder.new_update().new_update_by_row_id(captured)
+            updater = self._raw_table._write.create_row_id_update(
+                self._raw_table, write_builder.commit_user, BATCH_COMMIT_IDENTIFIER, captured)
             messages = updater.update_rows_columns(
                 rows, row_ids_by_row, update_columns)
             if messages:
@@ -390,7 +392,7 @@ class BlobStore:
         read_builder = read_builder.with_projection(projection)
         read_builder = read_builder.with_filter(self._keys_predicate(keys))
         scan = read_builder.new_scan()
-        plan = scan.plan_all()
+        plan = scan.plan(all_files=True)
         table = read_builder.new_read().to_arrow(plan)
 
         targets = {}

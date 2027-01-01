@@ -25,9 +25,7 @@ import pytest
 from pypaimon.execution.python.globalindex.vindex.vindex_input import (
     PaimonVindexInput,
 )
-from pypaimon.globalindex.vindex_options import (
-    VINDEX_IDENTIFIERS,
-)
+from pypaimon.globalindex.index_types import VINDEX_IDENTIFIERS
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 

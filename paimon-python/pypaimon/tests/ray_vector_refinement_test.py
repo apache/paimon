@@ -75,14 +75,14 @@ def test_candidate_intersection_excludes_nan_and_streams_real_splits(table, ray_
     candidates.add(3)
     result = distributed._read_raw_search(
         [Range(0, 3)], None, [1., 1.], score_candidates=candidates,
-        snapshot=query._table._read_snapshot)
+        snapshot=query._table.resolve_snapshot())
     assert list(result.results()) == [3]
     assert result.score_getter()(3) == 1.0
     candidates.add(1)
     with pytest.raises(ValueError, match="cannot rank NaN"):
         distributed._read_raw_search(
             [Range(0, 3)], None, [1., 1.], score_candidates=candidates,
-            snapshot=query._table._read_snapshot)
+            snapshot=query._table.resolve_snapshot())
 
 
 def test_empty_refinement_does_not_plan_or_dispatch(table):

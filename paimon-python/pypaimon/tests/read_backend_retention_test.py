@@ -37,7 +37,9 @@ from pypaimon.execution.python.read.search.vector_search_read import (
 from pypaimon.table.row.blob import BlobViewStruct
 from pypaimon.execution.python.read.search.primary_key_splits import _partition_bytes
 from pypaimon.table.source.primary_key_scored_result import PrimaryKeySearchPosition
-from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan, PrimaryKeyVectorSearchSplit
+from pypaimon.execution.python.read.search.search_types import (
+    PrimaryKeyFullTextScanPlan, PrimaryKeyFullTextSearchSplit, PrimaryKeyVectorScanPlan, PrimaryKeyVectorSearchSplit,
+)
 from pypaimon.utils.range import Range
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 
@@ -142,14 +144,14 @@ def test_python_search_dependency_reads_keep_real_rows_in_python(search_table, p
 
 
 @pytest.mark.parametrize('search_table', [True], indirect=True)
-@pytest.mark.parametrize('path', ['raw-vector', 'rerank-vector', 'residual', 'raw-full-text'])
+@pytest.mark.parametrize('path', ['raw-vector', 'rerank-vector', 'residual', 'fast-full-text'])
 @pytest.mark.parametrize('captured', [False, True])
 def test_python_primary_key_search_dependency_reads_keep_python(search_table, path, captured):
     table = search_table
     if captured:
         table = table._copy_with_snapshot(table.snapshot_manager().get_latest_snapshot())
     scan = table.copy_without_time_travel({}).new_read_builder().new_scan()
-    splits = scan.plan_all().splits()
+    splits = scan.plan(all_files=True).splits()
     plan = PrimaryKeyVectorScanPlan(1, [PrimaryKeyVectorSearchSplit(
         split, (), tuple(file.file_name for file in split.files), {}) for split in splits])
     column = table.field_dict['embedding']
@@ -172,11 +174,14 @@ def test_python_primary_key_search_dependency_reads_keep_python(search_table, pa
             assert _residual_row_ranges(table, predicate, splits[0], {}) == {
                 splits[0].files[0].file_name: (Range(1, 1),)}
         else:
-            text_reader = PrimaryKeyFullTextRead.__new__(PrimaryKeyFullTextRead)
-            text_reader._table, text_reader._text_columns = table, [table.field_dict['text']]
-            with patch.object(text_reader, '_build_raw_index', return_value=None) as build_index:
-                assert text_reader._raw_candidates(plan) == []
-            build_index.assert_called_once_with([0, 1], ['first', 'second'], 0)
+            fast = table.copy({'global-index.search-mode': 'fast'})
+            text_reader = PrimaryKeyFullTextRead(fast, 2, fast.field_dict['text'], 'first')
+            text_plan = PrimaryKeyFullTextScanPlan(1, [PrimaryKeyFullTextSearchSplit(
+                split, (), tuple(file.file_name for file in split.files), {}) for split in splits])
+            with patch.object(fast, 'new_read_builder', side_effect=AssertionError('unexpected raw scan')):
+                result = text_reader.read_plan(text_plan)
+            assert result.positions == ()
+            assert result.snapshot_id == 1
     assert not is_rust_table(table)
 
 

@@ -36,10 +36,9 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
-from pypaimon.execution.native.read.plan import (native_plan)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.schema.data_types import AtomicType
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 
 
 _PLANNERS = ['python', pytest.param('native', marks=[pytest.mark.execution_defaults, pytest.mark.skipif(
@@ -105,7 +104,8 @@ def _read(table, planner, snapshot_id, expected):
     table = table.copy({'scan.snapshot-id': str(snapshot_id)})
     builder = table.new_read_builder()
     # Direct invocation makes a native planning error fail rather than fall back.
-    plan = native_plan(table) if planner == 'native' else builder.new_scan().plan()
+    planner_builder = table._native_table().new_read_builder() if planner == 'native' else builder
+    plan = planner_builder.new_scan().plan()
     assert plan_snapshot_id(plan) == snapshot_id
     assert sorted(builder.new_read().to_arrow(plan.splits()).column('k').to_pylist()) == expected
     return plan

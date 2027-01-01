@@ -159,7 +159,7 @@ def test_predicate_preserves_deletion_vector_positions(tmp_path, mode, batch_siz
     from dataclasses import replace
     from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
     from pypaimon.table.row.generic_row import GenericRow
-    from pypaimon.write.commit_message import CommitMessage
+    from pypaimon.execution.common.commit_message import CommitMessage
 
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', False)

@@ -21,12 +21,6 @@ from pypaimon.management.resource_type import ResourceType
 
 
 class PermissionResource:
-    FIELD_TYPE = "type"
-    FIELD_DATABASE = "database"
-    FIELD_TABLE = "table"
-    FIELD_FUNCTION = "function"
-    FIELD_VIEW = "view"
-
     def __init__(self,
                  resource_type: Union[ResourceType, str],
                  database: Optional[str] = None,

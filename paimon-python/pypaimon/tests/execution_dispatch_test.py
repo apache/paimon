@@ -68,54 +68,56 @@ def test_write_error_cannot_trigger_python_replay():
     table = SimpleNamespace(options=SimpleNamespace(), is_primary_key_table=False)
     native = SimpleNamespace(table=table, commit_user='writer', static_partition=None,
                              stream=False, write_arrow_batch=Mock(side_effect=failure))
-    from pypaimon.execution.native.write import builder
-    from pypaimon.write.table_write import BatchTableWrite
-    table._write = builder
-    with patch.object(builder, 'create_write_execution', return_value=native), \
-            patch.object(table_write, 'create_write_execution') as python_write:
-        writer = BatchTableWrite(table, 'writer')
+    with patch('pypaimon.execution.native.write.builder.create_native_write', return_value=native), \
+            patch.object(table_write, 'new_writer') as python_write:
+        from pypaimon.execution.native.write.builder import NativeBatchWriteBuilder
+        with patch('pypaimon.execution.native.table._native_table', return_value=Mock()):
+            writer = NativeBatchWriteBuilder(table).with_commit_user('writer').new_write()
         with pytest.raises(OSError) as caught:
             writer.write_arrow_batch('batch')
         assert caught.value is failure
-        assert writer._execution is native
-        native.write_arrow_batch.assert_called_once_with('batch', None)
+        assert writer is native
+        native.write_arrow_batch.assert_called_once_with('batch')
         python_write.assert_not_called()
 
 
 def test_row_id_updater_returns_the_selected_executor():
-    from pypaimon.execution.native.write import builder
-    from pypaimon.write.table_update import StreamTableUpdate
+    from pypaimon.execution.native.write.native_update import NativeStreamTableUpdate
 
-    table = SimpleNamespace(_write=builder)
-    with patch('pypaimon.execution.native.write.native_update.create_native_update_by_row_id') as create:
-        result = StreamTableUpdate(table, 'writer').new_update_by_row_id(1)
+    builder = Mock()
+    table = SimpleNamespace(is_snapshot_pinned=lambda: False)
+    result = NativeStreamTableUpdate(table, 'writer', builder).new_update_by_row_id(1)
+    create = builder.new_update.return_value.new_update_by_row_id
+    create.assert_called_once_with(1)
     assert result is create.return_value
 
 
 @pytest.mark.parametrize('phase', ['prepare', 'execute'])
 def test_merge_failure_never_replays_python(phase):
-    from pypaimon.table.data_evolution_merge_into import merge_into
 
     failure = RuntimeError('source input may already have been consumed')
     from pypaimon.execution.native.write import builder
-    from pypaimon.write.merge_types import WhenMatched
+    from pypaimon.table.data_evolution_merge_into import WhenMatched
     import pyarrow as pa
 
-    table = SimpleNamespace(_write=builder, field_names=['id'], partition_keys=[])
-    native = SimpleNamespace(merge_into=Mock(side_effect=failure))
-    with patch('pypaimon.execution.native.write.native_merge_into.create_native_update',
-               side_effect=failure if phase == 'prepare' else None, return_value=native), \
-            patch('pypaimon.execution.python.write.merge_into.PythonTableMergeInto.prepare_commit') as python_merge:
+    table = SimpleNamespace(_write=builder, field_names=['id'], partition_keys=[], is_snapshot_pinned=lambda: False)
+    from pypaimon.execution.native.write.native_update import NativeBatchTableUpdate
+    sdk_builder = Mock()
+    if phase == 'prepare':
+        sdk_builder.new_update.side_effect = failure
+    else:
+        sdk_builder.new_update.return_value.merge_from.side_effect = failure
+    with patch('pypaimon.execution.python.write.merge_into.PythonTableMergeInto.prepare_commit') as python_merge:
         with pytest.raises(RuntimeError) as caught:
-            merge_into(table, pa.table({'id': [1]}), on=['id'], commit_user='writer',
-                       when_matched=[WhenMatched.update('*')])
+            update = NativeBatchTableUpdate(table, 'writer', sdk_builder)
+            update.merge_into(pa.table({'id': [1]}), on=['id'], when_matched=[WhenMatched.update('*')])
     assert caught.value is failure
     python_merge.assert_not_called()
 
 
 def test_writer_has_no_backend_switch():
-    from pypaimon.write.table_write import TableWrite
-    assert not hasattr(TableWrite, '_switch_to_python')
+    from pypaimon.execution.native.write.builder import NativeTableWrite
+    assert not hasattr(NativeTableWrite, '_switch_to_python')
     assert not hasattr(table_write, 'switch_writer_to_python')
 
 
@@ -147,9 +149,9 @@ class BlockNativeExtension(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, BlockNativeExtension())
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.execution.python.read.table_scan import PythonTableScan
-from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite
-from pypaimon.write.table_commit import BatchTableCommit, StreamTableCommit
-from pypaimon.write.table_update import BatchTableUpdate, StreamTableUpdate
+from pypaimon.execution.python.write.table_write import PythonBatchTableWrite, PythonStreamTableWrite
+from pypaimon.execution.python.write.table_commit import PythonBatchTableCommit, PythonStreamTableCommit
+from pypaimon.execution.python.write.table_update import PythonBatchTableUpdate, PythonStreamTableUpdate
 from pypaimon.execution.native.read import native_search_plan
 '''
     result = subprocess.run([sys.executable, '-c', source], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -170,9 +172,8 @@ class BlockExecution(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, BlockExecution())
 from pypaimon.read.read_builder import ReadBuilder
-from pypaimon.write.update_validation import check_update_access
 
-table = SimpleNamespace(_read_builder_type=SimpleNamespace(create_scan=lambda scan: None))
+table = SimpleNamespace(_read=SimpleNamespace(create_scan=lambda scan: None))
 scan = ReadBuilder(table).new_scan()
 request = scan.with_shard(1, 3)._request
 assert request.shard == (1, 3)
@@ -183,8 +184,12 @@ except ValueError:
 else:
     raise AssertionError('Invalid shard request was accepted')
 assert scan._request == request
-table = SimpleNamespace(_write=SimpleNamespace(check_update_access=lambda target: target))
-assert check_update_access(table) is table
+from pypaimon.multimodal.columns import _validate_update
+checked = []
+table = SimpleNamespace(options=dict, is_snapshot_pinned=lambda: False,
+                        _write=SimpleNamespace(check_update_access=checked.append))
+_validate_update(table)
+assert checked == [table]
 '''
     result = subprocess.run([sys.executable, '-c', source], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             universal_newlines=True, timeout=30)

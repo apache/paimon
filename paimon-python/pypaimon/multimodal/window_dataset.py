@@ -187,7 +187,6 @@ class ContiguousWindowDataset(Dataset):
             self._table = self._table.copy({CoreOptions.BLOB_AS_DESCRIPTOR.key(): "false"})
         self._reads = {}
         self._row_id_index = None
-        self._window_index = None
         self._read_groups = {}
         for name, offsets in self.frame_offsets.items():
             padding = "constant" if self.boundary == "pad" and name in self.pad_values else "edge"
@@ -206,12 +205,6 @@ class ContiguousWindowDataset(Dataset):
             for name in self._video_columns
         }
         self._checkpoint_identity = None
-
-    def _get_window_index(self):
-        if self._window_index is None:
-            self._window_index = self._table._read_builder_type.window_index(
-                self._row_ids, self._group_starts)
-        return self._window_index
 
     @classmethod
     def from_query(cls, query, **kwargs):
@@ -237,13 +230,12 @@ class ContiguousWindowDataset(Dataset):
             mask = pc.is_in(anchor_ids, value_set=selected).to_numpy(
                 zero_copy_only=False)
             dataset = copy.copy(context)
-            dataset._anchor_groups = context._anchor_groups[mask]
-            dataset._anchor_starts = context._anchor_starts[mask]
+            dataset._anchor_indices = np.flatnonzero(mask)
+            dataset._bind_anchors()
             for name in ("columns", "anchor_columns", "_video_columns"):
                 setattr(dataset, name, list(getattr(context, name)))
             for name in ("frame_offsets", "column_transforms", "pad_values"):
                 setattr(dataset, name, dict(getattr(context, name)))
-            dataset._window_index = context._get_window_index()
             datasets.append(dataset)
         return datasets
 
@@ -273,7 +265,7 @@ class ContiguousWindowDataset(Dataset):
         groups = self._anchor_groups[indices]
         starts = self._anchor_starts[indices]
         anchors = self._group_starts[groups] + starts
-        index = self._get_window_index()
+        index = self._window_index
         reads = {}
         for (offsets, padding), columns in self._read_groups.items():
             selection = index.select(anchors, offsets, padding=padding)
@@ -290,11 +282,14 @@ class ContiguousWindowDataset(Dataset):
 
     def __getstate__(self):
         # Reuse split metadata in workers, but rebuild process-local readers.
-        local = ("_reads", "_row_id_index", "_window_index", "_read_groups", "_video_collators", "_checkpoint_identity")
+        local = ("_reads", "_row_id_index", "_read_groups", "_video_collators", "_checkpoint_identity",
+                 "_row_ids", "_group_starts", "_group_lengths", "_group_keys", "_group_first_orders",
+                 "_anchor_groups", "_anchor_starts")
         return {name: value for name, value in self.__dict__.items() if name not in local}
 
     def __setstate__(self, state):
         self.__dict__.update(state)
+        self._bind_groups()
         self._reset_read_state()
 
     def state_dict(self):
@@ -460,97 +455,34 @@ class ContiguousWindowDataset(Dataset):
                 "%s must not contain NaN values, which never compare equal to "
                 "themselves and would split one group." % self.group_key)
 
-        try:
-            ordered = index.sort_by([
-                (self.group_key, "ascending"),
-                (self.order_key, "ascending"),
-            ])
-        except pa.ArrowNotImplementedError:
-            raise ValueError(
-                "%s values must be mutually orderable." % self.group_key)
-
-        group_values = _contiguous_array(ordered.column(self.group_key))
-        order_values = _integer_numpy(
-            _contiguous_array(ordered.column(self.order_key)))
-        self._row_ids = _integer_numpy(
-            _contiguous_array(ordered.column(SpecialFields.ROW_ID.name)))
-        self._group_starts = _group_starts(group_values)
-        self._group_lengths = np.diff(
-            np.append(self._group_starts, len(self._row_ids)))
-        self._group_keys = group_values.take(
-            pa.array(self._group_starts, type=pa.int64())).to_pylist()
-        self._group_first_orders = order_values[self._group_starts]
-        self._validate_contiguity(order_values)
-        anchor_mask = _anchor_mask(
-            ordered.column(SpecialFields.ROW_ID.name), anchor_row_ids)
-        self._anchor_groups, self._anchor_starts = self._build_anchors(anchor_mask)
-
-    def _validate_contiguity(self, order_values):
-        if len(order_values) < 2:
-            return
-        same_group = np.ones(len(order_values) - 1, dtype=bool)
-        same_group[self._group_starts[1:] - 1] = False
-        steps = np.diff(order_values)
-        duplicate = same_group & (steps == 0)
-        if duplicate.any():
-            position = int(np.flatnonzero(duplicate)[0])
-            raise ValueError(
-                "Group %s has duplicate order value %r in %s."
-                % (self._group_of(position),
-                   int(order_values[position]), self.order_key))
-        broken = same_group & (steps != 1)
-        if broken.any():
-            position = int(np.flatnonzero(broken)[0])
-            raise ValueError(
-                "Group %s is not contiguous in %s: %s followed by %s."
-                % (self._group_of(position), self.order_key,
-                   int(order_values[position]), int(order_values[position + 1])))
-
-    def _group_of(self, position):
-        group_index = int(np.searchsorted(
-            self._group_starts, position, side="right")) - 1
-        return self._group_keys[group_index]
-
-    def _build_anchors(self, anchor_mask):
-        groups = []
-        starts = []
+        from pypaimon.utils.arrow_utils import as_array
+        index = pa.record_batch(
+            [as_array(column) for column in (group_column, order_column, row_id_column)],
+            names=[self.group_key, self.order_key, SpecialFields.ROW_ID.name])
         minimum = min(min(offsets) for offsets in self.frame_offsets.values())
         maximum = max(max(offsets) for offsets in self.frame_offsets.values())
-        # Legacy windows schedule their full horizon even with anchor-only
-        # columns, so their cardinality and global mask remain unchanged.
+        # Legacy windows schedule the entire horizon even for anchor-only columns.
         if self.window_size is not None:
             maximum = max(maximum, self.window_size - 1)
-        for group_index, length in enumerate(self._group_lengths):
-            length = int(length)
-            positions = np.arange(0, length, self.stride, dtype=np.int64)
-            if anchor_mask is not None:
-                positions = positions[
-                    anchor_mask[self._group_starts[group_index] + positions]]
-            lower = min(length, max(0, -minimum))
-            upper = max(0, min(length, length - maximum))
-            valid = (positions >= lower) & (positions < upper)
-            incomplete = np.flatnonzero(~valid)
-            if incomplete.size:
-                if self.boundary == "error":
-                    first = int(incomplete[0])
-                    size = "window_size=%s, " % self.window_size \
-                        if self.window_size is not None else ""
-                    raise ValueError(
-                        "Group %s has an incomplete window at %s: "
-                        "%soffset bounds=[%d, %d]."
-                        % (self._group_keys[group_index],
-                           int(self._group_first_orders[group_index])
-                           + int(positions[first]),
-                           size, minimum, maximum))
-                if self.boundary == "drop":
-                    positions = positions[valid]
-            if positions.size:
-                groups.append(np.full(positions.size, group_index, dtype=np.int64))
-                starts.append(positions)
-        if not groups:
-            empty = np.zeros(0, dtype=np.int64)
-            return empty, empty.copy()
-        return np.concatenate(groups), np.concatenate(starts)
+        self._window_index = self._table._data.WindowIndex.plan(
+            index, (minimum, maximum), stride=self.stride, boundary=self.boundary,
+            anchor_row_ids=None if anchor_row_ids is None else as_array(_anchor_ids(anchor_row_ids)))
+        self._anchor_indices = slice(None)
+        self._bind_groups()
+
+    def _bind_anchors(self):
+        anchors = self._window_index.anchors
+        self._anchor_groups = anchors["group"].to_numpy()[self._anchor_indices]
+        self._anchor_starts = anchors["start"].to_numpy()[self._anchor_indices]
+
+    def _bind_groups(self):
+        self._bind_anchors()
+        groups = self._window_index.groups
+        self._row_ids = self._window_index.row_ids.to_numpy()
+        self._group_starts = groups["start"].to_numpy()
+        self._group_lengths = groups["length"].to_numpy()
+        self._group_keys = groups["key"].to_pylist()
+        self._group_first_orders = groups["order"].to_numpy()
 
     def _read_rows(self, row_ids, columns=None):
         """Read projected rows by ID from the pinned snapshot.
@@ -574,13 +506,12 @@ class ContiguousWindowDataset(Dataset):
             self._row_id_index = self._table._row_id_index(self._splits)
         key = tuple(columns)
         if key not in self._reads:
-            projection = [*columns, SpecialFields.ROW_ID.name]
-            self._reads[key] = self._table.new_read_builder().with_projection(projection).new_read()
+            self._reads[key] = self._table.new_read_builder().with_projection(list(columns)).new_read()
 
         # __getitems__ already coalesced IDs across overlapping windows.
-        arrow = self._reads[key]._execution.read_row_ids(
-            self._row_id_index, row_ids, blob_parallelism=self.blob_parallelism)
-        rows = arrow.drop([SpecialFields.ROW_ID.name]).to_pylist()
+        arrow = self._reads[key]._read_row_ids(
+            self._row_id_index.select(row_ids), row_ids, blob_parallelism=self.blob_parallelism)
+        rows = arrow.to_pylist()
         for name in columns:
             collator = self._video_collators.get(name)
             if collator is not None:
@@ -625,36 +556,6 @@ def _reject_masked_index_keys(splits, group_key, order_key):
             % ([group_key, order_key], keys))
 
 
-def _contiguous_array(column):
-    combined = column.combine_chunks()
-    if not isinstance(combined, pa.ChunkedArray):
-        return combined
-    if combined.num_chunks == 1:
-        return combined.chunk(0)
-    if not combined.num_chunks:
-        return pa.nulls(0, type=combined.type)
-    return pa.concat_arrays(list(combined.iterchunks()))
-
-
-def _integer_numpy(array):
-    # Cast narrow widths so differences of adjacent values cannot overflow.
-    if not pa.types.is_uint64(array.type):
-        array = array.cast(pa.int64())
-    return array.to_numpy(zero_copy_only=False)
-
-
-def _group_starts(group_values):
-    count = len(group_values)
-    if not count:
-        return np.zeros(0, dtype=np.int64)
-    changed = pc.not_equal(
-        group_values.slice(1), group_values.slice(0, count - 1))
-    return np.concatenate((
-        [0],
-        np.flatnonzero(changed.to_numpy(zero_copy_only=False)) + 1,
-    )).astype(np.int64, copy=False)
-
-
 def _anchor_ids(selection):
     if isinstance(selection, (pa.Array, pa.ChunkedArray)) and selection.type == pa.int64():
         if selection.null_count or (len(selection) and pc.min(selection).as_py() < 0):
@@ -673,20 +574,6 @@ def _anchor_ids(selection):
             raise ValueError("anchor_row_ids must contain nonnegative int64 row IDs.")
         selected.append(row_id)
     return pa.array(selected, type=pa.int64())
-
-
-def _anchor_mask(row_ids, selection):
-    if selection is None:
-        return None
-    selected = _anchor_ids(selection)
-    mask = pc.is_in(row_ids, value_set=selected)
-    missing = selected.filter(pc.invert(pc.is_in(
-        selected, value_set=row_ids.filter(mask))))
-    if len(missing):
-        raise ValueError(
-            "anchor_row_ids contains IDs outside the context query: %s."
-            % missing.slice(0, 10).to_pylist())
-    return mask.to_numpy(zero_copy_only=False)
 
 
 def _read_window_index(query, group_key, order_key, columns):

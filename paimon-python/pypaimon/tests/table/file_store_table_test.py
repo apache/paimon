@@ -25,6 +25,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.schema_change import SchemaChange
 
@@ -184,7 +185,8 @@ class FileStoreTableTest(unittest.TestCase):
             with self.subTest(selector=selector):
                 selected = self.table.copy({selector: '1,2'})
                 pinned = selected._copy_with_snapshot(None)
-                self.assertIsNone(pinned._read_snapshot)
+                self.assertTrue(pinned.is_snapshot_pinned())
+                self.assertIsNone(pinned.resolve_snapshot())
                 self.assertEqual([], pinned.new_read_builder().new_scan().plan().splits())
                 self.assertIn(selector, selected.table_schema.options)
 
@@ -194,8 +196,10 @@ class FileStoreTableTest(unittest.TestCase):
             for copy in (pinned.copy, pinned.copy_without_time_travel):
                 with self.subTest(selector=selector, copy=copy.__name__):
                     selected = copy({selector: '1,2'})
-                    self.assertFalse(hasattr(selected, '_read_snapshot'))
-        self.assertIsNone(pinned.copy({'read.batch-size': '1'})._read_snapshot)
+                    self.assertFalse(selected.is_snapshot_pinned())
+        copied = pinned.copy({'read.batch-size': '1'})
+        self.assertTrue(copied.is_snapshot_pinned())
+        self.assertIsNone(copied.resolve_snapshot())
 
     def test_consumer_manager(self):
         """Test that FileStoreTable has consumer_manager method."""
@@ -203,7 +207,10 @@ class FileStoreTableTest(unittest.TestCase):
         consumer_manager = self.table.consumer_manager()
 
         # Verify consumer_manager type
-        from pypaimon.consumer.consumer_manager import ConsumerManager
+        if is_rust_table(self.table):
+            from pypaimon_rust import ConsumerManager
+        else:
+            from pypaimon.consumer.consumer_manager import ConsumerManager
         self.assertIsInstance(consumer_manager, ConsumerManager)
 
         # Verify consumer_manager has correct branch
@@ -257,7 +264,10 @@ class FileStoreTableTest(unittest.TestCase):
         # Get branch_manager
         branch_manager = self.table.branch_manager()
 
-        from pypaimon.branch.branch_manager import BranchManager
+        if is_rust_table(self.table):
+            from pypaimon_rust import BranchManager
+        else:
+            from pypaimon.branch.branch_manager import BranchManager
         self.assertIsInstance(branch_manager, BranchManager)
 
         # Test basic branch operations
@@ -329,7 +339,10 @@ class FileStoreTableTest(unittest.TestCase):
         changelog_manager = self.table.changelog_manager()
 
         # Verify changelog_manager type
-        from pypaimon.changelog.changelog_manager import ChangelogManager
+        if is_rust_table(self.table):
+            from pypaimon_rust import ChangelogManager
+        else:
+            from pypaimon.changelog.changelog_manager import ChangelogManager
         self.assertIsInstance(changelog_manager, ChangelogManager)
 
         # Verify changelog_manager has correct branch

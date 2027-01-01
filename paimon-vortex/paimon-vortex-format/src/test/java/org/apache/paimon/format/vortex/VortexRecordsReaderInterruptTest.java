@@ -149,7 +149,7 @@ class VortexRecordsReaderInterruptTest {
     }
 
     private FileRecordReader<InternalRow> open() throws IOException {
-        return format.createReaderFactory(ROW_TYPE, ROW_TYPE, null)
+        return format.createReaderFactory(() -> ROW_TYPE, ROW_TYPE, null)
                 .createReader(
                         new FormatReaderContext(
                                 fileIO, file, fileIO.getFileSize(file), null, null));

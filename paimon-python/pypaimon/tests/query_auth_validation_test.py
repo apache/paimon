@@ -82,12 +82,12 @@ class _FakeSchema:
         self.fields = fields
 
 
-class _FakeMetadataReader:
+class _FakeSchemaManager:
     def __init__(self, fields, error=None):
         self._fields = fields
         self._error = error
 
-    def latest_schema(self):
+    def latest(self):
         if self._error is not None:
             raise self._error
         return _FakeSchema(self._fields)
@@ -97,11 +97,8 @@ class _FakeTable:
     def __init__(self, fields, latest_fields=None, latest_error=None):
         self.fields = fields
         self.options = CoreOptions.from_dict({})
-        self._metadata = _FakeMetadataReader(
+        self.schema_manager = _FakeSchemaManager(
             fields if latest_fields is None else latest_fields, latest_error)
-
-    def metadata_reader(self):
-        return self._metadata
 
 
 def _make_scan(auth_result, read_type, table):
@@ -130,7 +127,7 @@ def _make_read(table, read_type, nested_name_paths=None):
         read.output_projection = OutputProjection([(f.name, path) for f, path in zip(read_type, nested_name_paths)])
     read._execution = PythonTableRead.__new__(PythonTableRead)
     vars(read._execution).update(
-        request=read,
+        limit=None, include_row_kind=False,
         table=table, read_type=read.read_type, predicate=None, output_projection=read.output_projection,
         _adapter_read_type=adapter, _adapter_paths=paths)
     return read
@@ -799,21 +796,15 @@ class _CountingCatalog:
         return SimpleNamespace(fields=self._fields)
 
 
-def _exploding_metadata_reader():
-    def boom():
-        raise AssertionError("the schema directory must not be listed")
-    return SimpleNamespace(latest_schema=boom)
-
-
 @pytest.mark.python_only
 class TestSchemaRefreshAsksTheCatalog(unittest.TestCase):
 
     def _table(self, cached, latest):
         return SimpleNamespace(
-            _read_builder_type=PythonReadBuilder,
+            _read=PythonReadBuilder,
             fields=cached, options=CoreOptions(Options({})),
             is_primary_key_table=False,
-            metadata_reader=_exploding_metadata_reader,
+            schema_manager=_FakeSchemaManager([], AssertionError("the schema directory must not be listed")),
             catalog_environment=_CountingCatalog(latest))
 
     def test_a_catalog_backed_table_never_lists_the_schema_directory(self):
@@ -902,11 +893,11 @@ class TestReaderAppliesTheRules(unittest.TestCase):
 
     def _read(self, fields, data, latest=None, projected=None):
         latest_schema = SimpleNamespace(fields=fields if latest is None else latest)
-        metadata = SimpleNamespace(latest_schema=lambda: latest_schema)
+        metadata = SimpleNamespace(latest=lambda: latest_schema)
         table = SimpleNamespace(
-            _read_builder_type=PythonReadBuilder,
+            _read=PythonReadBuilder,
             fields=fields, options=CoreOptions(Options({})), is_primary_key_table=False,
-            metadata_reader=lambda: metadata)
+            schema_manager=metadata)
         read = TableRead(table, None, fields if projected is None else projected)
 
         def storage(split, **kwargs):
@@ -977,7 +968,7 @@ class TestReaderAppliesTheRules(unittest.TestCase):
 
         def boom():
             raise RuntimeError("no schema")
-        read.table.metadata_reader().latest_schema = boom
+        read.table.schema_manager.latest = boom
         auth = TableQueryAuthResult(None, {"email": _null_mask()})
         with self.assertRaises(RuntimeError):
             self._rows(read, auth)

@@ -30,6 +30,6 @@ class ObjectTableScan(TableScan):
         from pypaimon.execution.python.table.object.object_table import ObjectTable
         self.table: ObjectTable = table
 
-    def plan(self) -> Plan:
+    def plan(self, *, all_files: bool = False) -> Plan:
         from pypaimon.execution.python.read.object_table_scan import plan
         return plan(self)

@@ -42,7 +42,7 @@ from pypaimon.ray.partitioning import (
 )
 from pypaimon.schema.data_types import is_blob_file_field
 from pypaimon.table.table import Table
-from pypaimon.write.row_input import normalize_row_ids
+from pypaimon.execution.common.row_id import normalize_arrow_row_ids
 
 __all__ = ["update_by_row_id"]
 
@@ -113,7 +113,7 @@ def update_by_row_id(
         raise ValueError(
             "update_by_row_id does not accept a table-name source; pass a ray.data."
             f"Dataset / pyarrow.Table / pandas.DataFrame carrying the target {rid}.")
-    source_ds = _normalize_source(source, catalog_options)
+    source_ds = _normalize_source(source)
     estimated_size_bytes = None
     estimated_num_rows = None
     data_context = None
@@ -136,7 +136,7 @@ def update_by_row_id(
         if not batch.num_rows:
             return update_schema.empty_table()
         # Validate identity before casting the payload. Arrow accepts "1" and True as 1.
-        ids = normalize_row_ids(batch.column(rid))
+        ids = normalize_arrow_row_ids(batch.column(rid))
         projected = batch.select([rid] + update_cols).set_column(0, update_schema.field(0), ids)
         return cast_arrow(projected, update_schema)
 

@@ -36,8 +36,8 @@ from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
-from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
+from pypaimon.execution.python.manifest.manifest_file_meta import ManifestFileMeta
 from pypaimon.execution.python.manifest.simple_stats_evolutions import SimpleStatsEvolutions
 from pypaimon.schema.data_types import DataField
 from pypaimon.execution.python.read.plan import Plan
@@ -453,7 +453,7 @@ class FileScanner:
         if not definitions:
             return splits
         field_ids = {definition.field_id for definition in definitions}
-        entries = self.table.metadata_reader().index_entries(
+        entries = IndexManifestFile(self.table).read_snapshot(
             snapshot,
             lambda entry: (
                 entry.kind == 0
@@ -977,17 +977,8 @@ class FileScanner:
 
         Reference: SnapshotReaderImpl.scanDvIndex() in Java
         """
-        if not snapshot or not snapshot.index_manifest:
-            return {}
-
         result = {}
-
-        # Read index manifest file
-        index_manifest_file = IndexManifestFile(self.table)
-        index_entries = index_manifest_file.read(snapshot.index_manifest)
-
-        # Filter by DELETION_VECTORS_INDEX type and requested buckets
-        for entry in index_entries:
+        for entry in IndexManifestFile(self.table).read_snapshot(snapshot):
             if entry.index_file.index_type != IndexManifestFile.DELETION_VECTORS_INDEX:
                 continue
 

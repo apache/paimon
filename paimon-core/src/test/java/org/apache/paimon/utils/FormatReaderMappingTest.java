@@ -18,9 +18,16 @@
 
 package org.apache.paimon.utils;
 
+import org.apache.paimon.CoreOptions;
+import org.apache.paimon.KeyValue;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.shredding.MapSelectedKeysMetadataUtils;
+import org.apache.paimon.format.FileFormat;
+import org.apache.paimon.format.FileFormatDiscover;
+import org.apache.paimon.format.FormatReaderFactory;
+import org.apache.paimon.format.FormatWriterFactory;
+import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.schema.IndexCastMapping;
 import org.apache.paimon.schema.SchemaEvolutionUtil;
 import org.apache.paimon.schema.TableSchema;
@@ -32,6 +39,8 @@ import org.apache.paimon.types.RowType;
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import javax.annotation.Nullable;
+
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -40,6 +49,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /** Test for {@link FormatReaderMapping.Builder}. */
 public class FormatReaderMappingTest {
@@ -405,6 +415,201 @@ public class FormatReaderMappingTest {
                                         Collections.singletonList(expectedField)))
                 .hasRootCauseMessage(
                         "Selected-key MAP field attrs should be MAP type in data schema.");
+    }
+
+    @Test
+    public void testWideSchemaMappingWithEvolutionAndLazyDataSchema() {
+        int numCols = 1024;
+        List<DataField> dataValueFields = new ArrayList<>(numCols);
+        for (int i = 0; i < numCols; i++) {
+            if (i == 500) {
+                dataValueFields.add(
+                        DataTypes.FIELD(
+                                i,
+                                "struct_col",
+                                DataTypes.ROW(
+                                        DataTypes.FIELD(10000, "x", DataTypes.INT()),
+                                        DataTypes.FIELD(10001, "y", DataTypes.STRING()))));
+            } else {
+                dataValueFields.add(DataTypes.FIELD(i, "c" + i, DataTypes.INT()));
+            }
+        }
+        TableSchema dataSchema =
+                new TableSchema(
+                        0,
+                        dataValueFields,
+                        10001,
+                        Collections.singletonList("c0"),
+                        Arrays.asList("c0", "c1"),
+                        Collections.emptyMap(),
+                        "");
+
+        // Table schema: rename c10 -> c10_renamed, widen c20 INT -> BIGINT, add missing c9999.
+        List<DataField> tableValueFields = new ArrayList<>(numCols + 1);
+        for (int i = 0; i < numCols; i++) {
+            if (i == 10) {
+                tableValueFields.add(DataTypes.FIELD(i, "c10_renamed", DataTypes.INT()));
+            } else if (i == 20) {
+                tableValueFields.add(DataTypes.FIELD(i, "c20", DataTypes.BIGINT()));
+            } else if (i == 500) {
+                tableValueFields.add(
+                        DataTypes.FIELD(
+                                i,
+                                "struct_col",
+                                DataTypes.ROW(
+                                        DataTypes.FIELD(10000, "x", DataTypes.INT()),
+                                        DataTypes.FIELD(10001, "y", DataTypes.STRING()))));
+            } else {
+                tableValueFields.add(DataTypes.FIELD(i, "c" + i, DataTypes.INT()));
+            }
+        }
+        DataField addedField = DataTypes.FIELD(9999, "added_col", DataTypes.STRING());
+        tableValueFields.add(addedField);
+        TableSchema tableSchema =
+                new TableSchema(
+                        1,
+                        tableValueFields,
+                        10001,
+                        Collections.singletonList("c0"),
+                        Arrays.asList("c0", "c1"),
+                        Collections.emptyMap(),
+                        "");
+
+        // Project PK key field _KEY_c1 + system fields + subset of value fields in non-monotonic
+        // order (including renamed, widened, pruned struct, and missing added field).
+        DataField keyC1 =
+                new DataField(
+                        SpecialFields.KEY_FIELD_ID_START + 1,
+                        SpecialFields.KEY_FIELD_PREFIX + "c1",
+                        DataTypes.INT());
+        DataField prunedStruct =
+                DataTypes.FIELD(
+                        500,
+                        "struct_col",
+                        DataTypes.ROW(DataTypes.FIELD(10000, "x", DataTypes.INT())));
+        List<DataField> expectedFields =
+                KeyValue.createKeyValueFields(
+                        Collections.singletonList(keyC1),
+                        Arrays.asList(
+                                DataTypes.FIELD(20, "c20", DataTypes.BIGINT()),
+                                addedField,
+                                DataTypes.FIELD(1, "c1", DataTypes.INT()),
+                                prunedStruct,
+                                DataTypes.FIELD(10, "c10_renamed", DataTypes.INT())));
+
+        List<RowType> capturedProjected = new ArrayList<>();
+        FileFormat format =
+                new FileFormat("test") {
+                    @Override
+                    public FormatReaderFactory createReaderFactory(
+                            Supplier<RowType> dataSchemaSupplier,
+                            RowType projectedRowType,
+                            @Nullable List<Predicate> filters) {
+                        Assertions.assertThat(dataSchemaSupplier.get().getFieldCount())
+                                .isEqualTo(numCols + 3);
+                        capturedProjected.add(projectedRowType);
+                        return context -> null;
+                    }
+
+                    @Override
+                    public FormatWriterFactory createWriterFactory(RowType type) {
+                        throw new UnsupportedOperationException();
+                    }
+
+                    @Override
+                    public void validateDataFields(RowType rowType) {}
+                };
+
+        FormatReaderMapping.Builder builder =
+                new FormatReaderMapping.Builder(
+                        identifier -> format,
+                        expectedFields,
+                        schema ->
+                                KeyValue.createKeyValueFields(
+                                        Collections.singletonList(keyC1), schema.fields()),
+                        Collections.emptyList(),
+                        null,
+                        null);
+
+        FormatReaderMapping mapping = builder.build("test", tableSchema, dataSchema);
+        // Physical read order after trimming _KEY_c1 -> c1 (deduped with value c1):
+        // [c1(0), _SEQ(1), _VK(2), c10(3), c20(4), struct_col(5)]
+        Assertions.assertThat(capturedProjected).hasSize(1);
+        Assertions.assertThat(capturedProjected.get(0).getFieldNames())
+                .containsExactly(
+                        "c1", "_SEQUENCE_NUMBER", "_VALUE_KIND", "c10", "c20", "struct_col");
+        RowType projectedStruct = (RowType) capturedProjected.get(0).getTypeAt(5);
+        Assertions.assertThat(projectedStruct.getFieldNames()).containsExactly("x");
+        // Expected order: [_KEY_c1, _SEQ, _VK, c20, added_col, c1, struct_col, c10_renamed]
+        Assertions.assertThat(mapping.getIndexMapping()).containsExactly(0, 1, 2, 4, -1, 0, 5, 3);
+        Assertions.assertThat(mapping.getCastMapping()).isNotNull();
+        Assertions.assertThat(mapping.getPartitionPair()).isNull();
+    }
+
+    @Test
+    public void testWideSchemaAppendMappingSkipsKeyTrimmingAndUsesNullIndexMapping() {
+        int numCols = 1024;
+        List<DataField> fields = new ArrayList<>(numCols);
+        for (int i = 0; i < numCols; i++) {
+            fields.add(DataTypes.FIELD(i, "c" + i, DataTypes.INT()));
+        }
+        TableSchema schema =
+                new TableSchema(
+                        0,
+                        fields,
+                        numCols - 1,
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        Collections.emptyMap(),
+                        "");
+        List<DataField> expected = Arrays.asList(fields.get(5), fields.get(500), fields.get(1000));
+        FileFormatDiscover discover =
+                FileFormatDiscover.of(CoreOptions.fromMap(Collections.emptyMap()));
+        FormatReaderMapping.Builder builder =
+                new FormatReaderMapping.Builder(
+                        discover, expected, TableSchema::fields, null, null, null);
+        FormatReaderMapping mapping = builder.build("parquet", schema, schema);
+        Assertions.assertThat(mapping.getIndexMapping()).isNull();
+        Assertions.assertThat(mapping.getCastMapping()).isNull();
+        Assertions.assertThat(mapping.getSystemFields()).isEmpty();
+    }
+
+    @Test
+    public void testReadDataFieldsPreservesFirstMatchOnDuplicateExpectedIds() throws Exception {
+        List<DataField> allDataFields =
+                Arrays.asList(
+                        DataTypes.FIELD(0, "a", DataTypes.INT()),
+                        DataTypes.FIELD(
+                                1,
+                                "b",
+                                DataTypes.ROW(
+                                        DataTypes.FIELD(10, "x", DataTypes.INT()),
+                                        DataTypes.FIELD(11, "y", DataTypes.INT()))));
+        List<DataField> expectedFields =
+                Arrays.asList(
+                        DataTypes.FIELD(
+                                1, "b", DataTypes.ROW(DataTypes.FIELD(10, "x", DataTypes.INT()))),
+                        DataTypes.FIELD(
+                                1, "b", DataTypes.ROW(DataTypes.FIELD(11, "y", DataTypes.INT()))));
+        List<DataField> result =
+                invokeDataFields(allDataFields, expectedFields, Collections.emptySet());
+        Assertions.assertThat(result).hasSize(1);
+        Assertions.assertThat(((RowType) result.get(0).type()).getFieldNames())
+                .containsExactly("x");
+    }
+
+    @Test
+    public void testTrimKeyFieldsMissingFieldThrows() {
+        List<DataField> fieldsWithoutPartition =
+                Collections.singletonList(DataTypes.FIELD(99, "missing", DataTypes.INT()));
+        List<DataField> allFields =
+                Collections.singletonList(DataTypes.FIELD(0, "a", DataTypes.INT()));
+        Assertions.assertThatThrownBy(
+                        () ->
+                                FormatReaderMapping.Builder.trimKeyFields(
+                                        fieldsWithoutPartition, allFields))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessage("Can't find field with id: 99 in fields.");
     }
 
     @SuppressWarnings("unchecked")

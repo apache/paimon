@@ -25,6 +25,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon import Schema
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, ErrorResponse, GetTableSnapshotResponse
@@ -34,11 +35,8 @@ from pypaimon.execution.python.globalindex.create_global_index import PythonGlob
 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import DataEvolutionGlobalIndexScanner
 from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
 from pypaimon.execution.native.table import (_native_table)
-from pypaimon.execution.native.read.builder import (_predicate_to_native)
-from pypaimon.read.scan_request import ScanRequest
-from pypaimon.execution.native.read.plan import native_plan
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.snapshot.table_snapshot import TableSnapshot
+from pypaimon.catalog.metadata import TableSnapshot
 from pypaimon.schema.schema_change import SchemaChange
 
 pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
@@ -95,7 +93,7 @@ def _commit(table, messages):
 
 
 def _files(table):
-    return [entry.index_file for entry in table.metadata_reader().index_entries()]
+    return [entry.index_file for entry in IndexManifestFile(table).read_snapshot(table.latest_snapshot())]
 
 
 def _assert_index_source(files, snapshot_id, schema_id):
@@ -355,12 +353,12 @@ def test_binding_partition_conjunction_and_rejection_are_core_semantics(rest_cat
     predicates = table.new_read_builder().new_predicate_builder()
     native = _native_table(table).new_global_index_build_builder().with_index_column('id').with_index_type(kind)
     # Python partition predicates carry partition-row indices; bindings resolve by field name.
-    native.with_partition_filter(_predicate_to_native(predicates.equal('pt', 0)))
-    native.with_partition_filter(_predicate_to_native(predicates.equal('pt', 1)))
+    native.with_partition_filter(predicates.equal('pt', 0))
+    native.with_partition_filter(predicates.equal('pt', 1))
     assert native.build() == []
     assert native.execute() == 0
     with pytest.raises(Exception, match='only partition keys'):
-        native.with_partition_filter(_predicate_to_native(predicates.equal('id', 1)))
+        native.with_partition_filter(predicates.equal('id', 1))
     assert table.snapshot_manager().get_latest_snapshot().id == 1
 
 
@@ -433,7 +431,7 @@ def test_bitmap_dictionary_order_across_backends(rest_catalog, native_writer, bl
         (predicates.less_than('value', second), [0, 3]),
     ]:
         assert _ids(unindexed, predicate) == expected
-        plan = native_plan(table, ScanRequest(read_predicate=predicate))
+        plan = table.new_read_builder().with_filter(predicate).new_scan().plan()
         assert any(split.row_ranges() is not None for split in plan.splits())
         assert _ids(table, predicate) == expected
         assert _ids(python, predicate) == expected
@@ -458,7 +456,7 @@ def test_query_reads_index_with_version_two_source_meta(rest_catalog, kind, sour
     assert all(file.global_index_meta.source_meta == struct.pack('>iiqq', 0x44454958, 2, 1, source_schema_id)
                for file in files)
     predicate = table.new_read_builder().new_predicate_builder().equal('name', 'a')
-    plan = native_plan(table, ScanRequest(read_predicate=predicate))
+    plan = table.new_read_builder().with_filter(predicate).new_scan().plan()
     # Ordered bitmap probes need the build schema to verify the dictionary
     # ordering. With an unknown schema Core scans the original rows instead.
     assert any(split.row_ranges() is not None for split in plan.splits()) == (
@@ -587,7 +585,6 @@ def test_authorized_index_operations_keep_empty_native_results(rest_catalog):
         native.build.return_value = []
         assert GlobalIndexBuilder(table, 'name').build() == []
         native.build.assert_called_once_with()
-    with patch('pypaimon.execution.native.table._native_table') as resolve:
         native = resolve.return_value.new_global_index_drop_builder.return_value
         native.build.return_value = []
         assert GlobalIndexDropper(table, 'name').build() == []
@@ -659,7 +656,7 @@ def test_build_error_does_not_retry_python_authorization(rest_catalog, restricte
 @pytest.mark.parametrize('remove_all', [False, True])
 def test_deleted_column_deltas_and_removed_source_ranges_reject_staged_index(
         rest_catalog, kind, remove_all):
-    from pypaimon.write.commit_message import CommitMessage
+    from pypaimon.execution.common.commit_message import CommitMessage
 
     catalog, _ = rest_catalog
     table = _create(catalog)

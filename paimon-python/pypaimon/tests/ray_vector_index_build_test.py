@@ -29,6 +29,7 @@ import pytest
 ray = pytest.importorskip("ray")
 pytest.importorskip("paimon_vindex")
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder, _IndexBuildContext
 from pypaimon.tests import ray_vector_search_test as fixtures
@@ -43,9 +44,9 @@ OPTIONS = {"global-index.row-count-per-shard": "3", "ivf-flat.nlist": "1"}
 
 
 def index_files(table):
-    return [entry.index_file for entry in table.raw_table.metadata_reader().index_entries(
-        table.raw_table.snapshot_manager().get_latest_snapshot())
-        if entry.index_file.index_type == "ivf-flat"]
+    raw = table.raw_table
+    entries = IndexManifestFile(raw).read_snapshot(raw.latest_snapshot())
+    return [entry.index_file for entry in entries if entry.index_file.index_type == "ivf-flat"]
 
 
 @pytest.mark.parametrize("concurrency", [1, 2])

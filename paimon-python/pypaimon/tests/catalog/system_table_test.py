@@ -68,8 +68,8 @@ def _system(table, name, native):
         from pypaimon.tests.table_utils import python_table
         original = table
         table = python_table(original)
-        if '_read_snapshot' in vars(original):
-            table = table._copy_with_snapshot(original._read_snapshot)
+        if original.is_snapshot_pinned():
+            table = table._copy_with_snapshot(original.resolve_snapshot())
     return load(name, table)
 
 
@@ -129,7 +129,7 @@ def test_cli_system_reads_keep_native_table_and_snapshot(source):
     _, table, _ = source
     _append(table, [{'id': 1, 'value': 'a', 'pt': 'old'}])
     _append(table, [{'id': 2, 'value': 'b', 'pt': 'new'}])
-    _, view = table.metadata_reader().snapshot_view(1)
+    _, view = table.snapshot_view(1)
     with patch('pypaimon.execution.python.read.system.reader.read_system_table',
                side_effect=AssertionError('CLI used a Python metadata reader')):
         assert _read_system_table(view, 'files', 1, bucket=0)['partition'].to_pylist() == ['{old}']
@@ -217,7 +217,7 @@ def test_reader_preserves_schema_on_empty_and_rejects_catalog_tables(source):
     result = read.read()
     assert result.schema.names[16] == 'deleteRowCount'
     assert result.num_rows == 0
-    assert [field.name() for field in read.read_type()] == result.schema.names
+    assert [field.name for field in read.read_type()] == result.schema.names
     assert native.new_system_read('partitions').read().num_rows == 0
     with pytest.raises(Exception, match='requires a catalog|unknown'):
         native.new_system_read('unknown')
@@ -376,20 +376,19 @@ def test_metadata_paths_keep_escaped_partition_components(source, name):
 
 
 def test_system_read_filters_before_projection_without_python_arrow_filter(source):
-    from pypaimon.execution.native.read.builder import (_predicate_to_native)
     _, table, _ = source
     _append(table, [{'id': 1, 'value': 'a', 'pt': 'a'}])
     _append(table, [{'id': 2, 'value': 'b', 'pt': 'b'}])
     system = _system(table, 'snapshots', True)
     predicate = PredicateBuilder(system.row_type().fields).greater_than('snapshot_id', 1)
     read = _native_table(table).new_system_read('snapshots').with_projection(['commit_user'])
-    read.with_filter(_predicate_to_native(predicate)).with_limit(1)
+    read.with_filter(predicate).with_limit(1)
     with patch('pypaimon.execution.python.read.system.reader.predicate_to_arrow',
                side_effect=AssertionError('Python Arrow filter ran')):
         result = read.read()
     assert result.num_rows == 1
     assert result.schema.names == ['commit_user']
-    assert [field.name() for field in read.read_type()] == ['commit_user']
+    assert [field.name for field in read.read_type()] == ['commit_user']
     read.with_limit(0)
     empty = read.read()
     assert empty.num_rows == 0
@@ -442,7 +441,7 @@ def test_system_tables_use_core_schema_and_projection(source, name):
     system = catalog.get_table('default.metadata$' + name)
     native = _native_table(table).new_system_read(name)
     assert not system.primary_keys()
-    assert system.field_names == [f.name() for f in native.read_type()]
+    assert system.field_names == [f.name for f in native.read_type()]
     assert _read(system).to_pylist() == native.read().to_pylist()
     projection = [system.field_names[-1]]
     assert _read(system.copy({}), projection, limit=1).column_names == projection

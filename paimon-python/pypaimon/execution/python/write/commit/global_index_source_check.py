@@ -18,6 +18,7 @@
 
 from collections import defaultdict
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
 from pypaimon.utils.range import Range
 
@@ -84,7 +85,7 @@ def check_retained_centroid_indexes(detection, snapshot, existing_row_changes, i
         return (meta is not None and meta.is_centroid_router() and entry.index_file.file_name not in removed
                 and (deletes or meta.has_centroid_scalar_fields()))
 
-    sources = [(snapshot.id, entry) for entry in detection.table.metadata_reader().index_entries(snapshot, retained)]
+    sources = [(snapshot.id, entry) for entry in IndexManifestFile(detection.table).read_snapshot(snapshot, retained)]
     if deletes and sources and _check_column_changes(detection, sources, deletes) is not None:
         raise RuntimeError("Delete affects an active centroid index. Prepare the delete again or drop the index.")
     scalar_sources = [(source_id, entry) for source_id, entry in sources

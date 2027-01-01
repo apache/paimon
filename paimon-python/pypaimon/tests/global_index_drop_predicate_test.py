@@ -24,6 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.common.predicate import Predicate
@@ -54,6 +55,10 @@ def _table(catalog, multipartition=False, data_evolution=True, last_partition="y
     return table
 
 
+def _entries(table):
+    return IndexManifestFile(table).read_snapshot(table.latest_snapshot())
+
+
 def _partition_matches(table, entry, multipartition):
     values = dict(zip(table.partition_keys, entry.partition.values))
     return values['second'] == 'x' and (not multipartition or values['first'] == 'A')
@@ -72,7 +77,7 @@ def test_drop_rebinds_partition_selection_without_mutating_the_users_predicate(
                 side_effect=AssertionError('Native index build used Python execution')))
         assert table.create_global_index('id', index_type=kind) > 0
         assert table.create_global_index('first', index_type=kind) > 0
-    entries = table.metadata_reader().index_entries()
+    entries = _entries(table)
     target_id = table.field_dict['id'].id
     expected = {entry.index_file.file_name for entry in entries
                 if entry.index_file.global_index_meta.index_field_id == target_id
@@ -93,12 +98,12 @@ def test_drop_rebinds_partition_selection_without_mutating_the_users_predicate(
                 side_effect=AssertionError('Native index drop used Python execution')))
         assert table.drop_global_index('id', index_type=kind, partition_filter=selection, dry_run=True) == len(expected)
         assert table.snapshot_manager().get_latest_snapshot().id == snapshot_id
-        assert {entry.index_file.file_name for entry in table.metadata_reader().index_entries()} == {
+        assert {entry.index_file.file_name for entry in _entries(table)} == {
             entry.index_file.file_name for entry in entries}
         assert table.drop_global_index('id', index_type=kind, partition_filter=selection) == len(expected)
     assert table.snapshot_manager().get_latest_snapshot().id == snapshot_id + 1
     assert selection == original
-    assert {entry.index_file.file_name for entry in table.metadata_reader().index_entries()} == {
+    assert {entry.index_file.file_name for entry in _entries(table)} == {
         entry.index_file.file_name for entry in entries} - expected
     # Snapshots may still refer to these files; dropping only changes metadata.
     paths = table.path_factory()
@@ -122,7 +127,7 @@ def test_invalid_index_partition_filter_is_rejected_before_selecting_execution(t
     error = 'child list' if invalid == 'missing-children' else 'only partition keys'
     original = deepcopy(selection)
     before = table.snapshot_manager().get_latest_snapshot().id
-    files = {entry.index_file.file_name for entry in table.metadata_reader().index_entries()}
+    files = {entry.index_file.file_name for entry in _entries(table)}
     for request in (GlobalIndexBuilder(table, 'id', partition_filter=selection),
                     GlobalIndexDropper(table, 'id', partition_filter=selection)):
         with patch.object(table._write, 'build_global_index') as build, \
@@ -133,7 +138,7 @@ def test_invalid_index_partition_filter_is_rejected_before_selecting_execution(t
             drop.assert_not_called()
     assert selection == original
     assert table.snapshot_manager().get_latest_snapshot().id == before
-    assert {entry.index_file.file_name for entry in table.metadata_reader().index_entries()} == files
+    assert {entry.index_file.file_name for entry in _entries(table)} == files
 
 
 def test_build_uses_the_same_partition_layout_normalization(tmp_path):
@@ -144,7 +149,7 @@ def test_build_uses_the_same_partition_layout_normalization(tmp_path):
     selection = builder.and_predicates([builder.equal('second', 'x'), builder.equal('first', 'A')])
     original = deepcopy(selection)
     count = table.create_global_index('id', partition_filter=selection)
-    entries = table.metadata_reader().index_entries()
+    entries = _entries(table)
     assert count == len(entries) > 0
     assert all(_partition_matches(table, entry, True) for entry in entries)
     assert selection == original
@@ -184,6 +189,11 @@ def test_empty_index_selection_never_expands_to_the_whole_table(tmp_path):
     assert table.drop_global_index('id', partitions=[], dry_run=True) == 0
     assert table.drop_global_index('id', partitions=[]) == 0
     assert table.create_global_index('first', partitions=[]) == 0
+    historical = table.copy({'scan.snapshot-id': str(before)})
+    for request in (GlobalIndexBuilder, GlobalIndexDropper):
+        assert request(table, 'id', partitions=[]).build() == []
+        with pytest.raises(ValueError, match='branch head'):
+            request(historical, 'id', partitions=[]).build()
     predicate = table.new_read_builder().new_predicate_builder().equal('second', 'x')
     for kwargs in ({'partition_filter': {}}, {'partition_filter': {'second': 'x'}},
                    {'partitions': {}}, {'partitions': [None]}, {'partitions': [{'second': 'x'}, {}]},
@@ -251,7 +261,7 @@ def test_exact_name_takes_precedence_over_comma_shorthand(tmp_path):
     table = indexes._create(catalog, schema=schema)
     indexes._append(table, [{'id': 1, 'value': 2, 'id,value': 3}], schema)
     assert table.create_global_index('id,value') == 1
-    meta = table.metadata_reader().index_entries()[0].index_file.global_index_meta
+    meta = _entries(table)[0].index_file.global_index_meta
     assert meta.index_field_id == table.field_dict['id,value'].id
     assert table.drop_global_index(['id', 'value'], dry_run=True) == 0
     assert table.drop_global_index(['id,value']) == 1
@@ -296,7 +306,7 @@ def test_ordinary_append_rejects_indexes_after_source_rows_are_overwritten(rest_
         with pytest.raises(Exception, match='Global index row ID existence conflict'):
             commit.commit(messages)
     assert table.latest_snapshot().id == before
-    assert table.metadata_reader().index_entries() == []
+    assert _entries(table) == []
 
 
 def test_index_changes_preserve_commit_prefix_and_empty_snapshot(rest_client):
@@ -306,8 +316,8 @@ def test_index_changes_preserve_commit_prefix_and_empty_snapshot(rest_client):
     created = table.latest_snapshot()
     assert count > 0
     assert created.commit_user.startswith('loader_')
-    assert table.metadata_reader().index_entries()
-    assert table.metadata_reader().index_entries(empty.resolve_snapshot()) == []
+    assert _entries(table)
+    assert IndexManifestFile(table).read_snapshot(empty.resolve_snapshot()) == []
     assert table.drop_global_index('id') == count
     dropped = table.latest_snapshot()
     assert dropped.commit_user.startswith('loader_') and dropped.commit_user != created.commit_user
@@ -354,11 +364,11 @@ def test_native_index_commit_rechecks_inputs_after_concurrent_write(rest_catalog
                 table.create_global_index('id')
             assert attempts.call_count == 1
             assert table.latest_snapshot().id == before + 1
-            assert not table.metadata_reader().index_entries()
+            assert not _entries(table)
             return
         action = table.create_global_index if operation == 'create' else table.drop_global_index
         assert action('id', partitions={'second': 'x'}) == 1
     assert attempts.call_count == 2
     assert table.latest_snapshot().id == before + 2
     expected = 'x' if operation == 'create' else 'y'
-    assert [e.partition.values[0] for e in table.metadata_reader().index_entries()] == [expected]
+    assert [e.partition.values[0] for e in _entries(table)] == [expected]

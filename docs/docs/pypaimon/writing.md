@@ -175,21 +175,36 @@ Choose a [bucket mode](../primary-key-table/data-distribution) before writing.
   assignment. Native writes to pending buckets require Parquet, the deduplicate
   merge engine and no BLOB columns.
 
-To assign buckets during a batch write, use
+To make rows visible immediately on a postpone-bucket table, use
 `new_postpone_fixed_bucket_write_builder()` with `bucket-function.type=default`.
-Set `postpone.default-bucket-num` or supply a plan covering every input
-partition. This example assigns a different bucket count to each date.
+The writer reuses existing partition counts on append. For new or overwritten
+partitions it estimates the count from the target rows or size per bucket.
+Set `postpone.default-bucket-num` to choose a fixed count instead.
 
 ```python
-from pypaimon.write.postpone_bucket import PostponeBucketPlan
-
-plan = PostponeBucketPlan({("2026-10-01",): 3, ("2026-10-02",): 5})
-builder = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan(plan)
+# Use three buckets for each new partition.
+fixed = table.copy({"postpone.default-bucket-num": "3"})
+write_builder = fixed.new_postpone_fixed_bucket_write_builder()
 ```
 
-Share the plan across workers and assign each partition and bucket pair
-to a single writer. Native writes with this builder do not support BLOB
-columns or deletion vectors.
+Assign each partition and bucket pair to a single writer. Native writes
+with this builder do not support BLOB columns or deletion vectors.
+
+If you know the bucket count for every input partition, pass a dictionary
+to `with_bucket_plan()`. Each key is a tuple of partition values in partition
+key order. Each value is a positive 32-bit integer. For example, a table
+partitioned by a single string column can use different counts for two days.
+
+```python
+counts = {("2026-10-01",): 3, ("2026-10-02",): 5}
+write_builder = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan(counts)
+```
+
+For an unpartitioned table, use `{(): 3}` to assign three buckets.
+On append, keep the existing count for each partition. The builder copies
+the counts when you call `with_bucket_plan()`. Local and Ray writes reject
+input partitions missing from the dictionary. Omit `with_bucket_plan()`
+to let the writer determine the counts.
 
 ### Sparse Updates on Primary-key Tables
 
@@ -238,11 +253,11 @@ Implementations must be **idempotent** — a callback may be invoked more than o
 if a failure occurs right after the commit succeeds.
 
 ```python
-from pypaimon.write.commit_callback import CommitCallback, CommitCallbackContext
+from pypaimon.write.commit_callback import CommitCallback
 
 class MyCallback(CommitCallback):
-    def call(self, context: CommitCallbackContext) -> None:
-        print(f"Committed snapshot {context.snapshot.id}, "
+    def call(self, context) -> None:
+        print(f"Committed snapshot {context.snapshot_id}, "
               f"{len(context.commit_entries)} entries, "
               f"identifier {context.identifier}")
 
@@ -260,10 +275,14 @@ table_write.close()
 table_commit.close()
 ```
 
-`CommitCallbackContext` provides:
+Both engines expose the following callback fields. Native execution passes
+the Rust SDK's `CommitCallbackContext` directly. Use `context.snapshot_id`
+for a portable snapshot ID. On native entries, `entry.partition_spec` gives
+the partition values and `entry.file.file_path` gives the resolved path.
 
 | Field            | Type                | Description                              |
 |------------------|---------------------|------------------------------------------|
+| `snapshot_id`    | `int`               | Committed snapshot ID                    |
 | `snapshot`       | `Snapshot`          | The committed snapshot (id, commit_kind, time_millis, next_row_id, …) |
 | `commit_entries` | `List[ManifestEntry]` | Delta manifest entries in this commit (each carries `file.first_row_id` when row-tracking is enabled) |
 | `identifier`     | `int`               | Commit identifier                        |

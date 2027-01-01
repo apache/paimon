@@ -18,18 +18,20 @@
 import uuid
 from bisect import bisect_right
 from dataclasses import dataclass
+from operator import index
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import pyarrow as pa
 
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.common.row_id import normalize_arrow_row_ids
 from pypaimon.execution.python.common.external_path_provider import IndexPathProvider
 from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
 from pypaimon.execution.python.deletionvectors.bitmap64_deletion_vector import Bitmap64DeletionVector
 from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
-from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+from pypaimon.execution.python.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.execution.python.read.scanner.data_evolution_split_generator import (DataEvolutionSplitGenerator)
@@ -37,7 +39,7 @@ from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.source.deletion_file import DeletionFile
 from pypaimon.execution.python.utils.data_evolution_utils import retrieve_anchor_file
 from pypaimon.utils.range import Range
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 
 
 _ADD = 0
@@ -51,6 +53,22 @@ class _AnchorRange:
     partition: GenericRow
     bucket: int
     anchor_file: DataFileMeta
+
+
+def normalize_row_ids(row_ids):
+    if isinstance(row_ids, (pa.Array, pa.ChunkedArray)):
+        return normalize_arrow_row_ids(row_ids).to_pylist()
+    values = []
+    for row_id in row_ids:
+        if row_id is None:
+            raise ValueError('_ROW_ID value must not be null.')
+        if isinstance(row_id, bool):
+            raise TypeError('_ROW_ID must be an integer, not bool')
+        value = index(row_id)
+        if not -(1 << 63) <= value < (1 << 63):
+            raise OverflowError('_ROW_ID is outside the signed 64-bit range.')
+        values.append(value)
+    return values
 
 
 class PythonTableDeleteByRowId:
@@ -104,10 +122,7 @@ class PythonTableDeleteByRowId:
 
     @staticmethod
     def _deduplicate_row_ids(row_ids: Sequence[int]) -> List[int]:
-        if isinstance(row_ids, (pa.Array, pa.ChunkedArray)):
-            from pypaimon.execution.common.row_input import normalize_row_ids
-            row_ids = normalize_row_ids(row_ids).to_pylist()
-        return list(dict.fromkeys(row_ids))
+        return list(dict.fromkeys(normalize_row_ids(row_ids)))
 
     def _load_anchor_ranges(self) -> Tuple[int, List[_AnchorRange]]:
         if self._plan is None:
@@ -121,7 +136,7 @@ class PythonTableDeleteByRowId:
 
     def _scan_anchor_ranges(self) -> Tuple[int, List[_AnchorRange]]:
         scan = self.table.new_read_builder().new_scan()
-        plan = scan.plan_all()
+        plan = scan.plan(all_files=True)
         snapshot_id = plan.snapshot_id if plan.snapshot_id is not None else -1
         anchors = []
 
@@ -237,13 +252,9 @@ class PythonTableDeleteByRowId:
             snapshot_manager.get_snapshot_by_id(snapshot_id)
             if snapshot_id >= 0 else snapshot_manager.get_latest_snapshot()
         )
-        if snapshot is None or not snapshot.index_manifest:
-            return [], {}
-
-        index_manifest_file = IndexManifestFile(self.table)
         entries = []
         deletion_vectors: Dict[str, DeletionVector] = {}
-        for entry in index_manifest_file.read(snapshot.index_manifest):
+        for entry in IndexManifestFile(self.table).read_snapshot(snapshot):
             if entry.kind != _ADD:
                 continue
             if entry.index_file.index_type != IndexManifestFile.DELETION_VECTORS_INDEX:

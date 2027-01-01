@@ -35,13 +35,27 @@ def _read_row_id(input_: MemorySliceInput) -> int:
     return row_id
 
 
+def _is_singleton(data: bytes, version: int) -> bool:
+    # V1 starts with a count, V2 with a posting type.
+    return ((version == BTreeFileFooter.VERSION_1 and data[0] == 1)
+            or (version == BTreeFileFooter.VERSION_2 and data[0] == _SINGLE))
+
+
+def _read_singleton(data: bytes) -> int:
+    # Decode complete one- and two-byte varints without a stream per key.
+    if len(data) == 2 and data[1] < 128:
+        return data[1]
+    if len(data) == 3 and data[1] >= 128 and data[2] < 128:
+        return (data[1] & 127) | (data[2] << 7)
+    input_ = MemorySliceInput(data)
+    input_.read_unsigned_byte()
+    return _read_row_id(input_)
+
+
 def posting_rows(data: bytes, version: int):
     """Avoid allocating a bitmap for each unique key in an ordered scan."""
-    if data and ((version == BTreeFileFooter.VERSION_1 and data[0] == 1)
-                 or (version == BTreeFileFooter.VERSION_2 and data[0] == _SINGLE)):
-        input_ = MemorySliceInput(data)
-        input_.read_unsigned_byte()
-        return (_read_row_id(input_),)
+    if data and _is_singleton(data, version):
+        return (_read_singleton(data),)
     rows = RoaringBitmap64()
     add_row_ids(data, version, rows)
     return rows
@@ -49,6 +63,10 @@ def posting_rows(data: bytes, version: int):
 
 def add_row_ids(data: bytes, version: int, target: RoaringBitmap64) -> None:
     """Accumulate a posting; malformed input raises instead of returning a result."""
+    if len(data) in (2, 3) and _is_singleton(data, version):
+        target.add(_read_singleton(data))
+        return
+
     input_ = MemorySliceInput(data)
     if version == BTreeFileFooter.VERSION_1:
         count = input_.read_var_len_int()

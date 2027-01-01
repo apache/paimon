@@ -32,16 +32,13 @@ if TYPE_CHECKING:
 
 class TableScan(ABC):
     @abstractmethod
-    def plan(self) -> "ScanPlan":
-        """Plan the splits to pass to the corresponding reader."""
+    def plan(self, *, all_files: bool = False) -> "ScanPlan":
+        """Plan splits for the reader, retaining scan filters and limits.
 
-    def list_partition_entries(self):
-        """Return physical file statistics for each selected partition."""
-        raise NotImplementedError("This scan does not support partition listing")
-
-    def plan_all(self) -> "ScanPlan":
-        """Plan a full read. Scans with access policies must authorize all columns."""
-        return self.plan()
+        On file-store tables, all_files=True includes level-zero files and all
+        matching Data Evolution column files. This applies only to the current
+        call and requires unrestricted access.
+        """
 
 
 class TableRead(ABC):

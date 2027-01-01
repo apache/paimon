@@ -21,8 +21,8 @@ from typing import List, Optional
 from pypaimon.catalog.catalog import Catalog
 from pypaimon.common.identifier import Identifier
 from pypaimon.snapshot.snapshot import Snapshot
-from pypaimon.snapshot.snapshot_commit import (PartitionStatistics,
-                                               SnapshotCommit)
+from pypaimon.catalog.metadata import PartitionStatistics
+from pypaimon.execution.python.snapshot.snapshot_commit import SnapshotCommit
 
 logger = logging.getLogger(__name__)
 

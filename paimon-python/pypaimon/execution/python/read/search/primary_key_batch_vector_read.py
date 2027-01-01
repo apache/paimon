@@ -24,8 +24,9 @@ import pyarrow as pa
 
 from pypaimon.execution.python.read.split_adapter import primary_key_plan
 from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
-from pypaimon.execution.python.read.search.primary_key_vector_read import (
-    PrimaryKeyVectorRead, _indexed_payloads, _localized_candidates, _top_k,
+from pypaimon.execution.python.read.search.primary_key_vector_read import PrimaryKeyVectorRead
+from pypaimon.execution.python.read.search.primary_key_index_read import (
+    _indexed_payloads, _localized_candidates, _top_k,
 )
 from pypaimon.execution.python.read.search.vector_search_read import (
     _iter_arrow_batch_scores, _iter_arrow_scores,
@@ -33,7 +34,7 @@ from pypaimon.execution.python.read.search.vector_search_read import (
 from pypaimon.execution.python.read.search.batch_vector_search import BatchVectorSearch
 from pypaimon.execution.python.read.search.primary_key_splits import _partition_bytes, _position_key
 from pypaimon.table.source.primary_key_scored_result import PrimaryKeyScoredResult, PrimaryKeySearchPosition
-from pypaimon.table.source.search_types import (
+from pypaimon.execution.python.read.search.search_types import (
     BatchVectorSearchRead, PrimaryKeyVectorScanPlan,
 )
 
@@ -84,10 +85,7 @@ class BatchPrimaryKeyVectorRead(PrimaryKeyVectorRead, BatchVectorSearchRead):
                 for ann, raw in zip(indexed, exact)]
 
     def _read_batch(self, splits, snapshot):
-        if splits and snapshot is None:
-            raise ValueError("PK batch search requires a captured plan; use read_batch_plan().")
-        return self.read_batch_plan(PrimaryKeyVectorScanPlan(
-            0 if snapshot is None else snapshot.id, splits, snapshot))
+        return self.read_batch_plan(PrimaryKeyVectorScanPlan._from_splits(splits, snapshot))
 
     def _search_indexed_candidates(self, plan, indexed_limit):
         candidates = [[] for _ in self._query_vectors]

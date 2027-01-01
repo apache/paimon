@@ -26,7 +26,7 @@ from pypaimon.execution.python.rest.api_request import (
     CreateTableRequest, CreateTagRequest, DropPolicyRequest, ForwardBranchRequest, GrantPermissionRequest,
     PolicyRequest, RenameTableRequest, RevokePermissionRequest, RollbackTableRequest
 )
-from pypaimon.catalog.metadata import SemanticView, SemanticViewDefinition
+from pypaimon.catalog.metadata import PartitionStatistics, SemanticView, SemanticViewDefinition
 from pypaimon.execution.python.rest.api_response import (
     CommitLockResponse, CommitTableResponse, ConfigResponse, ErrorResponse, GetDatabaseResponse,
     GetFunctionResponse, GetTableResponse, GetTableTokenResponse, GetTagResponse,
@@ -58,7 +58,6 @@ from pypaimon.management.policy_type import PolicyType
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import SchemaChange, SetOption
 from pypaimon.snapshot.snapshot import Snapshot
-from pypaimon.snapshot.snapshot_commit import PartitionStatistics
 
 
 class RESTApi:
@@ -856,11 +855,11 @@ class RESTApi:
         )
 
     def list_permissions(self, request: ListPermissionsRequest) -> ListPermissionsResponse:
-        resource, access = request._resolve_target()
+        resource = request._resource
         query_params = self._management_query(
             request, resourceType=resource.get_type().name, database=resource.get_database(),
             table=resource.get_table(), function=resource.get_function(), view=resource.get_view(),
-            access=access)
+            access=request._access)
         return self.client.get_with_params(
             self.resource_paths.permissions(),
             query_params,

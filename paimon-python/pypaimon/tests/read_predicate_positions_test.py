@@ -67,7 +67,7 @@ class ReadPredicatePositionsTest(unittest.TestCase):
             with self.subTest(file_format=file_format):
                 table = self._table(
                     f'shard_pred_{file_format}', {'file.format': file_format})
-                predicate = PredicateBuilder(table.schema().fields).is_in('a', [2, 8])
+                predicate = PredicateBuilder(table.fields).is_in('a', [2, 8])
                 rb = table.new_read_builder().with_filter(predicate)
 
                 # The file's rows 0-4 belong to shard 0 and rows 5-9 to shard 1.
@@ -86,7 +86,7 @@ class ReadPredicatePositionsTest(unittest.TestCase):
                 table = self._table(
                     f'rt_pred_{file_format}',
                     {'row-tracking.enabled': 'true', 'file.format': file_format})
-                predicate = PredicateBuilder(table.schema().fields).greater_or_equal('a', 5)
+                predicate = PredicateBuilder(table.fields).greater_or_equal('a', 5)
                 rb = (table.new_read_builder().with_filter(predicate)
                       .with_projection(['a', 'b', '_ROW_ID']))
                 result = self._read(rb, rb.new_scan())
@@ -97,7 +97,7 @@ class ReadPredicatePositionsTest(unittest.TestCase):
     def test_vortex_shard_predicate_keeps_row_ids(self):
         table = self._table(
             'vortex_shard', {'row-tracking.enabled': 'true', 'file.format': 'vortex'})
-        predicate = PredicateBuilder(table.schema().fields).greater_or_equal('a', 3)
+        predicate = PredicateBuilder(table.fields).greater_or_equal('a', 3)
         rb = (table.new_read_builder().with_filter(predicate)
               .with_projection(['a', 'b', '_ROW_ID']))
 

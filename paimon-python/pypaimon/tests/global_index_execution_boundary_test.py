@@ -25,13 +25,47 @@ import textwrap
 import pytest
 
 
+def test_batch_reader_collects_in_query_order_without_blocking():
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+
+    from pypaimon.globalindex import GlobalIndexReader
+
+    class Reader(GlobalIndexReader):
+        def visit_vector_search(self, vector_search):
+            return pending[vector_search]
+
+        def close(self):
+            pass
+
+    reader = Reader()
+    batch = SimpleNamespace(vector_count=2, for_index=lambda i: i)
+    pending = [Future(), Future()]
+    result = reader.visit_batch_vector_search(batch)
+    pending[1].set_result('second')
+    assert not result.done()
+    pending[0].set_result('first')
+    assert result.result(timeout=1) == ['first', 'second']
+
+    pending = [Future(), Future()]
+    result = reader.visit_batch_vector_search(batch)
+    pending[0].set_exception(ValueError("invalid vector"))
+    pending[1].set_result(None)
+    with pytest.raises(ValueError, match="invalid vector"):
+        result.result(timeout=1)
+
+
 def test_index_metadata_does_not_load_array_libraries_or_execution():
     script = r"""
 import sys
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.globalindex.global_index_meta import CENTROID_INDEX_MAGIC, GlobalIndexMeta
-from pypaimon.globalindex import index_request
+from pypaimon.globalindex import global_index_meta, global_index_reader, index_request, index_types
 
+assert index_types.FULL_TEXT_IDENTIFIER == 'full-text'
+assert 'ivf-flat' in index_types.VINDEX_IDENTIFIERS
+assert not hasattr(global_index_meta, 'range_vector_index_file')
+assert not hasattr(global_index_reader, '_BatchVectorReader')
 assert not hasattr(index_request, 'IndexRequest')
 
 meta = GlobalIndexMeta(0, 1, 2, [3], CENTROID_INDEX_MAGIC + b"\x01R")
@@ -62,13 +96,14 @@ class RejectPythonIndexes(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, RejectPythonIndexes())
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
+from pypaimon.common.predicate import Predicate
 from pypaimon.globalindex import GlobalIndexBuilder, GlobalIndexDropper
 from pypaimon.globalindex.global_index_reader import GlobalIndexReader
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
-from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS
+from pypaimon.globalindex.index_types import VINDEX_IDENTIFIERS
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField
-from pypaimon.execution.native.write import builder as native_write, native_index_build, native_index_drop
+from pypaimon.execution.native.write import builder as native_write, native_index_build
 
 runtime = ModuleType('pypaimon_rust')
 runtime.__path__ = []
@@ -91,6 +126,7 @@ options = CoreOptions(Options({
 table = SimpleNamespace(
     is_snapshot_pinned=lambda: False,
     _write=native_write, options=options, identifier='db.table', is_primary_key_table=False,
+    partition_keys=['pt'],
     field_dict={'embedding': DataField(0, 'embedding', ArrayType('ARRAY', AtomicType('FLOAT')))},
 )
 def copy_table(values):
@@ -99,12 +135,19 @@ def copy_table(values):
     return copied
 table.copy_without_time_travel = copy_table
 # An empty Native result is a successful build/drop, never a Python fallback.
-with patch.object(native_index_build, '_native_table', return_value=native_table), \
-        patch('pypaimon.execution.native.table._native_table', return_value=native_table):
+with patch.object(native_index_build, '_native_table', return_value=native_table):
     for kind in ('btree', 'bitmap', 'full-text') + VINDEX_IDENTIFIERS:
-        assert GlobalIndexBuilder(table, 'embedding', index_type=kind).build() == []
-        assert GlobalIndexDropper(table, 'embedding', index_type=kind).build() == []
-assert native.build.call_count == 2 * (3 + len(VINDEX_IDENTIFIERS))
+        for request in (GlobalIndexBuilder, GlobalIndexDropper):
+            assert request(table, 'embedding', index_type=kind).build() == []
+            native.with_index_columns.assert_called_with(['embedding'])
+            native.with_index_type.assert_called_with(kind)
+    assert native.build.call_count == 2 * (3 + len(VINDEX_IDENTIFIERS))
+    native.with_partition_filter.assert_not_called()
+    predicate = Predicate('equal', 1, 'pt', [2])
+    for request in (GlobalIndexBuilder, GlobalIndexDropper):
+        native.with_partition_filter.reset_mock()
+        request(table, 'embedding', partition_filter=predicate).build()
+        native.with_partition_filter.assert_called_once_with(predicate)
 
 assert not any(name.startswith('pypaimon.execution.python') for name in sys.modules)
 """
@@ -132,13 +175,13 @@ sys.meta_path.insert(0, RejectRay())
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
-from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS
+from pypaimon.globalindex.index_types import VINDEX_IDENTIFIERS
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField
 
 from pypaimon.execution.python.write import builder as python_write
 
 read_builder = Mock()
-read_builder.new_scan.return_value.plan_all.return_value.splits.return_value = []
+read_builder.new_scan.return_value.plan.return_value.splits.return_value = []
 table = SimpleNamespace(
     is_snapshot_pinned=lambda: False,
     _write=python_write, options=CoreOptions(Options({
@@ -182,11 +225,22 @@ class RejectExecution(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, RejectExecution())
 import pypaimon.globalindex as indexes
 
+from concurrent.futures import Future
+from types import SimpleNamespace
+
 class PartialReader(indexes.GlobalIndexReader):
+    def visit_vector_search(self, vector_search):
+        future = Future()
+        future.set_result(vector_search)
+        return future
+
     def close(self):
         pass
 
 reader = PartialReader()
+for count in (0, 2):
+    batch = SimpleNamespace(vector_count=count, for_index=lambda i: i)
+    assert reader.visit_batch_vector_search(batch).result(timeout=1) == list(range(count))
 ref = indexes.FieldRef(0, 'id', 'INT')
 assert reader.visit_equal(field_ref=ref, literal=2).result() is None
 assert reader.visit_is_null(field_ref=ref).result() is None

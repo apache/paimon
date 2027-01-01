@@ -264,7 +264,8 @@ def test_batch_window_views_keep_stride_checkpoints_and_worker_reads(frames):
     assert windows[0]._reads
     assert not windows[1]._reads
     restored = pickle.loads(pickle.dumps(windows))
-    assert restored[0]._row_ids is restored[1]._row_ids
+    assert restored[0]._window_index is restored[1]._window_index
+    assert np.shares_memory(restored[0]._row_ids, restored[1]._row_ids)
     assert not restored[0]._reads and not restored[1]._reads
     restored[0].load_state_dict(state)
     loader = torch.utils.data.DataLoader(

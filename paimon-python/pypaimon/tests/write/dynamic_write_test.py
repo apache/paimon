@@ -21,6 +21,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.tests.commit_utils import is_native_writer, message_files, python_message, python_messages
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
@@ -46,7 +47,7 @@ def _batch(ids, p='a', value='v'):
 
 
 def _indexes(table):
-    return table.metadata_reader().index_entries(table.snapshot_manager().get_latest_snapshot())
+    return IndexManifestFile(table).read_snapshot(table.latest_snapshot())
 
 
 def _write(table, batch):

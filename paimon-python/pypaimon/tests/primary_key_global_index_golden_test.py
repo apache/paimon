@@ -17,6 +17,7 @@
 
 import json
 import os
+import pickle
 import sys
 import tarfile
 
@@ -24,6 +25,7 @@ import pytest
 
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.table.source.split import split_files
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.execution.python.read.search.vector_scoring import _PreparedQuery, _compute_score
 from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.utils.range import Range
@@ -103,7 +105,8 @@ def test_primary_key_indexed_and_raw_rows_share_persisted_metric(tmp_path, refin
     planned = batch.new_batch_vector_search_read().read_batch_plan(plan)
     for result in [single.execute_local(), *batch.execute_batch_local(), *planned]:
         assert sorted(_read_search_result(table, result).column("id").to_pylist()) == [2, 5]
-        assert [p.score for p in result.positions] == pytest.approx([0.09, 0.0])
+        scores = [p[4] for p in result.positions()] if is_rust_table(table) else [p.score for p in result.positions]
+        assert scores == pytest.approx([0.09, 0.0])
 
 
 def _append_unindexed_vector(table):
@@ -147,6 +150,76 @@ def test_java_primary_key_vector_index(catalog, refine):
                 .execute_local())
     filtered_rows = _read_search_result(table, filtered)
     assert filtered_rows.column("id").to_pylist() == [3]
+
+
+@pytest.mark.execution_defaults
+def test_primary_key_hybrid_rejects_physical_hits_from_another_branch(tmp_path):
+    from pypaimon.common.identifier import Identifier
+
+    catalog = _golden_catalog(tmp_path, **{"native.enabled": True})
+    name = "test_pk_vector_golden"
+    options = {"ivf-flat.metric": "inner_product", "vector-index.search-mode": "full"}
+    main = catalog.get_table("default." + name).copy(options)
+    main.create_tag("base")
+    main.create_branch("other", tag_name="base")
+    other = catalog.get_table(Identifier("default", name, branch="other")).copy(options)
+
+    def hit(table):
+        _append_unindexed_vector(table)
+        pb = table.new_read_builder().new_predicate_builder()
+        search = (table.new_hybrid_search_builder().with_limit(3)
+                  .add_vector_route("embedding", [0., 1., 0., 0.], 3).with_filter(pb.equal("id", 5)))
+        route, = search.route_builders()
+        return search, search.to_route_result(route, route.execute_local())
+
+    search, left = hit(main)
+    _, right = hit(other)
+    assert left.result.snapshot_id() == right.result.snapshot_id()
+    for foreign in (right, pickle.loads(pickle.dumps(right))):
+        with pytest.raises(Exception, match="same table and branch"):
+            search.rank([left, foreign])
+        with pytest.raises(Exception, match="same table and branch"):
+            _read_search_result(main, foreign.result)
+
+
+@pytest.mark.execution_defaults
+def test_primary_key_full_text_data_filter_is_rejected_for_all_routes(tmp_path):
+    catalog = _golden_catalog(tmp_path, **{"native.enabled": True})
+    table = catalog.get_table("default.test_pk_full_text_golden")
+    predicate = table.new_read_builder().new_predicate_builder().equal("id", 1)
+    query = json.dumps({"match": {"query": "Paimon"}})
+
+    def hybrid():
+        return table.new_hybrid_search_builder().with_limit(2).add_full_text_route("content", query, 2)
+
+    match = "non-partition"
+    with pytest.raises(NotImplementedError, match=match):
+        hybrid().with_filter(predicate).execute_local()
+    with pytest.raises(NotImplementedError, match=match):
+        hybrid().with_filter(predicate).route_builders()
+    with pytest.raises(NotImplementedError, match=match):
+        hybrid().route_builders()[0].search_builder.with_filter(predicate)
+    with pytest.raises(NotImplementedError, match=match):
+        table.new_full_text_search_builder().with_query("content", query).with_limit(2).with_filter(
+            predicate).execute_local()
+
+
+@pytest.mark.execution_defaults
+def test_primary_key_hybrid_phases_keep_physical_hits(tmp_path):
+    from pypaimon.multimodal import MultimodalTable
+    from pypaimon.multimodal.table import vector_route
+
+    catalog = _golden_catalog(tmp_path, **{"native.enabled": True})
+    name = "default.test_pk_vector_golden"
+    table = catalog.get_table(name)
+    query = [1., 0., 0., 0.]
+    search = table.new_hybrid_search_builder().with_limit(2).add_vector_route("embedding", query, 2)
+    route, = search.route_builders()
+    result = search.rank([search.to_route_result(route, route.execute_local())])
+    for found in (result, search.execute_local()):
+        assert sorted(_read_search_result(table, found)["id"].to_pylist()) == [1, 2]
+    rows = MultimodalTable(catalog, name, table).search_hybrid([vector_route("embedding", query)]).limit(2)
+    assert sorted(rows.to_arrow()["id"].to_pylist()) == [1, 2]
 
 
 @pytest.mark.parametrize("deleted,cardinality,ranges,expected,reads", [
@@ -291,7 +364,7 @@ def test_primary_key_vector_refinement_pushes_parquet_ranges(python_catalog, tmp
     import pyarrow.parquet as pq
     from pypaimon.execution.python.read import split_read
     from pypaimon.table.source.split import DataSplit
-    from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan
+    from pypaimon.execution.python.read.search.search_types import PrimaryKeyVectorScanPlan
 
     _require_native("paimon_vindex")
     table = python_catalog.get_table("default.test_pk_vector_golden").copy({
@@ -357,9 +430,6 @@ def test_java_primary_key_full_text_index(catalog):
 
 @pytest.mark.parametrize("metric,expected_id", [("l2", 2), ("cosine", 1), ("inner_product", 1)])
 def test_java_primary_key_raw_only_uses_column_metric(catalog, metric, expected_id):
-    from dataclasses import replace
-    from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan
-
     table = catalog.get_table("default.test_pk_vector_golden")
     # Remove legacy aliases so only the documented PK column option is available.
     options = {key: None for key in table.options.to_map() if key.endswith(".metric")}
@@ -371,15 +441,21 @@ def test_java_primary_key_raw_only_uses_column_metric(catalog, metric, expected_
     builder = (table.new_vector_search_builder().with_vector_column("embedding")
                .with_query_vector(query).with_limit(1))
     plan = builder.new_vector_search_scan().scan()
-    raw_plan = PrimaryKeyVectorScanPlan(plan.snapshot_id, [
-        replace(split, payloads=(), uncovered_data_files=tuple(
-            file.file_name for file in split_files(split.data_split))) for split in plan.splits()])
+    if is_rust_table(table):
+        from pypaimon_rust import PrimaryKeyVectorSearchSplit, VectorScanPlan
+        splits = [PrimaryKeyVectorSearchSplit(
+            split.data_split(), [], [f.file_name for f in split.data_split().data_files()],
+            split.row_ranges_by_file()) for split in plan.splits()]
+        raw_plan = VectorScanPlan(splits, plan.snapshot())
+    else:
+        raw_plan = _raw_plan(plan)
     result = builder.new_vector_search_read().read_plan(raw_plan)
     rows = _read_search_result(table, result)
     assert rows.column("id").to_pylist() == [expected_id]
     expected_score = _compute_score(_PreparedQuery(query, metric), rows.column("embedding")[0].as_py())
     # The Rust reader returns a single-precision score.
-    assert result.positions[0].score == pytest.approx(expected_score)
+    score = result.positions()[0][4] if is_rust_table(table) else result.positions[0].score
+    assert score == pytest.approx(expected_score)
 
 
 def test_java_primary_key_vector_refinement_matches_scalar(python_catalog):
@@ -405,20 +481,24 @@ def test_java_primary_key_vector_refinement_matches_scalar(python_catalog):
     assert fast.call_count > 0
 
 
-def test_java_primary_key_raw_vectors_match_scalar(python_catalog):
+def _raw_plan(plan):
     from dataclasses import replace
+    from pypaimon.execution.python.read.search.search_types import PrimaryKeyVectorScanPlan
+    return PrimaryKeyVectorScanPlan(plan.snapshot_id, [
+        replace(split, payloads=(), uncovered_data_files=tuple(
+            file.file_name for file in split_files(split.data_split))) for split in plan.splits()])
+
+
+def test_java_primary_key_raw_vectors_match_scalar(python_catalog):
     from unittest import mock
     from pypaimon.execution.python.read.search import vector_search_read as scoring
-    from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan
 
     table = python_catalog.get_table("default.test_pk_vector_golden")
     builder = (table.new_vector_search_builder()
                .with_vector_column("embedding")
                .with_query_vector([1.0, 0.0, 0.0, 0.0]).with_limit(2))
     plan = builder.new_vector_search_scan().scan()
-    raw_plan = PrimaryKeyVectorScanPlan(plan.snapshot_id, [
-        replace(split, payloads=(), uncovered_data_files=tuple(
-            file.file_name for file in split_files(split.data_split))) for split in plan.splits()])
+    raw_plan = _raw_plan(plan)
     reader = builder.new_vector_search_read()
     with mock.patch.object(scoring, "_compute_scores", lambda *args: None):
         expected = list(reader._raw_candidates(raw_plan))
@@ -427,3 +507,66 @@ def test_java_primary_key_raw_vectors_match_scalar(python_catalog):
     assert actual == expected
     assert actual
     assert fast.call_count > 0
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("kind", ["vector", "batch", "text"])
+def test_search_splits_keep_captured_snapshot_after_append(tmp_path, kind, native):
+    from contextlib import closing
+    import pickle
+    import pyarrow as pa
+
+    catalog = _golden_catalog(tmp_path, **{"native.enabled": native})
+    if kind == "text":
+        from pypaimon.tests.vector_search_filter_test import match_query
+        table = catalog.get_table("default.test_pk_full_text_golden")
+        query = table.new_full_text_search_builder().with_query("content", match_query("Paimon")).with_limit(2)
+        scan = query.new_full_text_scan()
+        reader = query.new_full_text_read()
+    else:
+        table = catalog.get_table("default.test_pk_vector_golden").copy({
+            "ivf-flat.metric": "inner_product", "vector-index.search-mode": "full"})
+        vector = [1., 0., 0., 0.]
+        if kind == "batch":
+            query = (table.new_batch_vector_search_builder().with_vector_column("embedding")
+                     .with_query_vectors([vector, vector]).with_limit(2))
+            reader = query.new_batch_vector_search_read()
+        else:
+            query = (table.new_vector_search_builder().with_vector_column("embedding")
+                     .with_query_vector(vector).with_limit(2))
+            reader = query.new_vector_search_read()
+        scan = query.new_vector_search_scan()
+    plan = scan.scan()
+    splits = pickle.loads(pickle.dumps(plan.splits()))
+    assert splits
+    if kind == "text":
+        write = table.new_batch_write_builder()
+        with closing(write.new_write()) as writer, closing(write.new_commit()) as commit:
+            writer.write_arrow(pa.table({"id": pa.array([9], pa.int32()), "content": ["Paimon"]}))
+            commit.commit(writer.prepare_commit())
+    else:
+        _append_unindexed_vector(table)
+    snapshot_id = plan.snapshot().id if native else plan.snapshot_id
+    assert table.latest_snapshot().id > snapshot_id
+
+    def results(items):
+        return reader.read_batch(items) if kind == "batch" else [reader.read(items)]
+
+    def selection(result):
+        if native:
+            return result.snapshot_id(), result.positions()
+        return result.snapshot_id, result.positions
+
+    expected = reader.read_batch_plan(plan) if kind == "batch" else [reader.read_plan(plan)]
+    expected = [selection(result) for result in expected]
+    assert all(sid == snapshot_id and positions for sid, positions in expected)
+    empty_id = None if native else 0
+    assert all(sid == empty_id and not positions for sid, positions in map(selection, results([])))
+    if kind != "text":
+        with pytest.raises(ValueError, match="captured plan"):
+            results(splits)
+        return
+    assert [selection(result) for result in results(splits)] == expected
+    with pytest.raises(ValueError, match="share a captured snapshot"):
+        results(splits + scan.scan().splits())

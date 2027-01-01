@@ -37,8 +37,8 @@ from pypaimon.data.timestamp import Timestamp
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
-from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
+from pypaimon.execution.python.manifest.manifest_file_meta import ManifestFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.schema.data_types import DataField
 from pypaimon.execution.python.schema_manager import SchemaManager
@@ -46,6 +46,7 @@ from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.execution.python.snapshot_manager import SnapshotManager
 from pypaimon.table.row.generic_row import GenericRow
+from pypaimon.tests.table_utils import schema_file_path
 
 
 class CliTableTest(unittest.TestCase):
@@ -164,7 +165,7 @@ class CliTableTest(unittest.TestCase):
                 partition_keys=['region'], options={'bucket': '-1', 'custom': '值'},
                 comment='Schema {}'.format(schema_id)))
             schema.time_millis = 1700000000123 + schema_id
-            with open(table.schema_manager._to_schema_path(schema_id), 'w') as f:
+            with open(schema_file_path(table, schema_id), 'w') as f:
                 f.write(JSON.to_json(schema))
         return identifier, table
 
@@ -415,7 +416,7 @@ class CliTableTest(unittest.TestCase):
             self._append_table_row(identifier, id=2, pt=pt)
 
             # Time travel preserves the current partition options, including overrides.
-            _, historical = table.metadata_reader().snapshot_view(1)
+            _, historical = table.snapshot_view(1)
             assert historical.table_schema.options[option] == value
             assert table.copy({'scan.snapshot-id': '1'}).table_schema.options[option] == value
 
@@ -705,7 +706,7 @@ class CliTableTest(unittest.TestCase):
         schemas = json.loads(self._run_table_command_success('list-schemas', identifier, '-l', '2'))
         self.assertEqual([0, 2], [s['id'] for s in schemas])
         # The manager must stop before reading an unselected, corrupt schema.
-        with open(table.schema_manager._to_schema_path(5), 'w') as f:
+        with open(schema_file_path(table, 5), 'w') as f:
             f.write('{invalid json')
         schemas = json.loads(self._run_table_command_success('list-schemas', identifier, '-l', '2'))
         self.assertEqual([0, 2], [s['id'] for s in schemas])
@@ -733,14 +734,14 @@ class CliTableTest(unittest.TestCase):
     def test_cli_table_list_schemas_empty(self):
         table = self.catalog.get_table('test_db.users')
         with patch('pypaimon.cli.cli_table._open_schema_table', return_value=table):
-            with patch.object(type(table.metadata_reader()), 'list_schemas', return_value=[]):
+            with patch.object(type(table.schema_manager), 'list_all', return_value=[]):
                 self.assertEqual([], json.loads(self._run_table_command_success('list-schemas', 'test_db.users')))
                 self.assertIn('No schemas', self._run_table_command_success(
                     'list-schemas', 'test_db.users', '-f', 'table'))
 
     def test_cli_table_get_missing_schema_or_snapshot(self):
         identifier, table = self._create_schema_table()
-        os.remove(table.schema_manager._to_schema_path(2))
+        os.remove(schema_file_path(table, 2))
         for option, value, target in (('--schema-id', '7', '7'), ('--snapshot-id', '99', '99'),
                                       ('--snapshot-id', '5', '2')):
             with self.subTest(option=option, value=value):
@@ -791,7 +792,7 @@ class CliTableTest(unittest.TestCase):
 
     def test_cli_table_schemas_corrupt_metadata(self):
         identifier, table = self._create_schema_table()
-        cases = [(table.schema_manager._to_schema_path(2),
+        cases = [(schema_file_path(table, 2),
                   [('get', '--schema-id', '2'), ('get', '--snapshot-id', '5'), ('list-schemas',)]),
                  (table.snapshot_manager().get_snapshot_path(5), [('get', '--snapshot-id', '5')])]
         for path, commands in cases:
@@ -1063,6 +1064,85 @@ class CliTableTest(unittest.TestCase):
         self.assertEqual(['{}', '{}', '9007199254740993', '9007199254740994'], rows[0][-4:])
         self.assertEqual(['-', '-'], rows[1][-2:])
 
+    def test_cli_table_list_manifests_skips_unrequested_lists(self):
+        identifier, table, _ = self._create_manifest_table()
+        os.remove(os.path.join(table.table_path, 'manifest', 'delta-2'))
+        for args, expected in [(('--limit', '1'), 'base'), (('--type', 'changelog'), 'changelog')]:
+            result = json.loads(self._run_table_command_success('list-manifests', identifier, *args, '-f', 'json'))
+            self.assertEqual([expected], [row['type'] for row in result['manifests']])
+
+    def test_cli_table_raw_manifests_use_python_catalog_file_io(self):
+        self._use_python_metadata()
+        identifier, table, _ = self._create_manifest_table()
+        with patch('pypaimon.cli.cli_table._open_schema_table', return_value=table), \
+                patch.object(table.file_io, 'new_input_stream', wraps=table.file_io.new_input_stream) as opened:
+            result = json.loads(self._run_table_command_success(
+                'list-manifests', identifier, '--type', 'delta', '-f', 'json'))
+            row, = result['manifests']
+            self._run_table_command_success('manifest', identifier, '--file', row['file_name'])
+        names = [Path(args[0]).name for args, _ in opened.call_args_list if '/manifest/' in str(args[0])]
+        self.assertEqual([row['manifest_list'], row['file_name']], names)
+
+    def test_cli_table_native_manifest_diagnostics_match_python_without_python_avro(self):
+        from pypaimon.execution.native.runtime import native_runtime_available
+        if not native_runtime_available():
+            self.skipTest('pypaimon-rust not installed')
+        self._use_python_metadata()
+        identifier, table, entry = self._create_manifest_table(primary_keys=['id'], options={'bucket': '1'})
+        # The Avro union distinguishes missing counts from a present, empty array.
+        empty = replace(entry.file.value_stats, null_counts=[])
+        missing = replace(SimpleStats.empty_stats(), null_counts=None)
+        self._replace_manifest(table, 'manifest-delta', [
+            replace(entry, file=replace(entry.file, value_stats=empty)),
+            replace(entry, kind=1, file=replace(entry.file, value_stats=missing)),
+        ])
+
+        def inspect(table):
+            with patch('pypaimon.cli.cli_table._open_schema_table', return_value=table):
+                lists = self._run_table_command_success('list-manifests', identifier, '-f', 'json')
+                entries = self._run_table_command_success('manifest', identifier, '--file', 'manifest-delta')
+                return json.loads(lists), json.loads(entries)
+
+        expected = inspect(table)
+        native = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': True}).get_table(identifier)
+        with patch.object(ManifestListManager, 'read', side_effect=AssertionError('Python manifest list')), \
+                patch.object(ManifestFileManager, 'read', side_effect=AssertionError('Python manifest file')), \
+                patch.object(native.file_io, 'new_input_stream', side_effect=AssertionError('Python stream')):
+            self.assertEqual(expected, inspect(native))
+
+    def test_cli_table_list_manifests_checks_snapshot_list_names(self):
+        identifier, _ = self._create_snapshot_table(
+            snapshots=[self._snapshot(1, delta_manifest_list='../other')])
+        with patch.object(ManifestListManager, 'read') as read:
+            out, err, code = self._run_table_command('list-manifests', identifier, '--type', 'delta')
+            self.assertEqual(('', 1), (out, code))
+            self.assertIn('file name', err)
+            read.assert_not_called()
+
+    def test_cli_table_raw_manifests_reject_query_auth(self):
+        identifier, table = self._create_snapshot_table(options={'query-auth.enabled': 'true'}, snapshots=[])
+        with patch.object(type(table), 'latest_snapshot') as latest, \
+                patch.object(ManifestFileManager, 'read') as read:
+            for args in (('list-manifests', identifier), ('manifest', identifier, '--file', 'manifest-1')):
+                with self.subTest(args=args):
+                    out, err, code = self._run_table_command(*args)
+                    self.assertEqual(('', 1), (out, code))
+                    self.assertIn('query-auth', err)
+            latest.assert_not_called()
+            read.assert_not_called()
+
+    def test_cli_table_list_manifests_partition_stats(self):
+        identifier = 'test_db.manifest_partitions'
+        schema = pa.schema([('id', pa.int64()), ('pt', pa.string())])
+        self.catalog.create_table(identifier, Schema.from_pyarrow_schema(schema, partition_keys=['pt']), False)
+        self._append_table_row(identifier, id=1, pt='west')
+        result = json.loads(self._run_table_command_success('list-manifests', identifier, '-f', 'json'))
+        row, = result['manifests']
+        self.assertEqual(('{west}', '{west}'), (row['min_partition_stats'], row['max_partition_stats']))
+        from pypaimon.cli.cli_table import _read_system_table
+        system = _read_system_table(self.catalog.get_table(identifier), 'manifests', None)
+        self.assertEqual(system.to_pylist(), [{k: v for k, v in row.items() if k not in ('type', 'manifest_list')}])
+
     def test_cli_table_list_manifests_empty_and_missing_snapshot(self):
         identifier, _ = self._create_snapshot_table(snapshots=[])
         result = json.loads(self._run_table_command_success('list-manifests', identifier, '-f', 'json'))
@@ -1089,6 +1169,8 @@ class CliTableTest(unittest.TestCase):
                          (result['table'], result['manifest_file'], result['manifest_path']))
         self.assertEqual([('ADD', {}, 0), ('DELETE', {}, 0)],
                          [(e['kind'], e['partition'], e['bucket']) for e in result['entries']])
+        for item in result['entries']:
+            self.assertEqual(item['file']['file_path'], item['file']['logical_path'])
         file = result['entries'][0]['file']
         expected = dict(file_name='data-test.parquet', file_format='parquet', file_size=1024, row_count=2,
                         schema_id=0, min_sequence_number=9007199254740993, first_row_id=None, file_source='APPEND',
@@ -1111,7 +1193,7 @@ class CliTableTest(unittest.TestCase):
                    DataField.from_dict({'id': 1, 'name': 'new_column', 'type': 'STRING'})]
         schema = TableSchema.from_schema(1, Schema(
             fields=renamed, primary_keys=['renamed_id'], options={'bucket': '1'}))
-        with open(table.schema_manager._to_schema_path(1), 'w') as f:
+        with open(schema_file_path(table, 1), 'w') as f:
             f.write(JSON.to_json(schema))
         meta = replace(entry.file, value_stats=replace(entry.file.value_stats, null_counts=None),
                        value_stats_cols=['id'])
@@ -1316,7 +1398,7 @@ class CliTableTest(unittest.TestCase):
         from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
         from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
         from pypaimon.index.index_file_meta import IndexFileMeta
-        from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+        from pypaimon.execution.python.manifest.index_manifest_entry import IndexManifestEntry
         from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
         from pypaimon.schema.data_types import AtomicType
         from pypaimon.schema.schema_change import SchemaChange
@@ -2333,7 +2415,7 @@ class CliTableTest(unittest.TestCase):
                 self.assertIn('altered successfully', output)
 
         table = self.catalog.get_table('test_db.alter_col_type')
-        score_field = [f for f in table.table_schema.fields if f.name == 'score'][0]
+        score_field = table.field_dict['score']
         self.assertEqual(score_field.type.type, 'BIGINT')
 
     def test_cli_table_alter_column_comment(self):

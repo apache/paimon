@@ -19,6 +19,7 @@
 package org.apache.paimon.table.sink;
 
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.Timestamp;
@@ -44,6 +45,7 @@ import org.apache.paimon.types.RowType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
@@ -112,6 +114,96 @@ class GeneratedPartitionColumnTest {
             }
         }
         assertThat(rows).containsExactlyInAnyOrder("1:-1", "2:0", "3:1");
+    }
+
+    @ParameterizedTest
+    @EnumSource(
+            value = RowKind.class,
+            names = {"DELETE", "UPDATE_BEFORE"})
+    void testRetractWithGeneratedPartitionFromArrayCast(RowKind kind) throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("tags", DataTypes.ARRAY(DataTypes.INT()))
+                        .generatedColumn(
+                                "pt", DataTypes.INT(), "CHAR_LENGTH(CAST(tags AS VARCHAR(3)))")
+                        .partitionKeys("pt")
+                        .primaryKey("id", "pt")
+                        .option("bucket", "1")
+                        .build();
+        Path path = new Path(tempDir.toUri());
+        new FileSystemSchemaManager(LocalFileIO.create(), path).createTable(schema);
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), path);
+        GenericArray tags = new GenericArray(new int[] {123, 456});
+        BatchWriteBuilder inserts = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = inserts.newWrite();
+                BatchTableCommit commit = inserts.newCommit()) {
+            // These are the keys generated from the full strings "[123, 456]" and "[7]".
+            write.write(GenericRow.of(1, tags, 10));
+            write.write(GenericRow.of(1, new GenericArray(new int[] {7}), 3));
+            commit.commit(write.prepareCommit());
+        }
+
+        FileStoreTable reopened = FileStoreTableFactory.create(LocalFileIO.create(), path);
+        BatchWriteBuilder deletes = reopened.newBatchWriteBuilder();
+        try (BatchTableWrite write =
+                        deletes.newWrite().withWriteType(reopened.rowType().project("id", "tags"));
+                BatchTableCommit commit = deletes.newCommit()) {
+            write.write(GenericRow.ofKind(kind, 1, tags));
+            commit.commit(write.prepareCommit());
+        }
+
+        try (RecordReaderIterator<InternalRow> rows =
+                new RecordReaderIterator<>(
+                        reopened.newRead().createReader(reopened.newScan().plan()))) {
+            InternalRow row = rows.next();
+            assertThat(row.getInt(2)).isEqualTo(3);
+            assertThat(row.getArray(1).size()).isOne();
+            assertThat(row.getArray(1).getInt(0)).isEqualTo(7);
+            assertThat(rows.hasNext()).isFalse();
+        }
+    }
+
+    @Test
+    void testDeleteWithGeneratedTimePartitionAfterUpgrade() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("t", DataTypes.TIME(3))
+                        .generatedColumn("pt", DataTypes.TIMESTAMP(0), "CAST(t AS TIMESTAMP(0))")
+                        .partitionKeys("pt")
+                        .primaryKey("id", "pt")
+                        .option("bucket", "1")
+                        .build();
+        Path path = new Path(tempDir.resolve("time-partitions").toUri());
+        new FileSystemSchemaManager(LocalFileIO.create(), path).createTable(schema);
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), path);
+        BatchWriteBuilder inserts = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = inserts.newWrite();
+                BatchTableCommit commit = inserts.newCommit()) {
+            // Older writers kept the full millisecond value in the generated partition.
+            write.write(GenericRow.of(1, 45_296_987, Timestamp.fromEpochMillis(45_296_987)));
+            write.write(GenericRow.of(1, 45_296_000, Timestamp.fromEpochMillis(45_296_000)));
+            commit.commit(write.prepareCommit());
+        }
+
+        FileStoreTable reopened = FileStoreTableFactory.create(LocalFileIO.create(), path);
+        BatchWriteBuilder deletes = reopened.newBatchWriteBuilder();
+        try (BatchTableWrite write = deletes.newWrite();
+                BatchTableCommit commit = deletes.newCommit()) {
+            write.withWriteType(reopened.rowType().project("id", "t"));
+            GenericRow delete = GenericRow.of(1, 45_296_987);
+            delete.setRowKind(RowKind.DELETE);
+            write.write(delete);
+            commit.commit(write.prepareCommit());
+        }
+
+        try (RecordReaderIterator<InternalRow> rows =
+                new RecordReaderIterator<>(
+                        reopened.newRead().createReader(reopened.newScan().plan()))) {
+            assertThat(rows.next().getInt(1)).isEqualTo(45_296_000);
+            assertThat(rows.hasNext()).isFalse();
+        }
     }
 
     @Test

@@ -336,7 +336,7 @@ public class RollingFileWriterTest {
         List<Integer> result = new ArrayList<>();
         try (RecordReader<InternalRow> reader =
                 rowFormat
-                        .createReaderFactory(SCHEMA, SCHEMA, Collections.emptyList())
+                        .createReaderFactory(() -> SCHEMA, SCHEMA, Collections.emptyList())
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, path, fileIO.getFileSize(path), null, null))) {
