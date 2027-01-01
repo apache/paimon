@@ -277,11 +277,15 @@ class SplitRead(ABC):
         if row_ranges is not None and physical_row_ranges is not None:
             raise ValueError(
                 "row_ranges and physical_row_ranges cannot be used together")
+        # Use external_path if available, otherwise use file_path
+        file_path = file.physical_path()
+        file_format = format_identifier(os.path.basename(file_path))
         (
             read_file_fields,
             read_arrow_predicate,
             read_paimon_predicate,
-        ) = self._get_fields_and_predicate(file.schema_id, read_fields)
+        ) = self._get_fields_and_predicate(
+            file.schema_id, read_fields, file_format == py_options.FILE_FORMAT_ORC)
         if (file.file_name in self.deletion_file_readers
                 or (for_merge_read and self.row_ranges is not None)
                 or physical_row_ranges is not None
@@ -294,10 +298,6 @@ class SplitRead(ABC):
             # Apply the residual predicate after position selection and merging.
             read_arrow_predicate = None
             read_paimon_predicate = None
-
-        # Use external_path if available, otherwise use file_path
-        file_path = file.physical_path()
-        file_format = format_identifier(os.path.basename(file_path))
 
         batch_size = self.table.options.get(py_options.READ_BATCH_SIZE)
 
@@ -628,8 +628,8 @@ class SplitRead(ABC):
     def _aligned_extra_file_path(file: DataFileMeta, extra_file: str) -> str:
         return file.aligned_file_path(extra_file)
 
-    def _get_fields_and_predicate(self, schema_id: int, read_fields):
-        key = (schema_id, tuple(read_fields))
+    def _get_fields_and_predicate(self, schema_id: int, read_fields, is_orc: bool):
+        key = (schema_id, tuple(read_fields), is_orc)
         if key not in self.schema_id_2_fields:
             nested_path_by_name = self._nested_path_by_name()
             schema = self._resolve_schema(schema_id)
@@ -663,7 +663,8 @@ class SplitRead(ABC):
             read_predicate = (trim_predicate_by_fields(self.push_down_predicate, read_file_fields)
                               if schema_id == self.table.table_schema.id else None)
             read_arrow_predicate = (
-                predicate_to_arrow(read_predicate, PyarrowFieldParser.from_paimon_schema(schema_fields))
+                predicate_to_arrow(read_predicate, PyarrowFieldParser.from_paimon_schema(schema_fields),
+                                   time_as_int32=is_orc)
                 if read_predicate and self._arrow_filter_pushdown_enabled
                 else None
             )
