@@ -30,6 +30,7 @@ from pypaimon.tests.commit_utils import is_native_writer, message_files, python_
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.python.write.row_key_extractor import create_row_key_extractor
+from pypaimon.tests.table_utils import python_table
 from pypaimon.table.row.generic_row import GenericRow
 
 
@@ -168,7 +169,8 @@ def test_full_input_routes_before_projecting_unwritten_routing_fields(
     data = pa.Table.from_pylist([
         dict(id=1, pt=7, value=42), dict(id=None, pt=None, value=43),
     ], schema=_SCHEMA)
-    partitions, bucket_ids = create_row_key_extractor(table).extract_partition_bucket_batch(data.to_batches()[0])
+    extractor = create_row_key_extractor(python_table(table))
+    partitions, bucket_ids = extractor.extract_partition_bucket_batch(data.to_batches()[0])
     expected_buckets = dict(zip(partitions, bucket_ids))
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
@@ -204,7 +206,7 @@ def test_rows_route_with_unwritten_columns_without_requiring_other_fields(
     values = dict(id=1, pt=7, value=42, unwritten=blob if unwritten_blob else 999)
     row = GenericRow([values[name] for name in names], [fields[name] for name in names])
     full_input = pa.Table.from_pylist([dict(values, unwritten=None)], schema=schema).to_batches()[0]
-    _, buckets = create_row_key_extractor(table).extract_partition_bucket_batch(full_input)
+    _, buckets = create_row_key_extractor(python_table(table)).extract_partition_bucket_batch(full_input)
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
     try:

@@ -170,16 +170,16 @@ def test_primary_key_hybrid_rejects_physical_hits_from_another_branch(tmp_path):
         search = (table.new_hybrid_search_builder().with_limit(3)
                   .add_vector_route("embedding", [0., 1., 0., 0.], 3).with_filter(pb.equal("id", 5)))
         route, = search.route_builders()
-        return search, search.to_route_result(route, route.execute_local())
+        return search, search.to_route_result(route, route.execute())
 
     search, left = hit(main)
     _, right = hit(other)
-    assert left.result.snapshot_id() == right.result.snapshot_id()
+    assert left.result().snapshot_id() == right.result().snapshot_id()
     for foreign in (right, pickle.loads(pickle.dumps(right))):
         with pytest.raises(Exception, match="same table and branch"):
             search.rank([left, foreign])
         with pytest.raises(Exception, match="same table and branch"):
-            _read_search_result(main, foreign.result)
+            _read_search_result(main, foreign.result())
 
 
 @pytest.mark.execution_defaults
@@ -198,7 +198,7 @@ def test_primary_key_full_text_data_filter_is_rejected_for_all_routes(tmp_path):
     with pytest.raises(NotImplementedError, match=match):
         hybrid().with_filter(predicate).route_builders()
     with pytest.raises(NotImplementedError, match=match):
-        hybrid().route_builders()[0].search_builder.with_filter(predicate)
+        hybrid().route_builders()[0].search_builder().with_filter(predicate)
     with pytest.raises(NotImplementedError, match=match):
         table.new_full_text_search_builder().with_query("content", query).with_limit(2).with_filter(
             predicate).execute_local()
@@ -215,7 +215,7 @@ def test_primary_key_hybrid_phases_keep_physical_hits(tmp_path):
     query = [1., 0., 0., 0.]
     search = table.new_hybrid_search_builder().with_limit(2).add_vector_route("embedding", query, 2)
     route, = search.route_builders()
-    result = search.rank([search.to_route_result(route, route.execute_local())])
+    result = search.rank([search.to_route_result(route, route.execute())])
     for found in (result, search.execute_local()):
         assert sorted(_read_search_result(table, found)["id"].to_pylist()) == [1, 2]
     rows = MultimodalTable(catalog, name, table).search_hybrid([vector_route("embedding", query)]).limit(2)
