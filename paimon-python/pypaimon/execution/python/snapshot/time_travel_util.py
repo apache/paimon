@@ -25,19 +25,8 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.common.time_utils import local_datetime_to_system_zone_millis
 from pypaimon.snapshot.snapshot import Snapshot
+from pypaimon.snapshot.time_travel_util import SCAN_KEYS
 from pypaimon.tag.tag_manager import TagManager
-
-from pypaimon.snapshot.time_travel_util import INCREMENTAL_SCAN_KEYS, SCAN_KEYS
-
-
-def full_snapshot_options(options: dict, snapshot: Optional[Snapshot]) -> dict:
-    """Select a complete snapshot in place of any startup window."""
-    selectors = SCAN_KEYS + INCREMENTAL_SCAN_KEYS
-    changes = {key: None for key in selectors if key in options}
-    changes[CoreOptions.SCAN_MODE.key()] = "from-snapshot" if snapshot is not None else "default"
-    if snapshot is not None:
-        changes[CoreOptions.SCAN_SNAPSHOT_ID.key()] = str(snapshot.id)
-    return changes
 
 
 def resolve_creation_timestamp_snapshot(snapshot_manager, creation_time_millis):

@@ -27,6 +27,7 @@ bridge (which already has a fully resolved ``TableRead``).
 
 import heapq
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
 from copy import copy
 from functools import partial
 from operator import itemgetter
@@ -351,7 +352,7 @@ class PreResolvedSplitProvider(SplitProvider):
                  include_row_kind: bool = False, **options):
         self._splits = resolve_read_input(splits)
         self._table = table
-        self._read_type = read_type
+        self._read_type = list(read_type) if isinstance(read_type, Iterator) else read_type
         self._predicate = predicate
         self._limit = limit
         self._output_projection = output_projection

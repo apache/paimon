@@ -15,7 +15,6 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.tests.commit_utils import callback_snapshot, message_files, python_commit
 import os
 import shutil
 import tempfile
@@ -27,7 +26,7 @@ import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.tests.commit_utils import callback_snapshot
+from pypaimon.tests.commit_utils import callback_snapshot, message_files, python_commit
 from pypaimon.write.commit_callback import CommitCallback, CommitCallbackContext
 
 

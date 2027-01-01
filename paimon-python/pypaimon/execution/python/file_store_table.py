@@ -521,8 +521,8 @@ class FileStoreTable(Table):
 
     def _copy_with_snapshot(self, snapshot):
         """Keep one resolved read view, including tag metadata and empty tables."""
-        from pypaimon.execution.python.snapshot.time_travel_util import full_snapshot_options
-        table = self.copy_without_time_travel(full_snapshot_options(self.table_schema.options, snapshot))
+        options = time_travel_util.full_snapshot_options(self.table_schema.options, snapshot)
+        table = self.copy_without_time_travel(options)
         table._read_snapshot = snapshot
         return table
 

@@ -52,6 +52,19 @@ def test_native_declared_fields_keep_nested_comments(tmp_path):
 
 
 class ArrowSchemaTest(unittest.TestCase):
+    def test_cast_read_table_applies_declared_metadata(self):
+        physical = pa.field("ts", pa.int64(), metadata={b"PARQUET:field_id": b"1"})
+        declared = pa.schema([physical.with_metadata({b"description": b"event time"})])
+        table = pa.table({"ts": [1, 2]}, schema=pa.schema([physical]))
+        result = cast_arrow_read_table(table, declared)
+        self.assertTrue(result.schema.equals(declared, check_metadata=True))
+        self.assertEqual(table.column(0).chunk(0).buffers()[1].address,
+                         result.column(0).chunk(0).buffers()[1].address)
+        empty_projection = pa.schema([], metadata={b"name": b"events"})
+        projected = cast_arrow_read_table(table.select([]), empty_projection)
+        self.assertEqual(projected.num_rows, 2)
+        self.assertTrue(projected.schema.equals(empty_projection, check_metadata=True))
+
     def test_cast_read_table_validates_visible_children_and_casts_other_columns(self):
         nested = pa.struct([pa.field("x", pa.int64(), nullable=False)])
         schema = pa.schema([("calibration", nested), pa.field("id", pa.int64(), nullable=False)])

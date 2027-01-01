@@ -31,6 +31,7 @@ from pypaimon.execution.python.read.search.vector_search_read import DataEvoluti
 from pypaimon.tests.index import hybrid_search_test as hybrid
 from pypaimon.tests.index import vector_search_test as vectors
 from pypaimon.tests.index.full_text_search_test import _scores
+from pypaimon.tests.table_utils import python_table
 from pypaimon.tests.vector_search_filter_test import match_query
 
 golden_catalog = vectors.golden_catalog
@@ -271,26 +272,26 @@ def test_primary_key_vector_search_uses_captured_metadata(pk_vector_table, view)
     snapshot = table.snapshot_manager().get_latest_snapshot()
     if view == 'tag':
         table.tag_manager().create_tag(snapshot, 'before')
-    fixed = table._copy_with_snapshot(snapshot if view == 'tag' else None)
-    if view == 'tag':
-        table.file_io.delete(table.snapshot_manager().get_snapshot_path(snapshot.id))
+    selected = snapshot if view == 'tag' else None
+    snapshot_id = selected.id if selected is not None else None
+    fixed = table._copy_with_snapshot(selected)
 
     def search(read_table):
         return (read_table.new_vector_search_builder().with_vector_column('embedding')
                 .with_query_vector([1., 0., 0., 0.]).with_limit(2).execute_local())
 
-    classic = fixed
-    expected = search(classic)
-    native = fixed
+    expected = search(python_table(table)._copy_with_snapshot(selected))
+    if view == 'tag':
+        table.file_io.delete(table.snapshot_manager().get_snapshot_path(snapshot.id))
     with _native_only(), patch.object(PrimaryKeyVectorRead, 'read_plan',
                                       side_effect=AssertionError('Python primary-key vector read')):
-        result = search(native)
-        read = native.new_read_builder()
-        assert plan_snapshot_id(read.new_scan().plan()) == (snapshot.id if view == 'tag' else None)
-        rows = read.new_read().to_arrow(result.splits)
-    assert result.snapshot_id == expected.snapshot_id
-    assert [(position.bucket, position.data_file_name, position.row_position) for position in result.positions] == [
-        (position.bucket, position.data_file_name, position.row_position) for position in expected.positions]
-    assert [position.score for position in result.positions] == pytest.approx([
-        position.score for position in expected.positions])
+        result = search(fixed)
+        read = fixed.new_read_builder()
+        assert plan_snapshot_id(read.new_scan().plan()) == snapshot_id
+        rows = read.new_read().to_arrow(result.data_splits())
+    assert result.snapshot_id() == snapshot_id
+    positions = result.positions()
+    assert [p[:4] for p in positions] == [
+        (p.partition_bytes, p.bucket, p.data_file_name, p.row_position) for p in expected.positions]
+    assert [p[4] for p in positions] == pytest.approx([p.score for p in expected.positions])
     assert sorted(rows.column('id').to_pylist()) == ([1, 2] if view == 'tag' else [])

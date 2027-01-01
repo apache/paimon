@@ -31,8 +31,8 @@ from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.utils.arrow_utils import as_array
 from pypaimon.snapshot import time_travel_util
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
+from pypaimon.common.read_projection import table_arrow_schema
 from pypaimon.multimodal.query import ScanQuery
-from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.multimodal.arrow_utils import reader_from_generator
 
@@ -680,7 +680,7 @@ def _query_schema_and_paths(query):
         CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true",
     })
     builder = query._configured_read_builder(table)
-    schema = PyarrowFieldParser.from_paimon_schema(builder._output_fields())
+    schema = table_arrow_schema(table, builder._output_fields())
     paths = builder._output_name_paths()
     if paths is None:
         paths = [[field.name] for field in schema]
@@ -688,7 +688,7 @@ def _query_schema_and_paths(query):
 
 
 def _table_schema(query):
-    return PyarrowFieldParser.from_paimon_schema(query._table.fields)
+    return table_arrow_schema(query._table)
 
 
 def _metadata_table(query, on, by, plan):

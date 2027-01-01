@@ -107,8 +107,8 @@ def test_frame_lookup_keeps_residual_and_snapshot(frames):
     from pypaimon_rust import TableScan
     original = TableScan.plan
 
-    def checked_plan(scan):
-        plan = original(scan)
+    def checked_plan(scan, *, all_files=False):
+        plan = original(scan, all_files=all_files)
         native_plans.append(plan)
         return plan
 

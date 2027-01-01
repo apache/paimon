@@ -34,7 +34,7 @@ from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.table.source.query_auth_split import QueryAuthSplit
 from pypaimon.table.source.split import DataSplit, PlannedSplit, Split, is_native_split
 from pypaimon.schema.data_types import DataField
-from pypaimon.execution.common.generic_row_codec import GenericRowDeserializer
+from pypaimon.common.generic_row_codec import GenericRowDeserializer
 from pypaimon.table.source.deletion_file import DeletionFile
 from pypaimon.utils.path import to_file_io_path
 from pypaimon.utils.range import Range

@@ -744,8 +744,6 @@ class PaimonLeRobotWriter:
         return bool(self._episode_frames)
 
     def flush(self):
-        from pypaimon.execution.common.commit import SnapshotIdRecorder
-
         self._require_open("flush")
         if self.pending_episodes == 0:
             return None
@@ -896,8 +894,6 @@ class PaimonLeRobotWriter:
         )
 
     def _ensure_batch(self):
-        from pypaimon.execution.common.commit import SnapshotIdRecorder
-
         if self._table_write is not None:
             return
         from pypaimon.execution.common.commit import SnapshotIdRecorder
