@@ -28,14 +28,8 @@ from pypaimon.execution.native.schema import arrow_schema
 
 
 def prepare_read(read):
-    builder = new_read_builder(read.table)
-    if read.update_read:
-        builder.for_update()
+    builder = new_read_builder(read.table, predicate=read.predicate, limit=read.limit, update_read=read.update_read)
     builder.with_read_type(None if read.read_type is read.table.fields else read.read_type)
-    if read.predicate is not None:
-        builder.with_filter(read.predicate)
-    if read.limit is not None:
-        builder.with_limit(read.limit)
     return builder.with_include_row_kind(read.include_row_kind).new_read()
 
 

@@ -25,15 +25,10 @@ from pypaimon.execution.native.table import new_read_builder
 def create_scan(scan):
     """Apply the captured request directly to the Rust builder and scan."""
     table, request = scan.table, scan._request
-    builder = new_read_builder(table)
-    if request.update_read:
-        builder.for_update()
+    builder = new_read_builder(
+        table, predicate=request.read_predicate, limit=request.read_limit, update_read=request.update_read)
     if request.read_type is not None and request.chunk_shuffle is None:
         builder.with_projection([field.name for field in request.read_type])
-    if request.read_predicate is not None:
-        builder.with_filter(request.read_predicate)
-    if request.read_limit is not None:
-        builder.with_limit(request.read_limit)
     selection = request.partition_filter
     if isinstance(selection, dict):
         builder.with_partition_filter(spec=selection)
@@ -62,10 +57,7 @@ def create_scan(scan):
 
 def stream_scan(table, *, predicate, read_type, poll_interval_ms, bucket_filter, consumer_id):
     try:
-        builder = new_read_builder(table).with_read_type(read_type)
-        if predicate is not None:
-            builder.with_filter(predicate)
-        scan = builder.new_stream_scan()
+        scan = new_read_builder(table, predicate=predicate).with_read_type(read_type).new_stream_scan()
         scan.poll_interval = poll_interval_ms / 1000.0
         if bucket_filter is not None:
             scan.with_bucket_filter(bucket_filter)

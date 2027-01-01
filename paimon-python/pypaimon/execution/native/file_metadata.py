@@ -17,7 +17,6 @@
 
 """Adapt Rust file metadata to the public Python value types."""
 
-from pypaimon.common.data_file_meta_serializer import decode_key
 from pypaimon.utils.path import to_file_io_path
 
 
@@ -29,6 +28,7 @@ def partition_row(data, fields):
 
 
 def data_file(value, *, bucket_path=None):
+    from pypaimon.common.data_file_meta_serializer import decode_key
     from pypaimon.data.timestamp import Timestamp
     from pypaimon.manifest.schema.data_file_meta import DataFileMeta
     from pypaimon.manifest.schema.simple_stats import SimpleStats

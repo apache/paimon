@@ -117,8 +117,31 @@ def test_default_reader_does_not_serialize_a_full_projection(table):
     read = table.new_read_builder()
     with patch.object(DataField, 'to_dict', side_effect=AssertionError('serialized full projection')):
         assert read.new_read().to_arrow(read.new_scan().plan()).to_pylist() == [{"id": 1}]
+        stream = table.new_stream_read_builder()
+        scan = stream.new_streaming_scan()
+        try:
+            assert stream.new_read().to_arrow(scan.plan()).to_pylist() == [{"id": 1}]
+        finally:
+            scan.close()
     read.with_read_type(list(table.fields))
     assert read.new_read().to_arrow(read.new_scan().plan()).to_pylist() == [{"id": 1}]
+
+
+def test_native_plan_and_split_list_go_straight_to_rust(table):
+    from pypaimon.execution.native.read.split_adapter import read_splits
+
+    snapshot = table.snapshot_manager().get_snapshot_by_id(1)
+    view = table.copy_with_snapshot(snapshot)
+    builder = view.new_read_builder().with_filter("id = 1").with_projection({"identifier": "id"})
+    plan = builder.new_scan().plan()
+    splits = plan.splits()[:1]
+    with patch('pypaimon.execution.native.read.split_adapter.read_split',
+               side_effect=AssertionError('adapted a native split')):
+        assert read_splits(view, plan) is plan
+        assert read_splits(view, splits) is splits
+        reader = builder.new_read()
+        assert reader.to_arrow(plan).to_pydict() == {"identifier": [1]}
+        assert reader.to_pandas(splits).to_dict('list') == {"identifier": [1]}
 
 
 def test_split_preserves_readable_key_stats(tmp_path):

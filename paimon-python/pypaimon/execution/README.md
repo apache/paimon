@@ -71,8 +71,8 @@ pypaimon/
   globalindex/                  Public index contracts and backend coordination
   index/                        Shared index metadata
   management/                   Permission and policy models, requests and catalog interfaces
-  manifest/                     Manifest entries and file metadata values
-  snapshot/                     Snapshot values, paths, commit contract and selector names
+  manifest/schema/              DataFileMeta and SimpleStats for split and commit serialization
+  snapshot/                     Snapshot value, commit identifiers and scan selectors
   table/source/                 Scan plans, split models and source contracts
     plan.py                     Plan types and access to captured splits
     split.py                    Physical files and split metadata
@@ -116,6 +116,7 @@ pypaimon/
       schema/                   Type casts, field defaults, column directives and physical schemas
         avro.py                 Arrow schema conversion for fastavro
         nested_types.py         Nested type checks for Python readers, writers and schema validation
+      snapshot_manager.py       Snapshot paths and filesystem lookup
       snapshot/                 Snapshot loaders, time travel and publication
       table/                    Format, Object and Iceberg tables and rollback
         simple_table.py         Fixed-schema base for Python file tables
@@ -124,7 +125,7 @@ pypaimon/
       casting/                  Old-file array value casts
       map_blob_key_serializer.py Physical MAP BLOB key encoding for readers/writers
       variant_shredding.py      VARIANT value encoders shared by Python readers
-      manifest/                 Avro schemas and codecs, manifest I/O, sidecars and partition listing
+      manifest/                 Manifest entries, Avro codecs, manifest I/O, sidecars and partition listing
       read/                     File scanners, readers, predicate evaluation and merge execution
         explain.py              Split summaries and pruning counts from Python scans
         projection.py           Flat file-reader fields and nested Arrow extraction
@@ -241,8 +242,11 @@ splits, untracked files and any query authorization. Ordinary filters and
 deletions can require a separate read of the visible IDs.
 
 Batch and streaming builders share projection, filtering and reader creation.
+Native passes SDK plans and lists of SDK splits directly to Rust. Explicit
+Python splits use the split serializer. A default stream uses the SDK schema
+while an explicit projection carries the selected fields and their IDs.
 An explicit snapshot ID selects the historical fields using the snapshot already
-loaded by the metadata reader. Pinning the head preserves the current read schema.
+loaded by the snapshot manager. Pinning the head preserves the current read schema.
 Use the `$files` system table for live data files and `$manifests` for data manifests.
 Native system tables read through Rust. Python execution merges snapshot entries
 in `ManifestFileManager` and owns its Avro codecs and commit conflict merging.

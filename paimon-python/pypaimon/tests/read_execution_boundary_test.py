@@ -94,10 +94,13 @@ def test_read_scan_and_stream_preparation_do_not_import_python_execution():
         from types import SimpleNamespace
         from unittest.mock import patch
 
+        blocked = ('pypaimon.execution.python', 'pypaimon.filesystem.', 'pypaimon.manifest',
+                   'pypaimon.common.split_serializer', 'pypaimon.common.data_file_meta_serializer')
+
         class RejectPythonRead(importlib.abc.MetaPathFinder):
             def find_spec(self, fullname, path=None, target=None):
-                if fullname.startswith(('pypaimon.execution.python', 'pypaimon.filesystem.')):
-                    raise AssertionError('Python execution imported: ' + fullname)
+                if fullname.startswith(blocked):
+                    raise AssertionError('Native read imported: ' + fullname)
 
         sys.meta_path.insert(0, RejectPythonRead())
         import pyarrow as pa
@@ -140,7 +143,19 @@ def test_read_scan_and_stream_preparation_do_not_import_python_execution():
             stream.restore(8)
             assert stream.checkpoint() == 8
             stream.close()
-        assert not any(name.startswith('pypaimon.execution.python') for name in sys.modules)
+            write = table.new_batch_write_builder()
+            writer, commit = write.new_write(), write.new_commit()
+            try:
+                writer.write_arrow(pa.table({'id': pa.array([1], pa.int32())}))
+                commit.commit(writer.prepare_commit())
+            finally:
+                writer.close()
+                commit.close()
+            assert table.snapshot_manager().get_snapshot_by_id(1).id == 1
+            plan = table.new_read_builder().new_scan().plan()
+            assert reader.to_arrow(plan).to_pydict() == {'id': [1]}
+            assert reader.to_arrow(plan.splits()).to_pydict() == {'id': [1]}
+        assert not any(name.startswith(blocked) for name in sys.modules)
     """)
 
 

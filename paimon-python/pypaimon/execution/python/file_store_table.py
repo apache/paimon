@@ -91,11 +91,12 @@ class PythonReadBuilder(ReadBuilder):
         return PythonReadBuilder.planner(scan, table_query_auth(scan.table))
 
     @staticmethod
-    def stream_scan(table, **options):
+    def stream_scan(table, *, read_type, **options):
         from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
         if table.options.get(CoreOptions.SCAN_MODE) == StartupMode.LATEST_DELTA:
             raise ValueError("scan.mode 'latest-delta' is only supported for batch reads.")
-        return AsyncStreamingTableScan(table, **options)
+        # Python authorizes the full column list when no projection was requested.
+        return AsyncStreamingTableScan(table, read_type=table.fields if read_type is None else read_type, **options)
 
 
 class FileStoreTable(Table):
