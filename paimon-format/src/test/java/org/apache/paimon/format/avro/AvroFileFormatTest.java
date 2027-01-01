@@ -220,7 +220,7 @@ public class AvroFileFormatTest {
         List<Integer> result = new ArrayList<>();
         try (RecordReader<InternalRow> reader =
                 fileFormat
-                        .createReaderFactory(rowType, rowType, new ArrayList<>())
+                        .createReaderFactory(() -> rowType, rowType, new ArrayList<>())
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, file, fileIO.getFileSize(file), null, null))) {
@@ -270,7 +270,7 @@ public class AvroFileFormatTest {
         List<GenericRow> result = new ArrayList<>();
         try (RecordReader<InternalRow> reader =
                 fileFormat
-                        .createReaderFactory(rowType, rowType, new ArrayList<>())
+                        .createReaderFactory(() -> rowType, rowType, new ArrayList<>())
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, file, fileIO.getFileSize(file), null, null))) {
@@ -341,7 +341,7 @@ public class AvroFileFormatTest {
         List<Integer> result = new ArrayList<>();
         try (RecordReader<InternalRow> reader =
                 fileFormat
-                        .createReaderFactory(rowType, rowType, new ArrayList<>())
+                        .createReaderFactory(() -> rowType, rowType, new ArrayList<>())
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, target, fileIO.getFileSize(target), null, null))) {
@@ -415,7 +415,7 @@ public class AvroFileFormatTest {
         }
 
         try (RecordReader<InternalRow> reader =
-                format.createReaderFactory(rowType, rowType, new ArrayList<>())
+                format.createReaderFactory(() -> rowType, rowType, new ArrayList<>())
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, file, fileIO.getFileSize(file), null, null))) {
@@ -582,7 +582,7 @@ public class AvroFileFormatTest {
         List<Object> values = new ArrayList<>();
         try (RecordReader<InternalRow> reader =
                 fileFormat
-                        .createReaderFactory(tableType, tableType, new ArrayList<>())
+                        .createReaderFactory(() -> tableType, tableType, new ArrayList<>())
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, file, fileIO.getFileSize(file), null, null))) {
@@ -641,7 +641,7 @@ public class AvroFileFormatTest {
         List<Integer> values = new ArrayList<>();
         try (RecordReader<InternalRow> reader =
                 fileFormat
-                        .createReaderFactory(tableType, projectedType, new ArrayList<>())
+                        .createReaderFactory(() -> tableType, projectedType, new ArrayList<>())
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, file, fileIO.getFileSize(file), null, null))) {
@@ -800,7 +800,7 @@ public class AvroFileFormatTest {
                     }
                 };
         try (RecordReader<InternalRow> reader =
-                format.createReaderFactory(rowType, rowType, new ArrayList<>())
+                format.createReaderFactory(() -> rowType, rowType, new ArrayList<>())
                         .createReader(
                                 new FormatReaderContext(
                                         failingFileIO,

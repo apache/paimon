@@ -29,6 +29,7 @@ from daft.io.sink import DataSink, WriteResult
 from daft.recordbatch.micropartition import MicroPartition
 from daft.schema import Schema
 
+from pypaimon.common.read_projection import table_arrow_schema
 from pypaimon.utils.arrow_utils import cast_arrow
 
 if TYPE_CHECKING:
@@ -77,7 +78,7 @@ class PaimonDataSink(DataSink[list[Any]]):
             self._commit_user is not None
             and hasattr(self._write_builder, "commit_user")
         ):
-            self._write_builder.commit_user = self._commit_user
+            self._write_builder.with_commit_user(self._commit_user)
         else:
             self._commit_user = getattr(self._write_builder, "commit_user", None)
         if self._mode == "overwrite":
@@ -315,11 +316,8 @@ def make_fixed_bucket_udf(table: Table):
     import daft
     from daft import DataType, Series
 
-    from pypaimon.schema.data_types import PyarrowFieldParser
-    from pypaimon.write.input_adapter import create_input_router
-
-    schema = PyarrowFieldParser.from_paimon_schema(table.fields)
-    router = create_input_router(table)
+    schema = table_arrow_schema(table)
+    router = table._write.create_input_router(table)
 
     @daft.func.batch(return_dtype=DataType.int32())
     def _fixed_bucket(*columns) -> Series:
@@ -341,11 +339,8 @@ def make_dynamic_routing_udf(
     import daft
     from daft import DataType, Series
 
-    from pypaimon.schema.data_types import PyarrowFieldParser
-    from pypaimon.write.input_adapter import create_dynamic_bucket_assigner_router
-
-    schema = PyarrowFieldParser.from_paimon_schema(table.fields)
-    router = create_dynamic_bucket_assigner_router(table, num_channels, num_assigners)
+    schema = table_arrow_schema(table)
+    router = table._write.create_dynamic_bucket_assigner_router(table, num_channels, num_assigners)
     return_fields = {
         assigner_column: DataType.int32(),
         key_hash_column: DataType.int32(),
@@ -390,10 +385,7 @@ def make_dynamic_bucket_assignment_udf(
     import daft
     from daft import DataType, Series
 
-    from pypaimon.schema.data_types import PyarrowFieldParser
-    from pypaimon.write.input_adapter import create_dynamic_bucket_assigner
-
-    schema = PyarrowFieldParser.from_paimon_schema(table.fields)
+    schema = table_arrow_schema(table)
     data_column_count = len(schema)
     partition_names = set(table.partition_keys)
     output_fields = [
@@ -431,7 +423,7 @@ def make_dynamic_bucket_assignment_udf(
         arrow_table = _series_to_arrow_table(
             columns[:data_column_count], schema
         ).combine_chunks()
-        assigner = create_dynamic_bucket_assigner(
+        assigner = table._write.create_dynamic_bucket_assigner(
             table, num_channels, num_assigners, assign_id,
             ignore_existing=ignore_existing, base_snapshot_id=base_snapshot_id)
         buckets = assigner.assign(arrow_table, key_hashes=columns[data_column_count + 1].to_arrow())
@@ -469,10 +461,9 @@ def make_group_write_udf(
     import daft
     from daft import DataType, Series
 
-    from pypaimon.schema.data_types import PyarrowFieldParser
     from pypaimon.table.bucket_mode import BucketMode
 
-    schema = PyarrowFieldParser.from_paimon_schema(table.fields)
+    schema = table_arrow_schema(table)
     data_column_count = len(schema)
     dynamic_bucket = BucketMode.from_table(table) == BucketMode.HASH_DYNAMIC
 
@@ -509,7 +500,7 @@ def make_group_write_udf(
         arrow_table = _series_to_arrow_table(data_columns, schema)
         write_builder = table.new_batch_write_builder()
         if commit_user is not None:
-            write_builder.commit_user = commit_user
+            write_builder.with_commit_user(commit_user)
         if mode == "overwrite":
             write_builder.overwrite({})
         if precomputed_bucket and dynamic_bucket:

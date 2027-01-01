@@ -21,9 +21,9 @@ from typing import Optional, Tuple, TYPE_CHECKING
 import pyarrow as pa
 
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.common import cached_property
 from pypaimon.table.source.plan import ScanPlan
 from pypaimon.read.scan_request import ScanRequest
-from pypaimon.utils.arrow_utils import as_array
 from pypaimon.utils.sharding import validate_shard, validate_slice
 from pypaimon.diagnostics.scan_stats import ScanStats
 from pypaimon.table import source
@@ -39,13 +39,22 @@ class TableScan(source.TableScan):
     def __init__(self, table: "Table", request: ScanRequest):
         self.table = table
         self._request = request
-        self._execution = table._read_builder_type.create_scan(self)
+
+    @cached_property
+    def _execution(self):
+        return self.table._read.create_scan(self)
+
+    def __getstate__(self):
+        return {'table': self.table, '_request': self._request}
 
     def __copy__(self):
         return type(self)(self.table, self._request)
 
     def _configure(self, **options):
         self._request = replace(self._request, **options)
+        # Python reads the current request at plan time. Rust binds it when creating the scan.
+        if '_execution' in vars(self) and self.table._read.captures_scan_request:
+            del self._execution
         return self
 
     def with_shard(self, idx_of_this_subtask, number_of_para_subtasks):
@@ -80,10 +89,8 @@ class TableScan(source.TableScan):
                 raise TypeError("Expected int64 row IDs")
             if row_ranges.null_count:
                 raise ValueError("Row IDs cannot contain nulls")
-            ranges = as_array(row_ranges)
-        else:
-            ranges = tuple((r.from_, r.to) for r in row_ranges)
-        return self._configure(row_ranges=ranges)
+            return self._configure(row_ranges=row_ranges)
+        return self._configure(row_ranges=tuple((r.from_, r.to) for r in row_ranges))
 
     def with_chunk_shuffle(self, seed: int, chunk_size: int):
         if not isinstance(seed, int):
@@ -92,23 +99,17 @@ class TableScan(source.TableScan):
             raise ValueError("chunk_shuffle chunk_size must be a positive int")
         return self._configure(chunk_shuffle=(seed, chunk_size))
 
-    def plan(self) -> ScanPlan:
-        return self._execution.plan()
+    def plan(self, *, all_files: bool = False) -> ScanPlan:
+        return self._execution.plan(all_files=all_files)
 
-    def list_partition_entries(self):
-        return self._execution.list_partition_entries()
+    def group_by_bucket(self):
+        """Group unrestricted splits by their physical bucket for a bucket join."""
+        return self.table._read.planner.group_by_bucket(self._execution)
 
-    def file_group_ranges(self):
-        """List overlapping row-ID ranges before projection, row selection and LIMIT."""
-        return self._execution.file_group_ranges()
-
-    def plan_all(self) -> ScanPlan:
-        """Plan splits including L0 and all matching data-evolution column files.
-
-        Existing filters and limits still apply. Query authorization must be
-        unrestricted, as required by writer restore, overwrite and indexing.
-        """
-        return self._execution.plan_all()
+    def group_by_range(self, other, key, other_key, count, maximum):
+        """Plan two scans against the same key ranges for a range join."""
+        return self.table._read.planner.group_by_range(
+            self._execution, other._execution, key, other_key, count, maximum)
 
     def scan_with_stats(self) -> Tuple[ScanPlan, Optional[ScanStats]]:
         """Run :meth:`plan` while recording manifest / pruning counters.
@@ -116,4 +117,4 @@ class TableScan(source.TableScan):
         Native scans collect counters during planning. This method also
         returns the shared ScanStats representation for both backends.
         """
-        return self._execution.scan_with_stats()
+        return self.table._read.planner.scan_with_stats(self._execution)

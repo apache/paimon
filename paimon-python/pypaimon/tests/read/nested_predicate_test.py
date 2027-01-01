@@ -28,7 +28,6 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.execution.native.read.builder import (_predicate_to_native)
 
 
 def _table(path, mode):
@@ -91,11 +90,9 @@ def _read(table, stream, case, projection, limit, compound):
     builder.with_projection([leaf, 'id'])
     predicates = builder.new_predicate_builder()
     predicate = getattr(predicates, method)('profile_detail_' + column, *literals)
-    wire = _predicate_to_native(predicate)
-    assert wire['field'] == 'profile'
-    assert wire['nested_path'] == ['detail', column]
-    assert _predicate_to_native(predicate.new_index(predicate.index)) == wire
-    assert _predicate_to_native(predicate.new_literals(predicate.literals)) == wire
+    assert predicate.field_path == ['profile', 'detail', column]
+    assert predicate.new_index(predicate.index).field_path == predicate.field_path
+    assert predicate.new_literals(predicate.literals).field_path == predicate.field_path
     if compound:
         top = predicates.equal('id', 6)
         combine = PredicateBuilder.and_predicates if compound == 'and' else PredicateBuilder.or_predicates
@@ -202,9 +199,7 @@ def test_nested_predicate_alias_collisions(
     alias = 'a_b' if nested_first == nested_filter else 'a_b__0'
     predicate = builder.new_predicate_builder().equal(alias, 7)
     predicate = pickle.loads(pickle.dumps(predicate.new_index(predicate.index)))
-    wire = _predicate_to_native(predicate)
-    assert wire['field'] == ('a' if nested_filter else 'a_b')
-    assert wire.get('nested_path') == (['b'] if nested_filter else None)
+    assert (predicate.field_path or [predicate.field]) == (['a', 'b'] if nested_filter else ['a_b'])
     if partitioned and nested_first and nested_filter:
         with pytest.raises(ValueError, match='Partition filter must reference only partition keys'):
             builder.with_partition_filter(predicate)

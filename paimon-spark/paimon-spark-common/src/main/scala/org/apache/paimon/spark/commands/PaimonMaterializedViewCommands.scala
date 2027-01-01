@@ -30,7 +30,9 @@ case class CreatePaimonMaterializedViewCommand(
     name: Seq[String],
     definition: String,
     partitionColumns: Seq[String],
-    ifNotExists: Boolean)
+    ifNotExists: Boolean,
+    comment: Option[String] = None,
+    properties: Map[String, String] = Map.empty)
   extends LeafRunnableCommand {
 
   override def run(sparkSession: SparkSession): Seq[Row] = {
@@ -41,7 +43,9 @@ case class CreatePaimonMaterializedViewCommand(
       ident,
       definition,
       partitionColumns,
-      ifNotExists)
+      ifNotExists,
+      comment,
+      properties)
     Nil
   }
 }

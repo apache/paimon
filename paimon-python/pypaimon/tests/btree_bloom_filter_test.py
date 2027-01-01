@@ -24,7 +24,7 @@ import unittest
 
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.options import Options
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.execution.python.globalindex.btree.bloom_filter import (
     BloomFilter,
     murmur_hash_bytes,

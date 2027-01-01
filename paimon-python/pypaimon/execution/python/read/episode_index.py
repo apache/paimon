@@ -20,6 +20,7 @@
 from bisect import bisect_right
 from contextlib import closing
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import GlobalIndexSearchMode
@@ -89,7 +90,7 @@ class EpisodeVideoIndex:
             return (file.index_type == "btree" and meta and not meta.extra_field_ids
                     and meta.index_field_id in ids)
 
-        files = [e.index_file for e in table.metadata_reader().index_entries(snapshot, relevant)]
+        files = [e.index_file for e in IndexManifestFile(table).read_snapshot(snapshot, relevant)]
         if not files:
             return None
         predicate = table.new_read_builder().new_predicate_builder().equal("dataset_id", dataset_id)

@@ -25,12 +25,15 @@ from pypaimon.common.identifier import Identifier
 class CatalogBranchManager(BranchManager):
     """Delegate branch operations to the catalog that manages the table."""
 
-    def __init__(self, catalog_loader: CatalogLoader, identifier: Identifier):
+    def __init__(self, catalog_loader: CatalogLoader, identifier: Identifier, *, historical=False):
+        super().__init__(historical=historical)
         self.catalog_loader = catalog_loader
         self.identifier = identifier
 
     def create_branch(self, branch_name: str, tag_name: Optional[str] = None,
                       ignore_if_exists: bool = False) -> None:
+        if tag_name is None:
+            self._require_branch_head()
         BranchManager.validate_branch(branch_name)
         catalog = self.catalog_loader.load()
         if ignore_if_exists and branch_name in catalog.list_branches(self.identifier):
@@ -44,6 +47,7 @@ class CatalogBranchManager(BranchManager):
         self.catalog_loader.load().rename_branch(self.identifier, from_branch, to_branch)
 
     def fast_forward(self, branch_name: str) -> None:
+        self._require_branch_head()
         BranchManager.fast_forward_validate(branch_name, self.identifier.get_branch_name_or_default())
         self.catalog_loader.load().fast_forward(self.identifier, branch_name)
 

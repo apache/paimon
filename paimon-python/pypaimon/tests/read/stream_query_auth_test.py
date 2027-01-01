@@ -24,13 +24,13 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.split_utils import SCAN_PLANS
 from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, ErrorResponse
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.execution.common.stream_cursor import StreamCursor
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.row.generic_row import GenericRow
@@ -117,7 +117,9 @@ def _frame(builder, snapshot=None):
                 side_effect=AssertionError('Native stream fell back')))
         scan = builder.new_streaming_scan()
     try:
-        assert isinstance(scan, StreamCursor)
+        if isinstance(builder.table, RustTable):
+            from pypaimon_rust import StreamTableScan
+            assert isinstance(scan, StreamTableScan)
         if snapshot is not None:
             scan.restore(snapshot.id)
         return scan.plan()
@@ -153,7 +155,6 @@ def test_every_poll_refreshes_authorization_and_failed_frames_remain_retryable(s
     server.table_query_auth_store[table.identifier.get_full_name()] = authorize
     builder = _builder(table, ['name'], PredicateBuilder(table.fields).equal('id', 2))
     scan = builder.with_consumer_id('auth-progress').new_streaming_scan()
-    assert isinstance(scan, StreamCursor)
     denied = server._mock_response(ErrorResponse('TABLE', 't', 'permission denied', 403), 403)
     with patch.object(server, '_table_query_auth_handle', return_value=denied):
         with pytest.raises(Exception, match='403|permission|denied'):
@@ -244,9 +245,9 @@ def test_combined_timestamp_events_apply_auth_and_masked_filter_before_limit(sou
             assert reader.to_arrow(plan.splits()).to_pylist() == [{'id': 5}]
 
 
-@pytest.mark.parametrize('method', ['plan', 'plan_all', 'scan_with_stats'])
+@pytest.mark.parametrize('plan_scan', SCAN_PLANS)
 @pytest.mark.parametrize('window', ['equal', 'future'])
-def test_empty_timestamp_windows_cannot_bypass_authorization(source, method, window):
+def test_empty_timestamp_windows_cannot_bypass_authorization(source, plan_scan, window):
     _, table, server, _ = source
     timestamp = table.snapshot_manager().get_latest_snapshot().time_millis
     bounds = (timestamp, timestamp) if window == 'equal' else (timestamp + 1000, timestamp + 2000)
@@ -259,7 +260,7 @@ def test_empty_timestamp_windows_cannot_bypass_authorization(source, method, win
         with patch('pypaimon.execution.python.read.table_scan.FileScanner',
                    side_effect=AssertionError('Python scanner ran')):
             with pytest.raises(Exception, match='403|permission|denied'):
-                getattr(scan, method)()
+                plan_scan(scan)
 
 
 @pytest.mark.parametrize('custom_policy', ['subclass', 'instance'])
@@ -287,7 +288,8 @@ def test_custom_authorization_environment_keeps_its_python_policy(source, custom
     install_policy(selected)
     builder = selected.new_stream_read_builder().with_projection(['id'])
     scan = builder.new_streaming_scan()
-    assert isinstance(scan, StreamCursor)
+    from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
+    assert isinstance(scan, AsyncStreamingTableScan)
     try:
         assert _rows(builder, scan.plan()) == [{'id': 2}]
     finally:

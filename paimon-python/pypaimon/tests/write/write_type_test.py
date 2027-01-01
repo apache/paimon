@@ -61,7 +61,7 @@ def _check_writer(stack, writer):
     assert is_native_writer(writer) == isinstance(writer.table, RustTable)
     if is_native_writer(writer):
         stack.enter_context(patch(
-            'pypaimon.execution.python.write.builder.create_write_execution',
+            'pypaimon.execution.python.write.builder.new_writer',
             side_effect=AssertionError('Python fallback')))
 
 

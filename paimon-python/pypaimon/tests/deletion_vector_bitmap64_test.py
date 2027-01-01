@@ -29,7 +29,7 @@ from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import Bit
 from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
 from pypaimon.execution.python.read.search.primary_key_vector_scan import _live_positions
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.table.source.deletion_file import DeletionFile
 from pypaimon.utils.range import Range
 

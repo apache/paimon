@@ -28,6 +28,7 @@ import javax.annotation.Nullable;
 
 import java.util.List;
 import java.util.Locale;
+import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.entry;
@@ -84,7 +85,7 @@ class FileFormatPrefixOptionsTest {
 
         @Override
         public FormatReaderFactory createReaderFactory(
-                RowType dataSchemaRowType,
+                Supplier<RowType> dataSchemaSupplier,
                 RowType projectedRowType,
                 @Nullable List<Predicate> filters) {
             throw new UnsupportedOperationException();

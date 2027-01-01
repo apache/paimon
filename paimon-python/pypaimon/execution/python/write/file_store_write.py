@@ -24,9 +24,10 @@ import pyarrow as pa
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.data_types import is_blob_file_field, is_blob_type
-from pypaimon.write.commit_message import CommitMessage
-from pypaimon.execution.common.row_input import require_columns
-from pypaimon.execution.python.write.row_utils import normalize_inline_blob_row, row_values_to_arrow_table
+from pypaimon.execution.common.commit_message import CommitMessage
+from pypaimon.execution.python.write.row_utils import (
+    normalize_inline_blob_row, require_columns, row_values_to_arrow_table,
+)
 from pypaimon.execution.python.schema.arrow_schema import project_arrow_batch
 from pypaimon.execution.python.write.writer.append_only_data_writer import AppendOnlyDataWriter
 from pypaimon.execution.python.write.writer.dedicated_format_writer import DedicatedFormatWriter
@@ -582,7 +583,7 @@ class FileStoreWrite:
         scanner = read_builder.with_filter(partition_filter).new_scan()._execution._file_scanner()
         # Sequence restoration reads file metadata, not query results. As in
         # Java's writer scan, include L0 and do not require SELECT or apply row
-        # filters/masks to internal state. Public plan_all stays guarded.
+        # filters/masks to internal state. Public all-file scans require unrestricted access.
         scanner.skip_level0 = False
 
         max_seq_numbers = {}

@@ -19,11 +19,12 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.tests.commit_utils import is_native_commit, message_files
 from pypaimon.tests.split_utils import python_split
+from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import is_native_commit
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.blob import Blob, VideoFrameDescriptor
 from pypaimon.table.row.generic_row import GenericRow
@@ -112,6 +113,17 @@ def test_video_reads_frame_descriptors(
             assert frames[2].payload_descriptor == frames[3].payload_descriptor
 
 
+def test_iterator_keeps_frame_descriptors_in_payload_mode(tmp_path):
+    table = _table(tmp_path, False)
+    for source in (table, python_table(table)):
+        builder = source.copy({'blob-as-descriptor': 'false'}).new_read_builder()
+        builder.with_projection(['left', 'id', 'left'])
+        rows = builder.new_read().to_iterator(builder.new_scan().plan())
+        frames = {row.get_field(1): [row.get_blob(i).to_descriptor().frame_index for i in (0, 2)]
+                  for row in rows if row.get_field(0) is not None}
+        assert frames == {0: [2, 2], 1: [3, 3], 3: [7, 7], 4: [8, 8], 5: [10, 10]}
+
+
 @pytest.mark.parametrize('projection', [[], ['id'], {'frame': 'left'}, ['left', 'left', 'id']])
 @pytest.mark.parametrize('limit', [None, 3])
 def test_video_projection_filter_and_limit_preserve_logical_rows(tmp_path, projection, limit):
@@ -185,12 +197,12 @@ def test_video_placeholder_preserves_older_frames_but_null_stops_them(tmp_path):
 
 
 def test_video_deletion_vectors_filter_both_arrow_readers(tmp_path, rest_client):
-    from pypaimon.write.table_delete import TableDeleteByRowId
+    from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 
     table = _table(tmp_path, True, catalog=rest_client).copy(
         {'deletion-vectors.enabled': 'true'})
     builder = table.new_batch_write_builder()
-    with patch.object(TableDeleteByRowId, 'delete',
+    with patch.object(PythonTableDeleteByRowId, 'delete',
                       side_effect=AssertionError('Python delete fallback')):
         messages = builder.new_update().delete_by_row_id([0, 2])
     commit = builder.new_commit()

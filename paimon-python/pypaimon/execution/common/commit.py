@@ -17,27 +17,10 @@
 
 """Commit identity, coordinator notifications and shared message contracts."""
 
-import sys
-
+from pypaimon.execution.common.commit_options import SNAPSHOT_IGNORE_EMPTY_COMMIT
+from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER, validate_commit_identifier
+from pypaimon.table import sink
 from pypaimon.write.commit_callback import CommitCallback
-
-
-class _SnapshotIdRecorder(CommitCallback):
-    """Coordinator result for the exact snapshot acknowledged by the publisher."""
-
-    def __init__(self):
-        self.snapshot_id = None
-
-    def call(self, context):
-        self.snapshot_id = getattr(context, 'snapshot_id', None)
-        if self.snapshot_id is None:
-            self.snapshot_id = context.snapshot.id
-
-
-def new_files_row_count(message):
-    from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-    return sum(file.row_count for file in message.written_files()
-               if not DataFileMeta.is_blob_file(file.file_name) and not DataFileMeta.is_vector_file(file.file_name))
 
 
 def conflict_baseline(message):
@@ -47,14 +30,6 @@ def conflict_baseline(message):
     if value is not None and (type(value) is not int or not 0 <= value < 1 << 63):
         raise ValueError('Invalid row-ID conflict check snapshot')
     return value
-
-
-class _NonEmptyIncrements(list):
-    """File-store increments already filtered by a coordinator such as Ray."""
-
-
-class NativeIncrements(_NonEmptyIncrements):
-    """SDK messages already filtered and type-checked together by Rust."""
 
 
 def commit_index_changes(table, messages, *, drop=False, dry_run=False) -> int:
@@ -70,90 +45,62 @@ def commit_index_changes(table, messages, *, drop=False, dry_run=False) -> int:
     return count
 
 
-def messages_for_commit(table, messages):
-    # Format committers validate every message before an overwrite can clear a partition.
-    from pypaimon.table.table import Table
-    if table._table_type_name == Table.FORMAT_TABLE:
-        return list(messages)
-    if isinstance(messages, _NonEmptyIncrements):
-        return messages
-    if not isinstance(messages, (list, tuple)):
-        messages = list(messages)
-    if messages:
-        bulk = getattr(type(messages[0]), 'non_empty', None)
-        if bulk is not None:
-            retained = bulk(messages)
-            if retained is not None:
-                return NativeIncrements(retained)
-    return _NonEmptyIncrements(message for message in messages if not message.is_empty())
+class Commit:
+    """Own a lazy publisher and the lifetime of its Python callbacks."""
+
+    def __init__(self, table, commit_user, static_partition=None):
+        self.table = table
+        self.commit_user = commit_user
+        self.overwrite_partition = static_partition
+        self._commit_callbacks = []
+        self._execution = None
+        self._closed = False
+
+    def add_commit_callback(self, callback: CommitCallback) -> None:
+        """Register a callback to be invoked after each successful commit."""
+        self._commit_callbacks.append(callback)
+
+    def abort(self, commit_messages):
+        """Delete only explicitly abandoned files known to be uncommitted."""
+        return self.publisher().abort(self._messages(commit_messages, abort=True))
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._execution is not None:
+                self._execution.close()
+        finally:
+            for callback in self._commit_callbacks:
+                try:
+                    callback.close()
+                except Exception:
+                    pass
 
 
-def prepare_publication(owner, messages):
-    """Skip empty batch appends before constructing a committer.
+class BatchCommit(Commit, sink.BatchTableCommit):
+    _batch_committed = False
 
-    A static overwrite can remove files without adding any. Stream commits
-    can advance a checkpoint even if the writer emitted no data.
-    """
-    from pypaimon.table.sink import BatchTableCommit
-    from pypaimon.write import commit_options
-    messages = messages_for_commit(owner.table, messages)
-    if (not messages and isinstance(owner, BatchTableCommit) and owner.overwrite_partition is None
-            and owner.table.options.get(commit_options.SNAPSHOT_IGNORE_EMPTY_COMMIT, True)):
-        return None
-    return messages
+    def _claim_batch(self):
+        # Consume the attempt even on empty input or failed publication.
+        if self._batch_committed:
+            raise RuntimeError("BatchTableCommit only supports one-time committing.")
+        self._batch_committed = True
 
-
-def claim_batch(owner):
-    """Consume the one batch attempt even on an empty or failed publication."""
-    if owner._batch_committed:
-        raise RuntimeError("BatchTableCommit only supports one-time committing.")
-    owner._batch_committed = True
+    def commit(self, commit_messages, snapshot_properties=None):
+        self._claim_batch()
+        messages = self._messages(commit_messages)
+        if (not messages and self.overwrite_partition is None
+                and self.table.options.get(SNAPSHOT_IGNORE_EMPTY_COMMIT, True)):
+            return
+        self._publish(messages, BATCH_COMMIT_IDENTIFIER, snapshot_properties)
 
 
-def publish(owner, messages, identifier, snapshot_properties):
-    from pypaimon.write.commit_identifier import validate_commit_identifier
-    identifier = validate_commit_identifier(identifier)
-    messages = prepare_publication(owner, messages)
-    if messages is None:
-        return
-    # A failed response can follow a successful publication. Never abort here.
-    execution, messages = owner._prepare(messages)
-    return owner.table._write.publish(owner, execution, messages, identifier, snapshot_properties)
+class StreamCommit(Commit):
+    def __init__(self, table, commit_user):
+        super().__init__(table, commit_user)
 
-
-def close_commit(owner):
-    if owner._closed:
-        return
-    owner._closed = True
-    try:
-        if owner._execution is not None:
-            owner._execution.close()
-    finally:
-        for callback in owner._commit_callbacks:
-            try:
-                callback.close()
-            except Exception:
-                pass
-
-
-def commit_timeout(options) -> int:
-    from pypaimon.write import commit_options
-    timeout = options.get(commit_options.COMMIT_TIMEOUT)
-    if timeout is None:
-        return sys.maxsize
-    return int(timeout.total_seconds() * 1000)
-
-
-def min_retry_wait(options):
-    from pypaimon.write import commit_options
-    return int(options.get(commit_options.COMMIT_MIN_RETRY_WAIT).total_seconds() * 1000)
-
-
-def max_retry_wait(options):
-    from pypaimon.write import commit_options
-    return int(options.get(commit_options.COMMIT_MAX_RETRY_WAIT).total_seconds() * 1000)
-
-
-def rewrite_max_size(options):
-    from pypaimon.write import commit_options
-    return options.get(commit_options.DATA_EVOLUTION_ROW_ID_CONFLICT_REWRITE_MAX_SIZE).get_bytes()
+    def commit(self, commit_messages, commit_identifier, snapshot_properties=None):
+        identifier = validate_commit_identifier(commit_identifier)
+        self._publish(self._messages(commit_messages), identifier, snapshot_properties)

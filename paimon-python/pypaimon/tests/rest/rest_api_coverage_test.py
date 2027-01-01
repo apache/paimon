@@ -25,7 +25,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from pypaimon.catalog.metadata import SemanticViewDefinition
+from pypaimon.catalog.metadata import PartitionStatistics, SemanticViewDefinition
 from pypaimon.execution.python.rest.model import CreateModelRequest
 from pypaimon.execution.python.rest.rest_api import RESTApi
 from pypaimon.catalog.model import ModelField, ProviderModelDefinition
@@ -43,7 +43,6 @@ from pypaimon.management.row_filter import RowFilter
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.snapshot.snapshot import Snapshot
-from pypaimon.snapshot.snapshot_commit import PartitionStatistics
 from pypaimon.table.instant import Instant
 
 # RESTApi methods with no entry in dlf_openapi_actions; they are signed without an action.

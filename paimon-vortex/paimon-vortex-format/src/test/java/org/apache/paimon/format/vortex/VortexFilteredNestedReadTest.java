@@ -125,7 +125,7 @@ class VortexFilteredNestedReadTest {
         List<Integer> ids = new ArrayList<>();
         try (FileRecordReader<InternalRow> reader =
                 format.createReaderFactory(
-                                ROW_TYPE,
+                                () -> ROW_TYPE,
                                 projected,
                                 filter == null ? null : Collections.singletonList(filter))
                         .createReader(

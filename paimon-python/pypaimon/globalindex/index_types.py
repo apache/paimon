@@ -17,8 +17,15 @@
 
 """Global index identifiers shared by execution backends."""
 
+FULL_TEXT_IDENTIFIER = "full-text"
+VINDEX_IDENTIFIERS = ("ivf-flat", "ivf-pq", "ivf-sq", "ivf-rq", "diskann")
 BTREE_IDENTIFIER = "btree"
 BITMAP_IDENTIFIER = "bitmap"
 LUMINA_IDENTIFIER = "lumina"
 LUMINA_VECTOR_ANN_IDENTIFIER = "lumina-vector-ann"
 LUMINA_IDENTIFIERS = (LUMINA_IDENTIFIER, LUMINA_VECTOR_ANN_IDENTIFIER)
+
+# Other engines can publish multi-column indexes such as es-index for metadata-only drops.
+SINGLE_COLUMN_INDEX_TYPES = VINDEX_IDENTIFIERS + LUMINA_IDENTIFIERS + (
+    BITMAP_IDENTIFIER, FULL_TEXT_IDENTIFIER, "fm", "multivalue", "rtree",
+)

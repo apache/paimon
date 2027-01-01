@@ -64,6 +64,7 @@ import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.IntType;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.FormatReaderMapping;
 import org.apache.paimon.utils.InternalRowUtils;
 import org.apache.paimon.utils.IteratorRecordReader;
 import org.apache.paimon.utils.PartitionPredicateHelper;
@@ -175,6 +176,83 @@ public class FilesTable implements ReadonlyTable {
         return new FilesTable(storeTable.copy(dynamicOptions));
     }
 
+    static List<Split> planFileMetadata(
+            FileStoreTable table,
+            SnapshotReader latest,
+            @Nullable LeafPredicate bucket,
+            @Nullable LeafPredicate level) {
+        // Index and key range readers do not resolve schemas on the fallback branch.
+        if (!(table instanceof FallbackReadFileStoreTable)) {
+            List<Split> planned =
+                    FilesScan.planHistorical(
+                            table,
+                            latest,
+                            scan -> {
+                                // A later commit can also satisfy the scan timestamp.
+                                // Plan once to avoid mixing versions across partitions.
+                                applyFilters(scan, bucket, level);
+                                return scan.plan().splits().stream()
+                                        .map(PlannedFileSplit::new)
+                                        .collect(Collectors.toList());
+                            });
+            if (planned != null) {
+                return planned;
+            }
+        }
+        return latest.partitions().stream()
+                .map(p -> new FilesSplit(p, bucket, level))
+                .collect(Collectors.toList());
+    }
+
+    private static void applyFilters(
+            InnerTableScan scan,
+            @Nullable LeafPredicate bucketPredicate,
+            @Nullable LeafPredicate levelPredicate) {
+        if (bucketPredicate != null) {
+            scan.withBucketFilter(
+                    bucket -> {
+                        // bucket index: 1
+                        return bucketPredicate.test(GenericRow.of(null, bucket));
+                    });
+        }
+        if (levelPredicate != null) {
+            scan.withLevelFilter(
+                    level -> {
+                        // level index: 5
+                        return levelPredicate.test(
+                                GenericRow.of(null, null, null, null, null, level));
+                    });
+        } else {
+            // avoid that batchScanSkipLevel0 is true
+            scan.withLevelFilter(level -> true);
+        }
+    }
+
+    private static class PlannedFileSplit extends FilesSplit {
+        private final Split dataSplit;
+
+        private PlannedFileSplit(Split dataSplit) {
+            super(null, null, null);
+            this.dataSplit = dataSplit;
+        }
+
+        @Override
+        public List<Split> splits(FileStoreTable storeTable) {
+            return Collections.singletonList(dataSplit);
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof PlannedFileSplit
+                    && dataSplit.equals(((PlannedFileSplit) other).dataSplit);
+        }
+
+        @Override
+        public int hashCode() {
+            return dataSplit.hashCode();
+        }
+    }
+
     private static class FilesScan extends ReadOnceTableScan {
 
         @Nullable private LeafPredicate partitionPredicate;
@@ -231,6 +309,16 @@ public class FilesTable implements ReadonlyTable {
                 return scan.listPartitions();
             }
 
+            List<BinaryRow> historical =
+                    planHistorical(fileStoreTable, latest, InnerTableScan::listPartitions);
+            return historical == null ? latest.partitions() : historical;
+        }
+
+        @Nullable
+        private static <T> List<T> planHistorical(
+                FileStoreTable fileStoreTable,
+                SnapshotReader latest,
+                Function<InnerTableScan, List<T>> plan) {
             CoreOptions options = fileStoreTable.coreOptions();
             try {
                 // A dedicated stream scan overrides the startup mode (e.g. file monitoring
@@ -238,14 +326,14 @@ public class FilesTable implements ReadonlyTable {
                 if (usesHistoricalSnapshot(options)
                         && options.toConfiguration().get(CoreOptions.STREAM_SCAN_MODE)
                                 == CoreOptions.StreamScanMode.NONE) {
-                    // Match FilesSplit's startup rules without planning all data splits.
+                    // Include all levels, as in FilesSplit.
                     InnerTableScan scan = fileStoreTable.newScan();
                     scan.withLevelFilter(level -> true);
                     PartitionPredicate filter = latest.manifestsReader().partitionFilter();
                     if (filter != null) {
                         scan.withPartitionFilter(filter);
                     }
-                    return scan.listPartitions();
+                    return plan.apply(scan);
                 }
             } catch (RuntimeException e) {
                 // Previously scan options were validated only when reading a matching split.
@@ -261,7 +349,7 @@ public class FilesTable implements ReadonlyTable {
                 }
                 throw e;
             }
-            return latest.partitions();
+            return null;
         }
 
         private static boolean usesHistoricalSnapshot(CoreOptions options) {
@@ -325,24 +413,7 @@ public class FilesTable implements ReadonlyTable {
             if (partition != null) {
                 scan.withPartitionFilter(Collections.singletonList(partition));
             }
-            if (bucketPredicate != null) {
-                scan.withBucketFilter(
-                        bucket -> {
-                            // bucket index: 1
-                            return bucketPredicate.test(GenericRow.of(null, bucket));
-                        });
-            }
-            if (levelPredicate != null) {
-                scan.withLevelFilter(
-                        level -> {
-                            // level index: 5
-                            return levelPredicate.test(
-                                    GenericRow.of(null, null, null, null, null, level));
-                        });
-            } else {
-                // avoid that batchScanSkipLevel0 is true
-                scan.withLevelFilter(level -> true);
-            }
+            applyFilters(scan, bucketPredicate, levelPredicate);
             return scan.plan();
         }
 
@@ -455,7 +526,9 @@ public class FilesTable implements ReadonlyTable {
                                     SimpleStatsEvolutions evolutions =
                                             new SimpleStatsEvolutions(
                                                     sid -> schemas.apply(sid).fields(),
-                                                    branchTable.schema().id());
+                                                    branchTable.schema().id(),
+                                                    FormatReaderMapping.Builder.mergeFieldIds(
+                                                            branchTable.schema()));
                                     return new BranchSchemaContext(schemas, evolutions);
                                 });
                 iteratorList.add(

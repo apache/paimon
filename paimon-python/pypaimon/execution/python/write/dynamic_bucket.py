@@ -24,9 +24,10 @@ import uuid
 from dataclasses import dataclass
 from typing import Dict, Iterator, List, Set, Tuple
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.execution.python.common.external_path_provider import IndexPathProvider
 from pypaimon.index.index_file_meta import IndexFileMeta
-from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+from pypaimon.execution.python.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.table.row.generic_row import GenericRow
 
 _ADD = 0
@@ -83,7 +84,7 @@ def is_my_bucket(bucket: int, num_assigners: int, assign_id: int) -> bool:
 
 
 def _hash_entries(table, snapshot, partition, bucket=None):
-    return table.metadata_reader().index_entries(
+    return IndexManifestFile(table).read_snapshot(
         snapshot,
         lambda entry: entry.index_file.index_type == HASH_INDEX
         and tuple(entry.partition.values) == partition

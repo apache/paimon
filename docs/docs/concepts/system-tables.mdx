@@ -502,7 +502,8 @@ contain cardinality.
 
 ### Buckets Table
 
-You can query the bucket files of the table.
+The `buckets` table reports file counts, record counts, and file sizes for each partition and bucket
+in the latest snapshot by default. Use a time travel option to inspect an earlier snapshot.
 
 ```sql
 SELECT * FROM my_table$buckets;
@@ -514,6 +515,10 @@ SELECT * FROM my_table$buckets;
 |  [1]          |   0    |           1    |             645    |                1   | 2024-06-24 10:25:57.400|
 +---------------+--------+----------------+--------------------+--------------------+------------------------+
 */
+
+-- Flink: inspect the buckets in a retained snapshot.
+SELECT `partition`, bucket, record_count, file_count
+FROM my_table$buckets /*+ OPTIONS('scan.snapshot-id'='1') */;
 ```
 
 ### Statistic Table

@@ -31,6 +31,8 @@ import org.apache.flink.configuration.Configuration;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -116,7 +118,14 @@ public class CdcActionCommonUtils {
 
     public static void assertSchemaCompatible(
             TableSchema paimonSchema, List<DataField> sourceTableFields) {
-        if (!schemaCompatible(paimonSchema, sourceTableFields)) {
+        assertSchemaCompatible(paimonSchema, sourceTableFields, TypeMapping.defaultMapping());
+    }
+
+    public static void assertSchemaCompatible(
+            TableSchema paimonSchema,
+            List<DataField> sourceTableFields,
+            @Nullable TypeMapping typeMapping) {
+        if (!schemaCompatible(paimonSchema, sourceTableFields, typeMapping)) {
             throw new IllegalArgumentException(
                     "Paimon schema and source table schema are not compatible.\n"
                             + "Paimon fields are: "
@@ -128,6 +137,15 @@ public class CdcActionCommonUtils {
 
     public static boolean schemaCompatible(
             TableSchema paimonSchema, List<DataField> sourceTableFields) {
+        return schemaCompatible(paimonSchema, sourceTableFields, TypeMapping.defaultMapping());
+    }
+
+    public static boolean schemaCompatible(
+            TableSchema paimonSchema,
+            List<DataField> sourceTableFields,
+            @Nullable TypeMapping typeMapping) {
+        TypeMapping effectiveTypeMapping =
+                typeMapping == null ? TypeMapping.defaultMapping() : typeMapping;
         for (DataField field : sourceTableFields) {
             int idx = paimonSchema.fieldNames().indexOf(field.name());
             if (idx < 0) {
@@ -135,16 +153,28 @@ public class CdcActionCommonUtils {
                 return false;
             }
             DataType type = paimonSchema.fields().get(idx).type();
-            UpdatedDataFieldsProcessFunction.ConvertAction sourceToPaimon =
+            if (type.copy(true).equalsIgnoreFieldId(field.type().copy(true))) {
+                continue;
+            }
+            UpdatedDataFieldsProcessFunction.ConvertAction action =
                     UpdatedDataFieldsProcessFunction.canConvert(
-                            field.type(), type, TypeMapping.defaultMapping());
-            UpdatedDataFieldsProcessFunction.ConvertAction paimonToSource =
-                    UpdatedDataFieldsProcessFunction.canConvert(
-                            type, field.type(), TypeMapping.defaultMapping());
-            if (sourceToPaimon != UpdatedDataFieldsProcessFunction.ConvertAction.CONVERT
-                    && paimonToSource != UpdatedDataFieldsProcessFunction.ConvertAction.CONVERT) {
+                            type, field.type(), effectiveTypeMapping);
+            if (action == UpdatedDataFieldsProcessFunction.ConvertAction.EXCEPTION
+                    && UpdatedDataFieldsProcessFunction.canConvert(
+                                    field.type(), type, TypeMapping.defaultMapping())
+                            != UpdatedDataFieldsProcessFunction.ConvertAction.CONVERT) {
                 LOG.info(
                         "Cannot convert field '{}': Paimon type '{}' and source table type '{}' are incompatible.",
+                        field.name(),
+                        type,
+                        field.type());
+                return false;
+            }
+            if (action == UpdatedDataFieldsProcessFunction.ConvertAction.CONVERT
+                    && (paimonSchema.primaryKeys().contains(field.name())
+                            || paimonSchema.partitionKeys().contains(field.name()))) {
+                LOG.info(
+                        "Cannot evolve primary or partition key field '{}' from Paimon type '{}' to source table type '{}'.",
                         field.name(),
                         type,
                         field.type());

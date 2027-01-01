@@ -60,6 +60,9 @@ class GlobalIndexResult(ABC):
         """Returns the bitmap representing row ids."""
         pass
 
+    def is_scored(self) -> bool:
+        return False
+
     def is_exact(self) -> bool:
         """Whether these row ids are matches rather than a candidate superset."""
         return True

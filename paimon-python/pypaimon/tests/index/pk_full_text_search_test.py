@@ -28,8 +28,7 @@ from pypaimon import Schema
 from pypaimon.execution.python.rest.api_response import ErrorResponse
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.tests.table_utils import python_table
-from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
-from pypaimon.table.source.primary_key_scored_result import PrimaryKeyScoredResult
+from pypaimon.execution.common.search_builders import FullTextSearchBuilderImpl
 from pypaimon.tests.index import vector_search_test as vectors
 from pypaimon.tests.vector_search_filter_test import match_query
 
@@ -46,7 +45,7 @@ def source(rest_catalog, golden_catalog):
     schema = golden.table_schema
     options = {key: value for key, value in schema.options.items() if key != 'path'}
     catalog.create_table('default.pk_text', Schema(
-        schema.fields, schema.partition_keys, schema.primary_keys, options), False)
+        golden.fields, schema.partition_keys, schema.primary_keys, options), False)
     destination = Path(server.data_path) / server.warehouse / 'default' / 'pk_text'
     for directory in ('bucket-0', 'index', 'manifest', 'snapshot'):
         shutil.copytree(str(Path(golden.table_path) / directory), str(destination / directory))
@@ -66,25 +65,52 @@ def _native(table, text='Paimon', limit=10):
 
 
 def _compare(table, text='Paimon', limit=10):
-    classic = table
+    pytest.importorskip("paimon_ftindex")
+    classic = python_table(table)
     native = table
     expected = _builder(classic, text, limit).execute_local()
     with patch.object(FullTextSearchBuilderImpl, 'new_full_text_scan',
                       side_effect=AssertionError('Python full-text search ran')):
         actual = _builder(native, text, limit).execute_local()
-    assert isinstance(actual, PrimaryKeyScoredResult)
-    assert actual.snapshot_id == expected.snapshot_id
-    assert [(p.partition_bytes, p.bucket, p.data_file_name, p.row_position) for p in actual.positions] == [
+    from pypaimon_rust import GlobalIndexResult
+    assert type(actual) is GlobalIndexResult and actual.is_split_result()
+    assert actual.snapshot_id() == expected.snapshot_id
+    assert [p[:4] for p in actual.positions()] == [
         (p.partition_bytes, p.bucket, p.data_file_name, p.row_position) for p in expected.positions]
-    assert [p.score for p in actual.positions] == pytest.approx([p.score for p in expected.positions], abs=1e-6)
-    assert len(actual.splits) == len(expected.splits)
-    for actual_split, expected_split in zip(actual.splits, expected.splits):
+    assert [p[4] for p in actual.positions()] == pytest.approx([p.score for p in expected.positions], abs=1e-6)
+    assert len(actual.data_splits()) == len(expected.splits)
+    for actual_split, expected_split in zip(actual.data_splits(), expected.splits):
         assert len(actual_split.files()) == 1
-        assert actual_split.row_ranges() == expected_split.row_ranges()
+        assert actual_split.row_ranges() == [(r.from_, r.to) for r in expected_split.row_ranges()]
         assert actual_split.scores() == pytest.approx(expected_split.scores(), abs=1e-6)
     rows = vectors._rows(native, actual)
     assert rows.to_pylist() == vectors._rows(classic, expected).to_pylist()
     return rows
+
+
+@pytest.mark.parametrize('mask', ['row_ranges', 'deletion_vector'])
+def test_python_pk_full_text_filters_before_top_k(golden_catalog, mask):
+    pytest.importorskip('paimon_ftindex')
+    from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
+    from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
+    from pypaimon.table.source.deletion_file import DeletionFile
+    from pypaimon.utils.range import Range
+
+    table = python_table(golden_catalog.get_table('default.test_pk_full_text_golden'))
+    builder = _builder(table, limit=1)
+    plan = builder.new_full_text_scan().scan()
+    split, = plan.splits()
+    # The higher scoring document is at position 2. Position 0 must now win.
+    vector = BitmapDeletionVector()
+    vector.delete(2)
+    if mask == 'row_ranges':
+        split.row_ranges_by_file[split.data_split.files[0].file_name] = [Range(0, 0)]
+    else:
+        split.data_split.data_deletion_files = [DeletionFile("excluded.dv", 0, 0, 1)]
+    with patch.object(DeletionVector, 'read', return_value=vector) as load:
+        result = builder.new_full_text_read().read_plan(plan)
+    assert load.call_count == int(mask == 'deletion_vector')
+    assert [p.row_position for p in result.positions] == [0]
 
 
 @pytest.mark.parametrize('snapshot', [None, 1, 5, 8])
@@ -122,7 +148,7 @@ def test_captured_plan_does_not_resolve_latest_again_and_accepts_another_query(s
     table, server = source
     builder = _native(table)
     plan = builder.new_full_text_scan().scan()
-    snapshot_id = plan.snapshot().id()
+    snapshot_id = plan.snapshot().id
     expected = _native(table, 'Flink', 1).execute().positions()
     reader = _native(table, 'Flink', 1).new_full_text_read()
     unavailable = server._mock_response(ErrorResponse('TABLE', 'pk_text', 'snapshot unavailable', 503), 503)

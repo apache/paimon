@@ -649,7 +649,7 @@ class MosaicColumnBatchWriterTest {
         List<String> strings = new ArrayList<>();
         try (RecordReaderIterator<InternalRow> rows =
                 new RecordReaderIterator<>(
-                        format.createReaderFactory(type, type, null)
+                        format.createReaderFactory(() -> type, type, null)
                                 .createReader(
                                         new FormatReaderContext(
                                                 io, path, io.getFileSize(path), null, null)))) {

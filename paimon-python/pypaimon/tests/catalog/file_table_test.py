@@ -23,7 +23,7 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.table import _native_table
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.table.source.split import is_native_split, split_partition
 from pypaimon.execution.python.table.format.format_table import FormatTable
 from pypaimon.execution.python.table.object.object_table_read import OBJECT_TABLE_ARROW_SCHEMA
@@ -31,6 +31,14 @@ from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.table.table import Table
 
 pytestmark = pytest.mark.execution_defaults
+
+
+def test_python_simple_table_import_and_serialized_options():
+    from pypaimon.table.simple_table import SimpleTable, _SimpleTableOptions
+    assert issubclass(FormatTable, SimpleTable)
+    assert _SimpleTableOptions.__module__ == 'pypaimon.table.simple_table'
+    options = _SimpleTableOptions({'file.format': 'parquet'})
+    assert pickle.loads(pickle.dumps(options))() == options()
 
 
 def _format_table(tmp_path, schema, partition_keys=None, **options):
@@ -79,10 +87,15 @@ def test_rest_format_table_shares_metadata_and_stages_files(rest_catalog, manage
         assert _native_table(table) is base
         batch = table.new_batch_write_builder()
         messages = _prepare(batch, pa.table({'id': [1, 2], 'dt': ['a/b', 'b']}, schema=schema))
-        paths = messages[0].written_paths
+        from pypaimon_rust import TwoPhaseCommitMessage
+        from pypaimon.utils.path import to_file_io_path
+        assert all(isinstance(m, TwoPhaseCommitMessage) for m in messages)
+        messages = pickle.loads(pickle.dumps(messages))
+        paths = [to_file_io_path(m.target_path()) for m in messages]
         assert len(paths) == 2
-        assert [f.row_count for f in messages[0].written_files()] == [1, 1]
-        assert all(f.file_size > 0 for f in messages[0].written_files())
+        files = [f for m in messages for f in m.written_files()]
+        assert [f.row_count for f in files] == [1, 1]
+        assert all(f.file_size > 0 for f in files)
         assert all(not table.file_io.exists(p) for p in paths)
         batch.new_commit().commit(messages)
         assert all(table.file_io.exists(p) for p in paths)
@@ -108,12 +121,12 @@ def test_rest_format_table_shares_metadata_and_stages_files(rest_catalog, manage
 def test_table_types_share_builders(tmp_path):
     from pypaimon_rust import TableType
     from pypaimon.read.read_builder import ReadBuilder
-    from pypaimon.write.write_builder import BatchWriteBuilder
+    from pypaimon.execution.common.write import BatchWriteBuilder
 
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     fields = pa.schema([('id', pa.int64())])
-    assert RustTable.__bases__ == (Table,)
+    assert issubclass(RustTable, Table)
     for name, kind, schema in [
             ('plain', TableType.TABLE, Schema.from_pyarrow_schema(fields)),
             ('materialized', TableType.MATERIALIZED_TABLE, Schema.from_pyarrow_schema(
@@ -355,11 +368,12 @@ def test_format_default_partition_filter(tmp_path, value):
     table = _format_table(tmp_path, data.schema, ['pt'], **{'partition.default-name': 'NA'})
     batch = table.new_batch_write_builder()
     batch.new_commit().commit(_prepare(batch, data))
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    parts = catalog.list_partitions_paged('default.t').elements
+    assert any(part.spec == {'pt': 'NA'} for part in parts)
+    assert all(part.file_count == part.record_count == -1 for part in parts)
     for marker in ['NA', None]:
         reader = table.new_read_builder().with_partition_filter({'pt': marker})
-        entry, = reader.new_scan().list_partition_entries()
-        assert entry.spec == {'pt': 'NA'}
-        assert entry.file_count == entry.record_count == -1
         split, = reader.new_scan().plan().splits()
         assert split.partition() == {'pt': 'NA'}
         assert split_partition(split).to_dict() == {'pt': None}
@@ -370,8 +384,8 @@ def test_format_default_partition_filter(tmp_path, value):
 
 def test_format_ray_tasks_share_commit_identity(tmp_path):
     pytest.importorskip("ray")
-    from pypaimon.table.format.format_commit_message import FormatTableCommitMessage
-    from pypaimon.write.ray_datasink import PaimonDatasink
+    from pypaimon.execution.python.write.format_commit_message import FormatTableCommitMessage
+    from pypaimon.ray.datasink import PaimonDatasink
 
     table = _format_table(tmp_path, pa.schema([('id', pa.int64())]))
     sink = PaimonDatasink(table)

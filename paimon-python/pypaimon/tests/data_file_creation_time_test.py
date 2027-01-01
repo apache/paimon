@@ -139,7 +139,11 @@ try:
                 commit.commit(messages)
             callback.call.assert_called_once()
             entries = callback.call.call_args[0][0].commit_entries
-            assert sorted(entry.file.creation_time.get_millisecond() for entry in entries) == [
+            if sys.argv[2] == 'true':
+                times = [round(entry.file.creation_time.timestamp() * 1000) for entry in entries]
+            else:
+                times = [entry.file.creation_time.get_millisecond() for entry in entries]
+            assert sorted(times) == [
                 earlier.get_millisecond(), timestamp.get_millisecond()]
             assert captured[-1][0]['recordCount'] == 2
             assert captured[-1][0]['fileCount'] == 2

@@ -116,7 +116,7 @@ def test_write_and_incremental_scans_keep_l0(tmp_path, engine, dv):
     _write(table, [{'id': 1, 'v': 'updated'}, {'id': 2, 'v': 'new'}], 200)
     scan = table.new_read_builder().new_scan()
     assert sum(len(split_files(split)) for split in scan.plan().splits()) == 1
-    assert sum(len(split_files(split)) for split in scan.plan_all().splits()) == 2
+    assert sum(len(split_files(split)) for split in scan.plan(all_files=True).splits()) == 2
     assert sum(len(split_files(split)) for split in scan.plan().splits()) == 1
     incremental = table.copy({'incremental-between-timestamp': '100,200'})
     plan = incremental.new_read_builder().new_scan().plan()
@@ -136,7 +136,8 @@ def test_copy_can_disable_persisted_merge_on_read(tmp_path, override):
 
 @pytest.mark.parametrize('engine,dv', [('first-row', False), ('deduplicate', True)])
 def test_listing_partitions_includes_level_zero_without_changing_batch_scan(tmp_path, engine, dv):
-    from pypaimon.execution.python.catalog.catalog import list_partitions_from_file_system
+    from pypaimon.tests.table_utils import partition_rows
+    from pypaimon.table.source.split import split_partition
 
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
@@ -149,9 +150,11 @@ def test_listing_partitions_includes_level_zero_without_changing_batch_scan(tmp_
     _write(table, [{'id': 1, 'v': 'base'}], 100, level=1)
     _write(table, [{'id': 2, 'v': 'pending'}], 200)
     scan = table.new_read_builder().new_scan()
-    assert len(scan.plan().splits()) == 1
-    assert [entry.spec['v'] for entry in scan.list_partition_entries()] == ['base']
-    assert sorted(part.spec['v'] for part in list_partitions_from_file_system(table).elements) == ['base', 'pending']
+    split, = scan.plan().splits()
+    assert split_partition(split).values == ['base']
+    assert sorted(row['partition'] for row in partition_rows(table)) == ['v=base', 'v=pending']
+    parts = catalog.list_partitions_paged('default.parts').elements
+    assert sorted(part.spec['v'] for part in parts) == ['base', 'pending']
     assert len(scan.plan().splits()) == 1
 
 
@@ -168,6 +171,6 @@ def test_first_row_streaming_and_overwrite_see_uncompacted_files(tmp_path):
 
     _write(table, [{'id': 2, 'v': 'after'}], 200, overwrite=True)
     builder = table.new_read_builder()
-    plan = builder.new_scan().plan_all()
+    plan = builder.new_scan().plan(all_files=True)
     assert sum(len(split_files(split)) for split in plan.splits()) == 1
     assert builder.new_read().to_arrow(plan.splits()).to_pylist() == [{'id': 2, 'v': 'after'}]

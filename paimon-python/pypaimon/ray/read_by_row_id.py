@@ -37,7 +37,7 @@ from pypaimon.ray.data_evolution_merge_join import (
     distributed_read_by_row_id,
 )
 from pypaimon.table.table import Table
-from pypaimon.write.row_input import normalize_row_ids
+from pypaimon.execution.common.row_id import normalize_arrow_row_ids
 from pypaimon.ray.partitioning import (
     _estimate_dataset_num_rows,
     _estimate_dataset_size_bytes,
@@ -136,7 +136,7 @@ def read_by_row_id(
         raise ValueError(
             "read_by_row_id does not accept a table-name source; pass a ray.data."
             "Dataset / pyarrow.Table / pandas.DataFrame carrying the target row ids.")
-    source_ds = _normalize_source(row_ids, catalog_options)
+    source_ds = _normalize_source(row_ids)
     estimated_size_bytes = None
     estimated_num_rows = None
     data_context = None
@@ -152,7 +152,7 @@ def read_by_row_id(
     def _project_rid(batch: pa.Table) -> pa.Table:
         if src_rid_col not in batch.column_names:
             raise ValueError(f"row_ids source is missing the {src_rid_col!r} column.")
-        ids = normalize_row_ids(batch.column(src_rid_col)) if batch.num_rows else pa.array([], type=pa.int64())
+        ids = normalize_arrow_row_ids(batch.column(src_rid_col)) if batch.num_rows else pa.array([], type=pa.int64())
         return pa.table({rid: ids})
 
     rid_ds = source_ds.map_batches(_project_rid, batch_format="pyarrow")
@@ -162,7 +162,7 @@ def read_by_row_id(
     if base is not None and dynamic_options and any(k in dynamic_options for k in SCAN_KEYS):
         # A pre-row-tracking snapshot has files without row ids; fail clearly here rather
         # than deep in the planner (the persisted-table check above cannot see this).
-        base_schema = table.metadata_reader().schema(base.schema_id)
+        base_schema = table.schema_manager.get_schema(base.schema_id)
         if table.schema().id != base_schema.id:
             raise ValueError(
                 "The time-travel schema changed while resolving the read snapshot; "

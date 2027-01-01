@@ -23,7 +23,7 @@ from datetime import datetime
 
 from pypaimon.consumer.consumer import Consumer
 from pypaimon.execution.python.consumer_manager import PythonConsumerManager
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 
 
 class ConsumerManagerTest(unittest.TestCase):

@@ -29,11 +29,14 @@ from pypaimon.function.function_definition import (
 )
 from pypaimon.management.column_mask import ColumnMask
 from pypaimon.management.data_policy import DataPolicy
+from pypaimon.management.list_permissions_request import ListPermissionsRequest
+from pypaimon.management.list_policies_request import ListPoliciesRequest
 from pypaimon.management.permission_assignment import PermissionAssignment
 from pypaimon.management.permission_columns import PermissionColumns
 from pypaimon.management.permission_resource import PermissionResource
+from pypaimon.management.policy_type import PolicyType
 from pypaimon.management.row_filter import RowFilter
-from pypaimon.schema.data_types import DataField, DataTypeParser
+from pypaimon.execution.native.schema import data_fields
 
 if TYPE_CHECKING:
     import pypaimon_rust as rust
@@ -90,9 +93,7 @@ def native_function(database: str, value: Function) -> 'rust.Function':
 
 def function(value: 'rust.Function') -> FunctionImpl:
     def fields(params):
-        return None if params is None else [
-            DataField(f.id(), f.name(), DataTypeParser.parse_data_type(f.data_type()),
-                      f.description(), f.default_value()) for f in params]
+        return None if params is None else data_fields(params)
 
     return FunctionImpl(
         identifier(value.identifier), fields(value.input_params), fields(value.return_params),
@@ -142,9 +143,11 @@ def semantic_view(value: 'rust.SemanticView') -> SemanticView:
     return SemanticView(value.name, SemanticViewDefinition(definition.format, definition.content))
 
 
-def native_resource(value: PermissionResource) -> 'rust.PermissionResource':
+def native_resource(value: Union[PermissionResource, 'rust.PermissionResource']) -> 'rust.PermissionResource':
     import pypaimon_rust as rust
 
+    if isinstance(value, rust.PermissionResource):
+        return value
     kind = rust.ResourceType(value.get_type().name)
     return rust.PermissionResource(
         kind, value.get_database(), value.get_table(), value.get_function(), value.get_view())
@@ -154,9 +157,21 @@ def _resource(value: 'rust.PermissionResource') -> PermissionResource:
     return PermissionResource(value.resource_type.name, value.database, value.table, value.function, value.view)
 
 
-def native_assignment(value: PermissionAssignment) -> 'rust.PermissionAssignment':
+def native_permission_request(request: ListPermissionsRequest) -> 'rust.ListPermissionsRequest':
     import pypaimon_rust as rust
 
+    if not isinstance(request, ListPermissionsRequest):
+        raise TypeError("Expected a PyPaimon ListPermissionsRequest.")
+    return rust.ListPermissionsRequest(
+        native_resource(request._resource), request.get_principal(), request._access,
+        request.get_max_results(), request.get_page_token())
+
+
+def native_assignment(value: Union[PermissionAssignment, 'rust.PermissionAssignment']) -> 'rust.PermissionAssignment':
+    import pypaimon_rust as rust
+
+    if isinstance(value, rust.PermissionAssignment):
+        return value
     columns = value.get_columns()
     if columns is not None:
         names = columns.get_column_names()
@@ -170,12 +185,32 @@ def assignment(value: 'rust.PermissionAssignment') -> PermissionAssignment:
     columns = value.columns
     if columns is not None:
         columns = PermissionColumns(columns.column_names, columns.excluded_column_names)
-    return PermissionAssignment(_resource(value.resource), value.access, value.principal, columns, value.expire_time)
+    return PermissionAssignment._from_response_fields(
+        _resource(value.resource), value.access, value.principal, columns, value.expire_time)
 
 
-def native_policy(value: DataPolicy) -> 'rust.DataPolicy':
+def native_policy_type(value: Union[PolicyType, 'rust.PolicyType']) -> 'rust.PolicyType':
     import pypaimon_rust as rust
 
+    return value if isinstance(value, rust.PolicyType) else rust.PolicyType(value.name)
+
+
+def native_policy_request(request: ListPoliciesRequest) -> 'rust.ListPoliciesRequest':
+    import pypaimon_rust as rust
+
+    if not isinstance(request, ListPoliciesRequest):
+        raise TypeError("Expected a PyPaimon ListPoliciesRequest.")
+    kind = request.get_type()
+    return rust.ListPoliciesRequest(
+        native_resource(request.get_resource()), native_policy_type(kind) if kind is not None else None,
+        request.get_principal(), request.get_column(), request.get_max_results(), request.get_page_token())
+
+
+def native_policy(value: Union[DataPolicy, 'rust.DataPolicy']) -> 'rust.DataPolicy':
+    import pypaimon_rust as rust
+
+    if isinstance(value, rust.DataPolicy):
+        return value
     row = value.get_row_filter()
     mask = value.get_column_mask()
     return rust.DataPolicy(native_resource(value.get_resource()), value.get_principal(),

@@ -17,6 +17,7 @@
 
 """Resolve the minimum and maximum column values for each planned split."""
 
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.schema.data_types import PyarrowFieldParser
 
 
@@ -35,7 +36,7 @@ def _manifest_files(table, snapshot_id):
     import logging
     try:
         snapshot = table.snapshot(snapshot_id)
-        entries = table.manifest_file_reader().read_snapshot(snapshot, drop_stats=False)
+        entries = ManifestFileManager(table).read_snapshot(snapshot, drop_stats=False)
     except Exception as error:
         logging.getLogger(__name__).warning("Manifest stats unavailable (%s)", error)
         return ()

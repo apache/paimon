@@ -19,7 +19,7 @@ import dataclasses
 
 from pypaimon.changelog import Changelog, ChangelogManager
 from pypaimon.execution.python.changelog_manager import PythonChangelogManager
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.snapshot.snapshot import Snapshot
 
 

@@ -19,6 +19,7 @@ from typing import List, Optional
 
 import pyarrow
 
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.read.system.files import _render_partition
 
 
@@ -30,7 +31,7 @@ def build_rows(table, predicate) -> pyarrow.Table:
     if snapshot is None:
         return _empty_table()
 
-    entries = table.manifest_file_reader().read_snapshot(snapshot, drop_stats=True)
+    entries = ManifestFileManager(table).read_snapshot(snapshot)
 
     _NULL = object()
 

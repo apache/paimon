@@ -67,6 +67,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
 import static org.apache.paimon.predicate.PredicateBuilder.and;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -272,12 +273,12 @@ class RawFileSplitReadTest {
                 new FlushingFileFormat(table.coreOptions().fileFormatString()) {
                     @Override
                     public FormatReaderFactory createReaderFactory(
-                            RowType dataSchemaRowType,
+                            Supplier<RowType> dataSchemaSupplier,
                             RowType projectedRowType,
                             List<Predicate> filters) {
                         readerFactoryCreations.incrementAndGet();
                         return super.createReaderFactory(
-                                dataSchemaRowType, projectedRowType, filters);
+                                dataSchemaSupplier, projectedRowType, filters);
                     }
                 };
         RawFileSplitRead read =

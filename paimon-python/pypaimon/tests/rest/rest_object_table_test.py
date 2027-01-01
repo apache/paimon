@@ -103,6 +103,7 @@ class RESTObjectTableTest(RESTBaseTest):
         self.assertEqual(len(splits), 1)
         if isinstance(table, ObjectTable):
             self.assertIsInstance(splits[0], ObjectSplit)
+            self.assertEqual(scan.plan(all_files=True).splits(), splits)
         else:
             self.assertTrue(is_native_split(splits[0]))
 

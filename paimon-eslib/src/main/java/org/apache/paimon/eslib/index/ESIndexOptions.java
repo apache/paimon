@@ -174,6 +174,12 @@ public class ESIndexOptions {
         return vector ? toPaimonVectorMetric(resolveVectorMetric(field.name(), options)) : null;
     }
 
+    static String vectorMetric(FieldIndexConfig config) {
+        return config != null && config.indexType() == FieldIndexConfig.IndexType.VECTOR
+                ? toPaimonVectorMetric(config.metric())
+                : null;
+    }
+
     /** Maps an ESLib/Lucene vector metric name to Paimon's exact-search metric vocabulary. */
     static String toPaimonVectorMetric(String metric) {
         String normalized = metric == null ? "l2" : metric.toLowerCase(Locale.ROOT);

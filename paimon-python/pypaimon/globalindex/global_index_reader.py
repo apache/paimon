@@ -17,10 +17,11 @@
 
 """Global index reader interface."""
 
-import threading
 from abc import ABC, abstractmethod
 from concurrent.futures import Future
 from typing import List, Optional
+
+from pypaimon.common.futures import collect_futures
 
 
 class FieldRef:
@@ -39,32 +40,6 @@ def _completed_future(value):
     return f
 
 
-def _collect_futures(futures):
-    """Collect futures in input order without blocking the caller."""
-    result = Future()
-    if not futures:
-        result.set_result([])
-        return result
-
-    remaining = [len(futures)]
-    lock = threading.Lock()
-
-    def on_done(_):
-        with lock:
-            remaining[0] -= 1
-            is_last = remaining[0] == 0
-        if not is_last:
-            return
-        try:
-            result.set_result([future.result() for future in futures])
-        except Exception as e:
-            result.set_exception(e)
-
-    for future in futures:
-        future.add_done_callback(on_done)
-    return result
-
-
 class GlobalIndexReader(ABC):
     """Index reader for global index. All visit methods return Future[Optional[GlobalIndexResult]]."""
 
@@ -77,7 +52,7 @@ class GlobalIndexReader(ABC):
         """Fan out asynchronously; result ``i`` maps to ``vectors[i]``."""
         singles = [self.visit_vector_search(batch_vector_search.for_index(i))
                    for i in range(batch_vector_search.vector_count)]
-        return _collect_futures(singles)
+        return collect_futures(singles)
 
     def visit_full_text_search(self, full_text_search: 'FullTextSearch') -> 'Future[Optional[GlobalIndexResult]]':
         raise NotImplementedError("Full-text search not supported by this reader")
@@ -107,19 +82,3 @@ class GlobalIndexReader(ABC):
     @abstractmethod
     def close(self) -> None:
         pass
-
-
-class _BatchVectorReader(GlobalIndexReader):
-    """Normalize single and batched queries before opening an index file."""
-
-    def visit_vector_search(self, vector_search):
-        return _completed_future(self._search([vector_search.vector], vector_search)[0])
-
-    def visit_batch_vector_search(self, batch_vector_search):
-        return _completed_future(self._search(batch_vector_search.vectors, batch_vector_search))
-
-    def _search(self, vectors, query):
-        if query.include_row_ids is not None and query.include_row_ids.is_empty():
-            return [None] * len(vectors)
-        self._ensure_loaded()
-        return self._run_search(vectors, query.limit, query.include_row_ids, query.options)

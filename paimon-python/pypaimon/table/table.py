@@ -25,8 +25,6 @@ if TYPE_CHECKING:
     from pypaimon.table.source import ReadBuilder
     from pypaimon.common.file_io import FileIO
     from pypaimon.common.identifier import Identifier
-    from pypaimon.manifest.reader import ManifestListReader, ManifestFileReader, IndexManifestFileReader
-    from pypaimon.table.metadata_reader import TableMetadataReader
     from pypaimon.read.stream_read_builder import StreamReadBuilder
     from pypaimon.schema.data_types import DataField, RowType
     from pypaimon.schema.table_schema import TableSchema
@@ -36,7 +34,6 @@ if TYPE_CHECKING:
     from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilder
     from pypaimon.table.source.vector_search_builder import VectorSearchBuilder
     from pypaimon.tag.tag import Tag
-    from pypaimon.write.write_builder import StreamWriteBuilder
 
 
 class TableOptions(CoreOptions):
@@ -83,38 +80,6 @@ class Table(ABC):
     @property
     def total_buckets(self):
         return self.options.get(CoreOptions.BUCKET)
-
-    def _init_from_schema(self, file_io, identifier, table_path, table_schema):
-        self.file_io = file_io
-        self.identifier = identifier
-        self.table_path = table_path
-
-        self._set_schema(table_schema)
-
-    def _set_schema(self, table_schema):
-        self.table_schema = table_schema
-        self.fields = table_schema.fields
-        self.field_names = [field.name for field in table_schema.fields]
-        self.field_dict = {field.name: field for field in self.fields}
-        self.primary_keys = table_schema.primary_keys
-        self.primary_keys_fields = [self.field_dict[name] for name in self.primary_keys]
-        self.partition_keys = table_schema.partition_keys
-        self.partition_keys_fields = [self.field_dict[name] for name in self.partition_keys]
-        self.trimmed_primary_keys = [pk for pk in self.primary_keys if pk not in self.partition_keys]
-        self.trimmed_primary_keys_fields = [self.field_dict[name] for name in self.trimmed_primary_keys]
-
-        self.options = TableOptions(table_schema.options)
-        self.cross_partition_update = self.table_schema.cross_partition_update()
-        self.is_primary_key_table = bool(self.primary_keys)
-
-    @staticmethod
-    def _path_identifier(table_path: str) -> "Identifier":
-        from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH, Identifier, UNKNOWN_DATABASE
-        parent, _, name = table_path.rpartition("/")
-        directory = parent.rsplit("/", 1)[-1]
-        database = directory[:-3] if directory.endswith(".db") else UNKNOWN_DATABASE
-        # A directory component is a literal table name, even if it contains '$branch_'.
-        return Identifier(database, name, branch=DEFAULT_MAIN_BRANCH)
 
     def current_branch(self) -> str:
         """Get the current branch name from the identifier."""
@@ -182,7 +147,7 @@ class Table(ABC):
 
     def snapshot(self, snapshot_id: int) -> "Snapshot":
         """Return the requested snapshot or raise ValueError if it does not exist."""
-        snapshot = self.metadata_reader().snapshot(snapshot_id)
+        snapshot = self.snapshot_manager().get_snapshot_by_id(snapshot_id)
         if snapshot is None:
             raise ValueError(f"Snapshot {snapshot_id} not found for table '{self.full_name()}'.")
         return snapshot
@@ -203,18 +168,15 @@ class Table(ABC):
         """Pin the resolved snapshot while retaining the current read schema."""
         raise self._unsupported("snapshot pinning")
 
-    def metadata_reader(self) -> "TableMetadataReader":
-        """Access versioned schemas, retained snapshots and physical metadata."""
-        raise self._unsupported("physical metadata inspection")
-
-    def manifest_list_reader(self) -> "ManifestListReader":
-        raise self._unsupported("manifest list reads")
-
-    def manifest_file_reader(self) -> "ManifestFileReader":
-        raise self._unsupported("manifest file reads")
-
-    def index_manifest_file_reader(self) -> "IndexManifestFileReader":
-        raise self._unsupported("index manifest reads")
+    def snapshot_view(self, snapshot_id: Optional[int]):
+        """An explicit version selects historical fields. Pinning alone keeps the table schema."""
+        table = self
+        snapshot = table.latest_snapshot() if snapshot_id is None else table.snapshot(snapshot_id)
+        if snapshot_id is not None and snapshot.schema_id != table.schema().id:
+            if snapshot.schema_id is None:
+                raise ValueError(f"Snapshot {snapshot.id} does not contain a schema ID.")
+            table = table._with_snapshot_schema(snapshot)
+        return snapshot, table._copy_with_snapshot(snapshot)
 
     def rollback_to(self, target: Union[int, str]) -> None:
         """Roll back to a snapshot ID or tag name."""
@@ -294,37 +256,33 @@ class Table(ABC):
     def new_batch_write_builder(self) -> "BatchWriteBuilder":
         raise self._unsupported("batch write")
 
-    def new_stream_write_builder(self) -> "StreamWriteBuilder":
+    def new_stream_write_builder(self):
         self._require_file_store("stream write")
-        from pypaimon.write.write_builder import StreamWriteBuilder
-        return StreamWriteBuilder(self)
+        return self._write.stream_write_builder(self)
 
     def new_full_text_search_builder(self) -> "FullTextSearchBuilder":
         self._require_file_store("full-text search")
-        from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
+        from pypaimon.execution.common.search_builders import FullTextSearchBuilderImpl
         return FullTextSearchBuilderImpl(self)
 
     def new_vector_search_builder(self) -> "VectorSearchBuilder":
         self._require_file_store("vector search")
-        from pypaimon.table.source.vector_search_builder import VectorSearchBuilderImpl
+        from pypaimon.execution.common.search_builders import VectorSearchBuilderImpl
         return VectorSearchBuilderImpl(self)
 
     def new_hybrid_search_builder(self) -> "HybridSearchBuilder":
         self._require_file_store("hybrid search")
-        from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilderImpl
+        from pypaimon.execution.common.search_builders import HybridSearchBuilderImpl
         return HybridSearchBuilderImpl(self)
 
     def new_batch_vector_search_builder(self) -> "BatchVectorSearchBuilder":
         self._require_file_store("batch vector search")
-        from pypaimon.table.source.batch_vector_search_builder import BatchVectorSearchBuilderImpl
+        from pypaimon.execution.common.search_builders import BatchVectorSearchBuilderImpl
         return BatchVectorSearchBuilderImpl(self)
 
     def new_postpone_fixed_bucket_write_builder(self):
         self._require_file_store("postponed bucket writes")
-        from pypaimon.write.postpone_batch_table_write import (
-            PostponeFixedBucketWriteBuilder,
-        )
-        return PostponeFixedBucketWriteBuilder(self)
+        return self._write.postpone_write_builder(self)
 
     def create_global_index(self, index_column, index_type: str = "btree",
                             partition_filter=None, partitions=None,
@@ -346,16 +304,16 @@ class Table(ABC):
                                  partitions=partitions, dry_run=dry_run)
 
     def consumer_manager(self):
-        return self.metadata_reader().consumer_manager()
+        raise self._unsupported("consumers")
 
     def snapshot_manager(self):
-        return self.metadata_reader().snapshot_manager()
+        raise self._unsupported("snapshots")
 
     def tag_manager(self):
-        return self.metadata_reader().tag_manager()
+        raise self._unsupported("tags")
 
     def changelog_manager(self):
-        return self.metadata_reader().changelog_manager()
+        raise self._unsupported("changelogs")
 
     def new_snapshot_commit(self):
-        return self.metadata_reader().new_snapshot_commit()
+        raise self._unsupported("snapshot commits")

@@ -51,12 +51,13 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.table_utils import python_schema
 from pypaimon import CatalogFactory, Schema
 from pypaimon.tests.split_utils import split_bucket
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
-from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
+from pypaimon.execution.python.manifest.manifest_file_meta import ManifestFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.execution.python.read.scanner.bucket_select_converter import (MAX_VALUES, create_bucket_selector)
 from pypaimon.schema.data_types import AtomicType, DataField
@@ -655,7 +656,7 @@ class BucketPruningIntegrationTest(unittest.TestCase):
         """Use the writer's RowKeyExtractor to compute the bucket(s) the
         rows for ``ids`` were written into. Cross-check against the
         reader's selector — divergence indicates read/write hash drift."""
-        ext = FixedBucketRowKeyExtractor(table.table_schema)
+        ext = FixedBucketRowKeyExtractor(python_schema(table))
         pa_schema = pa.schema([
             pa.field('id', pa.int64(), nullable=False),
             (value_field, pa.int64()),
@@ -786,6 +787,7 @@ class BucketPruningIntegrationTest(unittest.TestCase):
         self.assertEqual(opened_manifests, expected_files)
         self.assertEqual(got, [{'id': 0, 'val': 0}])
 
+    @pytest.mark.usefixtures("python_catalog")
     def test_manifest_bucket_pruning_keeps_unknown_metadata(self):
         table = self._create_pk_table('manifest_bucket_fallback')
         predicate = table.new_read_builder().new_predicate_builder().equal('id', 0)
@@ -1003,7 +1005,7 @@ class BucketPruningPropertyTest(unittest.TestCase):
     @staticmethod
     def _expected_buckets(table, keys) -> set:
         """Independent oracle: writer's bucket placement for the given keys."""
-        ext = FixedBucketRowKeyExtractor(table.table_schema)
+        ext = FixedBucketRowKeyExtractor(python_schema(table))
         pa_schema = pa.schema([
             pa.field('k', pa.int64(), nullable=False),
             ('v', pa.int64()),

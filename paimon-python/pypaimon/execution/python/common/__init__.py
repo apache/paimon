@@ -14,10 +14,3 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-
-try:
-    from functools import cached_property
-except ImportError:  # Python 3.6 and 3.7
-    from cached_property import cached_property
-
-__all__ = ['cached_property']

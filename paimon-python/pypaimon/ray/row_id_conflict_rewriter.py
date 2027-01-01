@@ -27,9 +27,10 @@ from dataclasses import dataclass
 from typing import List, Optional, Sequence
 
 from pypaimon.table.source.plan import is_native_plan, plan_snapshot_id
-from pypaimon.write import commit_options
+from pypaimon.execution.common import commit_options
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.write.row_id_conflict import RowIdExistenceConflict, RowIdRewriteGroup, message_snapshot
+from pypaimon.execution.common.row_id import message_snapshot
+from pypaimon.execution.common.row_id import RowIdExistenceConflict
 from pypaimon.table.sink import BatchCommitMessage
 
 logger = logging.getLogger(__name__)
@@ -220,7 +221,7 @@ def _check_commit_deadline(deadline):
 
 def _rewrite_group(
         table,
-        group: RowIdRewriteGroup,
+        group,
         *,
         num_partitions: Optional[int],
         ray_remote_args=None,
@@ -233,7 +234,6 @@ def _rewrite_group(
     from pypaimon.ray.partitioning import _resolve_num_partitions
     from pypaimon.ray.datasource import RayDatasource
     from pypaimon.ray.split_provider import PreResolvedSplitProvider
-    from pypaimon.schema.data_types import PyarrowFieldParser
 
     read_type = [SpecialFields.ROW_ID] + [table.field_dict[name] for name in group.columns]
     provider = PreResolvedSplitProvider(table, group.staged, read_type)
@@ -256,7 +256,7 @@ def _rewrite_group(
     messages, rewritten_rows, _ = distributed_update_apply(
         staged_updates,
         table,
-        PyarrowFieldParser.from_paimon_schema(read_type),
+        provider.arrow_schema(),
         num_partitions=num_partitions,
         ray_remote_args=ray_remote_args,
         base_snapshot_id=plan_snapshot_id(group.current),
