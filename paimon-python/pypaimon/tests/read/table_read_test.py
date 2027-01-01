@@ -101,6 +101,16 @@ def _id_batch(values):
         [pa.array(values, type=pa.int32())], names=['id'])
 
 
+@pytest.mark.parametrize('projection', ['default', 'empty', 'all'])
+def test_prepare_read_distinguishes_default_and_explicit_fields(projection):
+    read = _table_read()
+    fields = {'default': None, 'empty': [], 'all': read.table.fields}[projection]
+    read.read_type = fields
+    builder = read.table._native.new_read_builder.return_value
+    native_read_api.prepare_read(read)
+    builder.with_read_type.assert_called_once_with(fields)
+
+
 def test_extract_array_skips_mask_for_valid_parent():
     parent = pa.array([
         {'value': 1},
@@ -146,7 +156,7 @@ def _read_projected(read, split, batch):
     builder.with_include_row_kind.return_value = builder
     result = read.to_arrow([split])
     stream.project.assert_called_once_with(read.output_projection.columns, row_kind_name=kind)
-    builder.with_read_type.assert_called_once_with(None if read.read_type is read.table.fields else read.read_type)
+    builder.with_read_type.assert_called_once_with(read.read_type)
     builder.with_include_row_kind.assert_called_once_with(read.include_row_kind)
     return result
 
@@ -436,7 +446,7 @@ def test_read_bridge_transports_current_ordered_api(ordered, nullable):
     assert result is reader.read_arrow.return_value
     result.project.assert_not_called()
     builder.with_limit.assert_called_once_with(2)
-    builder.with_read_type.assert_called_once_with(None if read.read_type is read.table.fields else read.read_type)
+    builder.with_read_type.assert_called_once_with(read.read_type)
     assert read.table.fields[0].type.nullable == nullable
     reader.read_arrow.assert_called_once_with(
         splits, parallelism=2, ordered=bool(ordered), blob_parallelism=None, include_row_kind=False)

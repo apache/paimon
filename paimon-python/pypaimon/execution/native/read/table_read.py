@@ -29,14 +29,14 @@ from pypaimon.execution.native.schema import arrow_schema
 
 def prepare_read(read):
     builder = new_read_builder(read.table, predicate=read.predicate, limit=read.limit, update_read=read.update_read)
-    builder.with_read_type(None if read.read_type is read.table.fields else read.read_type)
+    builder.with_read_type(read.read_type)
     return builder.with_include_row_kind(read.include_row_kind).new_read()
 
 
 def project_reader(reader, read, *, internal_rows=False):
     columns = read.output_projection.columns if read.output_projection is not None else None
     kind = 'rowkind' if internal_rows else ROW_KIND_COLUMN if read.include_row_kind else None
-    if kind is None and (columns is None or columns == [(f.name, [f.name]) for f in read.read_type]):
+    if kind is None and (columns is None or columns == [(f.name, [f.name]) for f in read.fields]):
         return reader
     return reader.project(columns, row_kind_name=kind)
 
@@ -83,16 +83,17 @@ def read_row_ids(read, plan, row_ids, *, blob_parallelism=None):
 
 def schema_for_read(read):
     from pypaimon_rust import TableType
-    return arrow_schema(read.read_type, runtime=read.table.table_type is not TableType.OBJECT_TABLE)
+    fields = read.table.schema().fields if read.read_type is None else read.read_type
+    return arrow_schema(fields, runtime=read.table.table_type is not TableType.OBJECT_TABLE)
 
 
 def read_rows(read, splits, parallelism=1):
     from pypaimon.execution.native.read.row_iterator import native_rows
     from pypaimon.common.read_projection import output_fields
 
-    fields = output_fields(read.read_type, read.output_projection)
     if not splits or (isinstance(splits, SplitPlan) and not splits.splits()):
         return iter(())
+    fields = output_fields(read.fields, read.output_projection)
     # InternalRow carries row kind separately from projected fields.
     batches = read_batches(read, splits, parallelism=parallelism, ordered=True, internal_rows=True)
 

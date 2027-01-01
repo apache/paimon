@@ -129,9 +129,9 @@ def _scalar_rows(dataset, read, splits, files, key):
     from pypaimon.execution.python.read.reader.format_pyarrow_reader import (
         _DecodedRowGroupCache, _FileFormatDatasetCache)
 
-    if len(read.read_type) > 8 or any(
+    if len(read.fields) > 8 or any(
             not isinstance(f.type, AtomicType) or f.type.type not in ('INT', 'BIGINT')
-            for f in read.read_type):
+            for f in read.fields):
         return read.to_arrow(splits, blob_parallelism=dataset._blob_parallelism).to_pylist()
 
     # The range session has already reset inherited state after a fork.
@@ -191,7 +191,7 @@ def try_read_blob_batch(dataset, splits, row_ids):
     read = dataset.table_read
     parallelism = dataset._blob_parallelism
     options = read.table.options
-    fields = read.read_type
+    fields = read.fields
     if (options.query_auth_enabled or options.get(py_options.READ_PARALLELISM) is not None
             or read._execution.output_projection is not None
             or any(not _batch_field_supported(f.type) for f in fields)
@@ -245,7 +245,7 @@ def preload_torch_descriptors(dataset, max_bytes):
 
     read = dataset.table_read
     options = read.table.options
-    fields = list(read.read_type)
+    fields = list(read.fields)
     names = [f.name for f in fields]
     blobs = blob_field_indices(fields)
     if (len(blobs) != 1 or len(set(names)) != len(names)

@@ -18,19 +18,11 @@
 """Translate logical fields for Rust readers and writers."""
 
 from pypaimon.schema.data_types import DataField, DataTypeParser
-from pypaimon.schema.table_schema import TableSchema
 
 
 def data_fields(fields):
     return [DataField(f.id, f.name, DataTypeParser.parse_data_type(f.data_type()),
                       f.description, f.default_value) for f in fields]
-
-
-def public_schema(schema, options):
-    return TableSchema(version=schema.version, id=schema.id, fields=data_fields(schema.fields),
-                       highest_field_id=schema.highest_field_id, partition_keys=schema.partition_keys,
-                       primary_keys=schema.primary_keys, options=options, comment=schema.comment,
-                       time_millis=schema.time_millis)
 
 
 def arrow_schema(fields, *, runtime=False):

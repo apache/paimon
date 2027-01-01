@@ -116,7 +116,7 @@ class FileStoreTableTest(unittest.TestCase):
                 CoreOptions.SCAN_SNAPSHOT_ID.key(): "1",
             })
 
-        self.assertEqual(current_schema.fields, copied_table.table_schema.fields)
+        self.assertEqual(self.table.fields, copied_table.fields)
         self.assertEqual(current_schema.id, copied_table.table_schema.id)
         self.assertEqual(
             "1",

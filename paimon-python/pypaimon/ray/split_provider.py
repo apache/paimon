@@ -192,9 +192,8 @@ def _resolved_reader(**options):
 class CatalogSplitProvider(SplitProvider):
     """Plan splits from a fully-qualified table identifier and catalog options.
 
-    Resolves the catalog and the table lazily on first access, then runs a
-    single ``ReadBuilder`` plan to populate splits + read type together. The
-    same provider should be reused across calls — the planning is cached.
+    Resolve the table and plan once. Keep the configured builder so a full
+    scan can reach the worker without materializing Python fields.
     """
 
     def __init__(
@@ -248,7 +247,6 @@ class CatalogSplitProvider(SplitProvider):
         self._for_merge = for_merge
         self._table_cached = None
         self._splits_cached = None
-        self._read_type_cached = None
         self._read_builder = None
 
     def _ensure_table(self):
@@ -275,7 +273,7 @@ class CatalogSplitProvider(SplitProvider):
         return self._table_cached
 
     def _ensure_planned(self):
-        if self._splits_cached is not None and self._read_type_cached is not None:
+        if self._splits_cached is not None:
             return
         rb = self._ensure_table().new_read_builder()
         if self._for_merge:
@@ -286,7 +284,6 @@ class CatalogSplitProvider(SplitProvider):
             rb = rb.with_projection(self._projection)
         if self._limit is not None:
             rb = rb.with_limit(self._limit)
-        self._read_type_cached = rb.read_type()
         self._read_builder = rb
         self._splits_cached = resolve_read_input(rb.new_scan().plan())
 
@@ -307,7 +304,7 @@ class CatalogSplitProvider(SplitProvider):
 
     def read_type(self):
         self._ensure_planned()
-        return self._read_type_cached
+        return self._read_builder.read_type()
 
     def output_projection(self):
         self._ensure_planned()

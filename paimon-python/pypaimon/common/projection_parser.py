@@ -77,7 +77,7 @@ def _normalize_sql_literals(expression: str) -> str:
 
 def parse_projection(table, projection):
     if projection is None:
-        return table.fields, None
+        return None, None
     fields = table_read_fields(table)
     if isinstance(projection, dict):
         return parse_expression_projection(fields, projection)

@@ -213,7 +213,7 @@ class PythonTableRead:
         self._requested_projection = request.output_projection
         self.table = request.table
         self._read_parallelism = self.table.options.get(py_options.READ_PARALLELISM)
-        self.read_type = request.read_type
+        self.read_type = request.fields
         self.output_projection = request.output_projection
         self.predicate = request.predicate
         file_projection.configure(self)
@@ -1126,7 +1126,7 @@ def _with_row_id(read):
     from pypaimon.read.table_read import TableRead
     from pypaimon.table.special_fields import SpecialFields
 
-    fields = list(read.read_type)
+    fields = list(read.fields)
     names = [field.name for field in fields]
     row_id = SpecialFields.ROW_ID
     if row_id.name not in names:
@@ -1149,7 +1149,7 @@ def read_row_ids(read, splits, row_ids, *, blob_parallelism=None):
 
     requested = pyarrow.array(row_ids, type=pyarrow.int64())
     name = SpecialFields.ROW_ID.name
-    if any(field.name == name for field in read.read_type):
+    if any(field.name == name for field in read.fields):
         # Temporal reads already carry the ID and a decoded row-group cache.
         data = read.to_arrow(splits, blob_parallelism=blob_parallelism)
         if read.output_projection is not None:
@@ -1169,4 +1169,4 @@ def to_arrow(read, splits, parallelism, blob_parallelism):
 
 
 def schema_for_read(read):
-    return read_arrow_schema(read.read_type)
+    return read_arrow_schema(read.fields)

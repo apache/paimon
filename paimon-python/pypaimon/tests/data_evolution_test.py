@@ -820,7 +820,7 @@ class DataEvolutionTest(unittest.TestCase):
         )
         table_read = rb_non_projected.new_read()
         splits = rb_non_projected.new_scan().plan().splits()
-        expected_output_arity = len(table_read.read_type)
+        expected_output_arity = len(table_read.fields)
         try:
             rows_from_iterator = list(table_read.to_iterator(splits))
         except ValueError as e:

@@ -606,7 +606,7 @@ class WhereParserScanTest(unittest.TestCase):
         shutil.rmtree(cls.tempdir, ignore_errors=True)
 
     def _scan_ids(self, where):
-        predicate = parse_where_clause(where, self.table.table_schema.fields)
+        predicate = parse_where_clause(where, self.table.fields)
         read_builder = self.table.new_read_builder().with_filter(predicate)
         splits = read_builder.new_scan().plan().splits()
         return read_builder.new_read().to_arrow(splits).column('id').to_pylist()
@@ -639,7 +639,7 @@ class WhereParserScanTest(unittest.TestCase):
         # parse_where_clause documents ValueError; a bad decimal must not leak
         # decimal.InvalidOperation past the CLI's `except ValueError`.
         with self.assertRaises(ValueError):
-            parse_where_clause("price = abc", self.table.table_schema.fields)
+            parse_where_clause("price = abc", self.table.fields)
 
     def test_date_equality_returns_matching_row(self):
         # DATE literal left as str raised in the arrow comparison kernel.

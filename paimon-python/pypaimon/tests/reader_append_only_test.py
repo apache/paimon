@@ -967,7 +967,7 @@ class AoReaderTest(unittest.TestCase):
             partition_keys=['pt'])
         self.catalog.create_table('default.test_isnull_pt_pred', schema, False)
         table = self.catalog.get_table('default.test_isnull_pt_pred')
-        fields = table.table_schema.fields  # predicate index is table-schema space
+        fields = table.fields  # predicate index is table-schema space
         row_null = GenericRow([1, None], fields, RowKind.INSERT)
         row_x = GenericRow([2, 'x'], fields, RowKind.INSERT)
 

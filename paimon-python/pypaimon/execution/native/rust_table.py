@@ -20,6 +20,7 @@
 
 from copy import copy
 
+from pypaimon.common import cached_property
 from pypaimon.execution.native.read.split_adapter import read_splits
 from pypaimon.execution.native.table import new_read_builder
 from pypaimon.read.read_builder import ReadBuilder
@@ -35,19 +36,14 @@ class RustTable(SchemaTable):
         self.table_type = native.table_type()
         schema = native.schema()
         if schema.options.get('query-auth.enabled', 'false') not in ('true', 'false'):
-            # Rust enforces the normalized flag. Keep the catalog spelling in the public options.
             native = native._with_catalog(None)
         self._native = native
-        self._public_schema = None
         self._init_from_schema(file_io, identifier, native.location(), schema)
 
-    @property
-    def table_schema(self):
-        # Python field consumers expect DataField.type and logical bucket keys.
-        from pypaimon.execution.native.schema import public_schema
-        if self._public_schema is None:
-            self._public_schema = public_schema(self.schema(), self.options())
-        return self._public_schema
+    @cached_property
+    def fields(self):
+        from pypaimon.execution.native.schema import data_fields
+        return data_fields(self.schema().fields)
 
     def _arrow_schema(self):
         return self.schema().to_arrow_schema()
@@ -66,6 +62,15 @@ class RustTable(SchemaTable):
 
     def schema(self):
         return self._native.schema()
+
+    @property
+    def table_schema(self):
+        schema = self.schema()
+        # The SDK normalizes this flag for execution. Keep the catalog spelling on the public view.
+        auth = self.options.to_map().get('query-auth.enabled')
+        if auth is not None:
+            schema.options['query-auth.enabled'] = auth
+        return schema
 
     def comment(self):
         return self.schema().comment
@@ -241,7 +246,7 @@ class RustTable(SchemaTable):
             return self
         view = copy(self)
         view._native = native
-        view._public_schema = None
+        view.__dict__.pop('fields', None)
         view._set_schema(schema)
         return view
 

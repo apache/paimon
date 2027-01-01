@@ -30,6 +30,7 @@ import pytest
 from pypaimon import Schema
 from pypaimon.ray.datasource import RayDatasource
 from pypaimon.ray.split_provider import CatalogSplitProvider, PreResolvedSplitProvider
+from pypaimon.read.read_builder import ReadBuilder
 
 
 def _provider():
@@ -245,7 +246,7 @@ def test_catalog_provider_pickle_retains_cached_plan_without_selecting_an_execut
     table = SimpleNamespace(identifier='default.data')
     provider._table_cached = table
     provider._splits_cached = []
-    provider._read_type_cached = []
+    provider._read_builder = ReadBuilder(table).with_read_type([])
     restored = pickle.loads(pickle.dumps(provider))
     assert type(restored) is CatalogSplitProvider
     assert restored.table().identifier == 'default.data'

@@ -68,10 +68,11 @@ class _ReadOptions:
 
     def with_projection(
         self: _Builder,
-        projection: Union[List[str], Dict[str, str]],
+        projection: Optional[Union[List[str], Dict[str, str]]],
     ) -> _Builder:
         """Project columns, nested ROW fields, MAP values or VARIANT expressions.
 
+        None restores the default full read.
         Lists retain column, nested ROW and MAP-key projection semantics.
         A mapping assigns output names to source columns or float32
         ``variant_get`` / ``try_variant_get`` expressions. Variant
@@ -112,7 +113,7 @@ class _ReadOptions:
         return TableRead(
             table=self.table,
             predicate=self._predicate,
-            read_type=self.table.fields if self._read_type is None else self.read_type(),
+            read_type=None if self._read_type is None else self.read_type(),
             output_projection=self._output_projection,
             include_row_kind=self._include_row_kind,
             limit=self._limit,

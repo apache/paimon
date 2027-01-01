@@ -43,11 +43,16 @@ class TableRead(TorchReadMixin, source.TableRead):
 
     table: "Table"
     predicate: Optional[Predicate]
-    read_type: List[DataField]
+    read_type: Optional[List[DataField]] = None
     include_row_kind: bool = False
     output_projection: Optional[OutputProjection] = None
     limit: Optional[int] = None
     update_read: bool = False
+
+    @property
+    def fields(self) -> List[DataField]:
+        """Resolve an omitted projection only when a caller needs Python fields."""
+        return self.table.fields if self.read_type is None else self.read_type
 
     @cached_property
     def _execution(self):

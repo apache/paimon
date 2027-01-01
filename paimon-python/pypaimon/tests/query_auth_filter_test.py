@@ -90,7 +90,7 @@ def read(table, predicate, projection=None, limit=None, method='arrow'):
     splits = builder.new_scan().plan().splits()
     reader = builder.new_read()
     if method == 'iterator':
-        return [tuple(row.get_field(i) for i in range(len(reader.read_type)))
+        return [tuple(row.get_field(i) for i in range(len(reader.fields)))
                 for row in reader.to_iterator(splits)]
     if method == 'batches':
         return arrow_rows(reader.to_arrow_batch_reader(splits).read_all())

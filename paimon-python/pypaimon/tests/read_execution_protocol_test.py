@@ -36,6 +36,21 @@ from pypaimon.utils.range import Range
 pytestmark = pytest.mark.execution_defaults
 
 
+@pytest.mark.parametrize('native', [False, True])
+def test_read_distinguishes_default_and_explicit_projections(tmp_path, native):
+    table = _table(tmp_path, native)
+    builder = table.new_read_builder()
+    full = builder.new_read()
+    empty = builder.with_read_type([]).new_read()
+    explicit = builder.with_read_type(table.fields).new_read()
+    reset = builder.with_projection(None).new_read()
+    assert full.read_type is reset.read_type is None
+    assert empty.read_type == empty.fields == []
+    assert explicit.read_type == full.fields == reset.fields == table.fields
+    assert builder.read_type() == table.fields
+    assert full.to_arrow(builder.new_scan().plan()).column_names == ['id']
+
+
 def test_native_read_and_scan_reuse_sdk_handles(tmp_path):
     import pypaimon_rust as sdk
     builder = _table(tmp_path, native=True).new_read_builder()
