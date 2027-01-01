@@ -1183,6 +1183,21 @@ def cmd_table_alter(args):
         sys.exit(1)
 
 
+def _iter_partitions(catalog, table_identifier, pattern):
+    page_token = None
+    seen_tokens = set()
+    while True:
+        page = catalog.list_partitions_paged(
+            table_identifier, page_token=page_token, partition_name_pattern=pattern)
+        yield from page.elements
+        page_token = page.next_page_token
+        if not page_token:
+            return
+        if page_token in seen_tokens:
+            raise ValueError("Catalog returned a repeated page token when listing partitions")
+        seen_tokens.add(page_token)
+
+
 def cmd_table_list_partitions(args):
     """
     Execute the 'table list-partitions' command.
@@ -1207,19 +1222,8 @@ def cmd_table_list_partitions(args):
     # List partitions with pagination
     pattern = getattr(args, 'pattern', None)
     try:
-        paged_list = catalog.list_partitions_paged(
-            table_identifier,
-            partition_name_pattern=pattern,
-        )
-        import pandas as pd
-
-        partitions = paged_list.elements
-        if not partitions:
-            print("No partitions found.")
-            return
-
         data = []
-        for p in partitions:
+        for p in _iter_partitions(catalog, table_identifier, pattern):
             spec_str = ",".join(f"{k}={v}" for k, v in p.spec.items())
             data.append({
                 'Partition': spec_str,
@@ -1235,7 +1239,10 @@ def cmd_table_list_partitions(args):
         if output_format == 'json':
             import json
             print(json.dumps(data, ensure_ascii=False))
+        elif not data:
+            print("No partitions found.")
         else:
+            import pandas as pd
             df = pd.DataFrame(data)
             print(df.to_string(index=False))
 

@@ -3139,6 +3139,38 @@ class CliTableTest(unittest.TestCase):
                     self.assertNotIn('id', r)
                     self.assertNotIn('city', r)
 
+    def test_cli_table_list_partitions_follows_page_tokens(self):
+        from pypaimon.catalog.metadata import PagedList, Partition
+
+        with patch('pypaimon.cli.cli.create_catalog') as create_catalog:
+            list_page = create_catalog.return_value.list_partitions_paged
+            list_page.side_effect = [
+                PagedList([Partition(spec={'dt': 'p1'}, record_count=12)], 'next/1'),
+                PagedList([], 'next/2'),
+                PagedList([Partition(spec={'dt': 'p2'}, record_count=34)]),
+            ]
+            output = self._run_table_command_success(
+                'list-partitions', 'test_db.partitioned', '--pattern', 'dt=p%', '--format', 'json')
+
+        self.assertEqual([(row['Partition'], row['RecordCount']) for row in json.loads(output)],
+                         [('dt=p1', 12), ('dt=p2', 34)])
+        self.assertEqual([kwargs.get('page_token') for _, kwargs in list_page.call_args_list],
+                         [None, 'next/1', 'next/2'])
+        for args, kwargs in list_page.call_args_list:
+            self.assertEqual(args, ('test_db.partitioned',))
+            self.assertEqual(kwargs['partition_name_pattern'], 'dt=p%')
+
+    def test_cli_table_list_partitions_rejects_repeated_token(self):
+        from pypaimon.catalog.metadata import PagedList, Partition
+
+        with patch('pypaimon.cli.cli.create_catalog') as create_catalog:
+            create_catalog.return_value.list_partitions_paged.side_effect = [
+                PagedList([Partition(spec={'dt': 'p1'})], 'next'), PagedList([], 'next')]
+            output, err, code = self._run_table_command('list-partitions', 'test_db.partitioned')
+        self.assertEqual(code, 1)
+        self.assertIn('repeated page token', err)
+        self.assertEqual(output, '')
+
     def test_cli_table_list_partitions_format_json(self):
         """Test list-partitions with --format json output."""
         import json
@@ -3188,6 +3220,9 @@ class CliTableTest(unittest.TestCase):
 
                 output = mock_stdout.getvalue()
                 self.assertIn('No partitions found', output)
+
+        output = self._run_table_command_success('list-partitions', 'test_db.empty_part', '--format', 'json')
+        self.assertEqual(json.loads(output), [])
 
     def test_cli_table_drop_partition(self):
         """Test drop-partition command drops a partition from a table."""
