@@ -31,6 +31,8 @@ import org.apache.paimon.management.PermissionResource;
 import org.apache.paimon.management.ResourceType;
 import org.apache.paimon.management.RowFilter;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.resource.Resource;
+import org.apache.paimon.resource.ResourceFileSpec;
 import org.apache.paimon.rest.requests.CreateModelRequest;
 import org.apache.paimon.rest.responses.ErrorResponse;
 import org.apache.paimon.schema.Schema;
@@ -64,6 +66,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.regex.Pattern;
 
 import static org.apache.paimon.options.CatalogOptions.WAREHOUSE;
 import static org.apache.paimon.rest.RESTCatalogInternalOptions.PREFIX;
@@ -74,6 +77,7 @@ import static org.apache.paimon.rest.RESTCatalogOptions.DLF_SIGNING_ALGORITHM;
 import static org.apache.paimon.rest.RESTCatalogOptions.TOKEN_PROVIDER;
 import static org.apache.paimon.rest.RESTCatalogOptions.URI;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
  * Every request {@link RESTApi} sends must be in the OpenAPI spec and carry an openapi-v4 action.
@@ -178,6 +182,177 @@ class RESTApiCoverageTest {
         assertThat(unsent)
                 .as("spec operations RESTApi never sends; drop them or add the call")
                 .isEmpty();
+    }
+
+    @Test
+    void testResourceResponseContracts() throws Exception {
+        JsonNode spec = OpenApiSpec.catalogSpec();
+        JsonNode paths = spec.path("paths");
+        String resources = "/v1/{prefix}/databases/{database}/resources";
+        String resource = resources + "/{resource}";
+        String versions = resource + "/versions";
+        String missingDatabase = "FileResourceDatabaseNotExistErrorResponse";
+        String missingResource = "DatabaseOrResourceNotExistErrorResponse";
+        String missingVersion = "ResourceVersionNotExistErrorResponse";
+        String conflict = "FileResourceConflictErrorResponse";
+        JsonNode create = paths.path(resources).path("post");
+        JsonNode publish = paths.path(versions).path("post");
+        assertResourceResponses(create, "GetResourceResponse", missingDatabase);
+        assertResourceResponses(
+                paths.path(resource).path("get"), "GetResourceResponse", missingResource);
+        assertResourceResponses(publish, "GetResourceVersionResponse", missingResource);
+        for (String suffix : Arrays.asList("/latest", "/{version}")) {
+            assertResourceResponses(
+                    paths.path(versions + suffix).path("get"),
+                    "GetResourceVersionResponse",
+                    missingVersion);
+        }
+        assertThat(create.at("/responses/409/$ref").asText())
+                .isEqualTo("#/components/responses/" + conflict);
+        assertThat(errorType(spec, missingDatabase, 404).path("const").asText())
+                .isEqualTo("DATABASE");
+        assertThat(strings(errorType(spec, missingResource, 404).path("enum")))
+                .containsExactlyInAnyOrder("DATABASE", "RESOURCE");
+        assertThat(strings(errorType(spec, missingVersion, 404).path("enum")))
+                .containsExactlyInAnyOrder("DATABASE", "RESOURCE", "RESOURCE_VERSION");
+        JsonNode conflictType = errorType(spec, conflict, 409);
+        assertThat(conflictType.path("type").asText()).isEqualTo("string");
+        assertThat(conflictType.has("enum") || conflictType.has("const")).isFalse();
+        assertThat(ErrorResponse.RESOURCE_TYPE_RESOURCE).isEqualTo("RESOURCE");
+        assertThat(ErrorResponse.RESOURCE_TYPE_RESOURCE_VERSION).isEqualTo("RESOURCE_VERSION");
+        assertThat(
+                        strings(
+                                spec.at(
+                                        "/components/schemas/ErrorResponse/properties/resourceType/enum")))
+                .contains("DATABASE", "TABLE", "RESOURCE", "RESOURCE_VERSION");
+        assertThat(create.at("/requestBody/required").asBoolean()).isTrue();
+        assertThat(publish.at("/requestBody/required").asBoolean()).isTrue();
+        assertThat(create.at("/requestBody/content/application~1json/schema/$ref").asText())
+                .isEqualTo("#/components/schemas/CreateResourceRequest");
+        assertThat(publish.at("/requestBody/content/application~1json/schema/$ref").asText())
+                .isEqualTo("#/components/schemas/CreateResourceVersionRequest");
+        JsonNode parameters = paths.path(versions + "/{version}").at("/get/parameters");
+        List<String> versionRefs = new ArrayList<>();
+        for (JsonNode parameter : parameters) {
+            if ("version".equals(parameter.path("name").asText())) {
+                assertThat(parameter.path("required").asBoolean()).isTrue();
+                versionRefs.add(parameter.at("/schema/$ref").asText());
+            }
+        }
+        assertThat(versionRefs).containsExactly("#/components/schemas/ResourceVersionNumber");
+    }
+
+    private static void assertResourceResponses(
+            JsonNode operation, String success, String missing) {
+        JsonNode responses = operation.path("responses");
+        assertThat(responses.at("/200/content/application~1json/schema/$ref").asText())
+                .isEqualTo("#/components/schemas/" + success);
+        assertThat(responses.at("/404/$ref").asText())
+                .isEqualTo("#/components/responses/" + missing);
+    }
+
+    private static JsonNode errorType(JsonNode spec, String name, int status) {
+        JsonNode constraints =
+                spec.at(
+                        "/components/responses/"
+                                + name
+                                + "/content/application~1json/schema/allOf");
+        JsonNode rule = allOfInline(constraints, "#/components/schemas/ErrorResponse");
+        assertThat(strings(rule.path("required"))).contains("resourceType");
+        assertThat(rule.at("/properties/code/const").numberValue()).isEqualTo(status);
+        return rule.at("/properties/resourceType");
+    }
+
+    private static JsonNode allOfInline(JsonNode allOf, String... expectedRefs) {
+        assertThat(allOf.isArray()).isTrue();
+        List<String> refs = new ArrayList<>();
+        List<JsonNode> inline = new ArrayList<>();
+        for (JsonNode member : allOf) {
+            if (member.has("$ref")) {
+                // Allow descriptions beside references, but keep constraints on the inline schema.
+                assertThat(member.fieldNames()).toIterable().isSubsetOf("$ref", "description");
+                refs.add(member.path("$ref").textValue());
+            } else {
+                inline.add(member);
+            }
+        }
+        assertThat(refs).containsExactlyInAnyOrder(expectedRefs);
+        assertThat(inline).hasSize(1);
+        return inline.get(0);
+    }
+
+    private static List<String> strings(JsonNode array) {
+        List<String> values = new ArrayList<>();
+        array.forEach(node -> values.add(node.asText()));
+        return values;
+    }
+
+    @Test
+    void testResourceSchemaBoundaries() throws Exception {
+        JsonNode spec = OpenApiSpec.catalogSpec();
+        JsonNode schemas = spec.at("/components/schemas");
+        JsonNode version = schemas.path("ResourceVersionNumber");
+        assertThat(version.path("type").asText()).isEqualTo("integer");
+        assertThat(version.path("format").asText()).isEqualTo("int32");
+        assertThat(version.path("minimum").numberValue()).isEqualTo(0);
+        assertThat(version.path("maximum").numberValue()).isEqualTo(Integer.MAX_VALUE);
+        assertThat(strings(schemas.at("/CreateResourceRequest/required")))
+                .containsExactlyInAnyOrder("name", "resourceType");
+        assertThat(strings(schemas.at("/ResourceMetadata/required")))
+                .containsExactlyInAnyOrder("identifier", "resourceType");
+        JsonNode logical = schemas.path("GetResourceResponse");
+        assertThat(logical.path("$ref").asText())
+                .isEqualTo("#/components/schemas/ResourceMetadata");
+        assertThat(logical.has("not")).isFalse();
+        assertThat(strings(logical.path("required"))).isEmpty();
+        for (String field : Arrays.asList("version", "alias", "uri", "size", "lastModifiedTime")) {
+            assertThat(logical.at("/properties/" + field + "/type").textValue())
+                    .as(field)
+                    .isEqualTo("null");
+        }
+        JsonNode snapshot =
+                allOfInline(
+                        schemas.at("/GetResourceVersionResponse/allOf"),
+                        "#/components/schemas/ResourceMetadata",
+                        "#/components/schemas/ResourceFileSpec");
+        assertThat(snapshot.at("/properties/version/$ref").textValue())
+                .isEqualTo("#/components/schemas/ResourceVersionNumber");
+        assertThat(strings(snapshot.path("required"))).contains("version");
+        assertThat(schemas.at("/CreateResourceRequest/additionalProperties").asBoolean(true))
+                .isFalse();
+        assertThat(
+                        schemas.at("/CreateResourceVersionRequest/unevaluatedProperties")
+                                .asBoolean(true))
+                .isFalse();
+        assertThat(schemas.at("/CreateResourceVersionRequest/$ref").asText())
+                .isEqualTo("#/components/schemas/ResourceFileSpec");
+        assertThat(strings(schemas.at("/ResourceFileSpec/required")))
+                .containsExactlyInAnyOrder("uri", "size", "lastModifiedTime");
+        JsonNode identifier =
+                allOfInline(
+                        schemas.at("/ResourceMetadata/properties/identifier/allOf"),
+                        "#/components/schemas/Identifier");
+        assertThat(strings(identifier.path("required")))
+                .containsExactlyInAnyOrder("database", "object");
+        for (String field : Arrays.asList("database", "object")) {
+            assertThat(identifier.at("/properties/" + field + "/$ref").textValue())
+                    .isEqualTo("#/components/schemas/ResourcePathSegment");
+        }
+        assertThat(spec.at("/components/parameters/ResourcePrefix/schema/minLength").asInt())
+                .isOne();
+        assertThat(strings(spec.at("/components/parameters/ResourcePrefix/schema/not/enum")))
+                .containsExactlyInAnyOrder(".", "..");
+        Pattern pattern = Pattern.compile(schemas.at("/ResourcePathSegment/pattern").asText());
+        for (String invalid : Arrays.asList("", ".", "..", " ", "\t", "\u001C", "\u2003")) {
+            assertThat(pattern.matcher(invalid).find()).isFalse();
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> ResourcePaths.checkResourcePathSegment(invalid));
+        }
+        for (String valid : Arrays.asList("\u00A0", " a b ", "?", ".\n", "\uD83D\uDE00")) {
+            assertThat(pattern.matcher(valid).find()).isTrue();
+            ResourcePaths.checkResourcePathSegment(valid);
+        }
     }
 
     @Test
@@ -322,6 +497,13 @@ class RESTApiCoverageTest {
         arguments.put(List.class, Collections.emptyList());
         arguments.put(Map.class, Collections.emptyMap());
         arguments.put(Identifier.class, Identifier.create("db", "t"));
+        arguments.put(
+                Resource.class,
+                new Resource(
+                        Identifier.create("db", "t"),
+                        org.apache.paimon.resource.ResourceType.JAR,
+                        null));
+        arguments.put(ResourceFileSpec.class, new ResourceFileSpec("t.jar", -1, -1));
         arguments.put(Schema.class, Schema.newBuilder().column("id", DataTypes.INT()).build());
         arguments.put(
                 CreateModelRequest.class,

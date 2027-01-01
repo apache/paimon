@@ -133,12 +133,205 @@ paths:
         "404":
           $ref: '#/components/responses/DatabaseOrModelNotExistErrorResponse'
         "501": {description: Models are not supported}
+  /v1/{prefix}/databases/{database}/resources:
+    post:
+      tags: [resource]
+      summary: Create a logical resource
+      operationId: createResource
+      description: >-
+        Create the name and type in this database before publishing any files.
+        The name is independent of the file extension. Only a 200 response with
+        matching identifier and type confirms creation. Use the comment returned
+        by the server. The write may have committed even if the response is
+        invalid or no response headers arrive.
+        Do not automatically retry or follow redirects for either resource POST.
+      parameters:
+        - $ref: '#/components/parameters/ResourcePrefix'
+        - $ref: '#/components/parameters/ResourceDatabase'
+      requestBody:
+        description: Servers should reject duplicate keys, trailing tokens, and a top-level null.
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateResourceRequest'
+            example: {name: image_classifier, resourceType: jar}
+      responses:
+        "200":
+          description: The created resource, including its database and name
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GetResourceResponse'
+              example:
+                identifier: {database: demo, object: image_classifier}
+                resourceType: jar
+        "400":
+          $ref: '#/components/responses/BadRequestErrorResponse'
+        "404":
+          $ref: '#/components/responses/FileResourceDatabaseNotExistErrorResponse'
+        "409":
+          $ref: '#/components/responses/FileResourceConflictErrorResponse'
+        default:
+          $ref: '#/components/responses/FileResourceErrorResponse'
+  /v1/{prefix}/databases/{database}/resources/{resource}:
+    get:
+      tags: [resource]
+      summary: Get a logical resource
+      operationId: getResource
+      description: >-
+        Return the resource even if it has no published versions.
+        Require a direct HTTP 200 response. Do not follow redirects.
+      parameters:
+        - $ref: '#/components/parameters/ResourcePrefix'
+        - $ref: '#/components/parameters/ResourceDatabase'
+        - $ref: '#/components/parameters/ResourceName'
+      responses:
+        "200":
+          description: Logical resource metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GetResourceResponse'
+        "404":
+          $ref: '#/components/responses/DatabaseOrResourceNotExistErrorResponse'
+        default:
+          $ref: '#/components/responses/FileResourceErrorResponse'
+  /v1/{prefix}/databases/{database}/resources/{resource}/versions:
+    post:
+      tags: [resource]
+      summary: Register an existing file as a new version
+      operationId: createResourceVersion
+      description: >-
+        Register metadata only. The server allocates increasing, non-reusable
+        numbers within the lifetime of this resource. Gaps are allowed and the
+        first number is unspecified. Independent publications of identical file
+        specifications can produce distinct versions. Return the snapshot from
+        this commit, preserving the submitted URI, size and modification time,
+        including unknown values. A later latest lookup cannot establish which
+        version was committed by this request. If no response headers arrive,
+        the outcome is unknown. Do not automatically retry or follow redirects.
+      parameters:
+        - $ref: '#/components/parameters/ResourcePrefix'
+        - $ref: '#/components/parameters/ResourceDatabase'
+        - $ref: '#/components/parameters/ResourceName'
+      requestBody:
+        description: Servers should reject duplicate keys, trailing tokens, and a top-level null.
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateResourceVersionRequest'
+            example: {uri: 's3://models/classifier%20v1.jar', size: 1024, lastModifiedTime: 1700000000000}
+      responses:
+        "200":
+          description: The version assigned to this publication, even if another one is already visible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GetResourceVersionResponse'
+              example:
+                identifier: {database: demo, object: image_classifier}
+                resourceType: jar
+                version: 0
+                uri: s3://models/classifier%20v1.jar
+                size: 1024
+                lastModifiedTime: 1700000000000
+        "400":
+          $ref: '#/components/responses/BadRequestErrorResponse'
+        "404":
+          $ref: '#/components/responses/DatabaseOrResourceNotExistErrorResponse'
+        default:
+          $ref: '#/components/responses/FileResourceErrorResponse'
+  /v1/{prefix}/databases/{database}/resources/{resource}/versions/latest:
+    get:
+      tags: [resource]
+      summary: Resolve the latest published version
+      operationId: getLatestResourceVersion
+      description: >-
+        Select the highest existing committed version number and return its
+        complete snapshot in one consistent read. A 404 with resourceType
+        RESOURCE_VERSION means that the resource exists but has no versions.
+        Require a direct HTTP 200 response. Do not follow redirects.
+      parameters:
+        - $ref: '#/components/parameters/ResourcePrefix'
+        - $ref: '#/components/parameters/ResourceDatabase'
+        - $ref: '#/components/parameters/ResourceName'
+      responses:
+        "200":
+          description: The selected snapshot including its actual version number
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GetResourceVersionResponse'
+              example:
+                identifier: {database: demo, object: image_classifier}
+                resourceType: jar
+                comment: Classifier
+                version: 1
+                alias: stable
+                uri: s3://models/classifier%20v2.jar
+                size: 2048
+                lastModifiedTime: 1700100000000
+        "404":
+          $ref: '#/components/responses/ResourceVersionNotExistErrorResponse'
+        default:
+          $ref: '#/components/responses/FileResourceErrorResponse'
+  /v1/{prefix}/databases/{database}/resources/{resource}/versions/{version}:
+    get:
+      tags: [resource]
+      summary: Get a specific resource version
+      operationId: getResourceVersion
+      description: >-
+        Only the specified number matches. A 404 with resourceType RESOURCE_VERSION
+        says nothing about the existence of other versions.
+        Require a direct HTTP 200 response. Do not follow redirects.
+      parameters:
+        - $ref: '#/components/parameters/ResourcePrefix'
+        - $ref: '#/components/parameters/ResourceDatabase'
+        - $ref: '#/components/parameters/ResourceName'
+        - name: version
+          in: path
+          required: true
+          description: Decimal digits from 0 through 2147483647 without leading zeros except for 0 itself. Aliases are invalid.
+          schema:
+            $ref: '#/components/schemas/ResourceVersionNumber'
+      responses:
+        "200":
+          description: The requested version snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GetResourceVersionResponse'
+        "400":
+          $ref: '#/components/responses/BadRequestErrorResponse'
+        "404":
+          $ref: '#/components/responses/ResourceVersionNotExistErrorResponse'
+        default:
+          $ref: '#/components/responses/FileResourceErrorResponse'
   /v1/config:
     get:
       tags:
         - config
       summary: Get Config
       operationId: getConfig
+      description: >-
+        For resource operations, clients must verify that the configuration
+        response contains a single UTF-8 JSON object with unique member names
+        after unescaping.
+
+        Encode the warehouse query value losslessly as UTF-8. After
+        decompression, decode the entire ConfigResponse as strict UTF-8
+        and verify it before sending any resource request.
+        Resolve the prefix from overrides, client settings and defaults, in
+        that order. A server-supplied prefix requires HTTP 200 and a JSON
+        string. The selected value must match the prefix used for requests.
+        If verification fails, do not send resource requests. These checks
+        do not change configuration handling for other operations.
+
+        Callers that skip negotiation must verify that the service and catalog
+        prefix match those used for other operations. In that case, match
+        resource identifiers exactly.
       parameters:
         - name: warehouse
           in: query
@@ -2755,10 +2948,109 @@ paths:
           $ref: '#/components/responses/SemanticViewNotImplementedErrorResponse'
 
 components:
+  parameters:
+    ResourcePrefix:
+      name: prefix
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        not:
+          enum: [".", ".."]
+      description: >-
+        Use a service base URI without a query or fragment. A mount path is allowed.
+        Validate path parameters before sending the request. The prefix must be non-empty and
+        must not be "." or "..". The literal prefix %2E becomes %252E on the
+        wire. Use well-formed Unicode for the original prefix, database and
+        resource names.
+        Encode prefix, database and resource separately using UTF-8 form encoding.
+        Split the path before decoding each segment once. For example, cat/id,
+        sales db and a+b/c% become cat%2Fid, sales+db and a%2Bb%2Fc%25.
+    ResourceDatabase:
+      name: database
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/ResourcePathSegment'
+    ResourceName:
+      name: resource
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/ResourcePathSegment'
   #############################
   # Reusable Response Objects #
   #############################
   responses:
+    FileResourceErrorResponse:
+      description: >-
+        Read resource JSON as strict UTF-8 after decompression, even if a charset
+        parameter disagrees. Only HTTP 200 with a complete, non-null JSON object
+        indicates success. If reading the body fails, retain the HTTP status and
+        available request ID without inferring a business error from partial data.
+        For either resource POST, treat the write outcome as unknown if no response
+        arrives or HTTP 200 lacks a valid receipt. The same applies to any other
+        2xx status and to 429, 500, 502, 503 and 504. The server may already have
+        committed the write. Do not replay it or use latest to infer the result.
+        Other failures include 401 and 403. HTTP 501 indicates an unsupported operation.
+        The HTTP status takes precedence. Omit code or send the matching integer
+        token. Clients may treat a null code as absent for compatibility.
+        Ignore conflicting error details.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    FileResourceConflictErrorResponse:
+      description: >-
+        The name already exists. Report RESOURCE for an existing logical resource.
+        Catalogs with a shared namespace report the conflicting type, such as TABLE.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ErrorResponse'
+              - required: [resourceType]
+                properties:
+                  resourceType: {type: string}
+                  code: {const: 409}
+          example: {code: 409, message: Resource already exists, resourceType: RESOURCE, resourceName: image_classifier}
+    FileResourceDatabaseNotExistErrorResponse:
+      description: The database for the new resource does not exist.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ErrorResponse'
+              - required: [resourceType]
+                properties:
+                  resourceType: {const: DATABASE}
+                  code: {const: 404}
+          example: {code: 404, message: Database does not exist, resourceType: DATABASE, resourceName: demo}
+    DatabaseOrResourceNotExistErrorResponse:
+      description: The database or logical resource does not exist.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ErrorResponse'
+              - required: [resourceType]
+                properties:
+                  resourceType: {enum: [DATABASE, RESOURCE]}
+                  code: {const: 404}
+          example: {code: 404, message: Resource does not exist, resourceType: RESOURCE, resourceName: image_classifier}
+    ResourceVersionNotExistErrorResponse:
+      description: The database, logical resource or requested version does not exist.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ErrorResponse'
+              - required: [resourceType]
+                properties:
+                  resourceType: {enum: [DATABASE, RESOURCE, RESOURCE_VERSION]}
+                  code: {const: 404}
+          example: {code: 404, message: No published version, resourceType: RESOURCE_VERSION, resourceName: image_classifier}
     SemanticViewNotExistErrorResponse:
       description: Database or semantic view does not exist.
       content:
@@ -3264,7 +3556,7 @@ components:
           type: string
         resourceType:
           type: [ string, "null" ]
-          enum: [ "DATABASE", "TABLE", "PARTITION", "COLUMN", "SNAPSHOT", "BRANCH", "TAG", "VIEW", "SEMANTIC_VIEW", "DIALECT", "FUNCTION", "MODEL", "DEFINITION", "UNKNOWN", null ]
+          enum: [ "DATABASE", "TABLE", "PARTITION", "COLUMN", "SNAPSHOT", "BRANCH", "TAG", "VIEW", "SEMANTIC_VIEW", "DIALECT", "FUNCTION", "MODEL", "RESOURCE", "RESOURCE_VERSION", "DEFINITION", "UNKNOWN", null ]
         resourceName:
           type: [ string, "null" ]
         code:
@@ -4258,6 +4550,17 @@ components:
           type: [ string, "null" ]
     ConfigResponse:
       type: object
+      description: >-
+        Resource clients that negotiate configuration must verify a single
+        UTF-8 JSON object. Reject trailing values and duplicate member names
+        after unescaping within any object, including overridden settings and
+        unknown extensions. In either case, send no resource requests, even
+        when the client supplies the prefix.
+
+        Only HTTP 200 can establish case-insensitive resource matching.
+        The server must explicitly set case-sensitive to the string "false" in
+        overrides and guarantee that both database and object names are
+        case-insensitive. Client settings, defaults and legacy keys do not qualify.
       properties:
         defaults:
           type: object
@@ -4462,6 +4765,118 @@ components:
           format: int64
         updatedBy:
           type: string
+    ResourcePathSegment:
+      type: string
+      minLength: 1
+      pattern: '^(?!\.{1,2}(?![\s\S]))[\s\S]*[^\u0009-\u000D\u001C-\u0020\u1680\u2000-\u2006\u2008-\u200A\u2028\u2029\u205F\u3000]'
+      description: >-
+        A well-formed Unicode name other than "." or ".." containing at least one
+        character outside the whitespace set in the pattern. U+001C and U+2003
+        alone are blank. U+00A0 alone is valid. Preserve the original spelling,
+        including spaces.
+    FileResourceType:
+      type: string
+      enum: [file, archive, jar, py]
+    ResourceVersionNumber:
+      type: integer
+      format: int32
+      minimum: 0
+      maximum: 2147483647
+      description: In JSON use an integer token. Strings, decimal points and exponents are invalid even for 0.
+    ResourceFileSpec:
+      type: object
+      required: [uri, size, lastModifiedTime]
+      description: Both numeric fields require JSON integer tokens. Values such as "1", 1.0 and 1e0 are invalid.
+      properties:
+        uri:
+          type: string
+          minLength: 1
+          format: uri-reference
+          description: >-
+            A percent-encoded hierarchical URI or relative URI reference with a
+            non-empty path and no query or fragment. A reference without a scheme
+            has no authority. For file URIs, omit the authority or use localhost
+            (ASCII case-insensitive). Escaped path bytes must be valid UTF-8 for
+            file URIs. For other explicit schemes the raw path must survive
+            conversion to a Paimon Path and back unchanged. For example,
+            file://localhost/models//v1, s3://bucket/a%2Fb and s3://bucket/%FF
+            are valid. Reject file://other/path, file:///a%FF and
+            s3://bucket/models//v1. Preserve %20 and %2520 distinctly.
+        size:
+          type: integer
+          format: int64
+          minimum: -1
+          maximum: 9223372036854775807
+          description: Size in bytes, or -1 if unknown.
+        lastModifiedTime:
+          type: integer
+          format: int64
+          minimum: -1
+          maximum: 9223372036854775807
+          description: Milliseconds since the Unix epoch, or -1 if unknown.
+    CreateResourceRequest:
+      type: object
+      additionalProperties: false
+      required: [name, resourceType]
+      properties:
+        name:
+          $ref: '#/components/schemas/ResourcePathSegment'
+        resourceType:
+          $ref: '#/components/schemas/FileResourceType'
+        comment:
+          type: [string, "null"]
+          description: Optional well-formed Unicode text.
+    CreateResourceVersionRequest:
+      $ref: '#/components/schemas/ResourceFileSpec'
+      unevaluatedProperties: false
+    ResourceMetadata:
+      type: object
+      required: [identifier, resourceType]
+      properties:
+        identifier:
+          allOf:
+            - $ref: '#/components/schemas/Identifier'
+            - type: object
+              required: [database, object]
+              properties:
+                database:
+                  $ref: '#/components/schemas/ResourcePathSegment'
+                object:
+                  $ref: '#/components/schemas/ResourcePathSegment'
+          description: >-
+            Compare database and object separately and exactly. Only with the
+            case-insensitivity guarantee in ConfigResponse may clients lowercase
+            each component for comparison using the Unicode root locale.
+            For example, Ä and ä then match, while I and dotless ı remain distinct.
+            Preserve the request path and return the server's canonical spelling.
+        resourceType:
+          $ref: '#/components/schemas/FileResourceType'
+        comment:
+          type: [string, "null"]
+          description: Optional well-formed Unicode text.
+    GetResourceResponse:
+      $ref: '#/components/schemas/ResourceMetadata'
+      description: Version and file fields may be omitted. If present, they must be null.
+      properties:
+        version: {type: "null"}
+        alias: {type: "null"}
+        uri: {type: "null"}
+        size: {type: "null"}
+        lastModifiedTime: {type: "null"}
+    GetResourceVersionResponse:
+      allOf:
+        - $ref: '#/components/schemas/ResourceMetadata'
+        - $ref: '#/components/schemas/ResourceFileSpec'
+        - type: object
+          required: [version]
+          properties:
+            version:
+              $ref: '#/components/schemas/ResourceVersionNumber'
+            alias:
+              type: [string, "null"]
+              description: >-
+                Optional well-formed Unicode text identifying the alias observed
+                in this snapshot. A later lookup may see a different binding.
     ModelPathSegment:
       type: string
       minLength: 1

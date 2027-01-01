@@ -166,6 +166,23 @@ final class DLFOpenApiActions {
         {"POST", "/v1/{prefix}/databases/{database}/models", "CreateModel"},
         {"GET", "/v1/{prefix}/databases/{database}/models/{model}", "GetModel"},
         {"DELETE", "/v1/{prefix}/databases/{database}/models/{model}", "DropModel"},
+        {"POST", "/v1/{prefix}/databases/{database}/resources", "CreateResource"},
+        {"GET", "/v1/{prefix}/databases/{database}/resources/{resource}", "GetResource"},
+        {
+            "POST",
+            "/v1/{prefix}/databases/{database}/resources/{resource}/versions",
+            "CreateResourceVersion"
+        },
+        {
+            "GET",
+            "/v1/{prefix}/databases/{database}/resources/{resource}/versions/latest",
+            "GetLatestResourceVersion"
+        },
+        {
+            "GET",
+            "/v1/{prefix}/databases/{database}/resources/{resource}/versions/{version}",
+            "GetResourceVersion"
+        },
         {"GET", "/v1/{prefix}/permissions", "ListPermissionAssignments"},
         {"POST", "/v1/{prefix}/permissions/grant", "GrantPermissionAssignment"},
         {"POST", "/v1/{prefix}/permissions/revoke", "RevokePermissionAssignment"},

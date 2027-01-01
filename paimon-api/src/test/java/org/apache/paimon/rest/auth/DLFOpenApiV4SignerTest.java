@@ -252,25 +252,48 @@ public class DLFOpenApiV4SignerTest {
     /** Known answer with a body and a resolved action; pypaimon pins the same string. */
     @Test
     public void testKnownSignatureWithAction() throws Exception {
+        assertPostSignature(
+                "/v1/clg-paimon-1/databases/db/tables",
+                "{\"identifier\":{\"database\":\"db\",\"object\":\"t\"}}",
+                "CreateTable",
+                "420206b5263536e6bc271a7a32582b4a820e23c8c58ae692b708c69f9d19e51d");
+    }
+
+    @Test
+    public void testResourcePostSignatures() throws Exception {
+        String resources = "/v1/cat%2Fid/databases/sales+db/resources";
+        assertPostSignature(
+                resources,
+                "{\"name\":\"a+b/c%2F\",\"resourceType\":\"jar\"}",
+                "CreateResource",
+                "dfe015904506eb0b9f2699835b81a958025c47b7e92ef094d4a763bbff330fe7");
+        assertPostSignature(
+                resources + "/a%2Bb%2Fc%252F/versions",
+                "{\"uri\":\"s3://bucket/a%20b%2520.jar\",\"size\":9007199254740993,\"lastModifiedTime\":-1}",
+                "CreateResourceVersion",
+                "54c1aef53ae0cafe21727ea57e0609a5375e0c9008abab2ea4e743d9630d42d0");
+    }
+
+    private static void assertPostSignature(
+            String path, String body, String action, String signature) throws Exception {
         DLFOpenApiV4Signer signer = new DLFOpenApiV4Signer("cn-hangzhou");
         DLFToken token = new DLFToken("TestAKId", "TestAKSecret", null, null);
         String host = "dlfnext.cn-hangzhou.aliyuncs.com";
-        String body = "{\"identifier\":{\"database\":\"db\",\"object\":\"t\"}}";
         RESTAuthParameter restAuthParameter =
-                new RESTAuthParameter(
-                        "/v1/clg-paimon-1/databases/db/tables", new HashMap<>(), "POST", body);
+                new RESTAuthParameter(path, new HashMap<>(), "POST", body);
 
         Map<String, String> signHeaders = signer.signHeaders(body, NOW, null, host);
         signHeaders.put("x-acs-signature-nonce", "fixed-nonce-for-test");
         String authorization = signer.authorization(restAuthParameter, token, host, signHeaders);
 
         // signing adds the action to the headers the caller then sends
-        assertEquals("CreateTable", signHeaders.get("x-acs-action"));
+        assertEquals(action, signHeaders.get("x-acs-action"));
         assertEquals(
                 "ACS4-HMAC-SHA256 Credential=TestAKId/20250416/cn-hangzhou/DlfNext/aliyun_v4_request,"
                         + "SignedHeaders=content-type;host;x-acs-action;x-acs-content-sha256;"
                         + "x-acs-date;x-acs-signature-nonce;x-acs-version,"
-                        + "Signature=420206b5263536e6bc271a7a32582b4a820e23c8c58ae692b708c69f9d19e51d",
+                        + "Signature="
+                        + signature,
                 authorization);
     }
 

@@ -88,7 +88,8 @@ public class HttpClientRetrySafetyTest {
     @Test
     public void testAnAddingReportIsNotRetried() {
         assertThatThrownBy(() -> post(request(false, statistics())))
-                .isInstanceOf(ServiceUnavailableException.class);
+                .isInstanceOf(ServiceUnavailableException.class)
+                .hasMessageNotContaining("The outcome of the write is unknown.");
 
         // Retrying would add the same increment a second time.
         assertThat(requests.get()).isEqualTo(1);

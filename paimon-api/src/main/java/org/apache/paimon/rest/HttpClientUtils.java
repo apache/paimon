@@ -29,6 +29,7 @@ import org.apache.hc.client5.http.classic.methods.HttpDelete;
 import org.apache.hc.client5.http.classic.methods.HttpGet;
 import org.apache.hc.client5.http.classic.methods.HttpHead;
 import org.apache.hc.client5.http.classic.methods.HttpPost;
+import org.apache.hc.client5.http.classic.methods.HttpUriRequestBase;
 import org.apache.hc.client5.http.config.RequestConfig;
 import org.apache.hc.client5.http.entity.DecompressingEntity;
 import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
@@ -271,6 +272,11 @@ public class HttpClientUtils {
 
     public static HttpPost newHttpPost(String uri) {
         return newRequest(uri, HttpPost::new);
+    }
+
+    static void disableRedirects(HttpUriRequestBase request) {
+        request.setConfig(
+                RequestConfig.copy(DEFAULT_REQUEST_CONFIG).setRedirectsEnabled(false).build());
     }
 
     public static HttpDelete newHttpDelete(String uri) {

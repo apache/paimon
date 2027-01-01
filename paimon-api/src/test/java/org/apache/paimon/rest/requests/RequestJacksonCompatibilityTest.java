@@ -216,6 +216,8 @@ public class RequestJacksonCompatibilityTest {
                             CreateFunctionRequest.class,
                             CreateModelRequest.class,
                             CreatePartitionsRequest.class,
+                            CreateResourceRequest.class,
+                            CreateResourceVersionRequest.class,
                             CreateTableRequest.class,
                             CreateViewRequest.class,
                             DropPolicyRequest.class,

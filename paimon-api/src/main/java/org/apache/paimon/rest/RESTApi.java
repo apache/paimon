@@ -36,6 +36,10 @@ import org.apache.paimon.management.PolicyType;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.Partition;
 import org.apache.paimon.partition.PartitionStatistics;
+import org.apache.paimon.resource.Resource;
+import org.apache.paimon.resource.ResourceFileSpec;
+import org.apache.paimon.resource.ResourceVersion;
+import org.apache.paimon.rest.HttpClient.Response;
 import org.apache.paimon.rest.auth.AuthProvider;
 import org.apache.paimon.rest.auth.RESTAuthFunction;
 import org.apache.paimon.rest.exceptions.AlreadyExistsException;
@@ -53,6 +57,8 @@ import org.apache.paimon.rest.requests.CreateDatabaseRequest;
 import org.apache.paimon.rest.requests.CreateFunctionRequest;
 import org.apache.paimon.rest.requests.CreateModelRequest;
 import org.apache.paimon.rest.requests.CreatePartitionsRequest;
+import org.apache.paimon.rest.requests.CreateResourceRequest;
+import org.apache.paimon.rest.requests.CreateResourceVersionRequest;
 import org.apache.paimon.rest.requests.CreateTableRequest;
 import org.apache.paimon.rest.requests.CreateTagRequest;
 import org.apache.paimon.rest.requests.CreateViewRequest;
@@ -87,6 +93,8 @@ import org.apache.paimon.rest.responses.GetDatabaseResponse;
 import org.apache.paimon.rest.responses.GetFunctionResponse;
 import org.apache.paimon.rest.responses.GetLabelResponse;
 import org.apache.paimon.rest.responses.GetModelResponse;
+import org.apache.paimon.rest.responses.GetResourceResponse;
+import org.apache.paimon.rest.responses.GetResourceVersionResponse;
 import org.apache.paimon.rest.responses.GetSchemaResponse;
 import org.apache.paimon.rest.responses.GetSemanticViewResponse;
 import org.apache.paimon.rest.responses.GetTableResponse;
@@ -136,6 +144,7 @@ import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.ObjectMap
 
 import javax.annotation.Nullable;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -145,12 +154,16 @@ import java.util.function.Function;
 
 import static java.util.Collections.emptyList;
 import static org.apache.paimon.options.CatalogOptions.WAREHOUSE;
+import static org.apache.paimon.rest.HttpClient.RequestMode.STRICT;
+import static org.apache.paimon.rest.HttpClient.invalidResponse;
+import static org.apache.paimon.rest.RESTCatalogInternalOptions.PREFIX;
 import static org.apache.paimon.rest.RESTFunctionValidator.checkFunctionName;
 import static org.apache.paimon.rest.RESTFunctionValidator.isValidFunctionName;
 import static org.apache.paimon.rest.RESTUtil.extractPrefixMap;
 import static org.apache.paimon.rest.auth.AuthProviderFactory.createAuthProvider;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
+import static org.apache.paimon.utils.StringUtils.toLowerCaseIfNeed;
 
 /**
  * REST API for REST Catalog.
@@ -214,6 +227,7 @@ public class RESTApi {
     private final RESTAuthFunction restAuthFunction;
     private final Options options;
     private final ResourcePaths resourcePaths;
+    private final ResourceConfig resourceConfig;
 
     /**
      * Initializes a newly created {@code RESTApi} object.
@@ -230,11 +244,12 @@ public class RESTApi {
     /**
      * Initializes a newly created {@code RESTApi} object.
      *
-     * <p>If the {@code options} are already obtained through {@link #options()}, you can configure
-     * configRequired to be false.
+     * <p>Setting {@code configRequired} to {@code false} skips configuration negotiation. Callers
+     * must verify the service URI and catalog prefix. In this mode, resource identifiers must match
+     * exactly, including case.
      *
      * @param options contains authentication and catalog information for REST Server
-     * @param configRequired is there one REST request to merge configurations during initialization
+     * @param configRequired whether to fetch and merge the server configuration at initialization
      */
     public RESTApi(Options options, boolean configRequired) {
         this.client = new HttpClient(options.get(RESTCatalogOptions.URI));
@@ -246,17 +261,25 @@ public class RESTApi {
                     StringUtils.isNotEmpty(warehouse)
                             ? ImmutableMap.of(WAREHOUSE.key(), warehouse)
                             : ImmutableMap.of();
-            options =
-                    new Options(
-                            client.get(
-                                            ResourcePaths.config(),
-                                            queryParams,
-                                            ConfigResponse.class,
-                                            new RESTAuthFunction(
-                                                    withUserAgent(baseHeaders, options),
-                                                    authProvider))
-                                    .merge(options.toMap()));
+            // Query encoding can replace an unpaired surrogate with '?'. A server override
+            // can then hide the original warehouse in the merged options.
+            boolean validWarehouse =
+                    queryParams.isEmpty()
+                            || StandardCharsets.UTF_8.newEncoder().canEncode(warehouse);
+            Response<ConfigResponse> config =
+                    client.getConfig(
+                            queryParams,
+                            new RESTAuthFunction(
+                                    withUserAgent(baseHeaders, options), authProvider));
+            String localPrefix = options.get(PREFIX);
+            options = new Options(config.value.merge(options.toMap()));
+            this.resourceConfig =
+                    validWarehouse
+                            ? ResourceConfig.from(config, localPrefix, options.get(PREFIX))
+                            : ResourceConfig.UNVERIFIED;
             baseHeaders.putAll(extractPrefixMap(options, HEADER_PREFIX));
+        } else {
+            this.resourceConfig = ResourceConfig.EXACT;
         }
         this.restAuthFunction =
                 new RESTAuthFunction(withUserAgent(baseHeaders, options), authProvider);
@@ -274,7 +297,11 @@ public class RESTApi {
         return result;
     }
 
-    /** Get the configured options which has been merged from REST Server. */
+    /**
+     * Returns the effective options. They do not preserve the result of configuration verification
+     * for resources or the server's case-sensitivity guarantee. Use the original client settings to
+     * renegotiate.
+     */
     public Options options() {
         return options;
     }
@@ -1777,6 +1804,138 @@ public class RESTApi {
         client.delete(
                 resourcePaths.function(identifier.getDatabaseName(), identifier.getObjectName()),
                 restAuthFunction);
+    }
+
+    /**
+     * Create a logical resource without registering a file or allocating a version. If no response
+     * arrives, the write may already have committed. Do not automatically retry it.
+     */
+    @Experimental
+    public Resource createResource(Resource resource) {
+        checkArgument(resource != null, "Resource must not be null.");
+        Identifier identifier = resource.identifier();
+        Response<GetResourceResponse> response =
+                client.post(
+                        checkedResourcePaths().resources(identifier.getDatabaseName()),
+                        new CreateResourceRequest(resource),
+                        GetResourceResponse.class,
+                        restAuthFunction,
+                        STRICT);
+        Resource created = response.value.getResource();
+        checkResourceIdentifier(identifier, created.identifier(), response.requestId, true);
+        if (created.resourceType() != resource.resourceType()) {
+            throw invalidResponse(
+                    "Created resource has a different type.", response.requestId, true);
+        }
+        return created;
+    }
+
+    /** Get the logical metadata, including for a resource with no published versions. */
+    @Experimental
+    public Resource getResource(Identifier identifier) {
+        checkArgument(identifier != null, "Resource identifier must not be null.");
+        Response<GetResourceResponse> response =
+                client.getWithMode(
+                        checkedResourcePaths()
+                                .resource(identifier.getDatabaseName(), identifier.getObjectName()),
+                        GetResourceResponse.class,
+                        restAuthFunction,
+                        STRICT);
+        Resource resource = response.value.getResource();
+        checkResourceIdentifier(identifier, resource.identifier(), response.requestId, false);
+        return resource;
+    }
+
+    /**
+     * Register an existing file and return the snapshot assigned to this publication. If the
+     * response is lost, the write may already have committed. Do not automatically retry it. A
+     * latest lookup cannot recover the receipt.
+     */
+    @Experimental
+    public ResourceVersion createResourceVersion(Identifier identifier, ResourceFileSpec fileSpec) {
+        checkArgument(identifier != null, "Resource identifier must not be null.");
+        Response<GetResourceVersionResponse> response =
+                client.post(
+                        checkedResourcePaths()
+                                .resourceVersions(
+                                        identifier.getDatabaseName(), identifier.getObjectName()),
+                        new CreateResourceVersionRequest(fileSpec),
+                        GetResourceVersionResponse.class,
+                        restAuthFunction,
+                        STRICT);
+        ResourceVersion created = response.value.getResourceVersion();
+        checkResourceIdentifier(
+                identifier, created.resource().identifier(), response.requestId, true);
+        if (!fileSpec.equals(created.fileSpec())) {
+            throw invalidResponse(
+                    "Published resource file specification does not match the request.",
+                    response.requestId,
+                    true);
+        }
+        return created;
+    }
+
+    /** Get the snapshot for a specific non-negative version number. */
+    @Experimental
+    public ResourceVersion getResourceVersion(Identifier identifier, int version) {
+        checkArgument(identifier != null, "Resource identifier must not be null.");
+        return loadResourceVersion(
+                identifier,
+                checkedResourcePaths()
+                        .resourceVersion(
+                                identifier.getDatabaseName(), identifier.getObjectName(), version),
+                version);
+    }
+
+    /** Resolve the highest committed version and its metadata in a single read. */
+    @Experimental
+    public ResourceVersion getLatestResourceVersion(Identifier identifier) {
+        checkArgument(identifier != null, "Resource identifier must not be null.");
+        return loadResourceVersion(
+                identifier,
+                checkedResourcePaths()
+                        .latestResourceVersion(
+                                identifier.getDatabaseName(), identifier.getObjectName()),
+                null);
+    }
+
+    private ResourcePaths checkedResourcePaths() {
+        checkArgument(
+                resourceConfig != ResourceConfig.UNVERIFIED,
+                "Resource request not sent. Cannot verify catalog configuration.");
+        client.checkServiceRoot();
+        return resourcePaths;
+    }
+
+    private ResourceVersion loadResourceVersion(
+            Identifier identifier, String path, @Nullable Integer version) {
+        Response<GetResourceVersionResponse> response =
+                client.getWithMode(
+                        path, GetResourceVersionResponse.class, restAuthFunction, STRICT);
+        ResourceVersion result = response.value.getResourceVersion();
+        checkResourceIdentifier(
+                identifier, result.resource().identifier(), response.requestId, false);
+        if (version != null && result.version() != version) {
+            throw invalidResponse(
+                    "Resource version does not match the request.", response.requestId, false);
+        }
+        return result;
+    }
+
+    private void checkResourceIdentifier(
+            Identifier expected, Identifier actual, String requestId, boolean writeReceipt) {
+        // Either component may contain dots. Keep the spelling returned by the server.
+        if (!matchesResourceName(expected.getDatabaseName(), actual.getDatabaseName())
+                || !matchesResourceName(expected.getObjectName(), actual.getObjectName())) {
+            throw invalidResponse(
+                    "Resource identifier does not match the request.", requestId, writeReceipt);
+        }
+    }
+
+    private boolean matchesResourceName(String expected, String actual) {
+        boolean caseSensitive = resourceConfig != ResourceConfig.CASE_INSENSITIVE;
+        return toLowerCaseIfNeed(expected, caseSensitive)
+                .equals(toLowerCaseIfNeed(actual, caseSensitive));
     }
 
     /** List model metadata for a database. */

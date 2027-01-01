@@ -34,8 +34,8 @@ public interface RESTRequest extends RESTMessage {
      * already holds — so the client retries them after a 429 or a 503, which is the only defence
      * against a rate limiter or a restarting node. A request that reports an increment is the
      * exception: a proxy answering 503 after the server already applied it turns an automatic retry
-     * into a double count that no caller can see. Such a request says so here and is sent exactly
-     * once; the failure reaches the caller, which can decide.
+     * into a double count that no caller can see. Returning false disables status-based retries in
+     * the built-in client. Redirects are controlled separately.
      */
     @JsonIgnore
     default boolean isRetrySafe() {
