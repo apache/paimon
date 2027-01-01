@@ -472,6 +472,106 @@ def test_like_with_fixed_offset_datetime(tmp_path, monkeypatch):
         assert [row.get_field(0) for row in read.new_read().to_iterator(splits)] == expected
 
 
+@pytest.mark.parametrize('file_format', ['orc', 'parquet', 'avro'])
+@pytest.mark.parametrize('primary_keys', [[], ['id', 't']])
+def test_time_filter(tmp_path, file_format, primary_keys):
+    from datetime import time
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
+    catalog.create_database('default', False)
+    schema = pa.schema([
+        pa.field('id', pa.int32(), nullable=False),
+        pa.field('t', pa.time32('ms'), nullable=not primary_keys),
+        ('name', pa.string()),
+    ])
+    options = {'file.format': file_format}
+    if primary_keys:
+        options['bucket'] = '1'
+    catalog.create_table(
+        'default.t', Schema.from_pyarrow_schema(schema, primary_keys=primary_keys, options=options), False)
+    table = catalog.get_table('default.t')
+    early, noon, late = time(8, 30), time(12, 30), time(23, 59, 59, 999000)
+    values = [early, noon, time(12, 30, 0, 1000), late, time(0, 0) if primary_keys else None]
+    rows = [(i, value, 'ab'[i % 2]) for i, value in enumerate(values)]
+    write = table.new_batch_write_builder()
+    writer, commit = write.new_write(), write.new_commit()
+    try:
+        writer.write_arrow(pa.Table.from_arrays(
+            [pa.array(column, type=field.type) for column, field in zip(zip(*rows), schema)], schema=schema))
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+
+    pb = table.new_read_builder().new_predicate_builder()
+    between_ticks = time(12, 30, 0, 500)
+    cases = [
+        (pb.is_null('t'), lambda t, name: t is None),
+        (pb.is_not_null('t'), lambda t, name: t is not None),
+        (pb.between('t', early, noon), lambda t, name: t is not None and early <= t <= noon),
+        (pb.is_in('t', [early, late]), lambda t, name: t in (early, late)),
+        (pb.is_in('t', [early, None]), lambda t, name: t == early),
+        (pb.is_not_in('t', [early, late]), lambda t, name: t is not None and t not in (early, late)),
+        (pb.is_not_in('t', [early, None]), lambda t, name: False),
+        (pb.and_predicates([pb.greater_than('t', early), pb.equal('name', 'a')]),
+         lambda t, name: t is not None and t > early and name == 'a'),
+        (pb.or_predicates([pb.less_than('t', noon), pb.equal('name', 'b')]),
+         lambda t, name: t is not None and t < noon or name == 'b'),
+        # Nanosecond literals are compared as integers, 1 ns after noon here.
+        (pb.less_than('t', pa.scalar(45000 * 10 ** 9 + 1, type=pa.time64('ns'))),
+         lambda t, name: t is not None and t <= noon),
+    ]
+    for literal in (noon, between_ticks):
+        cases += [
+            (pb.equal('t', literal), lambda t, name, v=literal: t == v),
+            (pb.not_equal('t', literal), lambda t, name, v=literal: t is not None and t != v),
+            (pb.less_than('t', literal), lambda t, name, v=literal: t is not None and t < v),
+            (pb.less_or_equal('t', literal), lambda t, name, v=literal: t is not None and t <= v),
+            (pb.greater_than('t', literal), lambda t, name, v=literal: t is not None and t > v),
+            (pb.greater_or_equal('t', literal), lambda t, name, v=literal: t is not None and t >= v),
+        ]
+    for predicate, matches in cases:
+        for projection in (['id', 't', 'name'], ['id']):
+            read = table.new_read_builder().with_filter(predicate).with_projection(projection)
+            result = read.new_read().to_arrow(read.new_scan().plan().splits())
+            expected = [row[:len(projection)] for row in rows if matches(*row[1:])]
+            actual = sorted(zip(*(column.to_pylist() for column in result.columns)))
+            assert actual == expected, (predicate.method, predicate.literals, projection)
+
+
+def test_time_filter_on_renamed_orc_column(tmp_path):
+    from datetime import time
+    from pypaimon.schema.schema_change import SchemaChange
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
+    catalog.create_database('default', False)
+
+    def append(ids, times, name):
+        data = pa.Table.from_arrays([pa.array(ids, type=pa.int32()), pa.array(times, type=pa.time32('ms'))],
+                                    names=['id', name])
+        if name == 'old':
+            catalog.create_table('default.t', Schema.from_pyarrow_schema(
+                data.schema, options={'file.format': 'orc'}), False)
+        table = catalog.get_table('default.t')
+        write = table.new_batch_write_builder()
+        writer, commit = write.new_write(), write.new_commit()
+        try:
+            writer.write_arrow(data)
+            commit.commit(writer.prepare_commit())
+        finally:
+            writer.close()
+            commit.close()
+        return table
+
+    append([1, 2], [time(8, 30), time(12, 30)], 'old')
+    catalog.alter_table('default.t', [SchemaChange.rename_column('old', 't')], False)
+    table = append([3, 4, 5], [time(8, 30), time(12, 30), None], 't')
+    read = table.new_read_builder()
+    read.with_filter(read.new_predicate_builder().greater_than('t', time(8, 30)))
+    result = read.new_read().to_arrow(read.new_scan().plan().splits())
+    assert sorted(result.column('id').to_pylist()) == [2, 4]
+
+
 class ReaderPredicateTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

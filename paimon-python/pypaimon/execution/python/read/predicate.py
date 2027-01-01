@@ -201,19 +201,23 @@ def matches_stats(predicate: Predicate, stat: SimpleStats, row_count: int) -> bo
     raise ValueError(f"Unsupported predicate method: {predicate.method}")
 
 
-def predicate_to_arrow(predicate: Predicate, schema: Optional[pyarrow.Schema] = None) -> Any:
-    """Convert to Arrow, using the input schema for exact decimal comparisons."""
+def predicate_to_arrow(predicate: Predicate, schema: Optional[pyarrow.Schema] = None,
+                       time_as_int32: bool = False) -> Any:
+    """Convert to Arrow, using the input schema for exact decimal comparisons.
+
+    Set ``time_as_int32`` when the filter runs on ORC columns, which store TIME as int32 milliseconds.
+    """
     constant = predicate.constant_value()
     if constant is not None:
         return pyarrow_dataset.scalar(constant)
     if predicate.method == 'and':
         return _combine_arrow_expressions(
-            [predicate_to_arrow(p, schema) for p in predicate.literals],
+            [predicate_to_arrow(p, schema, time_as_int32) for p in predicate.literals],
             lambda left, right: left & right,
         )
     if predicate.method == 'or':
         return _combine_arrow_expressions(
-            [predicate_to_arrow(p, schema) for p in predicate.literals],
+            [predicate_to_arrow(p, schema, time_as_int32) for p in predicate.literals],
             lambda left, right: left | right,
         )
 
@@ -270,6 +274,9 @@ def predicate_to_arrow(predicate: Predicate, schema: Optional[pyarrow.Schema] = 
 
     field = pyarrow_dataset.field(predicate.field)
     literals = predicate.literals
+    if (time_as_int32 and schema is not None and predicate.field in schema.names
+            and schema.field(predicate.field).type == pyarrow.time32('ms')):
+        field = field.cast(pyarrow.time32('ms'))
     if isinstance(literals, TimeLiterals):
         time_type = pyarrow.time64('ns')
         return _temporal_arrow_expression(predicate, field.cast(time_type), time_type, literals.nanos)
