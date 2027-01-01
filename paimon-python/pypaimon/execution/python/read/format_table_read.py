@@ -35,7 +35,7 @@ from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, Pyarrow
 from pypaimon.execution.python.table.format.format_data_split import FormatDataSplit
 from pypaimon.execution.python.table.format.format_read_builder import format_arrow_field
 from pypaimon.execution.python.table.format.format_table import FormatTable, Format
-from pypaimon.utils.arrow_utils import cast_arrow
+from pypaimon.utils.arrow_utils import cast_arrow, json_value_for_arrow
 
 
 _QUOTED_INTEGER = re.compile(r'-?[0-9]+')
@@ -167,27 +167,6 @@ def _csv_timestamp(column: pyarrow.ChunkedArray, data_type: pyarrow.TimestampTyp
         return pyarrow.chunked_array([values], type=data_type)
 
 
-def _json_value(value: Any, data_type: pyarrow.DataType) -> Any:
-    """Convert JSON values that Arrow cannot directly build with the declared type."""
-    if value is None:
-        return None
-    if pyarrow.types.is_floating(data_type):
-        return float(value)
-    if isinstance(value, Decimal) and pyarrow.types.is_integer(data_type):
-        # A safe cast rejects fractional JSON numbers instead of truncating them.
-        return pyarrow.array([value]).cast(data_type)[0].as_py()
-    if isinstance(value, str):
-        return _json_string(value, data_type)
-    if pyarrow.types.is_list(data_type) or pyarrow.types.is_fixed_size_list(data_type):
-        return [_json_value(item, data_type.value_type) for item in value]
-    if pyarrow.types.is_struct(data_type):
-        return {f.name: _json_value(value.get(f.name), f.type) for f in data_type}
-    if pyarrow.types.is_map(data_type):
-        items = value.items() if isinstance(value, dict) else value
-        return [(_json_value(k, data_type.key_type), _json_value(v, data_type.item_type)) for k, v in items]
-    return value
-
-
 def _json_string(value: str, data_type: pyarrow.DataType) -> Any:
     # Older Java JSON writers quote booleans and integers, even in nested values.
     if pyarrow.types.is_boolean(data_type) and value in ('true', 'false'):
@@ -237,7 +216,8 @@ def _json_table(records: List[dict], fields: List[DataField], partition_keys: Li
         if pyarrow.types.is_timestamp(data_type) and not data_type.tz:
             columns[name] = pyarrow.array(values).cast(data_type)
         else:
-            columns[name] = pyarrow.array([_json_value(v, data_type) for v in values], type=data_type)
+            columns[name] = pyarrow.array(
+                [json_value_for_arrow(v, data_type, _json_string) for v in values], type=data_type)
     if columns:
         return pyarrow.table(columns)
     # A partition-only projection still has one row per JSON record.

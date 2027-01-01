@@ -944,6 +944,21 @@ def cmd_table_create(args):
         sys.exit(1)
 
 
+def _read_import_json(input_file):
+    from decimal import Decimal
+
+    import fsspec
+    import pandas as pd
+
+    # Keep nullable integers as Python integers and never infer dates from column names.
+    with fsspec.open(input_file, mode='rt', encoding='utf-8-sig') as source:
+        data = json.load(source, parse_float=Decimal)
+    if isinstance(data, dict):
+        # Column-oriented JSON can have row labels. Keep them aligned without a float conversion.
+        data = {name: pd.Series(values, dtype=object) for name, values in data.items()}
+    return pd.DataFrame(data, dtype=object)
+
+
 def cmd_table_import(args):
     """
     Execute the 'table import' command.
@@ -981,13 +996,17 @@ def cmd_table_import(args):
     
     # Read data from file
     try:
+        import pyarrow as pa
+        from pypaimon.common.read_projection import table_arrow_schema
+        from pypaimon.utils.arrow_utils import json_value_for_arrow
+
+        schema = table_arrow_schema(table)
         file_lower = input_file.lower()
         if file_lower.endswith('.csv'):
-            # Read CSV file
-            df = pd.read_csv(input_file)
+            # Preserve leading zeros and literal strings such as "NA" until the schema is applied.
+            df = pd.read_csv(input_file, dtype=str, keep_default_na=False, na_values=[''])
         elif file_lower.endswith('.json'):
-            # Read JSON file
-            df = pd.read_json(input_file)
+            df = _read_import_json(input_file)
         else:
             print("Error: Unsupported file format. Only CSV and JSON files are supported.", file=sys.stderr)
             sys.exit(1)
@@ -995,6 +1014,19 @@ def cmd_table_import(args):
         if df.empty:
             print(f"Warning: No data found in file '{input_file}'.", file=sys.stderr)
             return
+
+        columns = []
+        for field in schema:
+            values = df[field.name]
+            if pa.types.is_nested(field.type):
+                # Give Arrow the nested type up front so a JSON map is not inferred as a struct.
+                values = values.where(values.notna(), None)
+                columns.append(pa.array([json_value_for_arrow(v, field.type) for v in values], type=field.type))
+            else:
+                if pa.types.is_floating(field.type):
+                    values = values.astype(float)
+                columns.append(pa.array(values))
+        table_data = pa.Table.from_arrays(columns, names=schema.names).cast(schema)
         
     except FileNotFoundError:
         print(f"Error: Input file not found: {input_file}", file=sys.stderr)
@@ -1010,14 +1042,6 @@ def cmd_table_import(args):
         write_builder = table.new_batch_write_builder()
         table_write = write_builder.new_write()
         table_commit = write_builder.new_commit()
-        
-        # Get table schema and convert DataFrame to match it
-        import pyarrow as pa
-        from pypaimon.common.read_projection import table_arrow_schema
-        pa_schema = table_arrow_schema(table)
-        
-        # Convert DataFrame to PyArrow Table with the correct schema
-        table_data = pa.Table.from_pandas(df, schema=pa_schema)
         
         # Write data
         table_write.write_arrow(table_data)
