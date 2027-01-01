@@ -26,7 +26,7 @@ import pytest
 
 from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
-from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
+from pypaimon.execution.common.search_builders import FullTextSearchBuilderImpl
 from pypaimon.execution.python.read.search.vector_search_read import DataEvolutionVectorRead, BatchVectorSearchReadImpl
 from pypaimon.tests.index import hybrid_search_test as hybrid
 from pypaimon.tests.index import vector_search_test as vectors

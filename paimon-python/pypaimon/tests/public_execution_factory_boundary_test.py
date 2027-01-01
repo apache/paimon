@@ -25,10 +25,10 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.source.batch_vector_search_builder import BatchVectorSearchBuilderImpl
-from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
+from pypaimon.execution.common.search_builders import BatchVectorSearchBuilderImpl
+from pypaimon.execution.common.search_builders import FullTextSearchBuilderImpl
 from pypaimon.execution.native.rust_table import RustTable
-from pypaimon.table.source.vector_search_builder import VectorSearchBuilderImpl
+from pypaimon.execution.common.search_builders import VectorSearchBuilderImpl
 
 
 def _search_table(path):
@@ -122,9 +122,9 @@ class RejectPythonExecution(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, RejectPythonExecution())
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.source.vector_search_builder import VectorSearchBuilderImpl
-from pypaimon.table.source.batch_vector_search_builder import BatchVectorSearchBuilderImpl
-from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
+from pypaimon.execution.common.search_builders import VectorSearchBuilderImpl
+from pypaimon.execution.common.search_builders import BatchVectorSearchBuilderImpl
+from pypaimon.execution.common.search_builders import FullTextSearchBuilderImpl
 from pypaimon.execution.native.read import native_search_plan
 from pypaimon.execution.native.rust_table import RustTable
 

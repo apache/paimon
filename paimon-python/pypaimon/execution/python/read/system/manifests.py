@@ -19,7 +19,7 @@ import pyarrow
 
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.schema.data_types import PyarrowFieldParser
-from pypaimon.table.system.manifests_table import TABLE_TYPE
+from pypaimon.execution.python.read.system.definitions import MANIFESTS
 from pypaimon.utils.row_to_string import cast_row_to_string
 
 
@@ -38,7 +38,7 @@ def manifest_row(meta):
 
 
 def build_rows(table, predicate) -> pyarrow.Table:
-    schema = PyarrowFieldParser.from_paimon_schema(TABLE_TYPE.fields)
+    schema = PyarrowFieldParser.from_paimon_schema(MANIFESTS.fields)
     columns = {name: [] for name in schema.names}
     for meta in ManifestListManager(table).read_all(table.resolve_snapshot()):
         for name, value in manifest_row(meta).items():

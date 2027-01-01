@@ -33,6 +33,7 @@ from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.execution.python.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.bucket_mode import BucketMode
+from pypaimon.execution.common.schema_table import SchemaTable
 from pypaimon.table.table import Table
 
 
@@ -68,7 +69,8 @@ class PythonReadBuilder(ReadBuilder):
 
     @staticmethod
     def system_table_type(table):
-        return table._schema
+        from pypaimon.execution.python.read.system.definitions import SYSTEM_SCHEMAS
+        return SYSTEM_SCHEMAS[table.system_table_name()]
 
     @staticmethod
     def read_system_table(read, splits):
@@ -99,7 +101,7 @@ class PythonReadBuilder(ReadBuilder):
         return AsyncStreamingTableScan(table, read_type=table.fields if read_type is None else read_type, **options)
 
 
-class FileStoreTable(Table):
+class FileStoreTable(SchemaTable):
     from pypaimon.execution.python.read.raw_files import raw_file_reader
     from pypaimon.execution.python.manifest.diagnostics import inspect_manifest, list_manifests
 

@@ -44,6 +44,7 @@ def test_native_vector_search_uses_the_bound_table(batch, declaration):
     table = SimpleNamespace(
         options=CoreOptions(Options(values)), catalog_loader=loader, is_snapshot_pinned=lambda: False)
     builder = SimpleNamespace(
+        _execution=None, _native_batch_search=batch,
         _table=table, _vector_column=SimpleNamespace(name='embedding'), _limit=2,
         _options={'ivf-flat.metric': 'l2'}, _filter=Predicate('equal', 0, 'id', [7]),
         _partition_filter=Predicate('equal', 1, 'pt', [1]))

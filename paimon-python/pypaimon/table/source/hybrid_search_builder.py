@@ -23,7 +23,6 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
-from pypaimon.table.source.search_filters import SearchFilters
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.globalindex.vector_search_result import (
     ScoredGlobalIndexResult,
@@ -251,60 +250,3 @@ class HybridSearchBuilder(ABC):
             from pypaimon.execution.python.read.search import factories
             return factories
         return table._search
-
-
-class HybridSearchBuilderImpl(SearchFilters, HybridSearchBuilder):
-    """Implementation for HybridSearchBuilder."""
-
-    def __init__(self, table):
-        self._table = table
-        self._routes = []
-        self._limit = 0
-        self._ranker = RRF_RANKER
-        self._filter = None
-        self._partition_filter = None
-
-    def with_limit(self, limit: int) -> 'HybridSearchBuilder':
-        self._limit = limit
-        return self
-
-    def with_ranker(self, ranker: str) -> 'HybridSearchBuilder':
-        self._ranker = _normalize_ranker(ranker)
-        return self
-
-    def add_route(self, route: HybridSearchRoute) -> 'HybridSearchBuilder':
-        if route is None:
-            raise ValueError("Route cannot be None")
-        self._routes.append(route)
-        return self
-
-    def route_builders(self) -> List[HybridSearchRouteBuilder]:
-        return self._search().route_builders(self)
-
-    def to_route_result(
-            self, route_builder: HybridSearchRouteBuilder,
-            result: GlobalIndexResult) -> HybridSearchRouteResult:
-        # This is public result-type validation, independent of execution. Keep
-        # scored objects intact, including custom score getters and metadata.
-        if result.is_scored():
-            scored = result
-        elif result.results().is_empty():
-            scored = ScoredGlobalIndexResult.create_empty()
-        else:
-            raise ValueError(
-                "Hybrid search requires scored index results, but got: %s"
-                % result.__class__.__name__)
-        if isinstance(route_builder, HybridSearchRouteBuilder):
-            return HybridSearchRouteResult(route_builder.route, scored)
-        from pypaimon.execution.native.read.native_hybrid_search import native_route_result
-        return native_route_result(route_builder, scored)
-
-    def rank(self, route_results: List[HybridSearchRouteResult]) -> ScoredGlobalIndexResult:
-        self._validate_search()
-        return self._search().rank(self, route_results)
-
-    def _validate_search(self):
-        if not self._routes:
-            raise ValueError("Routes cannot be empty")
-        if self._limit <= 0:
-            raise ValueError("Limit must be positive, got: %s" % self._limit)

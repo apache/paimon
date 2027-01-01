@@ -20,18 +20,7 @@
 from typing import List
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.table.system.system_table import SystemTable
-
-
-TABLE_TYPE = RowType(False, [
-    DataField(0, "partition", AtomicType("STRING", nullable=False)),
-    DataField(1, "start_row_id", AtomicType("BIGINT", nullable=False)),
-    DataField(2, "end_row_id", AtomicType("BIGINT", nullable=False)),
-    DataField(3, "file_count", AtomicType("BIGINT", nullable=False)),
-    DataField(4, "file_size_in_bytes", AtomicType("BIGINT", nullable=False)),
-    DataField(5, "snapshot_id", AtomicType("BIGINT", nullable=False)),
-])
 
 
 class RowRangesTable(SystemTable):
@@ -44,8 +33,6 @@ class RowRangesTable(SystemTable):
 
     def system_table_name(self) -> str:
         return "row_ranges"
-
-    _schema = TABLE_TYPE
 
     def _primary_keys(self) -> List[str]:
         return ["partition", "start_row_id"]
