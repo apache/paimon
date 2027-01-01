@@ -64,6 +64,8 @@ import java.util.stream.Collectors;
 import static org.apache.paimon.CoreOptions.MERGE_ENGINE;
 import static org.apache.paimon.CoreOptions.MergeEngine.DEDUPLICATE;
 import static org.apache.paimon.CoreOptions.MergeEngine.PARTIAL_UPDATE;
+import static org.apache.paimon.catalog.TableQueryAuthResult.rejectRewriteUnderQueryAuth;
+import static org.apache.paimon.catalog.TableQueryAuthResult.rejectRewriteUnderQueryAuthOnCommit;
 import static org.apache.paimon.table.PrimaryKeyTableUtils.validatePKUpsertDeletable;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
@@ -73,6 +75,8 @@ public abstract class SupportsRowLevelOperationFlinkTableSink extends FlinkTable
 
     @Nullable protected Predicate deletePredicate;
     @Nullable protected Long dataEvolutionDeleteSnapshotId;
+    // the row-level operation the sink writes, authorized again before the commit
+    @Nullable protected String rewriteOperation;
 
     public SupportsRowLevelOperationFlinkTableSink(
             ObjectIdentifier tableIdentifier, Table table, DynamicTableFactory.Context context) {
@@ -87,12 +91,15 @@ public abstract class SupportsRowLevelOperationFlinkTableSink extends FlinkTable
         copied.rowLevelUpdate = rowLevelUpdate;
         copied.deletePredicate = deletePredicate;
         copied.dataEvolutionDeleteSnapshotId = dataEvolutionDeleteSnapshotId;
+        copied.rewriteOperation = rewriteOperation;
         return copied;
     }
 
     @Override
     public RowLevelUpdateInfo applyRowLevelUpdate(
             List<Column> updatedColumns, @Nullable RowLevelModificationScanContext context) {
+        rejectRewriteUnderQueryAuth(table, "UPDATE");
+        rewriteOperation = "UPDATE";
         rowLevelUpdate = true;
         // Since only UPDATE_AFTER type messages can be received at present,
         // AppendOnlyFileStoreTable cannot correctly handle old data, so they are marked as
@@ -140,6 +147,8 @@ public abstract class SupportsRowLevelOperationFlinkTableSink extends FlinkTable
     @Override
     public RowLevelDeleteInfo applyRowLevelDelete(
             @Nullable RowLevelModificationScanContext rowLevelModificationScanContext) {
+        rejectRewriteUnderQueryAuth(table, "DELETE");
+        rewriteOperation = "DELETE";
         if (isDataEvolutionTable()) {
             FileStoreTable fileStoreTable = (FileStoreTable) table;
             DataEvolutionDeleteSink.validateTable(fileStoreTable);
@@ -174,6 +183,7 @@ public abstract class SupportsRowLevelOperationFlinkTableSink extends FlinkTable
 
     @Override
     public boolean applyDeleteFilters(List<ResolvedExpression> list) {
+        rejectRewriteUnderQueryAuth(table, "DELETE");
         if (!isDataEvolutionTable()) {
             validatePKUpsertDeletable(table);
         }
@@ -201,7 +211,7 @@ public abstract class SupportsRowLevelOperationFlinkTableSink extends FlinkTable
                     "Data Evolution DELETE only supports batch mode.");
         }
 
-        FileStoreTable fileStoreTable = (FileStoreTable) table;
+        FileStoreTable fileStoreTable = (FileStoreTable) writeTable();
         int sinkParallelism =
                 Options.fromMap(table.options())
                         .getOptional(FlinkConnectorOptions.SINK_PARALLELISM)
@@ -218,6 +228,18 @@ public abstract class SupportsRowLevelOperationFlinkTableSink extends FlinkTable
                 },
                 tableIdentifier.asSummaryString(),
                 table);
+    }
+
+    @Override
+    protected FlinkSinkBuilder createSinkBuilder() {
+        return new FlinkSinkBuilder(writeTable());
+    }
+
+    /** The table to write, whose commits authorize again for a row-level operation. */
+    private Table writeTable() {
+        return rewriteOperation == null
+                ? table
+                : rejectRewriteUnderQueryAuthOnCommit(table, rewriteOperation);
     }
 
     @Override
