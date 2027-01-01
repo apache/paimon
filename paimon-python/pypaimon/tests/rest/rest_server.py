@@ -70,6 +70,7 @@ from pypaimon.catalog.catalog_exception import (BranchAlreadyExistException,
 from pypaimon.execution.python.schema import data_type_casts as casts
 from pypaimon.execution.python.rest.table_metadata import TableMetadata
 from pypaimon.common.identifier import Identifier
+from pypaimon.common.java_instant import epoch_day, parse_instant
 from pypaimon.execution.python.rest.typedef import RESTAuthParameter
 from pypaimon.common.json_util import JSON
 from pypaimon.common.options.core_options import CoreOptions
@@ -79,7 +80,6 @@ from pypaimon.management.column_mask import ColumnMask
 from pypaimon.management.data_policy import DataPolicy
 from pypaimon.management.list_permissions_request import ListPermissionsRequest
 from pypaimon.management.permission_access import PermissionAccess
-from pypaimon.common.java_instant import _INSTANT, _days_from_civil, _days_in_month, _parse_instant as _instant_nanos
 from pypaimon.management.permission_assignment import PermissionAssignment
 from pypaimon.management.permission_columns import PermissionColumns
 from pypaimon.management.permission_resource import PermissionResource
@@ -467,12 +467,12 @@ def _java_time(hour: int, minute: int, second: int, nanos: int, seconds: bool = 
     return text
 
 
-def _parse_date(text: str) -> Tuple[int, int, int]:
+def _parse_date(text: str) -> int:
     match = _LOCAL_DATE.fullmatch(text)
-    year, month, day = map(int, match.groups()) if match else (0, 0, 0)
-    if not 1 <= month <= 12 or not 1 <= day <= _days_in_month(year, month) or (year == 0 and text[0] == "-"):
+    days = epoch_day(*map(int, match.groups())) if match else None
+    if days is None or (text.startswith("-") and int(match.group(1)) == 0):
         raise ValueError("Not a date: {!r}".format(text))
-    return year, month, day
+    return days
 
 
 def _parse_time(text: str) -> Tuple[int, int, int, int]:
@@ -493,24 +493,11 @@ def _civil_from_days(days: int) -> Tuple[int, int, int]:
     return year_of_era + era * 400 + (month <= 2), month, day_of_year - (153 * shifted_month + 2) // 5 + 1
 
 
-def _timestamp(days: int, hour: int, minute: int, second: int, nanos: int) -> _Timestamp:
-    nano_of_day = ((hour * 60 + minute) * 60 + second) * 10 ** 9 + nanos
-    millisecond = days * 86400000 + nano_of_day // 10 ** 6
+def _timestamp(epoch_second: int, nanos: int) -> _Timestamp:
+    millisecond = epoch_second * 1000 + nanos // 10 ** 6
     if not -2 ** 63 <= millisecond < 2 ** 63:
         raise _UnsupportedConversion("Timestamp literal overflows the epoch milliseconds Java keeps in a long.")
-    return _Timestamp(millisecond, nano_of_day % 10 ** 6)
-
-
-def _parse_instant(text: str) -> _Timestamp:
-    nanos = _instant_nanos(text)
-    if nanos is None:
-        raise ValueError("Not an instant: {!r}".format(text))
-    sign, digits, month, day, hour, minute, second, _ = _INSTANT.fullmatch(text).groups()
-    hour, minute, second = int(hour), int(minute), int(second)
-    next_day = hour == 24
-    hour, second = 0 if next_day else hour, 59 if (hour, minute, second) == (23, 59, 60) else second
-    return _timestamp(_days_from_civil(int(sign + digits), int(month), int(day)) + next_day, hour, minute, second,
-                      nanos)
+    return _Timestamp(millisecond, nanos % 10 ** 6)
 
 
 def _date_time_parts(timestamp: _Timestamp) -> Tuple[str, int, int, int, int]:
@@ -546,7 +533,7 @@ def _internal_literal(literal_type: DataType, literal: Any) -> Any:
     if root == casts.DECIMAL:
         return _java_decimal(literal, literal_type)
     if root == casts.DATE:
-        return _days_from_civil(*_parse_date(literal))
+        return _parse_date(literal)
     if root == casts.TIME:
         hour, minute, second, nanos = _parse_time(literal)
         return ((hour * 60 + minute) * 60 + second) * 1000 + nanos // 10 ** 6
@@ -554,9 +541,14 @@ def _internal_literal(literal_type: DataType, literal: Any) -> Any:
         parts = re.split("[Tt]", literal, maxsplit=1)
         if len(parts) != 2:
             raise ValueError("Not a timestamp: {!r}".format(literal))
-        return _timestamp(_days_from_civil(*_parse_date(parts[0])), *_parse_time(parts[1]))
+        days = _parse_date(parts[0])
+        hour, minute, second, nanos = _parse_time(parts[1])
+        return _timestamp(days * 86400 + hour * 3600 + minute * 60 + second, nanos)
     if root == casts.TIMESTAMP_LTZ:
-        return _parse_instant(literal)
+        instant = parse_instant(literal)
+        if instant is None:
+            raise ValueError("Not an instant: {!r}".format(literal))
+        return _timestamp(*instant)
     raise ValueError("Unsupported literal type {}.".format(literal_type))
 
 
@@ -840,14 +832,8 @@ def _expired(assignment: PermissionAssignment) -> bool:
     expire_time = assignment.get_expire_time()
     if expire_time is None:
         return False
-    sign, digits, month, day, hour, minute, second, fraction = _INSTANT.fullmatch(expire_time).groups()
-    hour, minute, second = int(hour), int(minute), int(second)
-    days = _days_from_civil(-int(digits) if sign == "-" else int(digits), int(month), int(day))
-    if hour == 24:
-        days, hour = days + 1, 0
-    second = min(second, 59)
-    epoch_millis = ((days * 86400 + hour * 3600 + minute * 60 + second) * 1000
-                    + int((fraction or "").ljust(9, "0")) // 1000000)
+    epoch_second, nanos = parse_instant(expire_time)
+    epoch_millis = epoch_second * 1000 + nanos // 10 ** 6
     return epoch_millis <= int(time.time() * 1000)
 
 

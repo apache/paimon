@@ -29,7 +29,7 @@ from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.execution.common.commit_message import CommitMessage
 
 if TYPE_CHECKING:
-    from pypaimon.manifest.schema.index_file_meta import IndexFileMeta
+    from pypaimon.index.index_file_meta import IndexFileMeta
 
 
 def _fields(types):

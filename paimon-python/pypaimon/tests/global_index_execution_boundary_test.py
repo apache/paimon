@@ -217,11 +217,22 @@ class RejectExecution(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, RejectExecution())
 import pypaimon.globalindex as indexes
 
+from concurrent.futures import Future
+from types import SimpleNamespace
+
 class PartialReader(indexes.GlobalIndexReader):
+    def visit_vector_search(self, vector_search):
+        future = Future()
+        future.set_result(vector_search)
+        return future
+
     def close(self):
         pass
 
 reader = PartialReader()
+for count in (0, 2):
+    batch = SimpleNamespace(vector_count=count, for_index=lambda i: i)
+    assert reader.visit_batch_vector_search(batch).result(timeout=1) == list(range(count))
 ref = indexes.FieldRef(0, 'id', 'INT')
 assert reader.visit_equal(field_ref=ref, literal=2).result() is None
 assert reader.visit_is_null(field_ref=ref).result() is None

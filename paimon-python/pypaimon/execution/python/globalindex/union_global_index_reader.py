@@ -25,7 +25,7 @@ from concurrent.futures import Future
 from typing import Callable, List, Optional
 
 from pypaimon.globalindex.global_index_reader import FieldRef, GlobalIndexReader
-from pypaimon.execution.python.globalindex.futures import collect_futures, map_future
+from pypaimon.common.futures import collect_futures, map_future
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 
 

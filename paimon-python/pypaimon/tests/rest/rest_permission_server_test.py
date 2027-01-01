@@ -94,13 +94,16 @@ def test_listing_uses_the_validated_permission_target(rest):
 
 @pytest.mark.execution_defaults
 @pytest.mark.skipif(not native_runtime_available(), reason="pypaimon-rust not installed")
-def test_native_management_accepts_sdk_requests_and_returns_public_records(rest):
+def test_native_management_accepts_sdk_values_but_requires_public_list_requests(rest):
     import pypaimon_rust as sdk
 
     catalog, _ = rest
     permissions = catalog.permission_management()
     resource = sdk.PermissionResource(sdk.ResourceType.TABLE, 'default', 'users')
-    request = sdk.ListPermissionsRequest(resource, access='SELECT')
+    # SDK constructors coerce True to 1 and cannot preserve the public pagination contract.
+    with pytest.raises(TypeError, match='ListPermissionsRequest'):
+        permissions.list_permissions(sdk.ListPermissionsRequest(resource, max_results=True))
+    request = ListPermissionsRequest(ResourceType.TABLE, 'default', 'users', access='SELECT', max_results=1)
     permissions.grant_permission(sdk.PermissionAssignment(resource, 'SELECT', 'analyst'))
     page = permissions.list_permissions(request)
     assert [(grant.get_resource(), grant.get_principal()) for grant in page.elements] == [
@@ -110,7 +113,9 @@ def test_native_management_accepts_sdk_requests_and_returns_public_records(rest)
 
     policies = catalog.policy_management()
     kind = sdk.PolicyType.COLUMN_MASKING
-    query = sdk.ListPoliciesRequest(resource, kind)
+    with pytest.raises(TypeError, match='ListPoliciesRequest'):
+        policies.list_policies(sdk.ListPoliciesRequest(resource, kind, max_results=True))
+    query = ListPoliciesRequest(_table('users'), PolicyType.COLUMN_MASKING, max_results=1)
     mask = sdk.ColumnMask('email', STARS_MASK)
     policies.create_policy(sdk.DataPolicy(resource, 'analyst', column_mask=mask))
     policy, = policies.list_policies(query).elements
@@ -268,10 +273,10 @@ def test_permission_listings_are_paged(rest):
     for principal in ('analyst', 'auditor'):
         catalog.permission_management().grant_permission(PermissionAssignment(_table('users'), 'SELECT', principal))
 
-    first = catalog.permission_management().list_permissions(
-        ListPermissionsRequest(ResourceType.TABLE, 'default', 'users', max_results=1))
-    second = catalog.permission_management().list_permissions(ListPermissionsRequest(
-        ResourceType.TABLE, 'default', 'users', page_token=first.next_page_token, max_results=1))
+    request = ListPermissionsRequest(ResourceType.TABLE, 'default', 'users', access='select', max_results=1)
+    first = catalog.permission_management().list_permissions(request)
+    second = catalog.permission_management().list_permissions(request.with_page_token(first.next_page_token))
+    assert request.get_page_token() is None
     assert [len(first.elements), len(second.elements), second.next_page_token] == [1, 1, None]
     assert [first.elements[0].get_principal(), second.elements[0].get_principal()] == ['analyst', 'auditor']
 
@@ -559,7 +564,11 @@ def test_policy_listings_are_paged(rest):
     for principal in principals:
         catalog.policy_management().create_policy(_mask('email', STARS_MASK, principal))
 
-    first = catalog.policy_management().list_policies(ListPoliciesRequest(_table('users'), max_results=1))
+    request = ListPoliciesRequest(_table('users'), max_results=1)
+    first = catalog.policy_management().list_policies(request)
+    following = catalog.policy_management().list_policies(request.with_page_token(first.next_page_token))
+    assert [policy.get_principal() for policy in following.elements] == principals[1:2]
+    assert request.get_page_token() is None
     second = catalog.policy_management().list_policies(
         ListPoliciesRequest(_table('users'), page_token=first.next_page_token, max_results=1000))
     assert [len(first.elements), len(second.elements), second.next_page_token] == [1, 101, None]

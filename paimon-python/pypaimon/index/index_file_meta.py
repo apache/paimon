@@ -15,8 +15,38 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Compatibility import for existing index metadata and pickles."""
+"""
+Index file metadata.
+"""
 
-from pypaimon.manifest.schema.index_file_meta import IndexFileMeta
+from dataclasses import dataclass
+from typing import Dict, Optional
 
-__all__ = ["IndexFileMeta"]
+from pypaimon.common.metadata import same_fields
+from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
+from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
+
+
+@dataclass
+class IndexFileMeta:
+    """
+    Metadata for an index file.
+    """
+    index_type: str
+    file_name: str
+    file_size: int
+    row_count: int
+    # For deletion vector index - maps data file name to DeletionVectorMeta
+    dv_ranges: Optional[Dict[str, DeletionVectorMeta]] = None
+    # External path for the index file (optional)
+    external_path: Optional[str] = None
+    # For global index
+    global_index_meta: Optional[GlobalIndexMeta] = None
+
+    def __eq__(self, other: object) -> bool:
+        return same_fields(IndexFileMeta, self, other)
+
+    def __hash__(self):
+        ranges = None if self.dv_ranges is None else frozenset(self.dv_ranges.items())
+        return hash((self.index_type, self.file_name, self.file_size, self.row_count,
+                     ranges, self.external_path, self.global_index_meta))

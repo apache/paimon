@@ -15,8 +15,20 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Compatibility import for existing index metadata and pickles."""
+from dataclasses import dataclass
+from typing import Optional
 
-from pypaimon.manifest.schema.index_file_meta import DeletionVectorMeta
+from pypaimon.common.metadata import same_fields
 
-__all__ = ["DeletionVectorMeta"]
+
+@dataclass(unsafe_hash=True)
+class DeletionVectorMeta:
+    """Metadata of deletion vector."""
+
+    data_file_name: str
+    offset: int
+    length: int
+    cardinality: Optional[int] = None
+
+    def __eq__(self, other: object) -> bool:
+        return same_fields(DeletionVectorMeta, self, other)

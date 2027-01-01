@@ -58,15 +58,23 @@ def build_index(request, execution, concurrency, ray_remote_args, *, execute):
     if execution == "ray":
         from pypaimon.ray.global_index_build import validate_build_options
         concurrency, ray_remote_args = validate_build_options(concurrency, ray_remote_args)
-    return _run(request, request._table._write.build_global_index, execute=execute,
-                execution=execution, concurrency=concurrency, ray_remote_args=ray_remote_args)
+    empty, selection = _index_selection(request)
+    if empty:
+        return 0 if execute else []
+    return request._table._write.build_global_index(
+        request, selection, execute=execute, execution=execution,
+        concurrency=concurrency, ray_remote_args=ray_remote_args)
 
 
 def drop_index(request, *, execute=False, dry_run=False):
-    return _run(request, request._table._write.build_global_index_drop, execute=execute, dry_run=dry_run)
+    empty, selection = _index_selection(request)
+    if empty:
+        return 0 if execute else []
+    return request._table._write.build_global_index_drop(request, selection, execute=execute, dry_run=dry_run)
 
 
-def _run(request, operation, *, execute, **kwargs):
+def _index_selection(request):
+    """Validate the branch head and distinguish an empty selection from an unrestricted scan."""
     table = request._table
     options = table.options.to_map()
     mode = table.options.get(CoreOptions.SCAN_MODE)
@@ -78,11 +86,9 @@ def _run(request, operation, *, execute, **kwargs):
     selection = _partition_filter(table, request._partition_filter, request._partitions)
     if selection is not None:
         constant = selection.constant_value()
-        if constant is False:
-            return 0 if execute else []
-        if constant is True:
-            selection = None
-    return operation(request, selection, execute=execute, **kwargs)
+        if constant is not None:
+            return not constant, None
+    return False, selection
 
 
 def _partition_filter(table, predicate, partitions):

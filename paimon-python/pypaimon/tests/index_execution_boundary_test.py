@@ -46,14 +46,15 @@ from pypaimon.execution.native.file_io import RustFileIO
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
-from pypaimon.manifest.schema import index_file_meta
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.execution.native.rust_table import RustTable
 
 for module, record in [('index_file_meta', IndexFileMeta), ('deletion_vector_meta', DeletionVectorMeta)]:
     reference = ('cpypaimon.index.%s\n%s\n.' % (module, record.__name__)).encode('ascii')
-    assert pickle.loads(reference) is record is getattr(index_file_meta, record.__name__)
+    assert pickle.loads(reference) is record
+    # Older workers can only resolve the original module names.
+    assert record.__module__ == 'pypaimon.index.' + module
 
 metadata = IndexFileMeta('btree', 'index', 17, 3,
                          {'data.parquet': DeletionVectorMeta('data.parquet', 4, 9, 1)},

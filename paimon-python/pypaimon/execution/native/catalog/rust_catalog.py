@@ -352,12 +352,7 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
         return self
 
     def list_permissions(self, request):
-        from pypaimon_rust import ListPermissionsRequest
-        if not isinstance(request, ListPermissionsRequest):
-            request = ListPermissionsRequest(
-                records.native_resource(request._resource), request.get_principal(),
-                request._access, request.get_max_results(), request.get_page_token())
-        rows, token = self._native.list_permissions(request)
+        rows, token = self._native.list_permissions(records.native_permission_request(request))
         return PagedList([records.assignment(row) for row in rows], token)
 
     def grant_permission(self, assignment):
@@ -367,23 +362,14 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
         self._native.revoke_permission(records.native_resource(resource), access, principal)
 
     def list_policies(self, request):
-        from pypaimon_rust import ListPoliciesRequest, PolicyType
-        if not isinstance(request, ListPoliciesRequest):
-            kind = request.get_type()
-            request = ListPoliciesRequest(
-                records.native_resource(request.get_resource()), PolicyType(kind.name) if kind else None,
-                request.get_principal(), request.get_column(), request.get_max_results(), request.get_page_token())
-        rows, token = self._native.list_policies(request)
+        rows, token = self._native.list_policies(records.native_policy_request(request))
         return PagedList([records.policy(row) for row in rows], token)
 
     def create_policy(self, policy):
         self._native.create_policy(records.native_policy(policy))
 
     def drop_policy(self, resource, policy_type, principal, column, ignore_if_not_exists):
-        from pypaimon_rust import PolicyType
-        if not isinstance(policy_type, PolicyType):
-            policy_type = PolicyType(policy_type.name)
-        self._native.drop_policy(records.native_resource(resource), policy_type,
+        self._native.drop_policy(records.native_resource(resource), records.native_policy_type(policy_type),
                                  principal, column, ignore_if_not_exists)
 
 

@@ -16,7 +16,7 @@
 # under the License.
 from typing import Any, Dict, Optional
 
-from pypaimon.common.java_instant import validate_expire_time
+from pypaimon.common.java_instant import parse_instant
 from pypaimon.common.java_string import is_blank, java_length
 from pypaimon.management.permission_access import PermissionAccess
 from pypaimon.management.permission_columns import PermissionColumns
@@ -43,7 +43,12 @@ class PermissionAssignment:
                 raise ValueError("columns is required for COLUMN resource.")
         elif columns is not None:
             raise ValueError("columns is only valid for COLUMN resource.")
-        validate_expire_time(expire_time)
+        if expire_time is not None:
+            instant = parse_instant(expire_time)
+            if instant is None:
+                raise ValueError("expireTime must be an ISO-8601 UTC instant.")
+            if instant[1] % 1_000_000 != 0:
+                raise ValueError("expireTime must have at most millisecond precision.")
         self._columns = columns
         self._expire_time = expire_time
 

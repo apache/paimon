@@ -21,6 +21,8 @@ from abc import ABC, abstractmethod
 from concurrent.futures import Future
 from typing import List, Optional
 
+from pypaimon.common.futures import collect_futures
+
 
 class FieldRef:
     """Reference to a field in the schema."""
@@ -48,7 +50,6 @@ class GlobalIndexReader(ABC):
             self, batch_vector_search: 'BatchVectorSearch'
     ) -> 'Future[List[Optional[GlobalIndexResult]]]':
         """Fan out asynchronously; result ``i`` maps to ``vectors[i]``."""
-        from pypaimon.execution.python.globalindex.futures import collect_futures
         singles = [self.visit_vector_search(batch_vector_search.for_index(i))
                    for i in range(batch_vector_search.vector_count)]
         return collect_futures(singles)

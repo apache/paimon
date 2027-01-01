@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Transform asynchronously evaluated index results."""
+"""Collect and transform futures without blocking the caller."""
 
 import threading
 from concurrent.futures import Future

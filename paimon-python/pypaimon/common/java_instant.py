@@ -14,10 +14,10 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-"""Validate the UTC instant format used for permission grants by the Java catalog."""
+"""Parse Java UTC instants, including extended years and nanosecond fractions."""
 
 import re
-from typing import Optional
+from typing import Optional, Tuple
 
 
 # Java Instant.parse on JDK 8/11 (ISO_INSTANT): case-insensitive, ASCII digits, Z offset only.
@@ -29,18 +29,8 @@ _MIN_SECOND = -31557014167219200
 _MAX_SECOND = 31556889864403199
 
 
-def validate_expire_time(expire_time: Optional[str]):
-    if expire_time is None:
-        return
-    nanos = _parse_instant(expire_time)
-    if nanos is None:
-        raise ValueError("expireTime must be an ISO-8601 UTC instant.")
-    if nanos % 1_000_000 != 0:
-        raise ValueError("expireTime must have at most millisecond precision.")
-
-
-def _parse_instant(text: str) -> Optional[int]:
-    """The nano-of-second of ``text`` if Java's Instant.parse accepts it, else None."""
+def parse_instant(text: str) -> Optional[Tuple[int, int]]:
+    """Return (epoch second, nano-of-second) or None for invalid Java instants."""
     match = _INSTANT.fullmatch(text)
     if match is None:
         return None
@@ -60,12 +50,11 @@ def _parse_instant(text: str) -> Optional[int]:
         hour, days = 0, 1
     elif (hour, minute, second) == (23, 59, 60):
         second = 59
-    if not (1 <= month <= 12 and 1 <= day <= _days_in_month(year, month)
-            and hour <= 23 and minute <= 59 and second <= 59):
+    date = epoch_day(year, month, day)
+    if date is None or hour > 23 or minute > 59 or second > 59:
         return None
-    epoch_second = ((_days_from_civil(year, month, day) + days) * 86400
-                    + hour * 3600 + minute * 60 + second)
-    return nanos if _MIN_SECOND <= epoch_second <= _MAX_SECOND else None
+    epoch_second = (date + days) * 86400 + hour * 3600 + minute * 60 + second
+    return (epoch_second, nanos) if _MIN_SECOND <= epoch_second <= _MAX_SECOND else None
 
 
 def _days_in_month(year: int, month: int) -> int:
@@ -74,8 +63,10 @@ def _days_in_month(year: int, month: int) -> int:
     return 30 if month in (4, 6, 9, 11) else 31
 
 
-def _days_from_civil(year: int, month: int, day: int) -> int:
-    """Days since 1970-01-01 in the proleptic Gregorian calendar, for any year."""
+def epoch_day(year: int, month: int, day: int) -> Optional[int]:
+    """Return days since 1970-01-01 in the proleptic Gregorian calendar, or None for invalid dates."""
+    if not (1 <= month <= 12 and 1 <= day <= _days_in_month(year, month)):
+        return None
     year -= month <= 2
     era = year // 400
     year_of_era = year - era * 400

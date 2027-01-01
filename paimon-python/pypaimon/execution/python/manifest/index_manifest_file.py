@@ -24,7 +24,8 @@ import fastavro
 
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
-from pypaimon.manifest.schema.index_file_meta import DeletionVectorMeta, IndexFileMeta
+from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
+from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.common.metadata import same_fields
 from pypaimon.execution.python.globalindex.index_file_utils import index_field_ids
 from pypaimon.execution.python.manifest.avro import avro_codec

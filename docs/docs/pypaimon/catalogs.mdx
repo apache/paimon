@@ -166,11 +166,15 @@ for grant in page.elements:
 If `page.next_page_token` is present, pass
 `request.with_page_token(page.next_page_token)` to `list_permissions` for the next page.
 
-When listing permissions or policies, omit `max_results` or pass an integer
-from 1 to 1000. Booleans and floats raise `ValueError`. Permission listings
-preserve the access string and expiration timestamp returned by the server.
-For new grants, use UTC (`Z`) with at most millisecond precision for the
-optional expiration time.
+Use `ListPermissionsRequest` and `ListPoliciesRequest` from
+`pypaimon.management` submodules with either execution backend. Both requests
+support `with_page_token()`, which keeps the filters and page size and leaves
+the original request unchanged. Omit `max_results` or pass an integer from 1
+to 1000. Booleans and floats raise `ValueError`.
+
+Permission listings preserve the access string and expiration timestamp
+returned by the server. For new grants, use UTC (`Z`) with at most millisecond
+precision for the optional expiration time.
 
 For a column grant, set exactly one of `columnNames` or `excludedColumnNames`
 in the REST `columns` object to a nonempty array. For example, use

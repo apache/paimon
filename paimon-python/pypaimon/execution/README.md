@@ -470,12 +470,15 @@ to it through the Native adapters.
   paths apply the same branch-head and partition checks. Pass `partitions`
   or `partition_filter` to the public entry point instead of overriding
   private request methods.
-* Native search splits expose the SDK's `IndexFileMeta` directly. For
-  example, read the name with `file.file_name()`. Python manifests use
-  `file.file_name`. The original `pypaimon.index.index_file_meta` and
-  `pypaimon.index.deletion_vector_meta` imports and old pickle references
-  still resolve. Upgrade workers before sending new Python metadata pickles
-  that refer to `pypaimon.manifest.schema.index_file_meta`.
+* Native search splits expose the SDK's `IndexFileMeta` directly. Read the
+  name with `file.file_name()`. Python manifests use `file.file_name`.
+  Keep importing `IndexFileMeta` from `pypaimon.index.index_file_meta` and
+  `DeletionVectorMeta` from `pypaimon.index.deletion_vector_meta`. Both
+  records retain their original pickle paths in both directions between
+  drivers and workers.
+* Custom readers can implement `visit_vector_search` and inherit
+  `GlobalIndexReader.visit_batch_vector_search`. The default collects
+  futures in query order without importing either execution backend.
 * Import shared identifiers such as `VINDEX_IDENTIFIERS` and
   `FULL_TEXT_IDENTIFIER` from `pypaimon.globalindex.index_types`. The
   `pypaimon.globalindex.vindex_options` and `pypaimon.globalindex.full_text_options`
@@ -567,10 +570,18 @@ to it through the Native adapters.
 
 ## Migrating management code
 
+For both catalog backends, construct listing requests with
+`pypaimon.management.list_permissions_request.ListPermissionsRequest` or
+`pypaimon.management.list_policies_request.ListPoliciesRequest`. If you used
+SDK request objects with a PyPaimon catalog, switch to these Python requests.
+Native converts each validated request to the SDK type when listing.
+Use `request.with_page_token(page.next_page_token)` for the next page.
+This preserves the filters and the validated integer page size (1–1000).
+
 Pass the target and access filter to `ListPermissionsRequest`. Both backends
 use those validated values on every page. `resource()` remains available for
 inspection. If a subclass previously redirected it, construct a new request
-for the desired target. Use `with_page_token(token)` to continue a listing.
+for the desired target.
 
 Permission and policy JSON use the REST protocol field names. Remove
 `FIELD_*` overrides and translate any application-specific keys before
@@ -592,7 +603,9 @@ corresponding field is present and `payload` contains the full record.
 For a standalone value, use its constructor and getters. For example,
 `RowFilter(data["predicate"])` reads a filter and `get_predicate()` returns
 the predicate string. To submit a new grant, construct a `PermissionAssignment`
-so the client validates the access and expiration time.
+with a UTC expiration time of at most millisecond precision, if supplied.
+Listed grants retain the server's original expiration string, including any
+finer precision.
 
 ## Corresponding execution APIs
 

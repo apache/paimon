@@ -356,6 +356,16 @@ class PermissionManagementJsonTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "at most 32 characters\\.$"):
             PermissionAssignment(table_resource(), emoji * 17, "analyst")
 
+    def test_instant_parser_retains_precision_before_grant_validation(self):
+        from pypaimon.common.java_instant import parse_instant
+
+        self.assertEqual((0, 0), parse_instant("1969-12-31T24:00:00Z"))
+        self.assertEqual((-1, 123456789), parse_instant("1969-12-31T23:59:60.123456789Z"))
+        self.assertIsNone(parse_instant("1900-02-29T00:00:00Z"))
+        with self.assertRaisesRegex(ValueError, "millisecond"):
+            PermissionAssignment(table_resource(), "SELECT", "analyst",
+                                 expire_time="1969-12-31T23:59:60.123456789Z")
+
     def test_expire_time_follows_instant_parse(self):
         for accepted in ("2027-01-01T00:00:00Z", "2027-01-01T00:00:00.123Z",
                          "2027-01-01T00:00:00.123000000Z", "2027-01-01t00:00:00z",
