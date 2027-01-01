@@ -206,10 +206,12 @@ def _index_partition_filter(request, predicate):
     return rewrite_predicate_indices(predicate, request._table.partition_keys_fields)
 
 
-def build_global_index(request, partition_filter, *, execute, **kwargs):
+def build_global_index(request, partition_filter, *, execute, execution, concurrency, ray_remote_args):
     from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
     from pypaimon.execution.common.commit import commit_index_changes
-    messages = PythonGlobalIndexBuilder(request).build(_index_partition_filter(request, partition_filter), **kwargs)
+    messages = PythonGlobalIndexBuilder(request).build(
+        _index_partition_filter(request, partition_filter), execution=execution,
+        concurrency=concurrency, ray_remote_args=ray_remote_args)
     return commit_index_changes(request._table, messages) if execute else messages
 
 

@@ -17,12 +17,11 @@
 
 """Public global index build API and shared request validation."""
 
-from collections.abc import Mapping
 from typing import Dict, List, Optional, Sequence, Union
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.globalindex.index_request import _IndexRequest
-from pypaimon.globalindex.index_types import BTREE_IDENTIFIER, VINDEX_IDENTIFIERS
+from pypaimon.globalindex.index_types import BTREE_IDENTIFIER
 from pypaimon.table.sink import BatchCommitMessage
 
 
@@ -55,7 +54,8 @@ def create_global_index(
         options=options,
         extra_fields=extra_fields,
     )
-    return builder._build(execution, concurrency, ray_remote_args, execute=True)
+    from pypaimon.execution.common.global_index import build_index
+    return build_index(builder, execution, concurrency, ray_remote_args, execute=True)
 
 
 class GlobalIndexBuilder(_IndexRequest):
@@ -73,38 +73,9 @@ class GlobalIndexBuilder(_IndexRequest):
         extra_fields=None,
     ):
         super().__init__(table, index_column, index_type, partition_filter, partitions)
-        self._user_options = dict(options or {})
-        if self._index_type in VINDEX_IDENTIFIERS:
-            self._user_options = _vector_procedure_options(table, self._user_options)
-        if extra_fields is not None:
-            if self._user_options.get("extra_fields") is not None:
-                raise ValueError("Specify extra_fields only once.")
-            self._user_options["extra_fields"] = (
-                dict(extra_fields) if isinstance(extra_fields, Mapping) else extra_fields)
+        from pypaimon.execution.common.global_index import build_options
+        self._user_options = build_options(table, self._index_type, options, extra_fields)
 
     def build(self, *, execution="local", concurrency=None, ray_remote_args=None) -> List[BatchCommitMessage]:
-        return self._build(execution, concurrency, ray_remote_args, execute=False)
-
-    def _build(self, execution, concurrency, ray_remote_args, *, execute):
-        if execution not in ("local", "ray"):
-            raise ValueError("execution must be 'local' or 'ray'.")
-        if execution == "local" and (concurrency is not None or ray_remote_args is not None):
-            raise ValueError("Ray options require execution='ray'.")
-        if execution == "ray":
-            from pypaimon.ray.global_index_build import validate_build_options
-            concurrency, ray_remote_args = validate_build_options(concurrency, ray_remote_args)
-        return self._run(self._table._write.build_global_index, execute=execute, execution=execution,
-                         concurrency=concurrency, ray_remote_args=ray_remote_args)
-
-
-def _vector_procedure_options(table, options):
-    # A caller can echo the effective table options. Unchanged values keep
-    # their precedence as schema options, as in the Rust vector builder.
-    table_values = table.options.to_map()
-    keys = {key for key, value in table_values.items()
-            if value is not None and not key.startswith(('scan.', 'incremental-'))
-            and (key not in options or options[key] is not None)}
-    if keys and keys <= options.keys():
-        return {key: value for key, value in options.items()
-                if value is None or value != table_values.get(key)}
-    return options
+        from pypaimon.execution.common.global_index import build_index
+        return build_index(self, execution, concurrency, ray_remote_args, execute=False)

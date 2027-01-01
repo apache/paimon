@@ -18,16 +18,18 @@
 """Encode Java v14 commit messages and their binary metadata rows for both backends."""
 
 import struct
-from typing import List
+from typing import TYPE_CHECKING, List
 
 from pypaimon.execution.common.commit import conflict_baseline
 from pypaimon.common.binary_io import BinaryWriter, binary_array_header, round_to_word
 from pypaimon.common.data_file_meta_serializer import serialize_data_file_meta
-from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.common.generic_row_codec import GenericRowSerializer
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.execution.common.commit_message import CommitMessage
+
+if TYPE_CHECKING:
+    from pypaimon.index.index_file_meta import IndexFileMeta
 
 
 def _fields(types):
@@ -67,7 +69,7 @@ def _int_array(values: List[int]) -> bytes:
     return bytes(data)
 
 
-def _index_row(meta: IndexFileMeta) -> bytes:
+def _index_row(meta: 'IndexFileMeta') -> bytes:
     dv = None
     if meta.dv_ranges is not None:
         dv = _array_rows([

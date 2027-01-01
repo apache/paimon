@@ -17,9 +17,8 @@
 
 """Shared request semantics for creating and dropping global indexes."""
 
-from typing import List, Optional, Sequence, Union
+from typing import List, Sequence, Union
 
-from pypaimon.common.predicate import Predicate
 from pypaimon.globalindex.index_types import SINGLE_COLUMN_INDEX_TYPES
 
 
@@ -41,67 +40,6 @@ class _IndexRequest:
                     "Column '%s' does not exist in table '%s'."
                     % (column, self._table.identifier)
                 )
-
-    def _run(self, operation, *, execute=False, **kwargs):
-        from pypaimon.common.options.core_options import CoreOptions, StartupMode
-        from pypaimon.snapshot.time_travel_util import INCREMENTAL_SCAN_KEYS, SCAN_KEYS
-
-        options = self._table.options.to_map()
-        mode = self._table.options.get(CoreOptions.SCAN_MODE)
-        if (self._table.is_snapshot_pinned()
-                or any(options.get(key) is not None for key in SCAN_KEYS + INCREMENTAL_SCAN_KEYS)
-                or mode not in (StartupMode.DEFAULT, StartupMode.LATEST, StartupMode.LATEST_FULL, StartupMode.FULL)):
-            raise ValueError("Global index changes require a full view of the branch head.")
-
-        selection = self._resolve_partition_filter()
-        if selection is not None:
-            constant = selection.constant_value()
-            if constant is False:
-                return 0 if execute else []
-            if constant is True:
-                selection = None
-        return operation(self, selection, execute=execute, **kwargs)
-
-    def _resolve_partition_filter(self) -> Optional[Predicate]:
-        import pyarrow as pa
-        from pypaimon.common.predicate_builder import PredicateBuilder
-        from pypaimon.common.predicate_utils import partition_selector, unwrap_encoded_scalar
-
-        if self._partition_filter is not None:
-            if not isinstance(self._partition_filter, Predicate):
-                raise ValueError("partition_filter requires a Predicate. Pass partition specs via partitions.")
-            return partition_selector(self._table, self._partition_filter)
-        if self._partitions is None:
-            return None
-
-        partitions = self._partitions
-        if isinstance(partitions, dict):
-            partitions = [partitions]
-
-        predicate_builder = PredicateBuilder(self._table.partition_keys_fields)
-        partition_predicates = []
-        for partition in partitions:
-            if not isinstance(partition, dict):
-                raise ValueError("Each index partition spec must be a dictionary.")
-            if not partition:
-                raise ValueError("An index partition spec cannot be empty.")
-            sub_predicates = []
-            for key, value in partition.items():
-                if key not in self._table.partition_keys:
-                    raise ValueError(
-                        "Partition spec key '%s' is not a partition column. "
-                        "Partition keys are: %s"
-                        % (key, list(self._table.partition_keys))
-                    )
-                value = unwrap_encoded_scalar(value)
-                if value is None or (isinstance(value, pa.Scalar) and not value.is_valid):
-                    sub_predicates.append(predicate_builder.is_null(key))
-                else:
-                    sub_predicates.append(predicate_builder.equal(key, value))
-            partition_predicates.append(predicate_builder.and_predicates(sub_predicates))
-        if not partition_predicates:
-            return predicate_builder.always_false()
-        return partition_selector(self._table, predicate_builder.or_predicates(partition_predicates))
 
 
 def _normalize_index_columns(index_column: Union[str, Sequence[str]], fields) -> List[str]:

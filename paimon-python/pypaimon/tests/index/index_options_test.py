@@ -22,9 +22,12 @@ from unittest.mock import Mock, patch
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.native.table import _resolved_schema_json, _options_to_native
 from pypaimon.execution.native.table import _native_table
 from pypaimon.schema.data_types import AtomicType, DataField, VectorType
+
+native_required = pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
 
 
 def _table(tmp_path, primary_key, extra=None):
@@ -45,6 +48,7 @@ def _table(tmp_path, primary_key, extra=None):
     return catalog.get_table('default.search')
 
 
+@native_required
 @pytest.mark.parametrize('primary_key', [False, True])
 @pytest.mark.parametrize('declaration', ['legacy', 'index-column', 'index-columns'])
 def test_schemas_preserve_index_configuration_verbatim(tmp_path, primary_key, declaration):
@@ -104,6 +108,8 @@ def test_defers_field_option_parsing_to_rust(tmp_path, field_options):
     assert actual['fields.embedding.index-options'] == field_options
 
 
+@native_required
+@pytest.mark.execution_defaults
 @pytest.mark.parametrize('streaming', [False, True])
 def test_distinct_scalar_field_options_reach_native_scan(tmp_path, streaming):
     table = _table(tmp_path, False, {
@@ -128,6 +134,8 @@ def test_distinct_scalar_field_options_reach_native_scan(tmp_path, streaming):
     assert options['fields.amount.index-options'] != options['fields.other.index-options']
 
 
+@native_required
+@pytest.mark.execution_defaults
 @pytest.mark.parametrize('global_index', [True, False])
 def test_index_field_options_do_not_disable_native_physical_reads(tmp_path, global_index):
     table = _table(tmp_path, False, {

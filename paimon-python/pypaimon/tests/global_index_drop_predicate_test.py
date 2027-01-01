@@ -189,6 +189,11 @@ def test_empty_index_selection_never_expands_to_the_whole_table(tmp_path):
     assert table.drop_global_index('id', partitions=[], dry_run=True) == 0
     assert table.drop_global_index('id', partitions=[]) == 0
     assert table.create_global_index('first', partitions=[]) == 0
+    historical = table.copy({'scan.snapshot-id': str(before)})
+    for request in (GlobalIndexBuilder, GlobalIndexDropper):
+        assert request(table, 'id', partitions=[]).build() == []
+        with pytest.raises(ValueError, match='branch head'):
+            request(historical, 'id', partitions=[]).build()
     predicate = table.new_read_builder().new_predicate_builder().equal('second', 'x')
     for kwargs in ({'partition_filter': {}}, {'partition_filter': {'second': 'x'}},
                    {'partitions': {}}, {'partitions': [None]}, {'partitions': [{'second': 'x'}, {}]},
