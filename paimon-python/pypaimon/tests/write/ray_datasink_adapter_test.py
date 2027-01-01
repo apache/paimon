@@ -74,17 +74,10 @@ assert type(result).__module__ == 'pypaimon.ray.datasink'
 
 
 def test_format_table_write_without_snapshot_callback(tmp_path):
-    from pypaimon import CatalogFactory
-    from pypaimon.table.format import Format
-    from pypaimon.execution.python.table.format.format_table import FormatTable
     from pypaimon.ray.write import write_paimon_dataset
+    from pypaimon.tests.format_write_execution_test import _table
 
-    catalog = CatalogFactory.create({"warehouse": str(tmp_path / "warehouse")})
-    catalog.create_database("db", False)
-    catalog.create_table("db.t", Schema.from_pyarrow_schema(pa.schema([("id", pa.int64())])), False)
-    base = catalog.get_table("db.t")
-    table = FormatTable(base.file_io, base.identifier, base.schema(), str(tmp_path / "format"),
-                        format=Format.PARQUET)
+    table = _table(tmp_path, schema=Schema.from_pyarrow_schema(pa.schema([("id", pa.int64())])))
     dataset = Mock()
 
     def run(sink, **kwargs):

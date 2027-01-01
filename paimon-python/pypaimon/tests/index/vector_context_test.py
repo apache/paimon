@@ -41,7 +41,8 @@ def test_native_vector_search_uses_the_bound_table(batch, declaration):
     elif declaration == 'dlf':
         values.update({'global-index.ivf-flat.index-columns': 'embedding',
                        'fields.embedding.index-options': '{"nlist":64}'})
-    table = SimpleNamespace(options=CoreOptions(Options(values)), catalog_loader=loader)
+    table = SimpleNamespace(
+        options=CoreOptions(Options(values)), catalog_loader=loader, is_snapshot_pinned=lambda: False)
     builder = SimpleNamespace(
         _table=table, _vector_column=SimpleNamespace(name='embedding'), _limit=2,
         _options={'ivf-flat.metric': 'l2'}, _filter=Predicate('equal', 0, 'id', [7]),
@@ -76,13 +77,14 @@ def test_native_vector_search_uses_the_bound_table(batch, declaration):
     assert result is not None
     resolve.assert_called_once()
     resolved_table = resolve.call_args[0][0]
+    core.with_snapshot.assert_not_called()
     core.with_vector_column.assert_called_once_with('embedding')
     core.with_limit.assert_called_once_with(2)
     assert resolved_table is table
     assert resolved_table.options.to_map() == values
     core.with_options.assert_called_once_with({'ivf-flat.metric': 'l2'})
-    core.with_filter.assert_called_once_with({'method': 'equal', 'field': 'id', 'literals': [7]})
-    core.with_partition_filter.assert_called_once_with({'method': 'equal', 'field': 'pt', 'literals': [1]})
+    core.with_filter.assert_called_once_with(builder._filter)
+    core.with_partition_filter.assert_called_once_with(builder._partition_filter)
     if batch:
         core.with_query_vectors.assert_called_once_with(queries)
         results = result

@@ -38,7 +38,7 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.execution.python.read.reader.format_avro_reader import FormatAvroReader
 from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.generic_row import GenericRow

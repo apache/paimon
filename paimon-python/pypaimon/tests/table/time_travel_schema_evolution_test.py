@@ -16,7 +16,6 @@
 # under the License.
 
 from pathlib import Path
-from dataclasses import replace
 from unittest.mock import patch
 
 import pickle
@@ -24,6 +23,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.common.json_util import JSON
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.ray.split_provider import CatalogSplitProvider
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, PyarrowFieldParser
@@ -77,13 +77,13 @@ class TestTimeTravelSchemaEvolution:
         self.catalog.alter_table('test.t', [SchemaChange.rename_column('id', 'renamed')])
         current = self.catalog.get_table('test.t')
 
-        snapshot, latest = current.metadata_reader().snapshot_view(None)
+        snapshot, latest = current.snapshot_view(None)
         for view in (current.pin_read_view(), current.copy_with_snapshot(snapshot), latest):
             assert view.field_names == ['renamed']
             assert self._read(view) == [{'renamed': 1}]
 
         window = current.copy({'scan.file-creation-time-millis': '4102444800000'})
-        _, explicit = window.metadata_reader().snapshot_view(1)
+        _, explicit = window.snapshot_view(1)
         for view in (current.copy({'scan.snapshot-id': '1'}), explicit):
             assert view.field_names == ['id']
             assert self._read(view) == [{'id': 1}]
@@ -96,14 +96,14 @@ class TestTimeTravelSchemaEvolution:
         self._write(current, {'renamed': 2})
         window = current.copy({'incremental-between': '1,2', 'read.batch-size': '7'})
         selected = current.copy_without_time_travel({'scan.mode': 'from-snapshot', 'scan.snapshot-id': '2'})
-        _, explicit = selected.metadata_reader().snapshot_view(1)
+        _, explicit = selected.snapshot_view(1)
         assert self._read(explicit) == [{'id': 1}]
         assert selected.options()['scan.snapshot-id'] == '2'
         captured = window.snapshot(1)
         window.file_io.delete(window.snapshot_manager().get_snapshot_path(1))
 
         with patch.object(type(window), 'snapshot', return_value=captured) as lookup:
-            snapshot, view = window.metadata_reader().snapshot_view(1)
+            snapshot, view = window.snapshot_view(1)
         lookup.assert_called_once_with(1)
         assert snapshot is captured
         assert view.resolve_snapshot().id == captured.id
@@ -123,7 +123,7 @@ class TestTimeTravelSchemaEvolution:
         key = 'sequence.field.sort-order'
         self.catalog.alter_table('test.t', [SchemaChange.set_option(key, 'descending')])
         current = self.catalog.get_table('test.t')
-        _, explicit = current.metadata_reader().snapshot_view(2)
+        _, explicit = current.snapshot_view(2)
         for view in [current.copy({'scan.snapshot-id': '2'}), explicit, table.copy_with_latest_schema()]:
             assert view.options()[key] == 'descending'
             assert self._read(view) == [{'id': 1, 'seq': 10}]
@@ -142,7 +142,7 @@ class TestTimeTravelSchemaEvolution:
         refreshed = old.copy_with_latest_schema()
         assert refreshed.field_names == current.field_names
         assert refreshed.options()['sequence.field'] == 'seq'
-        _, past = current.metadata_reader().snapshot_view(2)
+        _, past = current.snapshot_view(2)
         assert past.options()['sequence.field'] == 'seq'
         assert current.options()['sequence.field'] == 'rev'
         view = current.pin_read_view()
@@ -292,7 +292,7 @@ class TestTimeTravelSchemaEvolution:
                 SchemaChange.rename_column(column, 'shared_col')])
         main = self.catalog.get_table('test.t')
         dev = self.catalog.get_table('test.t$branch_dev')
-        assert main.table_schema == replace(dev.table_schema, time_millis=main.table_schema.time_millis)
+        assert JSON.to_dict(main.schema()) == dict(JSON.to_dict(dev.schema()), timeMillis=main.schema().time_millis)
         self._write(main, {'id': 3, 'shared_col': 'main tip'})
         for row_id in (3, 4):
             self._write(dev, {'id': row_id, 'shared_col': 'branch tip'})
@@ -614,7 +614,7 @@ class TestTimeTravelSchemaEvolution:
             pinned = configured.copy_with_snapshot(current.snapshot(1))
             worker = pickle.loads(pickle.dumps(pinned))
             for source in (configured, worker):
-                _, captured = source.metadata_reader().snapshot_view(1)
+                _, captured = source.snapshot_view(1)
                 assert captured.table_schema.options.get('vector-field') == value
             historical = configured.copy({'scan.snapshot-id': '1'})
             repeated = historical.copy({'read.batch-size': '7'})

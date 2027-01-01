@@ -399,7 +399,7 @@ def test_refinement_uses_global_candidates(table):
         yield 1, ("l2", {2: 8., 3: 7.})
 
     with patch.object(RaySearchTaskExecutor, "map", completed):
-        result = distributed._read_indexed(splits, [1., 1.], query._table._read_snapshot)
+        result = distributed._read_indexed(splits, [1., 1.], query._table.resolve_snapshot())
     assert list(result.results()) == [0]
     assert result.score_getter()(0) == 0.5  # L2 score is 1 / (1 + squared distance).
 

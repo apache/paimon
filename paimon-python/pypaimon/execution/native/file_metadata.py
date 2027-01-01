@@ -17,7 +17,6 @@
 
 """Adapt Rust file metadata to the public Python value types."""
 
-from pypaimon.common.data_file_meta_serializer import decode_key
 from pypaimon.utils.path import to_file_io_path
 
 
@@ -29,6 +28,7 @@ def partition_row(data, fields):
 
 
 def data_file(value, *, bucket_path=None):
+    from pypaimon.common.data_file_meta_serializer import decode_key
     from pypaimon.data.timestamp import Timestamp
     from pypaimon.manifest.schema.data_file_meta import DataFileMeta
     from pypaimon.manifest.schema.simple_stats import SimpleStats
@@ -62,23 +62,6 @@ def data_file(value, *, bucket_path=None):
     elif bucket_path is not None:
         file.file_path = to_file_io_path(bucket_path.rstrip('/') + '/' + file.file_name)
     return file
-
-
-def index_file(value):
-    from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
-    from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
-    from pypaimon.index.index_file_meta import IndexFileMeta
-
-    ranges = value.deletion_vectors_ranges()
-    if ranges is not None:
-        ranges = {name: DeletionVectorMeta(name, dv.offset, dv.length, dv.cardinality)
-                  for name, dv in ranges.items()}
-    meta = value.global_index_meta()
-    if meta is not None:
-        meta = GlobalIndexMeta(meta.row_range_start, meta.row_range_end, meta.index_field_id,
-                               meta.extra_field_ids, meta.index_meta, meta.source_meta)
-    return IndexFileMeta(value.index_type(), value.file_name(), value.file_size(), value.row_count(),
-                         ranges, value.external_path(), meta)
 
 
 class SplitMetadata:

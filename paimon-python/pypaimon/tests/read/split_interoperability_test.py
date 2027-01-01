@@ -350,7 +350,7 @@ class PlanIntegrationTest(unittest.TestCase):
             for split in plan.splits()))
 
         # Only the explicitly selected Python table may use this custom provider.
-        with patch('pypaimon.execution.native.read.builder._native_read_builder') as rust_builder:
+        with patch('pypaimon.execution.native.rust_table.RustTable._native_table') as rust_builder:
             rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
             streamed = builder.new_read().to_arrow_batch_reader(
                 plan.splits()).read_all().to_pylist()

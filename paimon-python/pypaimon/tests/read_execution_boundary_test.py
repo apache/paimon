@@ -94,10 +94,13 @@ def test_read_scan_and_stream_preparation_do_not_import_python_execution():
         from types import SimpleNamespace
         from unittest.mock import patch
 
+        blocked = ('pypaimon.execution.python', 'pypaimon.filesystem.', 'pypaimon.manifest',
+                   'pypaimon.common.split_serializer', 'pypaimon.common.data_file_meta_serializer')
+
         class RejectPythonRead(importlib.abc.MetaPathFinder):
             def find_spec(self, fullname, path=None, target=None):
-                if fullname.startswith(('pypaimon.execution.python', 'pypaimon.filesystem.')):
-                    raise AssertionError('Python execution imported: ' + fullname)
+                if fullname.startswith(blocked):
+                    raise AssertionError('Native read imported: ' + fullname)
 
         sys.meta_path.insert(0, RejectPythonRead())
         import pyarrow as pa
@@ -125,7 +128,7 @@ def test_read_scan_and_stream_preparation_do_not_import_python_execution():
             assert builder.explain().native_planned
             assert plan.splits() == []
             scan = SimpleNamespace(plan=lambda *, all_files=False: Plan(7, []))
-            with patch('pypaimon.execution.native.read.plan.create_scan', return_value=scan):
+            with patch('pypaimon.execution.native.read.create_scan', return_value=scan):
                 assert builder.new_scan().plan().snapshot_id() == 7
                 assert builder.new_scan().plan(all_files=True).snapshot_id() == 7
                 assert builder.new_scan().scan_with_stats()[0].snapshot_id() == 7
@@ -140,7 +143,19 @@ def test_read_scan_and_stream_preparation_do_not_import_python_execution():
             stream.restore(8)
             assert stream.checkpoint() == 8
             stream.close()
-        assert not any(name.startswith('pypaimon.execution.python') for name in sys.modules)
+            write = table.new_batch_write_builder()
+            writer, commit = write.new_write(), write.new_commit()
+            try:
+                writer.write_arrow(pa.table({'id': pa.array([1], pa.int32())}))
+                commit.commit(writer.prepare_commit())
+            finally:
+                writer.close()
+                commit.close()
+            assert table.snapshot_manager().get_snapshot_by_id(1).id == 1
+            plan = table.new_read_builder().new_scan().plan()
+            assert reader.to_arrow(plan).to_pydict() == {'id': [1]}
+            assert reader.to_arrow(plan.splits()).to_pydict() == {'id': [1]}
+        assert not any(name.startswith(blocked) for name in sys.modules)
     """)
 
 
@@ -204,7 +219,7 @@ def test_stream_failure_does_not_create_a_python_reader(failure):
         def __arrow_c_stream__(self, requested_schema=None):
             return pa.RecordBatchReader.from_batches(schema, batches()).__arrow_c_stream__()
 
-    from pypaimon.execution.native.read import builder as native_builder
+    from pypaimon.execution.native import read as native_builder
     read.table._read = native_builder
     with patch.object(native_read_api, 'read_batches', return_value=Stream()), \
             patch.dict(sys.modules, {'pypaimon.execution.python.read.table_read': None}):

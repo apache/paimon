@@ -30,8 +30,7 @@ from pypaimon.execution.python.rest.api_response import ErrorResponse, GetTableS
 from pypaimon.multimodal.table import MultimodalTable, text_route, vector_route
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.execution.native.read.builder import (_predicate_to_native)
-from pypaimon.snapshot.table_snapshot import TableSnapshot
+from pypaimon.catalog.metadata import TableSnapshot
 from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilderImpl
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult, ScoredGlobalIndexResult
 from pypaimon.table.source.hybrid_search_builder import HybridSearchRoute, HybridSearchRouteBuilder
@@ -336,7 +335,7 @@ def test_core_binding_rejects_invalid_configuration_before_empty_search(rest_cat
          .add_full_text_route('content', match_query('paimon'), 2, options={'unknown': '1'}))
     pb = table.new_read_builder().new_predicate_builder()
     with pytest.raises(Exception, match='Partition filter must reference only partition keys'):
-        native.new_hybrid_search_builder().with_partition_filter(_predicate_to_native(pb.equal('id', 1)))
+        native.new_hybrid_search_builder().with_partition_filter(pb.equal('id', 1))
     assert indexes._ids(table) == []
     # Java parses DSL only when evaluating a nonempty corpus.
     indexes._append(table, _rows(), schema=SCHEMA)
@@ -357,7 +356,7 @@ def test_manual_route_and_rank_api_remains_available(rest_catalog):
                 stack.enter_context(patch('pypaimon.execution.python.read.search.hybrid_search.' + phase,
                                           side_effect=AssertionError('Python hybrid ' + phase)))
         routes = builder.route_builders()
-        results = [builder.to_route_result(route, route.execute_local()) for route in routes]
+        results = [builder.to_route_result(route, route.execute()) for route in routes]
         assert _scores(builder.rank(results)) == pytest.approx(_scores(builder.execute_local()), abs=1e-6)
     assert indexes._ids(table) == list(range(8))
 
@@ -398,10 +397,14 @@ def test_manual_routes_pin_one_snapshot_and_keep_public_scan_read_api(rest_catal
                   side_effect=AssertionError('Python route capture')):
         routes = builder.route_builders()
     assert latest.call_count == 1
+    from pypaimon_rust import HybridSearchRouteBuilder as RustRoute
+    assert all(isinstance(route, RustRoute) for route in routes)
+    snapshots = [route.snapshot() for route in routes]
+    assert snapshots[0].id == snapshots[1].id
     indexes._append(table, _rows(8, 4), schema=SCHEMA)
     with patch.object(server, '_table_snapshot_handle', side_effect=AssertionError('Re-resolved captured view')):
-        vector = routes[0].search_builder
-        text = routes[1].search_builder
+        vector = routes[0].search_builder()
+        text = routes[1].search_builder()
         vector_result = vector.new_vector_search_read().read_plan(vector.new_vector_search_scan().scan())
         text_result = text.new_full_text_read().read_plan(text.new_full_text_scan().scan())
         results = [builder.to_route_result(route, result)
@@ -417,9 +420,10 @@ def test_manual_empty_routes_remain_empty_after_first_commit(rest_catalog):
     table = indexes._create(catalog, schema=SCHEMA)
     builder = _builder(table)
     routes = builder.route_builders()
+    assert all(route.snapshot() is None for route in routes)
     indexes._append(table, _rows(), schema=SCHEMA)
     with patch.object(server, '_table_snapshot_handle', side_effect=AssertionError('Re-resolved empty view')):
-        results = [builder.to_route_result(route, route.execute_local()) for route in routes]
+        results = [builder.to_route_result(route, route.execute()) for route in routes]
         assert _scores(builder.rank(results)) == {}
     assert _scores(_builder(table).execute_local())
 
@@ -434,9 +438,9 @@ def test_manual_routes_allow_completing_queries_after_capture(rest_catalog):
                side_effect=AssertionError('Python incomplete route capture')):
         routes = builder.route_builders()
     indexes._append(table, _rows(8, 4), schema=SCHEMA)
-    routes[0].search_builder.with_query_vector([0., 0.])
-    routes[1].search_builder.with_query('content', match_query('paimon'))
-    results = [builder.to_route_result(route, route.execute_local()) for route in routes]
+    routes[0].search_builder().with_query_vector([0., 0.])
+    routes[1].search_builder().with_query('content', match_query('paimon'))
+    results = [builder.to_route_result(route, route.execute()) for route in routes]
     actual = _scores(builder.rank(results))
     assert actual
     assert set(actual).issubset(set(range(8)))
@@ -457,7 +461,7 @@ def test_sdk_route_mutations_affect_route_execute_and_keep_the_captured_view(res
     # A commit after route capture must not enter either reconfigured query.
     indexes._append(table, _rows(8, 4), schema=SCHEMA)
     pb = table.new_read_builder().new_predicate_builder()
-    keep = _predicate_to_native(pb.greater_than('id', 4))
+    keep = pb.greater_than('id', 4)
     vector.with_query_vector([6., 0.]).with_limit(1).with_filter(keep)
     text.with_query('content', match_query('lake')).with_limit(1).with_filter(keep)
     vector_result, text_result = vector_route.execute(), text_route.execute()
@@ -483,12 +487,12 @@ def test_captured_route_clears_search_mode_override(rest_catalog):
     search = table.new_hybrid_search_builder().with_limit(2).add_vector_route(
         'embedding', [1., 0.], 2, options={option: 'fast'})
     route, = search.route_builders()
-    vector = route.search_builder
-    assert vector.with_options(None) is vector
-    assert not route.execute_local().row_ids()
+    vector = route.search_builder()
+    assert vector.with_options({}) is vector
+    assert not route.execute().row_ids()
     assert vector.with_option(option, None).with_limit(1) is vector
     for current in (route, pickle.loads(pickle.dumps(route))):
-        assert list(current.execute_local().row_ids()) == [1]
+        assert list(current.execute().row_ids()) == [1]
 
 
 def test_partition_filters_validate_all_fields_before_folding(rest_catalog):
@@ -507,15 +511,16 @@ def test_public_route_uses_mutated_search_builder(rest_catalog):
     table.create_global_index('content', index_type='full-text')
     builder = _builder(table)
     vector_route, text_route = builder.route_builders()
-    vector, text = vector_route.search_builder, text_route.search_builder
+    vector, text = vector_route.search_builder(), text_route.search_builder()
     indexes._append(table, _rows(8, 4), schema=SCHEMA)
     pb = table.new_read_builder().new_predicate_builder()
-    vector.with_query_vector([6., 0.]).with_limit(1).with_filter(pb.greater_than('id', 4))
-    text.with_query('content', match_query('lake')).with_limit(1).with_filter(pb.greater_than('id', 4))
-    assert set(_scores(vector_route.execute_local())) == {6}
-    assert set(_scores(text_route.execute_local())) == {5}
+    keep = pb.greater_than('id', 4)
+    vector.with_query_vector([6., 0.]).with_limit(1).with_filter(keep)
+    text.with_query('content', match_query('lake')).with_limit(1).with_filter(keep)
+    assert set(_scores(vector_route.execute())) == {6}
+    assert set(_scores(text_route.execute())) == {5}
     vector.with_limit(2)
-    assert set(_scores(vector_route.execute_local())) == {5, 6}
+    assert set(_scores(vector_route.execute())) == {5, 6}
 
 
 def _multimodal_query(table, catalog, **kwargs):

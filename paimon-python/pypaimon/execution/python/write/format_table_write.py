@@ -30,7 +30,7 @@ from pypaimon.execution.python.read.format_table_read import _partition_key_type
 from pypaimon.execution.python.read.format_table_scan import _partition_matches
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.sink import WrittenFile
-from pypaimon.table.format.format_commit_message import (
+from pypaimon.execution.python.write.format_commit_message import (
     FormatTableCommitMessage,
     NULL_TEXT_FILE_PREFIX,
 )

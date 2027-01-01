@@ -33,6 +33,7 @@ from pypaimon import CatalogFactory, Schema, Table
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.ray.split_provider import CatalogSplitProvider
 from pypaimon.schema.table_schema import TableSchema
+from pypaimon.tests.table_utils import python_schema
 from pypaimon.table.format import Format
 from pypaimon.execution.python.table.format.format_table import FormatTable
 from pypaimon.execution.python.table.iceberg.iceberg_table import IcebergTable
@@ -82,7 +83,7 @@ def _read(table: Table, projection):
 def test_table_metadata_and_copy(catalog, tmp_path, kind):
     table: Table = catalog.get_table("db.events")
     if kind != "paimon":
-        schema = TableSchema() if kind == "object" else table.schema()
+        schema = TableSchema() if kind == "object" else python_schema(table)
         cls = {"format": FormatTable, "object": ObjectTable, "iceberg": IcebergTable}[kind]
         extra = {"format": Format.PARQUET} if kind == "format" else {}
         table = cls(table.file_io, table.identifier, schema, str(tmp_path / kind),
@@ -270,7 +271,7 @@ def test_format_table_as_merge_source(catalog, tmp_path):
     catalog.create_table("db.target", schema, False)
     target = catalog.get_table("db.target")
     base = catalog.get_table("db.events")
-    source = FormatTable(base.file_io, base.identifier, base.schema(), str(tmp_path / "source"), Format.PARQUET)
+    source = FormatTable(base.file_io, base.identifier, python_schema(base), str(tmp_path / "source"), Format.PARQUET)
     _write(source)
     # A manually constructed FormatTable is a Python source.
     if is_rust_table(target):
@@ -302,9 +303,8 @@ def test_pinned_snapshot_and_history(catalog):
     latest = table.resolve_snapshot()
     assert empty.resolve_snapshot() is None
     assert first.resolve_snapshot().id < latest.id
-    reader = table.metadata_reader()
-    assert reader.schema(latest.schema_id).fields == table.fields
-    assert [snap.id for snap in reader.list_snapshots(limit=1)] == [first.resolve_snapshot().id]
+    assert table.schema_manager.get_schema(latest.schema_id).fields == table.schema().fields
+    assert [snap.id for snap in table.snapshot_manager().list_snapshots(limit=1)] == [first.resolve_snapshot().id]
     for view, count in ((empty, 0), (first, 1), (table, 2)):
         builder = load("files", view).new_read_builder()
         assert builder.new_read().to_arrow(builder.new_scan().plan().splits()).num_rows == count
@@ -392,7 +392,7 @@ def test_object_table_listing_error(tmp_path, error_type):
 def test_ray_provider_rejects_unsupported_time_travel(catalog, tmp_path, selection, kind):
     base = catalog.get_table("db.events")
     if kind == "format":
-        table = FormatTable(base.file_io, base.identifier, base.schema(), str(tmp_path / "fmt"), Format.PARQUET)
+        table = FormatTable(base.file_io, base.identifier, python_schema(base), str(tmp_path / "fmt"), Format.PARQUET)
         _write(table)
     else:
         table = ObjectTable(base.file_io, base.identifier, TableSchema(), str(tmp_path / "obj"))
@@ -475,7 +475,7 @@ def test_read_checks_catalog_and_mutable_options(catalog, tmp_path, kind):
     base = catalog.get_table("db.events")
     options = {"scan.snapshot-id": "999999"}
     if kind == "format":
-        table = FormatTable(base.file_io, base.identifier, base.schema(), str(tmp_path / "fmt"),
+        table = FormatTable(base.file_io, base.identifier, python_schema(base), str(tmp_path / "fmt"),
                             Format.PARQUET, options=options)
     else:
         table = ObjectTable(base.file_io, base.identifier, TableSchema(), str(tmp_path / "obj"), options=options)

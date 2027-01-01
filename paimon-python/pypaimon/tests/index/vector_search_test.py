@@ -27,7 +27,6 @@ import pytest
 from pypaimon.tests.table_utils import python_table
 from pypaimon import Schema
 from pypaimon.execution.native.table import (_native_table)
-from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.tests import primary_key_global_index_golden_test
 
@@ -138,7 +137,7 @@ def test_empty_search_keeps_batch_arity(vector_table, rest_catalog, empty):
         options = {key: value for key, value in schema.options.items()
                    if key not in ('path', 'createdBy', 'createdAt', 'updatedBy', 'updatedAt')}
         catalog.create_table('default.empty_vectors', Schema(
-            schema.fields, schema.partition_keys, schema.primary_keys, options), False)
+            vector_table.fields, schema.partition_keys, schema.primary_keys, options), False)
         native = catalog.get_table('default.empty_vectors')
         assert native.table_path != vector_table.table_path
         assert native.snapshot_manager().get_latest_snapshot() is None
@@ -171,7 +170,7 @@ def test_scan_plan_is_reusable_and_snapshot_pinned(vector_table):
     assert len(builder.execute()) == 6
     filtered = table.new_vector_search_builder().with_vector_column('embedding').with_query_vector([1, 0]).with_limit(2)
     predicate = vector_table.new_read_builder().new_predicate_builder().equal('id', 1)
-    filtered.with_filter(_predicate_to_native(predicate))
+    filtered.with_filter(predicate)
     selected = filtered.new_vector_search_read().read_plan(plan)
     assert selected.snapshot_id() == snapshot
     assert [value for batch in selected.new_read_builder().with_projection(['id']).read()
@@ -188,7 +187,7 @@ def pk_vector_table(rest_catalog, golden_catalog):
     # ivf-flat.metric setting. Use that same metric for the REST table.
     options['ivf-flat.metric'] = 'inner_product'
     catalog.create_table('default.pk_vectors', Schema(
-        schema.fields, schema.partition_keys, schema.primary_keys, options), False)
+        golden.fields, schema.partition_keys, schema.primary_keys, options), False)
     source = Path(golden.table_path)
     destination = Path(server.data_path) / server.warehouse / 'default' / 'pk_vectors'
     for directory in ('bucket-0', 'index', 'manifest', 'snapshot'):
@@ -327,7 +326,7 @@ def test_mixed_index_metrics_are_rejected(vector_table, filtered, mode):
             direct = (_native_table(table).new_vector_search_builder().with_vector_column('embedding')
                       .with_query_vector([1, 0]).with_limit(3))
             if filtered:
-                direct.with_filter(_predicate_to_native(predicate))
+                direct.with_filter(predicate)
             with pytest.raises(Exception, match='Cannot merge vector indexes with different metrics'):
                 direct.execute()
         builders = [_single(table), table.new_batch_vector_search_builder().with_vector_column('embedding')
@@ -397,8 +396,8 @@ def test_range_filter_without_a_scalar_index(vector_table, mode, probes):
     def configure(builder, direct=False):
         return (builder.with_option('ivf.nprobe', str(probes))
                 .with_option('vector-index.post-filter.candidates-factor', '40')
-                .with_filter(_predicate_to_native(predicate) if direct else predicate)
-                .with_partition_filter(_predicate_to_native(partition) if direct else partition))
+                .with_filter(predicate)
+                .with_partition_filter(partition))
 
     queries = [[0, 0], [1, 0]]
     expected = [_scores(configure(_single(classic, query)).execute_local()) for query in queries]
@@ -462,7 +461,7 @@ def test_scalar_candidates_obey_refinement_switch(rest_catalog, mode, refine, un
     predicate = classic.new_read_builder().new_predicate_builder().like('name', '%zeta%')
 
     def configure(builder, direct=False):
-        return builder.with_filter(_predicate_to_native(predicate) if direct else predicate)
+        return builder.with_filter(predicate)
 
     queries = [[0, 0], [1, 0]]
     expected = [_scores(configure(_single(classic, query, 1)).execute_local()) for query in queries]
@@ -500,8 +499,8 @@ def test_partition_filter_does_not_make_exact_scalar_index_inexact(vector_table,
     predicate, partition = predicates.equal('id', 4), predicates.equal('pt', 1)
 
     def configure(builder, direct=False):
-        return (builder.with_filter(_predicate_to_native(predicate) if direct else predicate)
-                .with_partition_filter(_predicate_to_native(partition) if direct else partition))
+        return (builder.with_filter(predicate)
+                .with_partition_filter(partition))
 
     expected = _scores(configure(_single(classic)).execute_local())
     assert len(expected) == 1
@@ -565,7 +564,7 @@ def test_unsupported_conjunct_on_same_indexed_field_is_not_exact(rest_catalog, m
     for predicate, count in [(is_null, 1), (impossible, 0)]:
         direct = (direct_table.new_vector_search_builder().with_vector_column('embedding')
                   .with_query_vector(vector=[1, 0]).with_limit(2)
-                  .with_filter(_predicate_to_native(predicate)).execute())
+                  .with_filter(predicate).execute())
         assert len(direct) == count
         with patch.object(DataEvolutionVectorRead, 'read_plan', side_effect=AssertionError('Python search ran')), \
                 patch.object(BatchVectorSearchReadImpl, 'read_batch_plan',
@@ -627,7 +626,7 @@ def test_scalar_unindexed_ranges_follow_both_search_modes(
     def configure(builder, direct=False):
         if builder_options:
             builder.with_options(modes)
-        return builder.with_filter(_predicate_to_native(predicate) if direct else predicate)
+        return builder.with_filter(predicate)
 
     queries = [[0, 0], [1, 0]]
     expected = [_scores(configure(_single(classic, query, 10)).execute_local()) for query in queries]
@@ -701,7 +700,7 @@ def test_raw_scalar_prefilter_keeps_uncovered_rows_with_overlapping_scalar_file(
     def configure(builder, direct=False):
         if builder_options:
             builder.with_option('scalar-index.search-mode', scalar_mode)
-        return builder.with_filter(_predicate_to_native(predicate) if direct else predicate)
+        return builder.with_filter(predicate)
 
     # The raw gap [6,8] still overlaps id's index [0,6]. Both the indexed
     # candidate 6 and the unindexed match 8 must survive its raw pre-filter.

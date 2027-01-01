@@ -16,15 +16,6 @@
 # under the License.
 
 
-def callback_snapshot(context):
-    """Compare either engine's callback against the published Python snapshot."""
-    from pypaimon.write.commit_callback import CommitCallbackContext
-    if isinstance(context, CommitCallbackContext):
-        return context.snapshot
-    from pypaimon.execution.native.metadata import _snapshot
-    return _snapshot(context.snapshot)
-
-
 def python_commit(owner):
     """Access a Python publisher only in tests that explicitly select it."""
     from pypaimon.execution.python.write.table_commit import PythonBatchTableCommit, PythonStreamTableCommit

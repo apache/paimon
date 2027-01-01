@@ -143,7 +143,7 @@ def _recover_incomplete_append(connection, table_name):
             raise RuntimeError(
                 "LeRobot %s has fewer rows than Dataset metadata; rollback "
                 "cannot restore the group." % name)
-        previous = next((snapshot for snapshot in reversed(table.metadata_reader().list_snapshots())
+        previous = next((snapshot for snapshot in reversed(table.snapshot_manager().list_snapshots())
                          if snapshot.next_row_id == expected[name]), None)
         if previous is None:
             raise RuntimeError(
@@ -396,7 +396,7 @@ def _check_widened_frame_indexes(table, changes):
         return
     from pypaimon.table.system.system_table_loader import load
 
-    _, view = table.metadata_reader().snapshot_view(None)
+    _, view = table.snapshot_view(None)
     builder = load("table_indexes", view).new_read_builder()
     builder.with_filter(builder.new_predicate_builder().is_in("index_type", [BTREE_IDENTIFIER, BITMAP_IDENTIFIER]))
     builder.with_projection(["index_type", "index_field_id", "index_field_name"])

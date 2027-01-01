@@ -40,8 +40,8 @@ from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFil
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.execution.python.manifest.avro import MANIFEST_ENTRY_SCHEMA, MANIFEST_FILE_META_SCHEMA
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
-from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
+from pypaimon.execution.python.manifest.manifest_file_meta import ManifestFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.schema.schema import Schema

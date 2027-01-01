@@ -25,7 +25,7 @@ from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.filesystem.caching_file_io import (
     CachingInputStream, _open_input_stream_with_known_size)
 from pypaimon.execution.python.manifest.avro import MANIFEST_FILE_META_SCHEMA, avro_codec
-from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
+from pypaimon.execution.python.manifest.manifest_file_meta import ManifestFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.table.row.binary_row import BinaryRow

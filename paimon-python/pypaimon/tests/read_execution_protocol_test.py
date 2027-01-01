@@ -376,12 +376,12 @@ def test_bound_scan_uses_live_configuration_without_creating_a_python_scanner(tm
     from pypaimon_rust import Plan as NativePlan
     scan.with_shard(0, 2)
     expected = NativePlan(9, [])
-    with patch('pypaimon.execution.native.read.plan.create_scan', return_value=Mock(
+    with patch('pypaimon.execution.native.read.create_scan', return_value=Mock(
             plan=Mock(return_value=expected))) as native, \
             patch.object(PythonTableScan, '_create_file_scanner', side_effect=AssertionError('Python scanner created')):
         result = plan_scan(scan)
     assert result is expected
-    assert native.call_args[0][1].shard == (0, 2)
+    assert native.call_args[0][0]._request.shard == (0, 2)
     native.return_value.plan.assert_called_once()
     assert not hasattr(scan, 'file_scanner')
 
@@ -389,7 +389,7 @@ def test_bound_scan_uses_live_configuration_without_creating_a_python_scanner(tm
 @pytest.mark.parametrize('plan_scan', SCAN_PLANS)
 def test_bound_scan_does_not_turn_preparation_failure_into_an_empty_plan(tmp_path, plan_scan):
     scan = _table(tmp_path, native=True).new_read_builder().new_scan()
-    with patch('pypaimon.execution.native.read.plan.create_scan', side_effect=OSError('prepare failed')), \
+    with patch('pypaimon.execution.native.read.create_scan', side_effect=OSError('prepare failed')), \
             patch.object(PythonTableScan, '_create_file_scanner', side_effect=AssertionError('Python scanner created')):
         with pytest.raises(OSError, match='prepare failed'):
             plan_scan(scan)
@@ -557,14 +557,13 @@ def test_table_scan_validates_selection_for_each_table_type(tmp_path, native):
 
 
 def test_point_reads_reuse_native_reader_and_restore_it_on_worker(tmp_path):
-    from pypaimon.execution.native.read import builder as native_builder
+    from pypaimon.execution.native import read as native_builder
 
     table = _table(tmp_path, native=True, options={'row-tracking.enabled': 'true'})
     builder = table.new_read_builder().with_projection(['id'])
     plan = builder.new_scan().plan()
     read = builder.new_read()
-    with patch.object(native_builder, 'read_type_json', side_effect=AssertionError('serialized flat fields')), \
-            patch.object(native_builder, 'prepare_read', wraps=native_builder.prepare_read) as create:
+    with patch.object(native_builder, 'prepare_read', wraps=native_builder.prepare_read) as create:
         for ids in ([2, 0, 2], [1], [2, 2]):
             assert read._read_row_ids(plan, ids).to_pydict() == {'id': [i + 1 for i in ids]}
         assert create.call_count == 1
@@ -576,7 +575,7 @@ def test_point_reads_reuse_native_reader_and_restore_it_on_worker(tmp_path):
 @pytest.mark.parametrize('evolution', [False, True])
 def test_limited_torch_reader_reused_for_point_reads(tmp_path, evolution):
     pytest.importorskip('torch')
-    from pypaimon.execution.native.read import builder as native_builder
+    from pypaimon.execution.native import read as native_builder
 
     table = _table(tmp_path, native=True, options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': str(evolution).lower()})

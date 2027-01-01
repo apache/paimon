@@ -26,6 +26,7 @@ from decimal import Decimal
 import pandas as pd
 import pyarrow as pa
 from parameterized import parameterized
+from pypaimon.tests.table_utils import python_schema
 from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.table.source.split import split_files
 from pypaimon.tests.commit_utils import message_files, python_messages
@@ -456,7 +457,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         expected_bucket_first_row = 2
         first_row = initial_data.head(1)
         batch = pa.RecordBatch.from_pandas(first_row, schema=pa_schema)
-        extractor = FixedBucketRowKeyExtractor(table.table_schema)
+        extractor = FixedBucketRowKeyExtractor(python_schema(table))
         _, buckets = extractor.extract_partition_bucket_batch(batch)
         self.assertEqual(buckets[0], expected_bucket_first_row,
                          "bucket for first row (id=1) with num_buckets=4 must be %d" % expected_bucket_first_row)

@@ -34,6 +34,7 @@ import pytest
 
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.tests.commit_utils import python_messages
+from pypaimon.tests.table_utils import schema_file_path
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options import CoreOptions
 from pypaimon import CatalogFactory
@@ -66,7 +67,7 @@ from pypaimon.execution.python.globalindex.vindex.vindex_vector_index_writer imp
 )
 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import DataEvolutionGlobalIndexScanner
 from pypaimon.index.index_file_meta import IndexFileMeta
-from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+from pypaimon.execution.python.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.schema.data_types import ArrayType, AtomicType, RowType
 from pypaimon.tests.data_evolution_test_helpers import (
     BatchModeMixin,
@@ -1536,7 +1537,7 @@ class GlobalIndexBuildTest(
         legacy_options = dict(table.table_schema.options)
         legacy_options['bucket'] = str(bucket)
         legacy_schema = table.table_schema.copy(new_options=legacy_options)
-        schema_file = table.schema_manager._to_schema_path(legacy_schema.id)
+        schema_file = schema_file_path(table, legacy_schema.id)
         table.file_io.overwrite_file_utf8(
             schema_file, JSON.to_json(legacy_schema, indent=2))
 
@@ -1922,10 +1923,11 @@ class GenericIndexStreamingTest(unittest.TestCase):
         self.events = []
 
     def _index_paths(self, roots=None):
-        from pypaimon.table.paths import TablePaths
+        from pypaimon.execution.python.table_paths import PythonTablePaths
         table = self.builder._table
         table.options = CoreOptions.from_dict({'global-index.external-paths': ','.join(roots or [])})
-        table.path_factory.return_value = TablePaths('/unused', table.options)
+        table.table_path = '/unused'
+        table.path_factory.return_value = PythonTablePaths(table)
         return IndexPathProvider(table)
 
     def _batch(self, values, row_ids):

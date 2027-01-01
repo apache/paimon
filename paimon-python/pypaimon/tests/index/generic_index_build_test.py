@@ -27,7 +27,6 @@ from pypaimon.tests.table_utils import python_table
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
 from pypaimon.execution.native.table import (_native_table)
-from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.tests.index import sorted_index_build_test as index_tests
 
@@ -102,8 +101,8 @@ def test_prepare_partition_then_commit_and_query(rest_catalog, kind):
     table = _table(catalog, {})
     predicate = table.new_read_builder().new_predicate_builder()
     builder = _builder(table, kind, rows_per_shard=4)
-    builder.with_partition_filter(_predicate_to_native(predicate.greater_or_equal('pt', 0)))
-    builder.with_partition_filter(_predicate_to_native(predicate.equal('pt', 1)))
+    builder.with_partition_filter(predicate.greater_or_equal('pt', 0))
+    builder.with_partition_filter(predicate.equal('pt', 1))
     before = table.snapshot_manager().get_latest_snapshot().id
     messages = builder.build()
     files = index_tests._message_files(messages)

@@ -149,6 +149,8 @@ class HybridSearchRouteBuilder:
     def execute_local(self):
         return self.search_builder.execute_local()
 
+    execute = execute_local
+
 
 class HybridSearchBuilder(ABC):
     """Builder to build hybrid search."""
@@ -292,7 +294,10 @@ class HybridSearchBuilderImpl(SearchFilters, HybridSearchBuilder):
             raise ValueError(
                 "Hybrid search requires scored index results, but got: %s"
                 % result.__class__.__name__)
-        return HybridSearchRouteResult(route_builder.route, scored)
+        if isinstance(route_builder, HybridSearchRouteBuilder):
+            return HybridSearchRouteResult(route_builder.route, scored)
+        from pypaimon.execution.native.read.native_hybrid_search import native_route_result
+        return native_route_result(route_builder, scored)
 
     def rank(self, route_results: List[HybridSearchRouteResult]) -> ScoredGlobalIndexResult:
         self._validate_search()

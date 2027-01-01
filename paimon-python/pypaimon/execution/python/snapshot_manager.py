@@ -19,24 +19,33 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Dict, List, Optional
 
-
-logger = logging.getLogger(__name__)
+from pypaimon.branch.branch_manager import BranchManager
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.json_util import JSON
 from pypaimon.execution.python.snapshot.snapshot_loader import SnapshotLoader
 from pypaimon.snapshot.snapshot import Snapshot
-from pypaimon.snapshot.snapshot_manager import SnapshotPaths
+
+logger = logging.getLogger(__name__)
 
 EARLIEST_SNAPSHOT_DEFAULT_RETRY_NUM = 300
 
 
-class SnapshotManager(SnapshotPaths):
+class SnapshotManager:
     """Manager for snapshot files using unified FileIO."""
 
     def __init__(self, file_io: FileIO, table_path: str, branch: Optional[str] = None,
                  snapshot_loader: Optional[SnapshotLoader] = None):
-        super().__init__(file_io, table_path, branch)
+        self.file_io = file_io
+        self.table_path = table_path.rstrip('/')
+        self.branch = BranchManager.normalize_branch(branch)
         self.snapshot_loader = snapshot_loader
+        branch_root = BranchManager.branch_path(self.table_path, self.branch)
+        self.snapshot_dir = f"{branch_root}/snapshot"
+        self.latest_file = f"{self.snapshot_dir}/LATEST"
+
+    def get_snapshot_path(self, snapshot_id: int) -> str:
+        """Get the file path for the given snapshot ID."""
+        return f"{self.snapshot_dir}/snapshot-{snapshot_id}"
 
     def copy_with_branch(self, branch_name: str) -> 'SnapshotManager':
         # Mirrors Java SnapshotManager.copyWithBranch: the new manager

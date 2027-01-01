@@ -17,12 +17,9 @@
 
 """Scan selectors shared by table copies and read requests."""
 
-from typing import TYPE_CHECKING, Optional
+from typing import Optional
 
 from pypaimon.common.options.core_options import CoreOptions
-
-if TYPE_CHECKING:
-    from pypaimon.snapshot.snapshot import Snapshot
 
 INCREMENTAL_BETWEEN = "incremental-between"
 INCREMENTAL_BETWEEN_TIMESTAMP = "incremental-between-timestamp"
@@ -40,13 +37,15 @@ TIME_TRAVEL_KEYS = [
     SCAN_WATERMARK, SCAN_TIMESTAMP, SCAN_TIMESTAMP_MILLIS,
 ]
 SCAN_KEYS = TIME_TRAVEL_KEYS + [SCAN_FILE_CREATION_TIME_MILLIS, SCAN_CREATION_TIME_MILLIS]
+# Even removing one of these options explicitly selects a new read view.
+SNAPSHOT_SELECTION_KEYS = frozenset(SCAN_KEYS + INCREMENTAL_SCAN_KEYS + [CoreOptions.SCAN_MODE.key(), "branch"])
 
 
-def full_snapshot_options(options: dict, snapshot: Optional["Snapshot"]) -> dict:
+def full_snapshot_options(options: dict, snapshot_id: Optional[int] = None) -> dict:
     """Select a complete snapshot in place of any startup window."""
     selectors = SCAN_KEYS + INCREMENTAL_SCAN_KEYS
     changes = {key: None for key in selectors if key in options}
-    changes[CoreOptions.SCAN_MODE.key()] = "from-snapshot" if snapshot is not None else "default"
-    if snapshot is not None:
-        changes[CoreOptions.SCAN_SNAPSHOT_ID.key()] = str(snapshot.id)
+    changes[CoreOptions.SCAN_MODE.key()] = "from-snapshot" if snapshot_id is not None else "default"
+    if snapshot_id is not None:
+        changes[CoreOptions.SCAN_SNAPSHOT_ID.key()] = str(snapshot_id)
     return changes

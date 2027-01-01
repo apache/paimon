@@ -23,8 +23,8 @@ from pypaimon.common.file_io import FileIO
 logger = logging.getLogger(__name__)
 from pypaimon.common.json_util import JSON
 from pypaimon.snapshot.snapshot import Snapshot
-from pypaimon.snapshot.snapshot_commit import (PartitionStatistics,
-                                               SnapshotCommit)
+from pypaimon.catalog.metadata import PartitionStatistics
+from pypaimon.execution.python.snapshot.snapshot_commit import SnapshotCommit
 from pypaimon.execution.python.snapshot_manager import SnapshotManager
 
 

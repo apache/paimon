@@ -383,9 +383,9 @@ def test_file_slices_reuse_captured_files_and_the_readers_coordinate_system():
         tracked = read_split(_test_table(True), sliced)
         assert local.row_ranges() == [(5, 6)]
         assert tracked.row_ranges() == [(201, 202)]
-    with patch('pypaimon.execution.native.read.builder._native_read_builder',
-               side_effect=AssertionError('constructed a table reader to build the index')):
-        table = _test_table(True)
+    table = _test_table(True)
+    with patch.object(type(table._native_table()), 'new_read_builder',
+                      side_effect=AssertionError('constructed a table reader to build the index')):
         index = table._row_id_index([sliced])
         assert index.row_ids_at([0, 1]).to_pylist() == [201, 202]
     with patch.object(table, '_native_table', side_effect=AssertionError('resolved an already selected split')):

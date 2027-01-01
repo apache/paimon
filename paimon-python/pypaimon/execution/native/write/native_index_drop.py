@@ -20,11 +20,10 @@
 
 def build_native_global_index_drop(builder, partition_filter, *, execute, dry_run=False):
     from pypaimon.execution.native.table import _native_table
-    from pypaimon.execution.native.read.builder import _predicate_to_native
 
     table = builder._table
     native = _native_table(table).new_global_index_drop_builder()
     native.with_index_columns(builder._index_columns).with_index_type(builder._index_type)
     if partition_filter is not None:
-        native.with_partition_filter(_predicate_to_native(partition_filter))
+        native.with_partition_filter(partition_filter)
     return native.with_dry_run(dry_run).execute() if execute else native.build()

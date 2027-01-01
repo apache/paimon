@@ -79,14 +79,13 @@ with TemporaryDirectory() as directory, ExitStack() as stack:
     core_builder.with_filter.return_value = core_builder
     core_builder.with_projection.return_value = core_builder
     core_builder.new_scan.return_value = core_scan
-    stack.enter_context(patch('pypaimon.execution.native.read.builder._native_read_builder',
-                              return_value=core_builder))
+    stack.enter_context(patch('pypaimon.execution.native.rust_table.RustTable._native_table',
+                              return_value=Mock(new_read_builder=Mock(return_value=core_builder))))
     scan = table.new_read_builder().with_filter(predicate).new_scan()
     plan = scan.plan()
     assert plan is native_plan and plan.snapshot_id() == 7 and plan.splits() == []
     assert not hasattr(scan, 'file_scanner')
-    core_builder.with_filter.assert_called_once_with(
-        {'method': 'greaterThan', 'field': 'id', 'literals': [0]})
+    core_builder.with_filter.assert_called_once_with(predicate)
     core_scan.plan.assert_called_once_with(all_files=False)
 
     # Use the same Core Scan/Plan/Read protocol as the Native search adapters.
