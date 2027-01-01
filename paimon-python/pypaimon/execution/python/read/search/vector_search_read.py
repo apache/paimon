@@ -60,7 +60,7 @@ if TYPE_CHECKING:
 
     from pypaimon.execution.python.read.search.vector_scoring import Vector
     from pypaimon.table.source.split import Split
-    from pypaimon.read.table_read import TableRead
+    from pypaimon.execution.python.read.table_read import PythonReader
 
     _BatchStream = Generator[pa.RecordBatch, None, None]
 
@@ -385,7 +385,7 @@ class AbstractVectorSearchReadImpl:
         if not raw_row_ranges:
             return DictBasedScoredIndexResult({})
 
-        table_read: "TableRead"
+        table_read: "PythonReader"
         splits: "List[Split]"
         table_read, splits = self._plan_raw_read(raw_row_ranges, include_filter, snapshot)
         metric = self._search_metric(index_type)
@@ -854,13 +854,13 @@ class BatchVectorSearchReadImpl(AbstractVectorSearchReadImpl,
         return [_scored_result(heap) for heap in heaps]
 
 
-def _raw_read_workers(table_read: "TableRead", num_splits: int) -> int:
+def _raw_read_workers(table_read: "PythonReader", num_splits: int) -> int:
     parallelism = table_read.table.options.get(py_options.READ_PARALLELISM)
     return min(num_splits, py_options.read_parallelism(parallelism, None, num_splits))
 
 
 def _parallel_raw_batches(
-    table_read: "TableRead", splits: "List[Split]", workers: int,
+    table_read: "PythonReader", splits: "List[Split]", workers: int,
 ) -> "_BatchStream":
     """Yield ready batches, with at most one outstanding read per split group."""
     # Readers may be suspended after yielding. Join all in-flight reads
@@ -891,7 +891,7 @@ def _parallel_raw_batches(
 
 
 def _open_prefetched_batches(
-    table_read: "TableRead", splits: "List[Split]", streams: ExitStack,
+    table_read: "PythonReader", splits: "List[Split]", streams: ExitStack,
 ) -> "_BatchStream":
     """Open on the caller thread and register cleanup before submitting the first read."""
     reader_scope = streams.enter_context(ExitStack())

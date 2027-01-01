@@ -109,32 +109,35 @@ class TableSchema:
     @staticmethod
     def from_json(json_str: str):
         try:
-            data = json.loads(json_str)
-            version = data.get(TableSchema.FIELD_VERSION, TableSchema.PAIMON_07_VERSION)
-            fields = [DataField.from_dict(field) for field in data[TableSchema.FIELD_FIELDS]]
-            options = data[TableSchema.FIELD_OPTIONS]
-            if version <= TableSchema.PAIMON_07_VERSION and CoreOptions.BUCKET.key() not in options:
-                options[CoreOptions.BUCKET.key()] = "1"
-            if version <= TableSchema.PAIMON_08_VERSION and CoreOptions.FILE_FORMAT.key() not in options:
-                options[CoreOptions.FILE_FORMAT.key()] = "orc"
-
-            return TableSchema(
-                version=version,
-                id=data[TableSchema.FIELD_ID],
-                fields=fields,
-                highest_field_id=data[TableSchema.FIELD_HIGHEST_FIELD_ID],
-                partition_keys=data[TableSchema.FIELD_PARTITION_KEYS],
-                primary_keys=data[TableSchema.FIELD_PRIMARY_KEYS],
-                options=options or {},
-                comment=data.get(TableSchema.FIELD_COMMENT),
-                time_millis=data.get(TableSchema.FIELD_TIME_MILLIS)
-            )
+            return TableSchema.from_dict(json.loads(json_str))
         except json.JSONDecodeError as e:
             raise RuntimeError(f"Invalid JSON format: {json_str}") from e
         except KeyError as e:
             raise RuntimeError(f"Missing required field in schema JSON: {e}") from e
         except Exception as e:
             raise RuntimeError(f"Failed to parse schema from JSON: {e}") from e
+
+    @staticmethod
+    def from_dict(data):
+        version = data.get(TableSchema.FIELD_VERSION, TableSchema.PAIMON_07_VERSION)
+        fields = [DataField.from_dict(field) for field in data[TableSchema.FIELD_FIELDS]]
+        options = data[TableSchema.FIELD_OPTIONS]
+        if version <= TableSchema.PAIMON_07_VERSION and CoreOptions.BUCKET.key() not in options:
+            options[CoreOptions.BUCKET.key()] = "1"
+        if version <= TableSchema.PAIMON_08_VERSION and CoreOptions.FILE_FORMAT.key() not in options:
+            options[CoreOptions.FILE_FORMAT.key()] = "orc"
+
+        return TableSchema(
+            version=version,
+            id=data[TableSchema.FIELD_ID],
+            fields=fields,
+            highest_field_id=data[TableSchema.FIELD_HIGHEST_FIELD_ID],
+            partition_keys=data[TableSchema.FIELD_PARTITION_KEYS],
+            primary_keys=data[TableSchema.FIELD_PRIMARY_KEYS],
+            options=options or {},
+            comment=data.get(TableSchema.FIELD_COMMENT),
+            time_millis=data.get(TableSchema.FIELD_TIME_MILLIS)
+        )
 
     def copy(self, new_options: Optional[Dict[str, str]] = None) -> "TableSchema":
         return replace(self, options=self.options.copy() if new_options is None else new_options)

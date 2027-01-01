@@ -4866,7 +4866,7 @@ class LeRobotImportTest(unittest.TestCase):
         )
 
         from pypaimon.multimodal.blob_read import fetch_blob_bodies
-        from pypaimon.read.table_scan import TableScan
+        from pypaimon.execution.common.scan import TableScan
         original_plan = TableScan.plan
         scan_calls = []
 
@@ -4884,7 +4884,7 @@ class LeRobotImportTest(unittest.TestCase):
         # reader reuses the file index captured when the dataset was opened.
         if is_rust_table(table.raw_table):
             self.assertEqual(1, len(scan_calls))
-            self.assertIsNotNone(scan_calls[0]._request.read_predicate)
+            self.assertIsNotNone(scan_calls[0].read_predicate)
         else:
             self.assertEqual([], scan_calls)
         self.assertEqual(1, read.call_count)

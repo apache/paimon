@@ -17,6 +17,7 @@
 
 """Compare committed timestamp windows, including cross-snapshot change events."""
 
+from dataclasses import replace
 import json
 from contextlib import ExitStack, closing
 from unittest.mock import patch
@@ -376,7 +377,7 @@ def test_incremental_reader_preserves_all_physical_row_kinds(catalog):
     assert sorted(rows) == expected
     if isinstance(table, RustTable):
         read = builder.new_read()
-        read.include_row_kind = True
+        read = replace(read, include_row_kind=True)
         with patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                 side_effect=AssertionError('native row-kind read fell back')):

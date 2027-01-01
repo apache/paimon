@@ -309,7 +309,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
 
     def test_recovery_precheck_prunes_unaffected_and_null_partitions(self):
         from pypaimon.ray.update_by_row_id import _commit_update_messages
-        from pypaimon.read.table_scan import TableScan
+        from pypaimon.execution.common.scan import TableScan
 
         target = 'default.tbl_' + uuid.uuid4().hex[:8]
         self.catalog.create_table(target, Schema.from_pyarrow_schema(

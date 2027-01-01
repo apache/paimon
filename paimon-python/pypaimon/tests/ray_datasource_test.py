@@ -32,7 +32,7 @@ from pypaimon.tests.split_utils import python_split
 from pypaimon.table.source.split import split_files
 from pypaimon.ray.datasource import RayDatasource
 from pypaimon.ray.split_provider import CatalogSplitProvider
-from pypaimon.read.table_read import TableRead
+from pypaimon.execution.common.reader import TableRead
 
 
 @pytest.fixture

@@ -145,9 +145,7 @@ def _delete_rows(ids):
 
 def _apply_self_merge_update_group(context, group_plan):
     """Read, transform, and stage one complete first-row-id file group."""
-    from pypaimon.read.table_read import TableRead
-
-    table_read = TableRead(
+    table_read = context.scan_table._read.reader_type(
         context.scan_table,
         context.predicate,
         context.read_type,

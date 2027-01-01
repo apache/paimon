@@ -36,7 +36,7 @@ from pypaimon.multimodal.lerobot.metadata import _append_arrow, _overwrite_arrow
 from pypaimon.multimodal.lerobot.writer import _aggregate_stats, _read_arrow
 from pypaimon.multimodal.table import _target_schema
 from pypaimon.table.source.plan import SplitPlan, plan_snapshot_id
-from pypaimon.read.table_scan import TableScan
+from pypaimon.execution.common.scan import TableScan
 from pypaimon.execution.common.commit import BatchCommit
 
 try:

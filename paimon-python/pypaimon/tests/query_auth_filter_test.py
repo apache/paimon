@@ -260,7 +260,7 @@ def test_unmasked_conjunct_keeps_its_pushdown(table):
     predicate = PredicateBuilder.and_predicates([unmasked, predicates.is_null('secret')])
     scan = table.new_read_builder().with_filter(predicate).new_scan()
     scan.plan()
-    scanner = scan._execution._file_scanner()
+    scanner = scan._file_scanner()
     assert scanner.predicate == unmasked
     assert scanner.auth_has_non_partition_filter
 
@@ -344,12 +344,12 @@ def test_write_scan_restores_filter_after_rules_are_removed(table):
     builder = table.new_read_builder().with_filter(predicate)
     scan = builder.new_scan()
     scan.plan()
-    scanner = scan._execution._file_scanner()
+    scanner = scan._file_scanner()
     assert scanner.predicate is None
     assert scanner.auth_has_non_partition_filter
     state[0] = None
     splits = scan.plan(all_files=True).splits()
-    scanner = scan._execution._file_scanner()
+    scanner = scan._file_scanner()
     assert scanner.predicate == predicate
     assert not scanner.auth_has_non_partition_filter
     assert arrow_rows(builder.new_read().to_arrow(splits)) == []

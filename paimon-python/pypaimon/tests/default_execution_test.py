@@ -90,7 +90,7 @@ def test_default_execution_roundtrip(request, monkeypatch, tmp_path, source, mod
                             reject_python_read)
     else:
         from pypaimon.execution.python.read.table_scan import PythonTableScan
-        assert isinstance(scan._execution, PythonTableScan)
+        assert isinstance(scan, PythonTableScan)
 
         def reject_native_read(*args, **kwargs):
             raise AssertionError('Explicit Python read used Rust')

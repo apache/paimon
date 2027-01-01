@@ -29,9 +29,9 @@ from pypaimon.tests.table_utils import python_table
 from pypaimon.ray.split_provider import (
     CatalogSplitProvider, PreResolvedSplitProvider)
 from pypaimon.common.read_projection import OutputProjection
-from pypaimon.read.table_read import TableRead
-from pypaimon.read.read_builder import ReadBuilder
-from pypaimon.read.stream_read_builder import StreamReadBuilder
+from pypaimon.execution.python.read.table_read import PythonReader as TableRead
+from pypaimon.execution.native.read import NativeReadBuilder as ReadBuilder
+from pypaimon.execution.native.read import NativeStreamReadBuilder as StreamReadBuilder
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 
 
@@ -116,21 +116,18 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
         stream = StreamReadBuilder(table).with_projection(expressions)
         expected = batch.read_type()
 
-        with patch('pypaimon.read.read_builder.TableRead') as batch_read:
-            batch.new_read()
-        with patch('pypaimon.read.read_builder.TableRead') as stream_read:
-            stream.new_read()
-        self.assertEqual(expected, batch_read.call_args.kwargs['read_type'])
-        self.assertEqual(expected, stream_read.call_args.kwargs['read_type'])
-        stream.new_streaming_scan()
-        self.assertEqual(tuple(expected), table._read.stream_scan.call_args.kwargs['read_type'])
+        self.assertEqual(expected, batch.new_read().read_type)
+        self.assertEqual(expected, stream.new_read().read_type)
+        with patch('pypaimon.execution.native.read.new_read_builder') as create:
+            stream.new_streaming_scan()
+        create.return_value.with_read_type.assert_called_once_with(tuple(expected))
 
         pre_resolved = PreResolvedSplitProvider(table, [], expected)
         self.assertIs(expected, pre_resolved.read_type())
         table.new_read_builder.reset_mock()
         catalog = CatalogSplitProvider('default.t', {}, projection=expressions)
         with patch.object(catalog, '_ensure_table', return_value=table), \
-                patch('pypaimon.read.read_builder.ReadBuilder.new_scan') as scan:
+                patch('pypaimon.execution.common.read.ReadBuilder.new_scan') as scan:
             scan.return_value.plan.return_value.splits.return_value = []
             self.assertEqual(expected, catalog.read_type())
             table.new_read_builder.assert_called_once_with()
@@ -235,16 +232,10 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
                 self.assertIsNone(stream._output_projection.predicate_paths())
                 self.assertEqual(
                     sources, [field.name for field in stream.read_type()])
-                with patch('pypaimon.read.read_builder.TableRead') as read:
-                    batch.new_read()
-                    self.assertNotIn('nested_name_paths', read.call_args.kwargs)
-                    fields = read.call_args.kwargs['read_type']
-                    self.assertIn(column, [field.name for field in fields])
-                with patch('pypaimon.read.read_builder.TableRead') as read:
-                    stream.new_read()
-                    self.assertNotIn('nested_name_paths', read.call_args.kwargs)
-                    fields = read.call_args.kwargs['read_type']
-                    self.assertIn(column, [field.name for field in fields])
+                for builder in (batch, stream):
+                    read = builder.new_read()
+                    self.assertIn(column, [field.name for field in read.read_type])
+                    self.assertEqual(builder._output_projection, read.output_projection)
 
     def test_mapping_rejects_other_expressions(self):
         table = Mock()
@@ -381,7 +372,7 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
             rb.new_read()._output_arrow_schema().names,
         )
         self.assertEqual(
-            ['attrs'], [field.name for field in rb.new_scan()._request.read_type])
+            ['attrs'], [field.name for field in rb.new_scan().read_type])
 
     def test_dot_does_not_select_map_key(self):
         rb = self.table.new_read_builder().with_projection(

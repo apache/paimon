@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from dataclasses import replace
 import json
 import multiprocessing
 import os
@@ -47,7 +48,7 @@ from pypaimon.torch.dataset import (
     TorchShuffledIterDataset,
     _resolve_distributed_context,
 )
-from pypaimon.read.table_read import TableRead
+from pypaimon.execution.common.reader import TableRead
 from pypaimon.execution.python.file_store_table import FileStoreTable
 from pypaimon.utils.range import Range
 
@@ -963,9 +964,9 @@ class TorchReadTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     read.to_torch(unsupported, cache_blob_descriptors=True)
             predicate = builder.new_predicate_builder().greater_than('id', 1)
-            for unsupported in (TableRead(table, predicate, table.fields),
-                                TableRead(table, None, table.fields, limit=1),
-                                TableRead(table, None, table.fields, include_row_kind=True),
+            for unsupported in (table._read.reader_type(table, predicate, table.fields),
+                                table._read.reader_type(table, None, table.fields, limit=1),
+                                table._read.reader_type(table, None, table.fields, include_row_kind=True),
                                 table.copy({'blob-as-descriptor': 'true'}).new_read_builder().new_read(),
                                 table.copy({'blob-descriptor-field': 'image'}).new_read_builder().new_read(),
                                 table.copy({'query-auth.enabled': 'true'}).new_read_builder().new_read()):
@@ -1287,7 +1288,7 @@ class TorchReadTest(unittest.TestCase):
         table, rows = self._create_blob_table(name)
         splits = table.new_read_builder().new_scan().plan().splits()
         from pypaimon.table.table_factory import is_rust_table
-        read = TableRead(table, None, table.fields, include_row_kind=not lazy)
+        read = table._read.reader_type(table, None, table.fields, include_row_kind=not lazy)
         original = TableRead.to_arrow
         for workers in (None, 1, 8):
             with self.subTest(workers=workers), patch.object(
@@ -2697,7 +2698,7 @@ class TorchReadTest(unittest.TestCase):
         for size in [1, 2, 3, 4, 16]:
             self.assertEqual(collect(size), actual)
         for limit in [0, 9]:
-            read.limit = limit
+            read = replace(read, limit=limit)
             empty = read.to_torch([], streaming=True, shuffle=True, batch_format='pyarrow', buffer_size=3)
             self.assertEqual(list(empty), [])
 

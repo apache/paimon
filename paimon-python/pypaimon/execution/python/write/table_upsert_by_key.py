@@ -30,7 +30,7 @@ from pypaimon.common.options.core_options import (
 )
 from pypaimon.execution.python.globalindex.index_freshness import key_indexes_are_fresh
 from pypaimon.execution.python.globalindex.key_serializer import create_serializer
-from pypaimon.read.table_read import TableRead
+from pypaimon.execution.python.read.table_read import PythonReader
 from pypaimon.schema.data_types import AtomicType, is_blob_file_field
 from pypaimon.table.row.blob import Blob
 from pypaimon.table.special_fields import SpecialFields
@@ -337,7 +337,7 @@ class PythonTableUpsert:
         key_fields = [self.table.field_dict[k] for k in match_keys]
         read_type = key_fields + [SpecialFields.ROW_ID]
 
-        table_read = TableRead(
+        table_read = PythonReader(
             table=scan_table, predicate=None, read_type=read_type
         )
 

@@ -22,7 +22,6 @@ from copy import copy
 
 from pypaimon.execution.native.read.split_adapter import read_splits
 from pypaimon.execution.native.table import new_read_builder
-from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.table.table import Table
 
@@ -172,7 +171,11 @@ class RustTable(Table):
         from pypaimon_rust import TableType
         if self.table_type is TableType.ICEBERG_TABLE:
             raise self._unsupported("read")
-        return ReadBuilder(self)
+        return self._read.NativeReadBuilder(self)
+
+    def new_stream_read_builder(self):
+        self._require_file_store("stream read")
+        return self._read.NativeStreamReadBuilder(self)
 
     @property
     def _search(self):

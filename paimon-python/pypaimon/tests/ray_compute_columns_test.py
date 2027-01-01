@@ -27,7 +27,7 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.ray import compute_columns as ray_compute
-from pypaimon.read.table_scan import TableScan
+from pypaimon.execution.common.scan import TableScan
 from pypaimon.tests.multimodal_columns_test import _blobs, _files, _rows, _snapshot
 from pypaimon.execution.common.commit import BatchCommit as BatchTableCommit
 

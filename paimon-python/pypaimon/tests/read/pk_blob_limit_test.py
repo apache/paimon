@@ -26,7 +26,6 @@ from pypaimon import CatalogFactory
 from pypaimon.tests.commit_utils import is_native_writer
 from pypaimon.tests.split_utils import split_streaming
 from pypaimon.table.source.split import split_files
-from pypaimon.read.table_read import TableRead
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.row.blob import BlobDescriptor
 
@@ -260,7 +259,7 @@ def test_streaming_pk_blob_row_kinds_resolve_only_selected_payload(tmp_path, pay
         scan.close()
     assert splits and all(split_streaming(split) for split in splits)
     predicate = builder.new_predicate_builder().equal('payload', b'selected') if payload_filter else None
-    reader = TableRead(table, predicate, builder.read_type(), include_row_kind=True, limit=1)
+    reader = table._read.reader_type(table, predicate, builder.read_type(), include_row_kind=True, limit=1)
     with patch(
         'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
         side_effect=AssertionError('Python read fallback')
@@ -288,8 +287,7 @@ def test_pk_row_kind_limit_is_global_across_snapshot_and_delta_splits(tmp_path):
     # Exercise the Rust quota directly: TableRead's outer truncation must not
     # conceal extra rows or payload reads in the core row-kind path.
     fields = [field for field in table.fields if field.name in ('id', 'payload')]
-    from pypaimon.read.table_read import TableRead
-    read = TableRead(table, None, fields, include_row_kind=True, limit=1)
+    read = table._read.reader_type(table, None, fields, include_row_kind=True, limit=1)
     reader = native_read(read, splits)
     try:
         rows = [row for batch in reader for row in batch.to_pylist()]

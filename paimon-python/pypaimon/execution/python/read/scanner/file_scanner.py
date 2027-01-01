@@ -45,7 +45,7 @@ from pypaimon.execution.python.read.push_down import exclude_predicate_with_fiel
 from pypaimon.common.predicate_utils import (
     bind_key_predicate, predicate_field_names, predicate_for_physical_fields, predicate_matches_physical_names)
 from pypaimon.diagnostics.scan_stats import ScanStats
-from pypaimon.read.scan_request import ScanRequest
+from pypaimon.execution.python.read.scan_request import ScanRequest
 from pypaimon.execution.python.read.scanner.append_table_split_generator import \
     AppendTableSplitGenerator
 from pypaimon.execution.python.read.scanner.bucket_select_converter import \

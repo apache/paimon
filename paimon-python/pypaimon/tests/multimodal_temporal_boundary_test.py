@@ -37,16 +37,15 @@ assert not loaded, loaded
 def test_selected_native_batches_do_not_initialize_the_python_cache():
     result = subprocess.run([sys.executable, '-B', '-c', '''
 import sys
-from types import SimpleNamespace
 from unittest.mock import patch
 import pyarrow as pa
 from pypaimon.execution.native.read import table_read as native_read_api
 schema = pa.schema([('value', pa.int32())])
 batch = pa.record_batch([pa.array([7], type=pa.int32())], schema=schema)
-read = SimpleNamespace(include_row_kind=False)
+read = native_read_api.NativeReader(None, None, [])
 source = pa.RecordBatchReader.from_batches(schema, [batch])
 with patch.object(native_read_api, 'read_batches', return_value=source):
-    assert native_read_api.to_arrow(read, [object()], None, None).to_pydict() == {'value': [7]}
+    assert read.to_arrow([object()]).to_pydict() == {'value': [7]}
 assert not hasattr(read, "_parquet_row_group_cache")
 loaded = [name for name in sys.modules if name.startswith('pypaimon.execution.python.')]
 assert not loaded, loaded
@@ -130,7 +129,7 @@ def test_python_split_readers_share_read_state_without_public_dispatch():
     execution._parquet_row_group_cache = cache
     execution._validate_blob_descriptors = validate
     execution._build_split_read = Mock(side_effect=lambda *args: SimpleNamespace())
-    with patch.dict(sys.modules, {'pypaimon.read.table_read': None}):
+    with patch.dict(sys.modules, {'pypaimon.execution.common.reader': None}):
         first = execution._create_split_read(object())
         second = execution._create_split_read(object())
     assert first._parquet_row_group_cache is second._parquet_row_group_cache

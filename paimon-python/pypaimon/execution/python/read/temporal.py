@@ -51,7 +51,7 @@ def payload_cache():
 
 def _payload_reader(builder, cache):
     from pypaimon.common.read_projection import OutputProjection
-    from pypaimon.read.table_read import TableRead
+    from pypaimon.execution.python.read.table_read import PythonReader
     paths = builder._output_name_paths()
     if paths is None:
         read = builder.new_read()
@@ -61,8 +61,8 @@ def _payload_reader(builder, cache):
         columns = [(field.name, path) for field, path in zip(builder._output_fields(), paths)]
         roots = list(dict.fromkeys(path[0] for path in paths))
         fields = builder.table.new_read_builder().with_projection(roots).read_type()
-        read = TableRead(builder.table, builder._predicate, fields,
-                         output_projection=OutputProjection(columns, named=True))
+        read = PythonReader(builder.table, builder._predicate, fields,
+                            output_projection=OutputProjection(columns, named=True))
     read._execution._parquet_row_group_cache = cache
     return read
 
@@ -153,7 +153,7 @@ def _plan_with_internal_row_id(
     scan = builder.new_scan()
     if empty:
         auth_result = resolve_auth_result(
-            scan._execution._query_auth_fn, scan._request.read_type)
+            scan._query_auth_fn, scan.read_type)
         masking = _masking_rules([auth_result])
         if _ROW_ID in masking:
             raise ValueError(
@@ -161,14 +161,14 @@ def _plan_with_internal_row_id(
         return [], masking
 
     auth_results = []
-    query_auth = scan._execution._query_auth_fn
+    query_auth = scan._query_auth_fn
     if query_auth is not None:
         def capture_auth(select):
             result = query_auth(select)
             auth_results.append(result)
             return result
 
-        scan._execution._query_auth_fn = capture_auth
+        scan._query_auth_fn = capture_auth
     plan = _checked_plan(scan, expected_snapshot_id)
     splits = plan.splits()
     auth_results.extend(

@@ -20,11 +20,14 @@ import random
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import replace
 from functools import partial
 from typing import Dict, Iterator, List, Optional
 
 import pyarrow
 
+from pypaimon.common import cached_property
+from pypaimon.execution.common.reader import TableRead
 from pypaimon.execution.python.read.split_adapter import read_splits
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
@@ -1116,14 +1119,9 @@ def _has_blob_payloads(read) -> bool:
     return any(field.name in inline_fields for field in read._scan_read_type)
 
 
-def read_rows(read, splits):
-    return read._execution.read_rows(splits)
-
-
 def _with_row_id(read):
     """Read the physical row ID last, independently of the user's visible columns."""
     from pypaimon.common.read_projection import OutputProjection
-    from pypaimon.read.table_read import TableRead
     from pypaimon.table.special_fields import SpecialFields
 
     fields = list(read.read_type)
@@ -1139,8 +1137,7 @@ def _with_row_id(read):
     while hidden in aliases:
         hidden = '_' + hidden
     columns.append((hidden, [row_id.name]))
-    return TableRead(**read._read_options(
-        read_type=fields, limit=None, output_projection=OutputProjection(columns, named=True)))
+    return replace(read, read_type=fields, limit=None, output_projection=OutputProjection(columns, named=True))
 
 
 def read_row_ids(read, splits, row_ids, *, blob_parallelism=None):
@@ -1160,13 +1157,23 @@ def read_row_ids(read, splits, row_ids, *, blob_parallelism=None):
     return data.remove_column(data.num_columns - 1).take(positions)
 
 
-def arrow_batch_reader(read, splits, parallelism, blob_parallelism, *, managed=False):
-    return read._execution._arrow_reader(splits, parallelism, blob_parallelism, managed=managed)
+class PythonReader(TableRead):
+    """Keep physical projection, authorization and file caches local to this worker."""
 
+    @cached_property
+    def _execution(self):
+        return PythonTableRead(self)
 
-def to_arrow(read, splits, parallelism, blob_parallelism):
-    return read._execution._materialize(splits, parallelism, blob_parallelism)
+    def _read_rows(self, splits):
+        return self._execution.read_rows(splits)
 
+    def _arrow_batch_reader(self, splits, parallelism, blob_parallelism, *, managed=False):
+        return self._execution._arrow_reader(splits, parallelism, blob_parallelism, managed=managed)
 
-def schema_for_read(read):
-    return read_arrow_schema(read.read_type)
+    def _materialize(self, splits, parallelism, blob_parallelism):
+        return self._execution._materialize(splits, parallelism, blob_parallelism)
+
+    def _schema_for_read(self):
+        return read_arrow_schema(self.read_type)
+
+    _read_row_ids = read_row_ids

@@ -23,18 +23,17 @@ from pypaimon.diagnostics.explain import PruningStat
 from pypaimon.table.source.query_auth_split import QueryAuthSplit
 from pypaimon.diagnostics.scan_stats import ScanStats
 from pypaimon.table.source.split import Split
-from pypaimon.read.table_scan import TableScan
+from pypaimon.execution.common.scan import TableScan
 
 
 def explain(planner):
     plan, stats = planner.scan_with_stats()
     summary = summarize_splits(plan.splits())
     if stats is not None:
-        scan = planner._scan
         summary.update(
-            partition_pruning=_partition_pruning(stats, scan),
+            partition_pruning=_partition_pruning(stats, planner),
             bucket_pruning=_bucket_pruning(stats, planner._file_scanner()),
-            file_skipping=_file_skipping(stats, scan))
+            file_skipping=_file_skipping(stats, planner))
     return plan, summary
 
 
@@ -106,7 +105,7 @@ def summarize_splits(splits: List[Split]):
 
 
 def _partition_pruning(stats: ScanStats, scan: TableScan) -> Optional[PruningStat]:
-    if scan._request.read_predicate is None:
+    if scan.read_predicate is None:
         return None
     table_partition_keys = scan.table.partition_keys or []
     if not table_partition_keys:
@@ -139,7 +138,7 @@ def _file_skipping(stats: ScanStats, scan: TableScan) -> Optional[PruningStat]:
     # notably the "do not read level-0 file" rule for DV-enabled PK
     # tables, which is an LSM-shape decision rather than a predicate
     # test).
-    if scan._request.read_predicate is None:
+    if scan.read_predicate is None:
         return None
     return PruningStat(before=stats.entries_after_bucket, after=stats.entries_after_stats)
 

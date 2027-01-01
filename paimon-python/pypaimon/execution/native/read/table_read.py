@@ -19,7 +19,9 @@
 
 import pyarrow as pa
 
+from pypaimon.common import cached_property
 from pypaimon.common.read_projection import ROW_KIND_COLUMN
+from pypaimon.execution.common.reader import TableRead
 from pypaimon.common.read_support import _resolve_blob_parallelism, close_read_source
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native.table import new_read_builder
@@ -62,30 +64,6 @@ def read_batches(read, splits, parallelism=None, blob_parallelism=1, *, ordered=
         raise
 
 
-def arrow_batch_reader(read, splits, parallelism, blob_parallelism, *, ordered=False, managed=False):
-    return pa.RecordBatchReader.from_stream(
-        read_batches(read, splits, parallelism, blob_parallelism, ordered=ordered))
-
-
-def to_arrow(read, splits, parallelism, blob_parallelism):
-    with arrow_batch_reader(read, splits, parallelism, blob_parallelism, ordered=True) as reader:
-        return reader.read_all()
-
-
-def read_row_ids(read, plan, row_ids, *, blob_parallelism=None):
-    _resolve_blob_parallelism(blob_parallelism)
-    from pypaimon.utils.arrow_utils import as_array
-    reader = read._execution.read_row_ids(plan, as_array(pa.array(row_ids, type=pa.int64())),
-                                          blob_parallelism=blob_parallelism)
-    with pa.RecordBatchReader.from_stream(project_reader(reader, read)) as batches:
-        return batches.read_all()
-
-
-def schema_for_read(read):
-    from pypaimon_rust import TableType
-    return arrow_schema(read.read_type, runtime=read.table.table_type is not TableType.OBJECT_TABLE)
-
-
 def read_rows(read, splits, parallelism=1):
     from pypaimon.execution.native.read.row_iterator import native_rows
     from pypaimon.common.read_projection import output_fields
@@ -107,3 +85,33 @@ def read_rows(read, splits, parallelism=1):
             close_read_source(batches, failure)
 
     return rows()
+
+
+class NativeReader(TableRead):
+    """Bind one Rust reader in the process that consumes the splits."""
+
+    @cached_property
+    def _execution(self):
+        return prepare_read(self)
+
+    _read_rows = read_rows
+
+    def _arrow_batch_reader(self, splits, parallelism, blob_parallelism, *, ordered=False, managed=False):
+        return pa.RecordBatchReader.from_stream(
+            read_batches(self, splits, parallelism, blob_parallelism, ordered=ordered))
+
+    def _materialize(self, splits, parallelism, blob_parallelism):
+        with self._arrow_batch_reader(splits, parallelism, blob_parallelism, ordered=True) as reader:
+            return reader.read_all()
+
+    def _read_row_ids(self, plan, row_ids, *, blob_parallelism=None):
+        from pypaimon.utils.arrow_utils import as_array
+        _resolve_blob_parallelism(blob_parallelism)
+        ids = as_array(pa.array(row_ids, type=pa.int64()))
+        reader = self._execution.read_row_ids(plan, ids, blob_parallelism=blob_parallelism)
+        with pa.RecordBatchReader.from_stream(project_reader(reader, self)) as batches:
+            return batches.read_all()
+
+    def _schema_for_read(self):
+        from pypaimon_rust import TableType
+        return arrow_schema(self.read_type, runtime=self.table.table_type is not TableType.OBJECT_TABLE)

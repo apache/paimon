@@ -29,7 +29,7 @@ from torch.utils.data import DataLoader
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-from pypaimon.read.table_read import TableRead
+from pypaimon.execution.common.reader import TableRead
 from pypaimon.tests import torch_named_projection_test
 
 

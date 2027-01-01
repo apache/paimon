@@ -114,7 +114,7 @@ def test_native_partition_predicate_is_bound_by_rust(table):
     with patch('pypaimon.common.predicate_utils.bind_predicate_indices',
                side_effect=AssertionError('bound partition indices in Python')):
         scan = builder.with_partition_filter(selector).new_scan()
-        assert scan._request.partition_filter is selector
+        assert scan.partition_filter is selector
         plan = scan.plan()
         assert [split.partition() for split in plan.splits()] == [{'pt': 'b'}]
         assert builder.new_read().to_arrow(plan)['id'].to_pylist() == [2]
@@ -161,7 +161,7 @@ def test_authorization_includes_filter_fields_before_file_access(table, partitio
         builder.with_filter(predicate)
     scan = builder.with_projection(['id']).new_scan()
     requested = []
-    scan._execution._query_auth_fn = lambda columns: requested.append(set(columns))
+    scan._query_auth_fn = lambda columns: requested.append(set(columns))
     scan.plan()
     assert requested == [{'id', 'pt'}]
 
@@ -176,7 +176,7 @@ def test_incremental_facade_retains_level_zero(tmp_path):
     selected = table.copy({'incremental-between-timestamp': '0,9223372036854775807'})
     scan = selected.new_read_builder().new_scan()
     if isinstance(table, RustTable):
-        with patch('pypaimon.execution.native.read.create_scan', side_effect=OSError('planning failed')):
+        with patch('pypaimon.execution.native.read.plan.create_scan', side_effect=OSError('planning failed')):
             with pytest.raises(OSError, match='planning failed'):
                 scan.plan()
     plan = scan.plan()

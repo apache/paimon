@@ -17,18 +17,16 @@
 
 """Shared reader ownership, row selection and read options."""
 
+from dataclasses import fields
 from typing import Optional
 
 
 MAX_TOTAL_BLOB_WORKERS = 64
 
 
-def restore_state(obj, state):
-    """Restore both normal attributes and slots declared by reader subclasses."""
-    attributes, slots = state if isinstance(state, tuple) else (state, {})
-    vars(obj).update(attributes)
-    for name, value in slots.items():
-        setattr(obj, name, value)
+def read_options(read):
+    """Capture constructor fields without copying the table or any process-local handles."""
+    return {field.name: getattr(read, field.name) for field in fields(read)}
 
 
 def close_read_source(source, primary_error=None):

@@ -44,7 +44,7 @@ from pypaimon.table.source.split import DataSplit
 from pypaimon.common.read_projection import OutputProjection
 from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
 from pypaimon.common.read_support import close_read_source
-from pypaimon.read.table_read import TableRead
+from pypaimon.execution.python.read.table_read import PythonReader
 from pypaimon.schema.arrow_schema import normalize_arrow_write_nullability
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
@@ -661,7 +661,7 @@ class ShardTableUpdator:
             row_id_column = len(projection.columns)
             projection = OutputProjection(
                 list(projection.columns) + [(name, [SpecialFields.ROW_ID.name])], projection.named)
-        read = TableRead(self.table, predicate=None, read_type=read_type, output_projection=projection)
+        read = PythonReader(self.table, predicate=None, read_type=read_type, output_projection=projection)
         source = read._to_managed_arrow_batch_reader(self.splits, parallelism=1)
         self._reader_started = True
 

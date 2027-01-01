@@ -32,7 +32,7 @@ from unittest.mock import Mock, call, patch
 
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.read.scan_request import ScanRequest
+from pypaimon.execution.python.read.scan_request import ScanRequest
 from pypaimon.common.options.options import Options
 from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
 from pypaimon.globalindex.global_index_result import GlobalIndexResult

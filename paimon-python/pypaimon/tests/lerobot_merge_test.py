@@ -218,7 +218,7 @@ def test_merge_rejects_invalid_chunk_size_before_creation(tmp_path, chunk_size):
 
 
 def test_merge_discards_unselected_episode_rows(tmp_path):
-    from pypaimon.read.table_read import TableRead
+    from pypaimon.execution.common.reader import TableRead
 
     conn, ids, _ = stored(tmp_path)
     episodes = rows(conn, "stored_episodes")
@@ -349,7 +349,7 @@ def test_merge_empty_subtask_vocabulary(tmp_path, all_null):
 
 def test_merge_subset_filters_and_batches_episode_metadata(tmp_path):
     from pypaimon.multimodal.lerobot.aggregate import _batch_stats
-    from pypaimon.read.table_read import TableRead
+    from pypaimon.execution.common.reader import TableRead
 
     large = source(tmp_path / "large", frames=1200)
     root = Path(large[7:])

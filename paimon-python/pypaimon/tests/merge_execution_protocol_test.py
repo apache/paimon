@@ -555,7 +555,7 @@ def test_ray_merge_binds_condition_before_source_projection(tmp_path, source_mod
             'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
             'scan.mode': source_mode if name == 'src' else 'latest-full',
         }), False)
-    with patch('pypaimon.read.table_read.TableRead.to_ray', autospec=True) as load:
+    with patch('pypaimon.execution.common.reader.TableRead.to_ray', autospec=True) as load:
         ctx = merge._prepare(
             'default.t', 'default.src', options,
             [WhenMatched.update({'value': 5}, 's.key > 0 AND/*tag*/s.flag = 1 /* s.unused */')],
@@ -584,7 +584,7 @@ def test_ray_merge_projects_each_join_before_reading_source(tmp_path):
             'deletion-vectors.enabled': 'true',
         }), False)
 
-    with patch('pypaimon.read.table_read.TableRead.to_ray', autospec=True) as load:
+    with patch('pypaimon.execution.common.reader.TableRead.to_ray', autospec=True) as load:
         ctx = merge._prepare(
             'default.t', 'default.src', options,
             [WhenMatched.update({'b': SourceColumnRef('val')}, 's.key > t.floor AND s.flag = 1'),
@@ -615,7 +615,8 @@ def test_ray_merge_uses_the_resolved_source_for_table_aliases(tmp_path):
     tables = {name: catalog.get_table('default.t') for name in ('default.t', 'default.alias')}
     with patch.object(CatalogFactory, 'create', return_value=catalog), \
             patch.object(catalog, 'get_table', side_effect=tables.__getitem__), \
-            patch('pypaimon.read.table_read.TableRead.to_ray', side_effect=AssertionError('unexpected source scan')):
+            patch('pypaimon.execution.common.reader.TableRead.to_ray',
+                  side_effect=AssertionError('unexpected source scan')):
         ctx = merge._prepare('default.t', 'default.alias', options,
                              [WhenMatched.update({'v': 5})], [], iter(['_ROW_ID']))
     assert ctx.is_self_merge

@@ -74,17 +74,17 @@ def test_raw_scope_clears_cached_query_rules(table, restriction):
         selects.append(select)
         return state['rules']
 
-    scan._execution._query_auth_fn = authorize
+    scan._query_auth_fn = authorize
     scan.plan()
-    source = scan._execution._file_scanner()
+    source = scan._file_scanner()
     state['rules'] = None
-    with patch('pypaimon.execution.native.read.create_scan', return_value=None) as native:
-        entries = scan._execution.plan_files()
+    with patch('pypaimon.execution.native.read.plan.create_scan', return_value=None) as native:
+        entries = scan.plan_files()
     assert {tuple(entry.partition.values) for entry in entries} == (
         {('a',)} if restriction == 'mask' else {('a',), ('b',)})
-    assert scan._execution._file_scanner() is source
+    assert scan._file_scanner() is source
     assert source.auth_partition_predicate is None
-    assert source.predicate == scan._request.read_predicate
+    assert source.predicate == scan.read_predicate
     assert selects[-1] is None, 'Raw files require whole-table authorization'
     native.assert_not_called()
 
@@ -92,17 +92,17 @@ def test_raw_scope_clears_cached_query_rules(table, restriction):
 @pytest.mark.parametrize('operation', ['raw-files', 'all-files'])
 def test_restricted_raw_scope_does_not_clear_cached_rules(table, operation):
     scan = table.new_read_builder().new_scan()
-    scan._execution._query_auth_fn = lambda select: TableQueryAuthResult([_partition_filter()], None)
+    scan._query_auth_fn = lambda select: TableQueryAuthResult([_partition_filter()], None)
     scan.plan()
-    source = scan._execution._file_scanner()
+    source = scan._file_scanner()
     prior_partition_filter = source.auth_partition_predicate
     assert prior_partition_filter is not None
     with patch.object(source, 'plan_files', side_effect=AssertionError('Unauthorized file access')), \
-            patch('pypaimon.execution.native.read.create_scan',
+            patch('pypaimon.execution.native.read.plan.create_scan',
                   side_effect=AssertionError('Unauthorized Native file access')) as native:
         with pytest.raises(TableNoPermissionException):
             if operation == 'raw-files':
-                scan._execution.plan_files()
+                scan.plan_files()
             else:
                 scan.plan(all_files=True)
     native.assert_not_called()

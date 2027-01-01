@@ -33,7 +33,7 @@ from pypaimon.multimodal.query import ScanQuery
 from pypaimon.multimodal.table import MultimodalTable
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.python.read.reader.format_pyarrow_reader import (FormatPyArrowReader)
-from pypaimon.read.table_scan import TableScan
+from pypaimon.execution.common.scan import TableScan
 
 
 class ContiguousWindowPlanTest(unittest.TestCase):

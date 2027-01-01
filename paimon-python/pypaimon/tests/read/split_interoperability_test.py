@@ -95,7 +95,7 @@ class PlanIntegrationTest(unittest.TestCase):
         plan = scan.plan()
         if not native:
             from pypaimon.execution.python.read.table_scan import PythonTableScan
-            self.assertIsInstance(scan._execution, PythonTableScan)
+            self.assertIsInstance(scan, PythonTableScan)
         rows = rb.new_read().to_arrow(plan.splits()).to_pylist()
         return plan_snapshot_id(plan), sorted(rows, key=lambda r: r['k'])
 
@@ -440,7 +440,8 @@ class PlanIntegrationTest(unittest.TestCase):
             native = sorted(
                 native_read_instance.to_arrow(plan.splits()).to_pylist(),
                 key=lambda row: row['k'])
-            native_read_instance.include_row_kind = True
+            from dataclasses import replace
+            native_read_instance = replace(native_read_instance, include_row_kind=True)
             with_row_kind = native_read_instance.to_arrow(
                 plan.splits()).to_pylist()
 

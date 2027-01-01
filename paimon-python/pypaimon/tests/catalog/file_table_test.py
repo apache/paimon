@@ -120,7 +120,7 @@ def test_rest_format_table_shares_metadata_and_stages_files(rest_catalog, manage
 
 def test_table_types_share_builders(tmp_path):
     from pypaimon_rust import TableType
-    from pypaimon.read.read_builder import ReadBuilder
+    from pypaimon.execution.common.read import ReadBuilder
     from pypaimon.execution.common.write import BatchWriteBuilder
 
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})

@@ -25,7 +25,6 @@ import textwrap
 def test_stream_builder_import_does_not_load_either_backend():
     source = """
         import importlib.abc
-        import importlib.util
         import sys
 
         class RejectBackends(importlib.abc.MetaPathFinder):
@@ -34,9 +33,9 @@ def test_stream_builder_import_does_not_load_either_backend():
                     raise AssertionError('Unexpected backend import: ' + fullname)
 
         sys.meta_path.insert(0, RejectBackends())
-        from pypaimon.read.stream_read_builder import StreamReadBuilder
+        from pypaimon.execution.common.read import StreamReadBuilder
         assert callable(StreamReadBuilder.new_streaming_scan)
-        assert importlib.util.find_spec('pypaimon.read.streaming_table_scan') is None
+        assert 'pypaimon_rust' not in sys.modules
     """
     result = subprocess.run([sys.executable, '-c', textwrap.dedent(source)],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=30)

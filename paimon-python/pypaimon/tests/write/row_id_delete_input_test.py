@@ -116,7 +116,7 @@ def test_captured_arrow_delete_preserves_other_anchors_and_new_appends(table):
     captured = capture_row_id_plan(worker_table)
     captured = captured.for_split(next(split for start, _, split in captured.groups() if start == 4))
     _append(table, [6])
-    with patch('pypaimon.read.table_scan.TableScan.plan', side_effect=AssertionError('worker replanned')):
+    with patch('pypaimon.execution.common.scan.TableScan.plan', side_effect=AssertionError('worker replanned')):
         messages = worker_table._write.delete_planned_rows(
             worker_table, captured, pa.chunked_array([[4], [], [4]], type=pa.int32()))
     assert all(message_snapshot(message) == 3 for message in messages)

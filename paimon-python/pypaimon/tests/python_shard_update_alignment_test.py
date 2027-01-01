@@ -162,7 +162,7 @@ def test_close_cancels_an_unprepared_shard(python_shard_table, start_reader):
 
 @pytest.mark.parametrize('close_failure', [False, True])
 def test_read_failure_poisoning_prevents_a_partial_commit(python_shard_table, monkeypatch, close_failure):
-    from pypaimon.read.table_read import TableRead
+    from pypaimon.execution.common.reader import TableRead
 
     table = python_shard_table
     _append(table, [dict(id=1, value=10)])
@@ -194,7 +194,7 @@ def test_read_failure_poisoning_prevents_a_partial_commit(python_shard_table, mo
 
 
 def test_reader_close_releases_source_before_reading_any_batch(python_shard_table, monkeypatch):
-    from pypaimon.read.table_read import TableRead
+    from pypaimon.execution.common.reader import TableRead
 
     table = python_shard_table
     _append(table, [dict(id=1, value=10)])

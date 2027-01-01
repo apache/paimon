@@ -23,6 +23,7 @@ import os
 import sys
 import warnings
 from collections import deque
+from dataclasses import replace
 from typing import Any, Callable, Iterator, List, Optional
 
 import numpy as np
@@ -35,7 +36,7 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.read_support import close_read_source
 from pypaimon.utils.sharding import shard_range
 from pypaimon.table.source.split import PlannedSplit
-from pypaimon.read.table_read import TableRead
+from pypaimon.table.source import TableRead
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.arrow_utils import as_array
 
@@ -203,8 +204,8 @@ class TorchDataset(Dataset):
                     table_read.table._read.torch.preload_torch_descriptors(
                         self, descriptor_cache_max_bytes or 64 * 1024 * 1024))
             elif self._row_ids is None:
-                row_id_read = TableRead(**table_read._read_options(
-                    read_type=[SpecialFields.ROW_ID], include_row_kind=False, output_projection=None))
+                row_id_read = replace(
+                    table_read, read_type=[SpecialFields.ROW_ID], include_row_kind=False, output_projection=None)
                 row_id_table = row_id_read.to_arrow(splits)
                 self._row_ids = as_array(row_id_table.column(SpecialFields.ROW_ID.name))
                 if pc.count_distinct(self._row_ids).as_py() != len(

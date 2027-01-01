@@ -114,7 +114,7 @@ def test_python_index_commit_rejects_an_update_to_the_planned_column(tmp_path, m
 @pytest.mark.execution_defaults
 @pytest.mark.parametrize('execution', ['local', 'ray'])
 def test_python_shards_use_the_same_plan_after_an_append(tmp_path, monkeypatch, execution):
-    from pypaimon.read.table_scan import TableScan
+    from pypaimon.execution.common.scan import TableScan
     from pypaimon.tests.index import sorted_index_build_test as indexes
     from pypaimon.tests.integrations.ray_index_build_test import _Ray
 
@@ -167,7 +167,7 @@ def test_python_skips_legacy_timestamp_keys_truncated_to_microseconds(tmp_path, 
 
 @pytest.mark.execution_defaults
 def test_python_build_requires_the_planned_snapshot_for_nonempty_splits(tmp_path):
-    from pypaimon.read.table_scan import TableScan
+    from pypaimon.execution.common.scan import TableScan
     from pypaimon.table.source.plan import SplitPlan
     from pypaimon.tests.index import sorted_index_build_test as indexes
 

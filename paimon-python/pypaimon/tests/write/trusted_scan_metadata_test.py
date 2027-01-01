@@ -33,22 +33,10 @@ from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucket
 @patch.object(PythonTableScan, '_authorize')
 @patch.object(PythonTableScan, '_file_scanner')
 def test_trusted_metadata_lookup_uses_private_python_scanner(private_scanner, authorize, operation):
-    class Scan:
-        @property
-        def file_scanner(self):
-            raise AssertionError('Writer metadata entered public scanner dispatch')
-
-    scan = Scan()
-    # Dynamic assignment constructs its own Python planner even for a native table.
-    if operation != 'dynamic':
-        scan._execution = PythonTableScan(scan)
-    builder = Mock()
-    builder.new_scan.return_value = scan
-    builder.with_filter.return_value = builder
-    builder.new_predicate_builder.return_value = SimpleNamespace(and_predicates=lambda values: None)
     table = SimpleNamespace(
-        partition_keys=[], new_read_builder=lambda: builder,
+        partition_keys=[], new_read_builder=Mock(side_effect=AssertionError('Dispatched a public scan')),
         options=CoreOptions.from_dict({'scan.manifest.parallelism': '4'}))
+    table.copy = Mock(return_value=table)
     entries = [SimpleNamespace(
         bucket=bucket, total_buckets=8, partition=SimpleNamespace(values=['a']),
         file=SimpleNamespace(max_sequence_number=sequence))
@@ -73,8 +61,8 @@ def test_trusted_metadata_lookup_uses_private_python_scanner(private_scanner, au
         writer._sequence_read_table = lambda: table
         assert writer._load_seq_number_stats(()) == {3: 9, 4: 7}
     elif operation == 'dynamic':
-        with patch('pypaimon.execution.python.write.bucket_metadata.bucket_read_builder', return_value=builder):
-            assert dynamic_bucket_data_buckets(table, (), object()) == {3, 4}
+        assert dynamic_bucket_data_buckets(table, (), SimpleNamespace(id=7)) == {3, 4}
+        table.copy.assert_called_once_with({'scan.snapshot-id': '7'})
     else:
         assert PythonPostponeBucketPlanner._load_bucket_metadata(table) == {('a',): 8}
         scanner.manifest_file_manager.read_entries_parallel.assert_called_once_with(

@@ -17,6 +17,8 @@
 
 """Native row selection and BLOB descriptor caching for Torch datasets."""
 
+from dataclasses import replace
+
 from pypaimon.common.read_support import MAX_TOTAL_BLOB_WORKERS
 
 
@@ -53,8 +55,7 @@ def read_torch_rows(dataset, row_ids):
     if read.limit is not None:
         # The dataset already applied the positional limit. Reuse one unlimited reader.
         if not hasattr(dataset, '_row_id_read'):
-            from pypaimon.read.table_read import TableRead
-            dataset._row_id_read = TableRead(**read._read_options(limit=None))
+            dataset._row_id_read = replace(read, limit=None)
         read = dataset._row_id_read
     return read._read_row_ids(
         plan, row_ids, blob_parallelism=dataset._blob_parallelism).to_pylist()

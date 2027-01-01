@@ -22,10 +22,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from pypaimon.common.options import CoreOptions
-from pypaimon.execution.python.file_store_table import PythonReadBuilder
+from pypaimon.execution.python.read import builder as python_builder
 from pypaimon.common.read_projection import OutputProjection
 
-from pypaimon.read.stream_read_builder import StreamReadBuilder
+from pypaimon.execution.python.read.builder import PythonStreamReadBuilder as StreamReadBuilder
 from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan as PythonStreamScan
 from pypaimon.schema.data_types import AtomicType, DataField
 
@@ -43,8 +43,8 @@ def mock_table():
     table = MagicMock()
     table.fields = []
     table.options = CoreOptions.from_dict({})
-    table._read = PythonReadBuilder
-    table.new_read_builder.side_effect = lambda: table._read(table)
+    table._read = python_builder
+    table.new_read_builder.side_effect = lambda: python_builder.PythonReadBuilder(table)
     return table
 
 
@@ -62,8 +62,8 @@ def mock_scan_table():
     table.table_path = "/tmp/test"
     table.fields = []
     table.options = CoreOptions.from_dict({})
-    table._read = PythonReadBuilder
-    table.new_read_builder.side_effect = lambda: table._read(table)
+    table._read = python_builder
+    table.new_read_builder.side_effect = lambda: python_builder.PythonReadBuilder(table)
     table.catalog_environment.table_query_auth.return_value = None
     return table
 
@@ -119,11 +119,10 @@ class TestStreamReadBuilderValidation:
         })
         scan = builder.new_streaming_scan()
         assert [field.name for field in scan._read_type] == ['id', 'payload']
-        with patch('pypaimon.read.read_builder.TableRead') as read:
-            builder.new_read()
-        assert read.call_args.kwargs['output_projection'] == OutputProjection([
+        read = builder.new_read()
+        assert read.output_projection == OutputProjection([
             ('id_alias', ['id']), ('ratio', ['payload', '0'])], True)
-        assert (read.call_args.kwargs['read_type'][1].type.fields[0].description
+        assert (read.read_type[1].type.fields[0].description
                 == '__VARIANT_METADATA$.ratio;false;UTC')
 
 
@@ -179,7 +178,7 @@ class TestStreamFactory:
     def test_initialization_failure_is_propagated(self, mock_scan_table):
         from pypaimon.execution.native import read as native_builder
         mock_scan_table._read = native_builder
-        builder = StreamReadBuilder(mock_scan_table)
+        builder = native_builder.NativeStreamReadBuilder(mock_scan_table)
         with patch.object(mock_scan_table, '_native_table', create=True,
                           side_effect=ImportError('optional native runtime unavailable')):
             with pytest.raises(ImportError, match='optional native runtime unavailable'):
@@ -195,7 +194,7 @@ class TestStreamFactory:
             configured = native_table.return_value.new_read_builder.return_value.with_read_type.return_value
             configured.new_stream_scan.return_value = native
             bucket_filter = MagicMock(return_value=True)
-            scan = (StreamReadBuilder(mock_scan_table)
+            scan = (native_builder.NativeStreamReadBuilder(mock_scan_table)
                     .with_poll_interval_ms(250)
                     .with_bucket_filter(bucket_filter)
                     .with_consumer_id("reader")

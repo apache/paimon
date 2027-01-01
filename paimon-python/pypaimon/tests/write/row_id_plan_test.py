@@ -173,7 +173,7 @@ def test_single_group_uses_the_captured_index(table):
     group = captured.groups()[1]
     with patch.object(table._write, 'create_row_id_plan',
                       side_effect=AssertionError('rebuilt the captured plan')), \
-            patch('pypaimon.read.table_scan.TableScan.plan', side_effect=AssertionError('worker replanned')):
+            patch('pypaimon.execution.common.scan.TableScan.plan', side_effect=AssertionError('worker replanned')):
         for worker in (captured.for_group(1), captured.for_groups(1, 2), captured.for_split(group[2])):
             assert worker.snapshot_id() == captured.snapshot_id()
             assert worker.first_row_ids() == [2]
@@ -292,7 +292,7 @@ def test_captured_update_and_delete_keep_snapshot_without_manifest_rescan(table)
     assert captured.first_row_ids() == [0]
     assert [(start, end) for start, end, _ in captured.groups()] == [(0, 1)]
 
-    with patch('pypaimon.read.table_scan.TableScan.plan', side_effect=AssertionError('worker replanned')):
+    with patch('pypaimon.execution.common.scan.TableScan.plan', side_effect=AssertionError('worker replanned')):
         updater = table._write.create_row_id_update(table, 'planned', 1, captured)
         updates = updater.update_columns(pa.table({'_ROW_ID': [1], 'v': [9]}), ['v'])
         deletes = table._write.delete_planned_rows(table, captured, [0])

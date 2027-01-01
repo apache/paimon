@@ -434,12 +434,10 @@ class SchemaEvolutionReadTest(unittest.TestCase):
         # scan filter for schema evolution
         latest_snapshot = table1.snapshot_manager().get_latest_snapshot()
         table2.table_path = table1.table_path
-        new_read_buidler = table2.new_read_builder()
-        predicate_builder = new_read_buidler.new_predicate_builder()
-        predicate = predicate_builder.less_than('user_id', 3)
-        new_scan = new_read_buidler.with_filter(predicate).new_scan()
-        manifest_files = PythonTableScan(new_scan)._file_scanner().manifest_list_manager.read_all(latest_snapshot)
-        entries = PythonTableScan(new_scan)._file_scanner().read_manifest_entries(manifest_files)
+        predicate = table2.new_read_builder().new_predicate_builder().less_than('user_id', 3)
+        scanner = PythonTableScan(table2, read_predicate=predicate)._file_scanner()
+        manifest_files = scanner.manifest_list_manager.read_all(latest_snapshot)
+        entries = scanner.read_manifest_entries(manifest_files)
         self.assertEqual(1, len(entries))  # verify scan filter success for schema evolution
 
     @pytest.mark.usefixtures("python_catalog")

@@ -34,6 +34,7 @@ from operator import itemgetter
 from typing import Dict, Iterable, List, Optional, Union
 
 from pypaimon.common.read_projection import _add_row_kind_to_schema
+from pypaimon.common.read_support import read_options
 from pypaimon.table.source.indexed_split import IndexedSplit, has_nested_selection
 from pypaimon.table.source.plan import ScanPlan, plan_splits, resolve_read_input
 from pypaimon.table.source.split import DataSplit, PlannedSplit, is_native_split, split_metadata
@@ -183,10 +184,9 @@ class SplitProvider(ABC):
         return None
 
 
-def _resolved_reader(**options):
+def _resolved_reader(table, **options):
     # TableRead.to_ray() already resolved its physical fields and output mapping.
-    from pypaimon.read.table_read import TableRead
-    return TableRead(**options)
+    return table._read.reader_type(table, **options)
 
 
 class CatalogSplitProvider(SplitProvider):
@@ -345,7 +345,7 @@ class PreResolvedSplitProvider(SplitProvider):
 
     @classmethod
     def from_read(cls, read, splits):
-        return cls(splits=splits, **read._read_options())
+        return cls(splits=splits, **read_options(read))
 
     def __init__(self, table, splits: Union[ScanPlan, List[PlannedSplit]], read_type, predicate=None,
                  limit: Optional[int] = None, output_projection=None,

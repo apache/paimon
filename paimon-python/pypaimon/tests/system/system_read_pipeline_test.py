@@ -58,9 +58,9 @@ class _DummySystemTable(SystemTable):
 
 
 def _fake_base():
-    from pypaimon.execution.python.file_store_table import PythonReadBuilder
+    from pypaimon.execution.python.read import builder as python_builder
     return types.SimpleNamespace(
-        _read=PythonReadBuilder,
+        _read=python_builder,
         identifier=Identifier.create("db", "t"),
         file_io=object(),
         location=lambda: "/tmp/db/t",
@@ -262,9 +262,9 @@ class SystemReadPipelineTest(unittest.TestCase):
                     DataField(0, 'name', AtomicType('STRING', nullable=False)),
                     DataField(1, 'id', AtomicType('BIGINT', nullable=False)),
                 ]
-                from pypaimon.execution.python.file_store_table import PythonReadBuilder
+                from pypaimon.execution.python.read import builder as python_builder
                 table = SimpleNamespace(
-                    base_table=SimpleNamespace(_read=PythonReadBuilder),
+                    base_table=SimpleNamespace(_read=python_builder),
                     system_table_name=lambda: "dummy",
                     row_type=lambda: RowType(False, fields),
                     _build_arrow_table=lambda: pa.table({

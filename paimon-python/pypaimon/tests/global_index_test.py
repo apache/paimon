@@ -371,7 +371,7 @@ class GlobalIndexScalarFallbackTest(unittest.TestCase):
             )
 
             baseline_scan = read_builder.new_scan().with_global_index_result(index_plan)
-            baseline_scan._execution._file_scanner().predicate_for_stats = None
+            baseline_scan._file_scanner().predicate_for_stats = None
             baseline_plan = baseline_scan.plan()
 
             plan = read_builder.new_scan().with_global_index_result(index_plan).plan()

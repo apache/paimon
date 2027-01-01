@@ -25,7 +25,7 @@ from pypaimon.ray.search_execution import RaySearchTaskExecutor
 from pypaimon.tests.search_execution_test_helpers import task_parts
 
 from pypaimon.execution.python.read.search import distributed_vector_search as search_module
-from pypaimon.read.table_read import TableRead
+from pypaimon.execution.common.reader import TableRead
 from pypaimon.tests import ray_vector_search_test as fixtures
 from pypaimon.tests.ray_vector_search_test import VECTORS, add_rows, build_index, ids
 from pypaimon.utils.range import Range

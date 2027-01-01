@@ -316,7 +316,7 @@ def test_local_episode_scan(group, monkeypatch):
 @pytest.mark.parametrize("legacy_arrow", [False, True])
 def test_stream_close_releases_metadata_reader(group, monkeypatch, legacy_arrow):
     from contextlib import contextmanager
-    from pypaimon.read.table_read import TableRead
+    from pypaimon.execution.common.reader import TableRead
 
     _, opts, _, episodes, _, dataset_id = group
     original = TableRead._to_managed_arrow_batch_reader

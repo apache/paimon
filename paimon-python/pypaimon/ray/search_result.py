@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from ray.data import Dataset
 
     from pypaimon.table.source.plan import ScanPlan
-    from pypaimon.read.table_read import TableRead
+    from pypaimon.table.source import TableRead
 
 
 def read_search_result(query, result, concurrency, remote_args, override_num_blocks):

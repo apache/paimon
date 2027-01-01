@@ -34,7 +34,7 @@ from pypaimon.execution.native.read import temporal as native_temporal
 from pypaimon.execution.python.read import temporal as python_temporal
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.execution.python.read.reader.format_pyarrow_reader import (FormatPyArrowReader)
-from pypaimon.read.table_scan import TableScan
+from pypaimon.execution.common.scan import TableScan
 
 
 def test_asof_empty_authorized_right_table(rest_catalog):

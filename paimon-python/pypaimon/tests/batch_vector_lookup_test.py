@@ -23,7 +23,7 @@ import pytest
 import pypaimon.multimodal as pm
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.multimodal.query import ScanQuery
-from pypaimon.read.table_read import TableRead
+from pypaimon.execution.common.reader import TableRead
 
 
 @pytest.fixture(params=[1, 3])

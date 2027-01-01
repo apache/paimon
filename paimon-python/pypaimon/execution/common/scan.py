@@ -15,51 +15,50 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from dataclasses import replace
-from typing import Optional, Tuple, TYPE_CHECKING
+from dataclasses import dataclass
+from typing import Any, Optional, Tuple, TYPE_CHECKING, Union
 
 import pyarrow as pa
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.common import cached_property
-from pypaimon.table.source.plan import ScanPlan
-from pypaimon.read.scan_request import ScanRequest
-from pypaimon.utils.sharding import validate_shard, validate_slice
-from pypaimon.diagnostics.scan_stats import ScanStats
+from pypaimon.common.predicate import Predicate
+from pypaimon.common.read_support import read_options
+from pypaimon.schema.data_types import DataField
 from pypaimon.table import source
+from pypaimon.table.source.plan import ScanPlan
+from pypaimon.utils.range import row_id_bounds
+from pypaimon.utils.sharding import validate_shard, validate_slice
 
 
 if TYPE_CHECKING:
     from pypaimon.table.table import Table
 
 
+@dataclass(eq=False, repr=False)
 class TableScan(source.TableScan):
-    """Public scan facade selecting the configured execution backend."""
+    """Validate PyPaimon selectors before changing a batch scan."""
 
-    def __init__(self, table: "Table", request: ScanRequest):
-        self.table = table
-        self._request = request
+    table: "Table"
+    read_predicate: Optional[Union[Predicate, dict]] = None
+    read_limit: Optional[int] = None
+    partition_filter: Optional[Union[Predicate, dict]] = None
+    read_type: Optional[Tuple[DataField, ...]] = None
+    update_read: bool = False
+    shard: Optional[Tuple[int, int]] = None
+    row_slice: Optional[Tuple[int, int]] = None
+    chunk_shuffle: Optional[Tuple[int, int]] = None
+    global_index_result: Any = None
+    row_ranges: Optional[Union[Tuple[Tuple[int, int], ...], pa.Int64Array, pa.ChunkedArray]] = None
 
-    @cached_property
-    def _execution(self):
-        return self.table._read.create_scan(self)
-
-    def __getstate__(self):
-        return {'table': self.table, '_request': self._request}
-
-    def __copy__(self):
-        return type(self)(self.table, self._request)
+    __getstate__ = read_options
 
     def _configure(self, **options):
-        self._request = replace(self._request, **options)
-        # Python reads the current request at plan time. Rust binds it when creating the scan.
-        if '_execution' in vars(self) and self.table._read.captures_scan_request:
-            del self._execution
+        vars(self).update(options)
         return self
 
     def with_shard(self, idx_of_this_subtask, number_of_para_subtasks):
         validate_shard(idx_of_this_subtask, number_of_para_subtasks)
-        if self._request.row_slice is not None:
+        if self.row_slice is not None:
             raise ValueError("with_shard and with_slice cannot be used simultaneously")
         return self._configure(shard=(idx_of_this_subtask, number_of_para_subtasks))
 
@@ -67,12 +66,12 @@ class TableScan(source.TableScan):
         validate_slice(start_pos, end_pos)
         if self.table.is_primary_key_table:
             raise NotImplementedError("Primary key tables do not support with_slice(); use with_shard instead")
-        if self._request.shard is not None:
+        if self.shard is not None:
             raise ValueError("with_slice and with_shard cannot be used simultaneously")
         return self._configure(row_slice=(start_pos, end_pos))
 
     def with_global_index_result(self, result):
-        if self._request.row_ranges is not None:
+        if self.row_ranges is not None:
             raise ValueError("with_global_index_result and with_row_ranges are mutually exclusive")
         return self._configure(global_index_result=result)
 
@@ -82,15 +81,16 @@ class TableScan(source.TableScan):
             raise ValueError("Row ranges are only supported for data evolution tables")
         if row_ranges is None:
             raise ValueError("row_ranges cannot be None")
-        if self._request.global_index_result is not None:
+        if self.global_index_result is not None:
             raise ValueError("with_row_ranges and with_global_index_result are mutually exclusive")
         if isinstance(row_ranges, (pa.Array, pa.ChunkedArray)):
             if row_ranges.type != pa.int64():
                 raise TypeError("Expected int64 row IDs")
             if row_ranges.null_count:
                 raise ValueError("Row IDs cannot contain nulls")
-            return self._configure(row_ranges=row_ranges)
-        return self._configure(row_ranges=tuple((r.from_, r.to) for r in row_ranges))
+        else:
+            row_ranges = tuple(map(row_id_bounds, row_ranges))
+        return self._configure(row_ranges=row_ranges)
 
     def with_chunk_shuffle(self, seed: int, chunk_size: int):
         if not isinstance(seed, int):
@@ -100,21 +100,4 @@ class TableScan(source.TableScan):
         return self._configure(chunk_shuffle=(seed, chunk_size))
 
     def plan(self, *, all_files: bool = False) -> ScanPlan:
-        return self._execution.plan(all_files=all_files)
-
-    def group_by_bucket(self):
-        """Group unrestricted splits by their physical bucket for a bucket join."""
-        return self.table._read.planner.group_by_bucket(self._execution)
-
-    def group_by_range(self, other, key, other_key, count, maximum):
-        """Plan two scans against the same key ranges for a range join."""
-        return self.table._read.planner.group_by_range(
-            self._execution, other._execution, key, other_key, count, maximum)
-
-    def scan_with_stats(self) -> Tuple[ScanPlan, Optional[ScanStats]]:
-        """Run :meth:`plan` while recording manifest / pruning counters.
-
-        Native scans collect counters during planning. This method also
-        returns the shared ScanStats representation for both backends.
-        """
-        return self.table._read.planner.scan_with_stats(self._execution)
+        return self._plan(all_files=all_files)

@@ -177,12 +177,11 @@ def _inspect_jindo_context(context_refs):
 def test_jindo_build_context_reconstructs_on_worker(table, ray_cluster):
     from pypaimon.common.options import Options
     from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
-    from pypaimon.read.table_read import TableRead
     from pypaimon.table.special_fields import SpecialFields
 
     builder = GlobalIndexBuilder(table.raw_table, "embedding", "ivf-flat", options=OPTIONS)
     field = table.raw_table.field_dict["embedding"]
-    reader = TableRead(table.raw_table, None, [field, SpecialFields.ROW_ID])
+    reader = table.raw_table._read.reader_type(table.raw_table, None, [field, SpecialFields.ROW_ID])
     with _jindo_sdk_stub():
         file_io = OssFileIO("oss://bucket/table", Options({
             "fs.oss.impl": "jindo", "fs.oss.endpoint": "oss-cn-hangzhou.aliyuncs.com",

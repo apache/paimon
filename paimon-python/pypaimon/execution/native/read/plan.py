@@ -15,16 +15,51 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Native batch and streaming planning behind the public scan facade."""
+"""Native batch scans and frame lookups backed by the Rust SDK."""
 
+from pypaimon.common import cached_property
+from pypaimon.execution.common.scan import TableScan
 from pypaimon.diagnostics.scan_stats import ScanStats
-from pypaimon.execution.native import runtime
 from pypaimon.execution.native.table import new_read_builder
 
 
-def create_scan(scan):
+class NativeTableScan(TableScan):
+    """Apply PyPaimon selectors once and reuse the SDK scan until they change."""
+
+    @cached_property
+    def _execution(self):
+        return create_scan(self)
+
+    def _configure(self, **options):
+        vars(self).pop('_execution', None)
+        return super()._configure(**options)
+
+    def _plan(self, *, all_files):
+        return self._execution.plan(all_files=all_files)
+
+    def group_by_bucket(self):
+        return self.plan().group_by_bucket()
+
+    def group_by_range(self, other, key, other_key, count, maximum):
+        left, right = self.plan(), other.plan()
+        if not left or not right:
+            return []
+        return left.group_by_range(right, key, other_key, min(maximum, count or max(len(left), len(right))))
+
+    def scan_with_stats(self):
+        plan = self.plan()
+        return plan, ScanStats.from_native(plan.stats())
+
+    def explain(self):
+        plan = self.plan()
+        summary = plan.summary().to_dict()
+        summary.update(native_planned=True, planning_counters=plan.stats().to_dict())
+        return plan, summary
+
+
+def create_scan(request):
     """Apply the captured request directly to the Rust builder and scan."""
-    table, request = scan.table, scan._request
+    table = request.table
     builder = new_read_builder(
         table, predicate=request.read_predicate, limit=request.read_limit, update_read=request.update_read)
     if request.read_type is not None and request.chunk_shuffle is None:
@@ -53,43 +88,6 @@ def create_scan(scan):
     elif request.row_slice is not None:
         scan = scan.with_row_position_slice(*request.row_slice)
     return scan
-
-
-def stream_scan(table, *, predicate, read_type, poll_interval_ms, bucket_filter, consumer_id):
-    try:
-        scan = new_read_builder(table, predicate=predicate).with_read_type(read_type).new_stream_scan()
-        scan.poll_interval = poll_interval_ms / 1000.0
-        if bucket_filter is not None:
-            scan.with_bucket_filter(bucket_filter)
-        if consumer_id is not None:
-            scan.with_consumer_id(consumer_id)
-        return scan
-    except Exception as error:
-        runtime.propagate_fork_safety_error(error)
-        raise
-
-
-def group_by_bucket(scan):
-    return scan.plan().group_by_bucket()
-
-
-def group_by_range(scan, other, key, other_key, count, maximum):
-    left, right = scan.plan(), other.plan()
-    if not left or not right:
-        return []
-    return left.group_by_range(right, key, other_key, min(maximum, count or max(len(left), len(right))))
-
-
-def scan_with_stats(scan):
-    plan = scan.plan()
-    return plan, ScanStats.from_native(plan.stats())
-
-
-def explain(scan):
-    plan = scan.plan()
-    summary = plan.summary().to_dict()
-    summary.update(native_planned=True, planning_counters=plan.stats().to_dict())
-    return plan, summary
 
 
 class FrameReader:

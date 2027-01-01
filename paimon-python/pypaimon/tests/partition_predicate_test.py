@@ -474,7 +474,7 @@ class TestCommitScannerPartitionPredicate(unittest.TestCase):
 class ReadBuilderPartitionFilterTest(unittest.TestCase):
     def test_public_selector_rejects_non_partition_fields_without_changing_state(self):
         from types import SimpleNamespace
-        from pypaimon.read.read_builder import ReadBuilder
+        from pypaimon.execution.common.read import ReadBuilder
 
         builder = ReadBuilder(SimpleNamespace(partition_keys=['dt', 'region']))
         predicates = PredicateBuilder(TABLE_FIELDS)

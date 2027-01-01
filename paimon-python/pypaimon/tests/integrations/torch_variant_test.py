@@ -30,7 +30,7 @@ from torch.utils.data import DataLoader
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.native.read.table_read import native_read
 from pypaimon.execution.native.runtime import native_runtime_available
-from pypaimon.read.table_read import TableRead
+from pypaimon.execution.common.reader import TableRead
 from pypaimon.tests.read import variant_iterator_test
 
 

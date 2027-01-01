@@ -215,7 +215,7 @@ def test_read_view_copy_retains_snapshot_unless_selector_changes(table):
 
 def test_indexed_search_lookup_uses_planned_snapshot(tmp_path):
     pytest.importorskip("paimon_vindex")
-    from pypaimon.read.table_scan import TableScan
+    from pypaimon.execution.common.scan import TableScan
 
     table = pm.connect(options={"warehouse": str(tmp_path)}).create_table(
         "indexed", schema=SCHEMA,

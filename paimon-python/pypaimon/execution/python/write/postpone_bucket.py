@@ -242,7 +242,8 @@ class PythonPostponeBucketPlanner:
 
     @staticmethod
     def _load_bucket_metadata(table):
-        scan = table.new_read_builder().new_scan()._execution._file_scanner()
+        from pypaimon.execution.python.read.builder import PythonReadBuilder
+        scan = PythonReadBuilder(table).new_scan()._file_scanner()
         manifest_files, _ = scan.manifest_scanner()
         entries = scan.manifest_file_manager.read_entries_parallel(
             manifest_files,

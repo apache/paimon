@@ -90,7 +90,7 @@ def _native_only(stack, table):
                 'pypaimon.execution.python.write.table_delete.PythonTableDeleteByRowId._scan_anchor_ranges',
                 'pypaimon.execution.python.write.table_update.ShardTableUpdator',
                 'pypaimon.execution.python.write.merge_into._build_tables',
-                'pypaimon.read.table_read.TableRead.to_arrow'):
+                'pypaimon.execution.common.reader.TableRead.to_arrow'):
             stack.enter_context(patch(method, side_effect=AssertionError('Python mutation fallback')))
 
 
