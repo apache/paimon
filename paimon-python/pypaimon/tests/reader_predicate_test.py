@@ -519,6 +519,33 @@ def test_timestamp_ltz_literal_with_finer_file_unit(method, expected):
     assert ds.dataset(file).to_table(filter=expression).column('id').to_pylist() == expected
 
 
+# The nanosecond comparison reads integer ticks in the file's unit (ns for ORC), but scales
+# the literal to the column's unit (us here), so 1001 ns is compared as 1.001 ticks.
+_orc_nanosecond_literal = pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason='Nanosecond literals ignore a file unit finer than the column unit')
+
+
+@pytest.mark.skipif(int(pa.__version__.split('.')[0]) < 12, reason='Requires ORC timestamps with a timezone')
+@pytest.mark.parametrize('literal_ns,method,expected', [
+    (1000, 'lessThan', [1]),
+    (1000, 'greaterOrEqual', [2, 3]),
+    pytest.param(1001, 'lessThan', [1, 2], marks=_orc_nanosecond_literal),
+    pytest.param(1001, 'greaterOrEqual', [3], marks=_orc_nanosecond_literal),
+])
+def test_timestamp_ltz_literal_in_other_timezone_on_orc_file(tmp_path, literal_ns, method, expected):
+    import pandas as pd
+    import pyarrow.dataset as ds
+    import pyarrow.orc as orc
+
+    column = pa.schema([('id', pa.int64()), ('ts', pa.timestamp('us', tz='UTC'))])
+    path = str(tmp_path / 'data.orc')
+    orc.write_table(pa.table({'id': [1, 2, 3], 'ts': [0, 1, 2]}, schema=column), path)
+    dataset = ds.dataset(path, format='orc')
+    literal = pd.Timestamp(literal_ns, unit='ns', tz='UTC').tz_convert('Asia/Shanghai')
+    expression = predicate_to_arrow(Predicate(method, 1, 'ts', [literal]), column)
+    assert dataset.to_table(filter=expression).column('id').to_pylist() == expected
+
+
 @pytest.mark.parametrize('column_tz', [None, 'UTC'])
 def test_timestamp_filter_rejects_mixed_timezone_awareness(column_tz):
     import pyarrow.dataset as ds
