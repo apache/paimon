@@ -20,6 +20,7 @@ package org.apache.paimon.casting;
 
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeChecks;
 import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.utils.DateTimeUtils;
 
@@ -45,13 +46,20 @@ class TimeToTimestampCastRule extends AbstractCastRule<Number, Timestamp> {
 
     @Override
     public CastExecutor<Number, Timestamp> create(DataType inputType, DataType targetType) {
+        CastExecutor<Number, Timestamp> cast;
         if (targetType.is(DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE)) {
-            return value -> Timestamp.fromEpochMillis(value.longValue());
+            cast = value -> Timestamp.fromEpochMillis(value.longValue());
         } else if (targetType.is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE)) {
-            return value ->
-                    DateTimeUtils.timeToTimestampWithLocalZone(
-                            value.intValue(), TimeZone.getDefault());
+            cast =
+                    value ->
+                            DateTimeUtils.timeToTimestampWithLocalZone(
+                                    value.intValue(), TimeZone.getDefault());
+        } else {
+            return null;
         }
-        return null;
+
+        // TIME is stored in milliseconds of the day.
+        int precision = DataTypeChecks.getPrecision(targetType);
+        return precision >= 3 ? cast : value -> DateTimeUtils.truncate(cast.cast(value), precision);
     }
 }

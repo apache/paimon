@@ -38,6 +38,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 /** Tests for Lumina global indexer factory identifiers and the indexer metric. */
 public class LuminaVectorGlobalIndexerFactoryTest {
 
+    private static final GlobalIndexFileReader NO_FILE_IO =
+            meta -> {
+                throw new AssertionError("Index file should not be opened");
+            };
+
     @Test
     public void testIdentifiers() {
         assertThat(new LuminaVectorGlobalIndexerFactory().identifier()).isEqualTo("lumina");
@@ -57,6 +62,16 @@ public class LuminaVectorGlobalIndexerFactoryTest {
     public void testMetricBeforeReaderUsesConfiguration() {
         LuminaVectorGlobalIndexer indexer = newIndexer();
         assertThat(indexer.metric()).isEqualTo(configuredMetric());
+    }
+
+    @Test
+    public void testBindsPersistedMetricBeforeReaderCreation() throws Exception {
+        LuminaVectorGlobalIndexer indexer = newIndexer();
+        GlobalIndexIOMeta file =
+                new GlobalIndexIOMeta(
+                        new Path("/shard.index"), 1L, metaBytes(LuminaVectorMetric.L2));
+        assertThat(indexer.forRead(NO_FILE_IO, Collections.singletonList(file)).metric())
+                .isEqualTo("l2");
     }
 
     @Test
@@ -107,13 +122,9 @@ public class LuminaVectorGlobalIndexerFactoryTest {
 
     private static void readShard(LuminaVectorGlobalIndexer indexer, byte[] metadata)
             throws Exception {
-        GlobalIndexFileReader fileReader =
-                meta -> {
-                    throw new AssertionError("Index file should not be opened");
-                };
         GlobalIndexIOMeta file = new GlobalIndexIOMeta(new Path("/shard.index"), 1L, metadata);
         try (GlobalIndexReader reader =
-                indexer.createReader(fileReader, Collections.singletonList(file), 1L, null, null)) {
+                indexer.createReader(NO_FILE_IO, Collections.singletonList(file), 1L, null, null)) {
             assertThat(reader).isInstanceOf(LuminaVectorGlobalIndexReader.class);
         }
     }

@@ -53,6 +53,7 @@ import org.apache.paimon.types.VectorType;
 import javax.annotation.Nullable;
 
 import java.util.List;
+import java.util.function.Supplier;
 
 /** Lance {@link FileFormat} for native. */
 public class LanceFileFormat extends FileFormat {
@@ -70,7 +71,9 @@ public class LanceFileFormat extends FileFormat {
 
     @Override
     public FormatReaderFactory createReaderFactory(
-            RowType dataSchemaRowType, RowType projectedRowType, @Nullable List<Predicate> list) {
+            Supplier<RowType> dataSchemaSupplier,
+            RowType projectedRowType,
+            @Nullable List<Predicate> list) {
         return new LanceReaderFactory(projectedRowType, formatContext.readBatchSize());
     }
 

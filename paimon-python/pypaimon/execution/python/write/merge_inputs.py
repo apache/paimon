@@ -20,7 +20,15 @@
 
 from collections.abc import Mapping
 
-from pypaimon.execution.common.merge_inputs import _NormalizedClause
+from dataclasses import dataclass
+from typing import Any, Dict, Optional
+
+
+@dataclass
+class _NormalizedClause:
+    spec: Dict[str, Any]
+    condition: Optional[str] = None
+    delete: bool = False
 
 
 def _validate_clauses(when_matched, when_not_matched, is_self_merge):
@@ -36,12 +44,11 @@ def _validate_clauses(when_matched, when_not_matched, is_self_merge):
         raise ValueError("Self-merge (source == target with ON _ROW_ID) does not support WHEN NOT MATCHED clauses.")
 
 
-def _prepare_clauses(target_table, when_matched, when_not_matched, target_on_cols, source_on_cols, is_self_merge):
-    from pypaimon.write.merge_types import SourceColumnRef
+def _prepare_clauses(target_table, when_matched, when_not_matched, on, is_self_merge):
+    from pypaimon.table.data_evolution_merge_into import SourceColumnRef
 
     _validate_clauses(when_matched, when_not_matched, is_self_merge)
     names = target_table.field_names
-    on = dict(zip(target_on_cols, source_on_cols))
     partitions = set(target_table.partition_keys or ())
     matched = []
     for clause in when_matched:
@@ -62,30 +69,11 @@ def _prepare_clauses(target_table, when_matched, when_not_matched, target_on_col
     return matched, inserts
 
 
-def required_source_columns(matched_specs, not_matched_specs):
-    from pypaimon.write.merge_types import SourceColumnRef
-    return {value.column for clause in matched_specs + not_matched_specs
-            for value in clause.spec.values() if isinstance(value, SourceColumnRef)}
-
-
-def _validate_source_columns(source_table, source_names, source_on_cols, required):
-    if source_names is None:
-        # The table reader resolves ON keys. Only these keys may expose metadata to SET.
-        names = set(source_table.field_names).union(source_on_cols)
-    else:
-        names = set(source_names)
-        missing = [name for name in source_on_cols if name not in names]
-        if missing:
-            raise ValueError(f"'on' columns {missing} missing from source schema {list(source_names)}.")
-    if not required.issubset(names):
-        raise ValueError(f"source is missing columns {sorted(required - names)} referenced by SET spec")
-
-
 def _normalize_on(on):
-    targets = list(on)
-    if not targets:
+    pairs = list(on.items()) if isinstance(on, Mapping) else [(key, key) for key in on]
+    if not pairs:
         raise ValueError("'on' must be non-empty.")
-    return targets, list(on.values()) if isinstance(on, Mapping) else targets.copy()
+    return pairs
 
 
 def _set_items(spec, target_field_names, on_map):
@@ -107,7 +95,7 @@ def _set_items(spec, target_field_names, on_map):
 
 
 def _normalize_set_spec(spec, target_field_names, on_map=None, allow_target_refs=True):
-    from pypaimon.write.merge_types import LiteralValue, SourceColumnRef, TargetColumnRef
+    from pypaimon.table.data_evolution_merge_into import LiteralValue, SourceColumnRef, TargetColumnRef
 
     target_names = set(target_field_names)
     result = {}

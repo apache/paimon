@@ -20,7 +20,7 @@ from typing import Dict, List, Optional
 import pyarrow
 
 from pypaimon.table.sink import BatchTableWrite
-from pypaimon.table.format.format_commit_message import FormatTableCommitMessage
+from pypaimon.execution.python.write.format_commit_message import FormatTableCommitMessage
 from pypaimon.execution.python.table.format.format_table import FormatTable
 
 

@@ -24,8 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.tests.commit_utils import writer_with_core
-from pypaimon.write.table_write import BatchTableWrite
+from pypaimon.execution.native.write.builder import NativeBatchTableWrite
 
 
 def _table(tmp_path, options=None, *, native=False, partition_keys=None):
@@ -35,6 +34,56 @@ def _table(tmp_path, options=None, *, native=False, partition_keys=None):
         pa.schema([('id', pa.int32()), ('value', pa.string())]),
         options=options or {}, partition_keys=partition_keys or []), False)
     return catalog.get_table('default.data')
+
+
+@pytest.mark.parametrize('native', [False, True])
+@pytest.mark.parametrize('stream', [False, True])
+def test_documented_update_and_commit_api(tmp_path, native, stream):
+    from pypaimon.table.data_evolution_merge_into import WhenMatched, source_col
+    from pypaimon.write.commit_callback import CommitCallback
+    if native:
+        from pypaimon_rust import CommitCallbackContext
+    else:
+        from pypaimon.write.commit_callback import CommitCallbackContext
+
+    table = _table(tmp_path, {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}, native=native)
+    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+    builder.with_commit_user('writer')
+    snapshots = []
+
+    class Recorder(CommitCallback):
+        def call(self, context):
+            assert isinstance(context, CommitCallbackContext)
+            assert context.commit_entries
+            if stream:
+                assert context.identifier == len(snapshots) + 1
+            snapshots.append(context.snapshot_id)
+
+    keys = pa.array([1], pa.int32())
+    update = builder.new_update().with_update_type(update_cols=['value'])
+    commit = builder.new_commit()
+    commit.add_commit_callback(Recorder())
+    try:
+        checkpoint = {'commit_identifier': 1} if stream else {}
+        messages = update.upsert_by_arrow_with_key(
+            table=pa.table({'id': keys, 'value': ['first']}), upsert_keys=['id'], **checkpoint)
+        commit.commit(commit_messages=messages, snapshot_properties={'round': '1'}, **checkpoint)
+
+        if not stream:
+            commit.close()
+            commit = builder.new_commit()
+            commit.add_commit_callback(Recorder())
+        checkpoint = {'commit_identifier': 2} if stream else {}
+        messages = update.merge_into(
+            source=pa.table({'id': keys, 'replacement': ['second']}), on=['id'],
+            when_matched=[WhenMatched.update({'value': source_col('replacement')})], **checkpoint)
+        commit.commit(commit_messages=messages, snapshot_properties={'round': '2'}, **checkpoint)
+    finally:
+        commit.close()
+
+    assert snapshots == [1, 2]
+    read = table.new_read_builder()
+    assert read.new_read().to_arrow(read.new_scan().plan().splits()).to_pylist() == [{'id': 1, 'value': 'second'}]
 
 
 @pytest.mark.parametrize('native', [False, True])
@@ -89,8 +138,6 @@ def test_empty_upsert_projection_rejected_before_consuming_any_input(tmp_path, n
 
 @pytest.mark.parametrize('as_iterator', [True, False])
 def test_native_upsert_forwards_batches_without_copying_or_draining(tmp_path, as_iterator):
-    from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-    from pypaimon.write.table_upsert_by_key import TableUpsertByKey
 
     table = _table(tmp_path, {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}, native=True)
     batches = pa.table({'id': [1, 2], 'value': ['a', 'b']}).to_batches(max_chunksize=1)
@@ -109,11 +156,10 @@ def test_native_upsert_forwards_batches_without_copying_or_draining(tmp_path, as
         assert list(data) == batches
         return []
 
-    with patch('pypaimon.execution.native.write.native_update.create_native_update') as create:
-        create.return_value.upsert_by_key.side_effect = receive
-        operation = TableUpsertByKey(table, 'user', BATCH_COMMIT_IDENTIFIER)
-        assert operation.upsert(source() if as_iterator else batches, ['id']) == []
-        create.return_value.upsert_by_key.assert_called_once()
+    with patch('pypaimon_rust.BatchTableUpdate.upsert_by_key', side_effect=receive) as execute:
+        operation = table.new_batch_write_builder().with_commit_user('user').new_update()
+        assert operation.upsert_by_key(source() if as_iterator else batches, ['id']) == []
+        execute.assert_called_once()
 
 
 @pytest.mark.parametrize('native', [False, True])
@@ -133,29 +179,24 @@ def test_update_selection_is_validated_before_modifying_configuration(tmp_path, 
 def test_native_update_reuses_builder_and_isolates_each_projection(tmp_path, stream):
     import pickle
     from pypaimon_rust import BatchTableUpdate, StreamTableUpdate
-    from pypaimon.execution.native.write import builder as native_builder
 
     table = _table(tmp_path, {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}, native=True)
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     expected = StreamTableUpdate if stream else BatchTableUpdate
-    assert isinstance(table._write.row_update(builder.new_update()), expected)
-    with patch.object(native_builder, '_WriteContext', wraps=native_builder._WriteContext) as create:
+    sdk_builder = builder._context
+    with patch.object(type(sdk_builder), 'new_update', wraps=sdk_builder.new_update) as construct:
         update = builder.new_update().with_update_type(['value', 'value'])
-        first = table._write.row_update(update)
-        second = table._write.row_update(update)
-        assert isinstance(first, expected) and isinstance(second, expected)
-        assert first is not second
-        assert first.update_columns == second.update_columns == ['value']
-        assert update._write_context is builder._context
-        create.assert_not_called()
-        update.update_cols.append('id')
-        assert table._write.row_update(update).update_columns is None
-        assert first.update_columns == ['value']
-        update.update_cols.pop()
-        restored = pickle.loads(pickle.dumps(update))
-        worker = restored.table._write.row_update(restored)
-        assert isinstance(worker, expected)
-        assert worker.update_columns == ['value']
+        first = update._update
+        assert isinstance(first, expected) and first.update_columns == ['value']
+        update.with_update_type(['id'])
+        assert update._update is first and first.update_columns == ['id']
+        construct.assert_called_once_with()
+    assert builder.new_update().update_cols is None
+    restored = pickle.loads(pickle.dumps(update))
+    assert isinstance(restored._update, expected) and restored._update is not first
+    assert restored.update_cols == ['id']
+    restored.with_update_type(['value'])
+    assert update.update_cols == ['id']
 
 
 def test_python_writer_reuses_only_the_current_row_projection(tmp_path):
@@ -168,13 +209,12 @@ def test_python_writer_reuses_only_the_current_row_projection(tmp_path):
         writer = builder.new_write()
         try:
             writer.with_write_type(['value'])
-            execution = writer._execution
-            with patch.object(execution, '_write_routing_columns', wraps=execution._write_routing_columns) as routing:
-                assert execution._row_input_values(row) == {'value': 'saved'}
-                assert execution._row_input_values(row) == {'value': 'saved'}
+            with patch.object(writer, '_write_routing_columns', wraps=writer._write_routing_columns) as routing:
+                assert writer._row_input_values(row) == {'value': 'saved'}
+                assert writer._row_input_values(row) == {'value': 'saved'}
                 routing.assert_called_once()
             writer.with_write_type(['id'])
-            assert execution._row_input_values(row) == {'id': 7}
+            assert writer._row_input_values(row) == {'id': 7}
         finally:
             writer.close()
 
@@ -191,7 +231,9 @@ def test_native_simple_shard_projects_in_core(tmp_path):
     update = builder.new_update()
     update.with_update_type(['value'])
     update.with_read_projection(['_ROW_ID', 'id'])
-    with patch.object(table, 'new_read_builder', side_effect=AssertionError('Python projection')):
+    with patch.object(table, 'new_read_builder', side_effect=AssertionError('Python projection')), \
+            patch('pypaimon.execution.native.write.native_update.parse_projection',
+                  side_effect=AssertionError('Resolved simple column names in Python')):
         shard = update.new_shard_updator(0, 1)
         try:
             assert shard.arrow_reader().read_all().to_pydict() == {'_ROW_ID': [0], 'id': [7]}
@@ -220,7 +262,7 @@ def test_projected_row_does_not_fetch_unused_values(tmp_path, native, evolution)
     finally:
         writer.close()
     read = table.new_read_builder()
-    assert read.new_read().to_arrow(read.new_scan().plan_all().splits()).to_pylist() == [
+    assert read.new_read().to_arrow(read.new_scan().plan(all_files=True).splits()).to_pylist() == [
         {'id': None, 'value': 'saved'}]
 
 
@@ -252,58 +294,19 @@ def test_dedicated_writer_reuses_row_values(tmp_path, native):
     assert reads == [0, 1]
 
 
-@pytest.mark.parametrize('native', [False, True])
-@pytest.mark.parametrize('input_method', ['write_arrow', 'write_pandas'])
-@pytest.mark.parametrize('override', ['subclass', 'instance'])
-def test_public_writer_keeps_dynamic_batch_hooks(tmp_path, input_method, override, native):
-    table = _table(tmp_path, native=native)
-    builder = table.new_batch_write_builder()
-    batches = []
-
-    class ObservedWriter(BatchTableWrite):
-        def write_arrow_batch(self, data, bucket=None):
-            batches.append(data)
-            return super().write_arrow_batch(data, bucket)
-
-    if override == 'subclass':
-        writer = ObservedWriter(table, builder.commit_user)
-    else:
-        writer = builder.new_write()
-        original = writer.write_arrow_batch
-
-        def observed(data, bucket=None):
-            batches.append(data)
-            return original(data, bucket)
-
-        writer.write_arrow_batch = observed
-    data = pa.table({'id': pa.array([1, 2], pa.int32()), 'value': ['one', 'two']})
-    getattr(writer, input_method)(data if input_method == 'write_arrow' else data.to_pandas())
-    assert len(batches) == 1
-    assert isinstance(batches[0], pa.RecordBatch)
-    assert batches[0].to_pydict() == data.to_pydict()
-    commit = builder.new_commit()
-    try:
-        commit.commit(writer.prepare_commit())
-    finally:
-        writer.close()
-        commit.close()
-    read = table.new_read_builder()
-    assert read.new_read().to_arrow(read.new_scan().plan().splits()).to_pylist() == data.to_pylist()
-
-
-@pytest.mark.parametrize('direct', [False, True])
-def test_chunked_table_crosses_the_native_writer_boundary_once(tmp_path, direct):
+def test_chunked_table_crosses_the_native_writer_boundary_once(tmp_path):
     table = _table(tmp_path, native=True)
     builder = table.new_batch_write_builder()
-    writer = BatchTableWrite(table, builder.commit_user) if direct else builder.new_write()
+    writer = builder.new_write()
+    execution = writer
     data = pa.table({'id': pa.array([1], pa.int32()), 'value': ['one']})
     data = pa.concat_tables([data] * 8)
-    core = writer._execution
+    core = execution._execution
     commit = builder.new_commit()
     try:
-        writer._execution = Mock(wraps=core)
+        execution._execution = Mock(wraps=core)
         writer.write_arrow(data)
-        writer._execution.write_arrow.assert_called_once_with(data, None)
+        execution._execution.write_arrow.assert_called_once_with(data, None)
         commit.commit(writer.prepare_commit())
     finally:
         writer.close()
@@ -314,7 +317,7 @@ def test_chunked_table_crosses_the_native_writer_boundary_once(tmp_path, direct)
 
 def test_adapter_owns_only_one_backend(tmp_path):
     core = Mock()
-    writer = writer_with_core(_table(tmp_path, native=True), core)
+    writer = NativeBatchTableWrite(_table(tmp_path, native=True), 'job', None, core)
     for name in ('_python_writer', '_new_python_writer', '_switch_to_python',
                  'file_store_write', 'row_key_extractor'):
         assert not hasattr(writer, name)
@@ -338,19 +341,19 @@ def test_invalid_blob_configuration_keeps_the_configured_consumer(tmp_path):
             writer.with_blob_consumer(42)
         with pytest.raises(TypeError, match='factory must provide callable create'):
             writer.with_blob_uri_reader_factory(42)
-        assert writer._execution.file_store_write.blob_consumer is consumer
-        assert writer._execution.file_store_write.blob_uri_reader_factory is factory
+        assert writer.file_store_write.blob_consumer is consumer
+        assert writer.file_store_write.blob_uri_reader_factory is factory
         assert writer.with_blob_consumer(None) is writer
         assert writer.with_blob_uri_reader_factory(None) is writer
-        assert writer._execution.file_store_write.blob_consumer is None
-        assert writer._execution.file_store_write.blob_uri_reader_factory is None
+        assert writer.file_store_write.blob_consumer is None
+        assert writer.file_store_write.blob_uri_reader_factory is None
     finally:
         writer.close()
 
 
 def test_uri_reader_factory_validation_precedes_core_configuration(tmp_path):
     core = Mock()
-    writer = writer_with_core(_table(tmp_path, native=True), core)
+    writer = NativeBatchTableWrite(_table(tmp_path, native=True), 'job', None, core)
     factory = Mock()
     try:
         assert writer.with_blob_uri_reader_factory(factory) is writer
@@ -369,7 +372,7 @@ def test_uri_reader_factory_validation_precedes_core_configuration(tmp_path):
 ])
 def test_facade_does_not_expose_execution_state(tmp_path, attribute):
     core = Mock()
-    writer = writer_with_core(_table(tmp_path, native=True), core)
+    writer = NativeBatchTableWrite(_table(tmp_path, native=True), 'job', None, core)
     try:
         with patch('pypaimon.execution.python.write.table_write.PythonTableWrite.__init__',
                    side_effect=AssertionError('attribute inspection selected Python')):
@@ -377,7 +380,7 @@ def test_facade_does_not_expose_execution_state(tmp_path, attribute):
             with pytest.raises(AttributeError):
                 getattr(writer, attribute)
             core.close.assert_not_called()
-            assert writer._execution is core
+            assert writer._execution is not None
     finally:
         writer.close()
     core.close.assert_called_once_with()

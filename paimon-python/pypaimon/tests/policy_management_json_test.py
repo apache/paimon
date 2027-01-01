@@ -47,6 +47,32 @@ def table_resource():
 
 class PolicyManagementJsonTest(unittest.TestCase):
 
+    def test_policy_json_owns_nested_filter_and_mask_fields(self):
+        for field, value, wire in (
+                ("rowFilter", RowFilter(PREDICATE_JSON), {"predicate": PREDICATE_JSON}),
+                ("columnMask", ColumnMask("email", TRANSFORM_JSON),
+                 {"onColumn": "email", "transform": TRANSFORM_JSON})):
+            self.assertFalse(hasattr(value, "to_dict"))
+            self.assertFalse(hasattr(type(value), "from_dict"))
+            data = {"resource": table_resource().to_dict(), field: wire, "principal": "analyst"}
+            self.assertEqual(data, DataPolicy.from_dict(data).to_dict())
+
+    def test_policy_payload_uses_protocol_keys(self):
+        class Mask(ColumnMask):
+            FIELD_ON_COLUMN = "target"
+            FIELD_TRANSFORM = "expression"
+
+        class Policy(DataPolicy):
+            FIELD_COLUMN_MASK = "mask"
+            FIELD_PRINCIPAL = "subject"
+
+        policy = Policy(table_resource(), None, Mask("email", TRANSFORM_JSON), "analyst")
+        payload = {"columnMask": {"onColumn": "email", "transform": TRANSFORM_JSON}, "principal": "analyst"}
+        self.assertEqual(payload, PolicyRequest.from_policy(policy).to_dict())
+        payload["resource"] = table_resource().to_dict()
+        self.assertEqual(payload, policy.to_dict())
+        self.assertEqual(payload, Policy.from_dict(payload).to_dict())
+
     def test_policy_definitions_round_trip(self):
         policy = DataPolicy.column_mask(
             table_resource(), ColumnMask("email", TRANSFORM_JSON), "analyst")

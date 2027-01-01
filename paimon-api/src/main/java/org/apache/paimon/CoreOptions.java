@@ -744,6 +744,14 @@ public class CoreOptions implements Serializable {
                     .withDescription(
                             "The maximum number of snapshots allowed to expire at a time.");
 
+    public static final ConfigOption<Integer> CHANGELOG_EXPIRE_LIMIT =
+            key("changelog.expire.limit")
+                    .intType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "The maximum number of long-lived changelogs allowed to expire at a time. "
+                                    + "If not set, the value of 'snapshot.expire.limit' is used.");
+
     public static final ConfigOption<Boolean> SNAPSHOT_CLEAN_EMPTY_DIRECTORIES =
             key("snapshot.clean-empty-directories")
                     .booleanType()
@@ -3851,6 +3859,10 @@ public class CoreOptions implements Serializable {
         return options.get(SNAPSHOT_EXPIRE_LIMIT);
     }
 
+    public int changelogExpireLimit() {
+        return options.getOptional(CHANGELOG_EXPIRE_LIMIT).orElse(snapshotExpireLimit());
+    }
+
     public boolean cleanEmptyDirectories() {
         return options.get(SNAPSHOT_CLEAN_EMPTY_DIRECTORIES);
     }
@@ -3873,7 +3885,7 @@ public class CoreOptions implements Serializable {
                 .changelogRetainMax(options.getOptional(CHANGELOG_NUM_RETAINED_MAX).orElse(null))
                 .changelogRetainMin(options.getOptional(CHANGELOG_NUM_RETAINED_MIN).orElse(null))
                 .changelogTimeRetain(options.getOptional(CHANGELOG_TIME_RETAINED).orElse(null))
-                .changelogMaxDeletes(snapshotExpireLimit())
+                .changelogMaxDeletes(changelogExpireLimit())
                 .consumerChangelogOnly(consumerChangelogOnly())
                 .build();
     }

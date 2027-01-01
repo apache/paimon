@@ -149,6 +149,8 @@ class HybridSearchRouteBuilder:
     def execute_local(self):
         return self.search_builder.execute_local()
 
+    execute = execute_local
+
 
 class HybridSearchBuilder(ABC):
     """Builder to build hybrid search."""
@@ -284,7 +286,7 @@ class HybridSearchBuilderImpl(SearchFilters, HybridSearchBuilder):
             result: GlobalIndexResult) -> HybridSearchRouteResult:
         # This is public result-type validation, independent of execution. Keep
         # scored objects intact, including custom score getters and metadata.
-        if isinstance(result, ScoredGlobalIndexResult):
+        if result.is_scored():
             scored = result
         elif result.results().is_empty():
             scored = ScoredGlobalIndexResult.create_empty()
@@ -292,7 +294,10 @@ class HybridSearchBuilderImpl(SearchFilters, HybridSearchBuilder):
             raise ValueError(
                 "Hybrid search requires scored index results, but got: %s"
                 % result.__class__.__name__)
-        return HybridSearchRouteResult(route_builder.route, scored)
+        if isinstance(route_builder, HybridSearchRouteBuilder):
+            return HybridSearchRouteResult(route_builder.route, scored)
+        from pypaimon.execution.native.read.native_hybrid_search import native_route_result
+        return native_route_result(route_builder, scored)
 
     def rank(self, route_results: List[HybridSearchRouteResult]) -> ScoredGlobalIndexResult:
         self._validate_search()
@@ -303,29 +308,3 @@ class HybridSearchBuilderImpl(SearchFilters, HybridSearchBuilder):
             raise ValueError("Routes cannot be empty")
         if self._limit <= 0:
             raise ValueError("Limit must be positive, got: %s" % self._limit)
-
-    def _new_vector_search_builder(self, route):
-        builder = (
-            self._table.new_vector_search_builder()
-            .with_vector_column(route.field_name)
-            .with_query_vector(route.vector)
-            .with_limit(route.limit)
-            .with_options(route.options)
-        )
-        if self._partition_filter is not None:
-            builder.with_partition_filter(self._partition_filter)
-        if self._filter is not None:
-            builder.with_filter(self._filter)
-        return builder
-
-    def _new_full_text_search_builder(self, route):
-        builder = (
-            self._table.new_full_text_search_builder()
-            .with_query(route.field_name, route.full_text_query)
-            .with_limit(route.limit)
-        )
-        if self._partition_filter is not None:
-            builder.with_partition_filter(self._partition_filter)
-        if self._filter is not None:
-            builder.with_filter(self._filter)
-        return builder

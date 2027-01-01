@@ -72,9 +72,6 @@ class BlockPythonExecution(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, BlockPythonExecution())
 from pypaimon import CatalogFactory
-from pypaimon.write.input_adapter import (
-    create_dynamic_bucket_assigner, create_dynamic_bucket_assigner_router,
-)
 
 catalog = CatalogFactory.create({'warehouse': sys.argv[1]})
 table = catalog.get_table('default.records')
@@ -95,9 +92,9 @@ sdk.DynamicBucketAssigner.return_value.assign.return_value = buckets
 native_table = Mock()
 with patch.dict(sys.modules, {'pypaimon_rust.datafusion': sdk}), \
         patch('pypaimon.execution.native.table._native_table', return_value=native_table):
-    router = create_dynamic_bucket_assigner_router(table, 1, 1)
+    router = table._write.create_dynamic_bucket_assigner_router(table, 1, 1)
     assert router.route(rows).equals(routing)
-    assigner = create_dynamic_bucket_assigner(table, 1, 1, 0, base_snapshot_id=snapshot.id)
+    assigner = table._write.create_dynamic_bucket_assigner(table, 1, 1, 0, base_snapshot_id=snapshot.id)
     assert assigner.restore_snapshot_id == snapshot.id
     assert assigner.assign(rows, hashes).equals(buckets)
 sdk.DynamicBucketAssigner.assert_called_once_with(

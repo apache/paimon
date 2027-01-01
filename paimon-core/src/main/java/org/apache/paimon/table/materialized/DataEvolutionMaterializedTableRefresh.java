@@ -700,6 +700,16 @@ public final class DataEvolutionMaterializedTableRefresh {
         checkArgument(
                 options.dataEvolutionEnabled() && options.deletionVectorsEnabled(),
                 "Expected a Data Evolution target with deletion vectors.");
+        validateTargetFileFormat(options);
+        checkArgument(
+                table.rowType().getFields().stream()
+                        .noneMatch(
+                                f -> f.defaultValue() != null || f.generationExpression() != null),
+                "The materialized table target cannot use column defaults or generated columns.");
+        validateBlobFields(table, table.rowType().getFieldNames(), "target");
+    }
+
+    public static void validateTargetFileFormat(CoreOptions options) {
         String format = options.fileFormatString();
         checkArgument(
                 CoreOptions.FILE_FORMAT_PARQUET.equals(format)
@@ -708,12 +718,6 @@ public final class DataEvolutionMaterializedTableRefresh {
                         || CoreOptions.FILE_FORMAT_AVRO.equals(format),
                 "Materialized table file format %s is unsupported. Use Parquet, ROW, ORC, or Avro.",
                 format);
-        checkArgument(
-                table.rowType().getFields().stream()
-                        .noneMatch(
-                                f -> f.defaultValue() != null || f.generationExpression() != null),
-                "The materialized table target cannot use column defaults or generated columns.");
-        validateBlobFields(table, table.rowType().getFieldNames(), "target");
     }
 
     static void validateBlobFields(FileStoreTable table, List<String> fields, String role) {
@@ -723,7 +727,7 @@ public final class DataEvolutionMaterializedTableRefresh {
                 role);
     }
 
-    private static void validateReadOptions(CoreOptions options, String role) {
+    public static void validateReadOptions(CoreOptions options, String role) {
         Options configuration = options.toConfiguration();
         checkArgument(
                 !options.isChainTable()
@@ -746,6 +750,10 @@ public final class DataEvolutionMaterializedTableRefresh {
         checkArgument(
                 !options.scanIgnoreLostFile() && !options.scanIgnoreCorruptFile(),
                 "The materialized table %s cannot skip lost or corrupt data files.",
+                role);
+        checkArgument(
+                options.scanBucket() == null,
+                "The materialized table %s cannot use 'scan.bucket'.",
                 role);
     }
 

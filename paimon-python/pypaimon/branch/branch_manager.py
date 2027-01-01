@@ -33,6 +33,13 @@ class BranchManager:
     Branches allow multiple lines of development on the same table.
     """
 
+    def __init__(self, *, historical=False):
+        self._historical = historical
+
+    def _require_branch_head(self):
+        if self._historical:
+            raise ValueError("Cannot operate on the branch head through a historical table")
+
     def create_branch(
         self,
         branch_name: str,

@@ -22,10 +22,10 @@ import pytest
 
 import pypaimon.multimodal as pmm
 from pypaimon.table.source.split import split_files
-from pypaimon.write.row_id_conflict import message_snapshot
+from pypaimon.execution.common.row_id import message_snapshot
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.write.table_commit import BatchTableCommit
+from pypaimon.execution.common.commit import BatchCommit as BatchTableCommit
 
 
 @pytest.fixture
@@ -50,7 +50,7 @@ def _snapshot(table):
 
 def _files(table):
     return {file.file_name: file
-            for split in table.raw_table.new_read_builder().new_scan().plan_all().splits()
+            for split in table.raw_table.new_read_builder().new_scan().plan(all_files=True).splits()
             for file in split_files(split)}
 
 
@@ -748,10 +748,10 @@ def test_scan_accepts_flat_and_chunked_row_ids(frames):
     ids = pa.array([4, 0, 4], type=pa.int64())
     for selection in (ids, pa.chunked_array([ids]), pa.chunked_array([ids[:1], ids[1:]])):
         scan = read.new_scan().with_row_ranges(selection)
-        assert sorted(read.new_read().to_arrow(scan.plan_all())["_ROW_ID"].to_pylist()) == [0, 4]
+        assert sorted(read.new_read().to_arrow(scan.plan(all_files=True))["_ROW_ID"].to_pylist()) == [0, 4]
         assert sorted(read.new_read().to_arrow(scan.plan())["_ROW_ID"].to_pylist()) == [0, 4]
 
-    assert not read.new_scan().with_row_ranges(ids[:0]).plan_all().splits()
+    assert not read.new_scan().with_row_ranges(ids[:0]).plan(all_files=True).splits()
     with pytest.raises(ValueError, match="null"):
         read.new_scan().with_row_ranges(pa.array([1, None]))
     with pytest.raises(TypeError, match="int64"):
@@ -1293,7 +1293,7 @@ def test_update_columns_by_row_id_rejects_ids_in_an_empty_source_snapshot(tmp_pa
 
 def test_update_columns_by_row_id_pins_validation_and_writing_to_one_snapshot(frames):
     from pypaimon.multimodal.columns import _ColumnUpdate
-    from pypaimon.write.table_update import BatchTableUpdate
+    BatchTableUpdate = type(frames.raw_table.new_batch_write_builder().new_update())
 
     snapshot = _snapshot(frames)
     enter, update = _ColumnUpdate.__enter__, BatchTableUpdate.update_by_arrow_with_row_id
@@ -1304,7 +1304,7 @@ def test_update_columns_by_row_id_pins_validation_and_writing_to_one_snapshot(fr
         return enter(operation)
 
     def capture_write(self, data):
-        write_snapshots.append(self.table._read_snapshot.id)
+        write_snapshots.append(self.table.resolve_snapshot().id)
         messages = update(self, data)
         assert all(message_snapshot(message) == snapshot for message in messages)
         return messages
@@ -1382,7 +1382,7 @@ def test_update_columns_by_row_id_uses_native_update(frames):
 @pytest.mark.python_only
 def test_update_columns_by_row_id_validation_read_failure_never_writes(frames):
     from pypaimon.read.table_read import TableRead
-    from pypaimon.write.table_update import BatchTableUpdate
+    BatchTableUpdate = type(frames.raw_table.new_batch_write_builder().new_update())
 
     snapshot, files = _snapshot(frames), set(_files(frames))
     read_error = OSError("validation read failed")
@@ -1428,19 +1428,20 @@ def test_update_columns_by_row_id_preserves_commit_state_when_close_fails(frames
 
 @pytest.mark.execution_defaults
 def test_update_columns_by_row_id_does_not_replay_failed_native_execution(frames):
-    from unittest.mock import Mock
+    from pypaimon_rust import BatchTableUpdate
 
-    backend = Mock()
-    backend.update_by_arrow_with_row_id.side_effect = OSError("native execution failed")
     snapshot = _snapshot(frames)
-    with patch("pypaimon.execution.native.write.native_update.create_native_update", return_value=backend) as create:
-        with patch("pypaimon.execution.python.write.table_update.PythonTableUpdate",
-                   side_effect=AssertionError("must not replay after execution")):
-            with pytest.raises(pmm.ColumnUpdateError) as failure:
-                frames.update_columns_by_row_id(pa.table({"_ROW_ID": [1], "label": ["new"]}), columns=["label"])
+    # Configuration and execution must share the same snapshot-bound SDK update.
+    with patch.object(BatchTableUpdate, "with_snapshot", return_value=None) as create, \
+            patch.object(BatchTableUpdate, "update_by_arrow_with_row_id",
+                         side_effect=OSError("native execution failed")) as write, \
+            patch("pypaimon.execution.python.write.table_update.PythonTableUpdate",
+                  side_effect=AssertionError("must not replay after execution")):
+        with pytest.raises(pmm.ColumnUpdateError) as failure:
+            frames.update_columns_by_row_id(pa.table({"_ROW_ID": [1], "label": ["new"]}), columns=["label"])
     create.assert_called_once()
-    assert create.call_args[0][0]._read_snapshot.id == snapshot
-    backend.update_by_arrow_with_row_id.assert_called_once()
+    assert create.call_args[0][0].id == snapshot
+    write.assert_called_once()
     assert failure.value.phase == "write"
     assert failure.value.commit_outcome == "not_started"
     assert str(failure.value.__cause__) == "native execution failed"

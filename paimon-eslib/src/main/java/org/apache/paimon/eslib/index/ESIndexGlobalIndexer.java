@@ -105,6 +105,26 @@ public class ESIndexGlobalIndexer implements VectorGlobalIndexer {
     }
 
     @Override
+    public VectorGlobalIndexer forRead(
+            GlobalIndexFileReader reader, List<GlobalIndexIOMeta> files) {
+        if (files.isEmpty() || fields.isEmpty()) {
+            return this;
+        }
+        try {
+            ESIndexFileMeta.Parsed meta = ESIndexFileMeta.read(files.get(0).metadata());
+            if (!meta.indexedFieldNames().isEmpty()) {
+                // Use the physical name recorded at build time, even after a column rename.
+                String primary = meta.indexedFieldNames().get(0);
+                registerReaderVectorMetric(
+                        ESIndexOptions.vectorMetric(meta.fieldConfigs().get(primary)));
+            }
+        } catch (IOException e) {
+            throw new IllegalArgumentException("Invalid es-index metadata", e);
+        }
+        return this;
+    }
+
+    @Override
     public String metric() {
         String metric = readerVectorMetric;
         return metric == null ? configuredVectorMetric : metric;

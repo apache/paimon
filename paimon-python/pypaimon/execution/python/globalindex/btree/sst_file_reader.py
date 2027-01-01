@@ -208,18 +208,31 @@ class SstFileReader:
             return None
         return next(data_iterator).value
 
-    def lookup_many(self, keys: Iterable[bytes]) -> Iterator[bytes]:
-        """Yield values of matching distinct keys in unspecified order."""
-        # Group keys rather than caching decoded blocks across requests.
+    def lookup_many(self, keys: Iterable[bytes], *, exact_bytes: bool = False) -> Iterator[bytes]:
+        """Yield matching values in unspecified order. Enable exact_bytes only for byte-wise equality."""
         groups = defaultdict(set)
-        for key in keys:
-            encoded = self._lookup_block_handle(key)
-            if encoded is not None:
-                groups[encoded].add(key)
+        if exact_bytes and self.index_block.record_count == 1 and self._bloom_filter_handle is None:
+            # Only one possible block. Once one key is in bounds, other keys
+            # can be tested directly against the block, including misses.
+            entry = next(self.index_block.iterator())
+            group = set(keys)
+            if any(self.comparator(entry.key, key) >= 0 for key in group):
+                groups[entry.value] = group
+        else:
+            for key in keys:
+                encoded = self._lookup_block_handle(key)
+                if encoded is not None:
+                    groups[encoded].add(key)
 
         for encoded, group in groups.items():
             handle = SstFileIterator._parse_block_handle(encoded)
-            data = self._read_block(handle).iterator()
+            block = self._read_block(handle)
+            # Binary search decodes a key and a value at each step. For dense
+            # probes a single pass over the keys amortizes the scan cost.
+            if exact_bytes and len(group) * 16 >= block.record_count:
+                yield from block.values_for_keys(group)
+                continue
+            data = block.iterator()
             for key in group:
                 if data.seek_to(key):
                     yield next(data).value

@@ -23,7 +23,7 @@ import unittest
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.options import Options
 from pypaimon.execution.python.common.options import CatalogOptions
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.execution.python.filesystem.resolving_file_io import ResolvingFileIO
 
 

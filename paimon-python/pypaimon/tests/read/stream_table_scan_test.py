@@ -283,7 +283,6 @@ def test_stream_callback_failure_does_not_advance_or_stage_consumer(tmp_path, in
             await failed_stream.__anext__()
         assert caught.value is failure
         assert scan.next_snapshot_id == (None if initial else 1)
-        assert scan._pending_consumer_snapshot is None
         assert consumers.consumer('failed-frame') is None
         _write(table, [{'id': 2, 'value': 20}])
         retry = scan.stream()
@@ -298,7 +297,6 @@ def test_stream_callback_failure_does_not_advance_or_stage_consumer(tmp_path, in
                 expected.append({'_row_kind': '+I', 'id': 2, 'value': 20})
             assert sorted(rows, key=lambda row: row['id']) == expected
             assert scan.next_snapshot_id == expected_id + 1
-            assert scan._pending_consumer_snapshot == expected_id + 1
             # Consumer progress waits for the caller to process the yielded plan.
             assert consumers.consumer('failed-frame') is None
         finally:
@@ -323,7 +321,7 @@ def test_empty_follow_up_acknowledges_skipped_progress(tmp_path, producer):
     async def scenario():
         iterator = scan.stream()
         try:
-            with patch('pypaimon.execution.common.stream_cursor.asyncio.sleep', new=stop_polling):
+            with patch('asyncio.sleep', new=stop_polling):
                 with pytest.raises(asyncio.CancelledError):
                     await iterator.__anext__()
         finally:
@@ -365,20 +363,20 @@ def test_failed_empty_poll_acknowledgement_is_retryable(tmp_path):
     async def scenario():
         iterator = scan.stream()
         try:
-            with patch.object(scan, 'notify_checkpoint_complete', side_effect=failure):
+            with patch.object(type(scan), 'notify_checkpoint_complete', side_effect=failure):
                 with pytest.raises(IOError) as caught:
                     await iterator.__anext__()
             assert caught.value is failure
-            assert scan._pending_consumer_snapshot == 2
+            assert scan.checkpoint() == 2
+            assert table.consumer_manager().consumer('retry-empty') is None
         finally:
             await iterator.aclose()
         iterator = scan.stream()
         try:
-            with patch('pypaimon.execution.common.stream_cursor.asyncio.sleep', new=stop_polling):
+            with patch('asyncio.sleep', new=stop_polling):
                 with pytest.raises(asyncio.CancelledError):
                     await iterator.__anext__()
         finally:
             await iterator.aclose()
     asyncio.run(scenario())
-    assert scan._pending_consumer_snapshot is None
     assert table.consumer_manager().consumer('retry-empty').next_snapshot == 2

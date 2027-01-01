@@ -22,9 +22,17 @@ from typing import Tuple
 
 from pypaimon.execution.python.utils.string_utils import is_null_or_whitespace_only, render_object, render_value
 from pypaimon.table.bucket_mode import BucketMode
-from pypaimon.table.paths import TablePaths
 from pypaimon.utils import path_options
 from pypaimon.utils.path import resolve_path, to_file_io_path
+
+
+def manifest_data_file_path(paths, entry) -> str:
+    """Display a manifest entry's logical path before filesystem URI conversions."""
+    if entry.file.external_path is not None:
+        return entry.file.external_path
+    relative = paths.relative_bucket_path(tuple(entry.partition.values), entry.bucket)
+    bucket = resolve_path(paths.root(), relative)
+    return bucket.rstrip('/') + '/' + entry.file.file_name
 
 
 def _escape_partition_component(value: str) -> str:
@@ -35,13 +43,49 @@ def _escape_partition_component(value: str) -> str:
                    for char in value)
 
 
-class PythonTablePaths(TablePaths):
+class PythonTablePaths:
     def __init__(self, table):
-        super().__init__(table.table_path, table.options)
+        self._root = str(table.table_path).rstrip('/')
+        self.data_file_path_directory = table.options.get(path_options.DATA_FILE_PATH_DIRECTORY)
+        if self.data_file_path_directory == '':
+            raise ValueError('data-file.path-directory must not be empty')
+        self.index_file_in_data_file_dir = table.options.get(path_options.INDEX_FILE_IN_DATA_FILE_DIR)
         self._table = table
         self.partition_fields = table.partition_keys_fields
         self.default_part_value = table.options.get(path_options.PARTITION_DEFAULT_NAME)
         self.legacy_partition_name = table.options.get(path_options.PARTITION_GENERATE_LEGACY_NAME)
+
+    def root(self) -> str:
+        return self._root
+
+    def manifest_path(self) -> str:
+        return f"{self._root}/manifest"
+
+    def index_path(self) -> str:
+        return f"{self._root}/index"
+
+    def statistics_path(self) -> str:
+        return f"{self._root}/statistics"
+
+    def data_file_path(self) -> str:
+        path = resolve_path(self._root, self.data_file_path_directory)
+        return to_file_io_path(path) if self.data_file_path_directory is not None else path
+
+    def index_file_path(self, index_file) -> str:
+        return index_file.external_path or f"{self.index_path()}/{index_file.file_name}"
+
+    def bucket_index_directory(self, partition: Tuple, bucket: int) -> str:
+        if self.index_file_in_data_file_dir:
+            return to_file_io_path(self.bucket_path(partition, bucket))
+        return self.index_path()
+
+    def bucket_index_path(self, partition: Tuple, bucket: int, index_file) -> str:
+        if not self.index_file_in_data_file_dir:
+            return self.index_file_path(index_file)
+        if index_file.external_path:
+            return to_file_io_path(index_file.external_path)
+        directory = self.bucket_index_directory(partition, bucket)
+        return to_file_io_path(f"{directory}/{index_file.file_name}")
 
     def partition_spec(self, partition: Tuple) -> dict:
         """Compute the unescaped partition names used in metadata and commit statistics."""

@@ -79,6 +79,21 @@ class ESIndexVectorMetricTest {
     }
 
     @Test
+    void bindsPersistedMetricBeforeAnyReaderIsCreated(@TempDir Path dir) throws Exception {
+        DataField renamed = new DataField(0, "renamed", VECTOR_FIELDS.get(0).type());
+        ESIndexGlobalIndexer indexer = new ESIndexGlobalIndexer(List.of(renamed), new Options());
+        assertThat(indexer.metric()).isEqualTo("cosine");
+        GlobalIndexIOMeta file = vectorFile(dir, "persisted-l2", "euclidean");
+        VectorGlobalIndexer bound =
+                indexer.forRead(
+                        ignored -> {
+                            throw new AssertionError("Must not open the index archive");
+                        },
+                        List.of(file));
+        assertThat(bound.metric()).isEqualTo("l2");
+    }
+
+    @Test
     void persistedMetricOverridesCurrentTableConfiguration(@TempDir Path tempDir) throws Exception {
         ESIndexGlobalIndexer indexer = indexer("cosine");
         assertThat(indexer.metric()).isEqualTo("cosine");
@@ -221,6 +236,7 @@ class ESIndexVectorMetricTest {
                         new org.apache.paimon.fs.Path("legacy.index"), 1L, bytes.toByteArray());
 
         ESIndexGlobalIndexer indexer = new ESIndexGlobalIndexer(ARRAY_FIELDS, new Options());
+        assertThat(indexer.forRead(meta -> null, List.of(legacy)).metric()).isEqualTo("cosine");
         assertThatThrownBy(
                         () ->
                                 indexer.createReader(

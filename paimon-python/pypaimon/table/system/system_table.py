@@ -76,7 +76,7 @@ class SystemTable(Table):
 
     def row_type(self) -> RowType:
         if self._row_type is None:
-            self._row_type = self.base_table._read_builder_type.system_table_type(self)
+            self._row_type = self.base_table._read.system_table_type(self)
         return self._row_type
 
     def location(self) -> str:
@@ -136,6 +136,9 @@ class SystemReadBuilder(ReadBuilder):
 
     def new_scan(self) -> "SystemTableScan":
         return self.system_table._new_scan()
+
+    def arrow_schema(self):
+        return self.system_table.base_table._read.schema_for_fields(self.read_type())
 
     def new_read(self) -> TableRead:
         from pypaimon.table.system.system_table_read import SystemTableRead

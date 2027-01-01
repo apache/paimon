@@ -34,6 +34,7 @@ import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.sink.StreamTableCommit;
 import org.apache.paimon.table.sink.StreamTableWrite;
 import org.apache.paimon.table.sink.StreamWriteBuilder;
+import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.ChangelogManager;
 import org.apache.paimon.utils.FileStorePathFactory;
@@ -93,6 +94,27 @@ public class ChangelogExpireTest extends IndexFileExpireTableTest {
                 (ExpireSnapshotsImpl) table.newExpireSnapshots().config(expireConfig);
         expireSnapshots.expireUntil(1, 7);
         assertThatCode(() -> expire.expireUntil(1, 6)).doesNotThrowAnyException();
+    }
+
+    @Test
+    public void testIndependentExpireLimits() throws Exception {
+        prepareExpireTable();
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.SNAPSHOT_NUM_RETAINED_MIN.key(), "1");
+        options.put(CoreOptions.SNAPSHOT_NUM_RETAINED_MAX.key(), "1");
+        options.put(CoreOptions.CHANGELOG_NUM_RETAINED_MAX.key(), "2");
+        options.put(CoreOptions.SNAPSHOT_EXPIRE_LIMIT.key(), "3");
+        options.put(CoreOptions.CHANGELOG_EXPIRE_LIMIT.key(), "1");
+        table = table.copy(options);
+
+        try (TableCommitImpl commit = table.newCommit(commitUser)) {
+            commit.expireSnapshots();
+        }
+
+        // Snapshots 1-3 become long-lived changelogs, but only changelog 1 expires.
+        assertThat(table.snapshotManager().earliestSnapshotId()).isEqualTo(4L);
+        assertThat(table.changelogManager().earliestLongLivedChangelogId()).isEqualTo(2L);
+        assertThat(table.changelogManager().latestLongLivedChangelogId()).isEqualTo(3L);
     }
 
     @Test

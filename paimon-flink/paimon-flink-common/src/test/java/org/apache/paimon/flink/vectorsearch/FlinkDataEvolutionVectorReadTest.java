@@ -61,6 +61,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -333,19 +334,30 @@ public class FlinkDataEvolutionVectorReadTest {
 
         private MixedFlinkVectorRead() {
             super(
-                    null,
+                    mock(FileStoreTable.class, RETURNS_DEEP_STUBS),
                     null,
                     null,
                     2,
                     new DataField(0, "vec", new ArrayType(DataTypes.FLOAT())),
                     new float[] {0.0f},
-                    Collections.singletonMap("test.vector.metric", "l2"),
+                    Collections.singletonMap("test.vector.metric", "cosine"),
                     environment());
         }
 
         @Override
-        protected GlobalIndexer createGlobalIndexer(List<IndexVectorSearchSplit> splits) {
-            return new L2Indexer();
+        protected GlobalIndexer createGlobalIndexer(String indexType) {
+            return new L2Indexer() {
+                @Override
+                public String metric() {
+                    return "cosine";
+                }
+
+                @Override
+                public VectorGlobalIndexer forRead(
+                        GlobalIndexFileReader reader, List<GlobalIndexIOMeta> files) {
+                    return new L2Indexer();
+                }
+            };
         }
 
         @Override

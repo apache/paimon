@@ -142,13 +142,17 @@ def bind_key_predicate(predicate, keys):
 
 
 def _split_and(input_predicate: Predicate):
-    if not input_predicate:
-        return list()
-
-    if input_predicate.method == 'and':
-        return [p for element in (input_predicate.literals or []) for p in _split_and(element)]
-
-    return [input_predicate]
+    parts = []
+    stack = [input_predicate]
+    while stack:
+        node = stack.pop()
+        if node is None:
+            continue
+        if node.method == 'and':
+            stack.extend(reversed(node.literals or []))
+        else:
+            parts.append(node)
+    return parts
 
 
 def rewrite_predicate_indices(

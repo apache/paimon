@@ -23,11 +23,11 @@ from typing import List
 
 import pyarrow as pa
 
-from pypaimon.execution.python.common import cached_property
+from pypaimon.common import cached_property
 from pypaimon.execution.python.read.scan_distribution import normalize_file_slices
-from pypaimon.table.source.indexed_split import IndexedSplit
+from pypaimon.table.source.indexed_split import IndexedSplit, split_selections
 from pypaimon.table.source.query_auth_split import QueryAuthSplit
-from pypaimon.table.source.split import Split
+from pypaimon.table.source.split import DataSplit, Split
 from pypaimon.utils.range import Range
 
 
@@ -107,9 +107,21 @@ def select_indexed_splits(
 
 class PythonRowIdReadIndex:
     def __init__(self, splits):
-        self.splits = [normalize_file_slices(split, True) for split in splits]
+        self.splits = []
+        self._supports_lookup = True
+        for split in splits:
+            # Normalization drops scores. Check the original selectors first.
+            base, selectors = split_selections(split)
+            tracked = all(not f.row_count or f.first_row_id is not None for f in base.files)
+            if (not tracked or not isinstance(base, DataSplit)
+                    or any(isinstance(s, IndexedSplit) and s.scores() is not None for s in selectors)):
+                self._supports_lookup = False
+            self.splits.append(normalize_file_slices(split, True) if tracked else split)
         self.ranges = [row_ranges_for_split(split) for split in self.splits]
         self.index = SplitRangeIndex(self.ranges)
+
+    def supports_lookup(self):
+        return self._supports_lookup
 
     def __contains__(self, row_id):
         pos = bisect.bisect_right(self.index.starts, row_id) - 1
@@ -117,6 +129,11 @@ class PythonRowIdReadIndex:
 
     @cached_property
     def _positions(self):
+        if not self.supports_lookup():
+            return None
+        for split in self.splits:
+            if any(file is not None for file in split.data_deletion_files or ()):
+                return None
         ranges = [item for group in self.ranges for item in group]
         merged = Range.sort_and_merge_overlap(ranges, True)
         if sum(r.count() for r in ranges) == sum(r.count() for r in merged):

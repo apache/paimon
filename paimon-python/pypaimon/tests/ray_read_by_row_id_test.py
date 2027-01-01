@@ -371,7 +371,7 @@ class RayReadByRowIdTest(unittest.TestCase):
                       ray_remote_args=None,
                       estimated_size_bytes=None, estimated_num_rows=None,
                       data_context=None):
-            captured["base_snapshot_id"] = table._read_snapshot.id
+            captured["base_snapshot_id"] = table.resolve_snapshot().id
             captured["num_partitions"] = num_partitions
             captured["estimated_size_bytes"] = estimated_size_bytes
             captured["estimated_num_rows"] = estimated_num_rows

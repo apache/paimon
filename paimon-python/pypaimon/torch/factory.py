@@ -19,7 +19,7 @@
 
 from typing import Callable, List, Optional, Union
 
-from pypaimon.table.source.plan import ScanPlan, resolve_read_input, row_id_input
+from pypaimon.table.source.plan import ScanPlan, resolve_read_input
 from pypaimon.table.source.split import PlannedSplit
 
 
@@ -80,7 +80,7 @@ class TorchReadMixin:
             sharding_rank: Explicit rank in the intended DDP process group.
             sharding_world_size: Explicit size of that process group.
         """
-        splits = resolve_read_input(splits) if streaming else row_id_input(splits, self.table)
+        splits = resolve_read_input(splits)
 
         if streaming and (cache_blob_descriptors or descriptor_cache_max_bytes is not None):
             raise ValueError("BLOB descriptor caching requires streaming=False")

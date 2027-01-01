@@ -22,7 +22,7 @@ from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.format.format import Format
-from pypaimon.table.simple_table import SimpleTable
+from pypaimon.execution.python.table.simple_table import SimpleTable
 
 
 class FormatTable(SimpleTable):
@@ -44,11 +44,6 @@ class FormatTable(SimpleTable):
 
     def format(self) -> Format:
         return self._format
-
-    def validate_write_columns(self, names) -> None:
-        target = self.field_names
-        if len(set(names)) != len(names) or len(names) != len(target) or set(names) != set(target):
-            raise ValueError(f"Format table write schema mismatch: expected {target}, got {names}")
 
     def partition_default_name(self) -> str:
         name = self.options.get(path_options.PARTITION_DEFAULT_NAME)

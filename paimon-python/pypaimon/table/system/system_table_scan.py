@@ -17,13 +17,15 @@
 
 """Single-split planning for system tables."""
 
-from typing import List, Optional
+from typing import List, Optional, TYPE_CHECKING
 
 from pypaimon.table.source import TableScan
-from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.table.source.plan import SplitPlan as SystemPlan
 from pypaimon.table.source.split import Split
 from pypaimon.table.row.generic_row import GenericRow
+
+if TYPE_CHECKING:
+    from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 
 
 class SystemSplit(Split):
@@ -37,7 +39,7 @@ class SystemSplit(Split):
         return 1
 
     @property
-    def files(self) -> List[DataFileMeta]:
+    def files(self) -> List['DataFileMeta']:
         return []
 
     @property
@@ -53,7 +55,7 @@ class SystemTableScan(TableScan):
     def __init__(self, base_table=None):
         self._base = base_table
 
-    def plan(self) -> SystemPlan:
+    def plan(self, *, all_files: bool = False) -> SystemPlan:
         if self._base is None:
             return SystemPlan([SystemSplit()])
         snapshot = self._base.resolve_snapshot()

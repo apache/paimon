@@ -31,6 +31,7 @@ from pypaimon.execution.python.read.search.vector_search_read import DataEvoluti
 from pypaimon.tests.index import hybrid_search_test as hybrid
 from pypaimon.tests.index import vector_search_test as vectors
 from pypaimon.tests.index.full_text_search_test import _scores
+from pypaimon.tests.table_utils import python_table
 from pypaimon.tests.vector_search_filter_test import match_query
 
 golden_catalog = vectors.golden_catalog
@@ -157,7 +158,7 @@ def test_search_and_lookup_use_one_view_across_commit(rest_catalog, family, chan
     assert latest != expected
     for rows in (latest if family == 'batch' else [latest]):
         assert 1 not in {row['id'] for row in rows}
-    assert not hasattr(query._table, '_read_snapshot')
+    assert not query._table.is_snapshot_pinned()
 
 
 @pytest.mark.parametrize('family', ['scan', 'vector', 'batch', 'text'])
@@ -185,7 +186,7 @@ def test_captured_view_skips_rest_snapshot_lookup_and_keeps_cache_isolated(rest_
     # The cached REST Table is a base view. Pinning copies cannot change it.
     assert hybrid.indexes._ids(table) == list(range(12))
     changed = fixed.copy({'scan.snapshot-id': None, 'scan.mode': 'default'})
-    assert not hasattr(changed, '_read_snapshot')
+    assert not changed.is_snapshot_pinned()
     assert hybrid.indexes._ids(changed) == list(range(12))
 
 
@@ -228,10 +229,12 @@ def test_metadata_full_read_preserves_window_and_shared_table(rest_catalog):
     table = hybrid._table(catalog).copy({'scan.file-creation-time-millis': '4102444800000'})
     snapshot = table.latest_snapshot()
     window = table.copy_with_snapshot(snapshot)
-    _, full = table.metadata_reader().snapshot_view(snapshot.id)
-    restored = pickle.loads(pickle.dumps(full))
+    _, full = table.snapshot_view(snapshot.id)
+    restored = pickle.loads(pickle.dumps(full.copy({'read.batch-size': '2'})))
 
-    assert window._native_table() is full._native_table() is table._native_table()
+    assert window.file_io is full.file_io is table.file_io
+    assert window.is_snapshot_pinned() and full.is_snapshot_pinned()
+    assert not table.is_snapshot_pinned()
     assert full.schema().options == table.schema().options
     assert hybrid.indexes._ids(window) == []
     assert hybrid.indexes._ids(full) == list(range(8))
@@ -240,8 +243,6 @@ def test_metadata_full_read_preserves_window_and_shared_table(rest_catalog):
 
 
 def test_snapshot_selection_is_local_to_each_read(rest_catalog):
-    from pypaimon.execution.native.read.builder import _native_read_builder
-
     catalog, _ = rest_catalog
     table = hybrid._table(catalog)
     head = table.latest_snapshot()
@@ -250,10 +251,15 @@ def test_snapshot_selection_is_local_to_each_read(rest_catalog):
     hybrid.indexes._append(table, hybrid._rows(8, 4), schema=hybrid.SCHEMA)
 
     native = table._native_table()
-    assert fixed._native_table() is native
-    assert empty._native_table() is native
-    assert _native_read_builder(fixed).new_scan().plan().snapshot_id() == head.id
-    assert _native_read_builder(empty).new_scan().plan().snapshot_id() is None
+    assert fixed.is_snapshot_pinned() and empty.is_snapshot_pinned()
+    assert fixed._native_table() is empty._native_table() is native
+    assert fixed.resolve_snapshot() is head
+    assert not table.is_snapshot_pinned()
+    for view in (fixed, pickle.loads(pickle.dumps(fixed))):
+        assert plan_snapshot_id(view.new_read_builder().new_scan().plan()) == head.id
+    for view in (empty, pickle.loads(pickle.dumps(empty))):
+        assert view.is_snapshot_pinned()
+        assert plan_snapshot_id(view.new_read_builder().new_scan().plan()) is None
     assert native.new_read_builder().new_scan().plan().snapshot_id() > head.id
 
 
@@ -271,26 +277,26 @@ def test_primary_key_vector_search_uses_captured_metadata(pk_vector_table, view)
     snapshot = table.snapshot_manager().get_latest_snapshot()
     if view == 'tag':
         table.tag_manager().create_tag(snapshot, 'before')
-    fixed = table._copy_with_snapshot(snapshot if view == 'tag' else None)
-    if view == 'tag':
-        table.file_io.delete(table.snapshot_manager().get_snapshot_path(snapshot.id))
+    selected = snapshot if view == 'tag' else None
+    snapshot_id = selected.id if selected is not None else None
+    fixed = table._copy_with_snapshot(selected)
 
     def search(read_table):
         return (read_table.new_vector_search_builder().with_vector_column('embedding')
                 .with_query_vector([1., 0., 0., 0.]).with_limit(2).execute_local())
 
-    classic = fixed
-    expected = search(classic)
-    native = fixed
+    expected = search(python_table(table)._copy_with_snapshot(selected))
+    if view == 'tag':
+        table.file_io.delete(table.snapshot_manager().get_snapshot_path(snapshot.id))
     with _native_only(), patch.object(PrimaryKeyVectorRead, 'read_plan',
                                       side_effect=AssertionError('Python primary-key vector read')):
-        result = search(native)
-        read = native.new_read_builder()
-        assert plan_snapshot_id(read.new_scan().plan()) == (snapshot.id if view == 'tag' else None)
-        rows = read.new_read().to_arrow(result.splits)
-    assert result.snapshot_id == expected.snapshot_id
-    assert [(position.bucket, position.data_file_name, position.row_position) for position in result.positions] == [
-        (position.bucket, position.data_file_name, position.row_position) for position in expected.positions]
-    assert [position.score for position in result.positions] == pytest.approx([
-        position.score for position in expected.positions])
+        result = search(fixed)
+        read = fixed.new_read_builder()
+        assert plan_snapshot_id(read.new_scan().plan()) == snapshot_id
+        rows = read.new_read().to_arrow(result.data_splits())
+    assert result.snapshot_id() == snapshot_id
+    positions = result.positions()
+    assert [p[:4] for p in positions] == [
+        (p.partition_bytes, p.bucket, p.data_file_name, p.row_position) for p in expected.positions]
+    assert [p[4] for p in positions] == pytest.approx([p.score for p in expected.positions])
     assert sorted(rows.column('id').to_pylist()) == ([1, 2] if view == 'tag' else [])

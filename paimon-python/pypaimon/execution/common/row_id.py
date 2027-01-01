@@ -18,6 +18,16 @@
 """Bind file groups to their original table and snapshot before dispatching mutations."""
 
 
+def normalize_arrow_row_ids(row_ids):
+    """Validate identity before casting Arrow chunks for distributed readers and writers."""
+    import pyarrow as pa
+    if not isinstance(row_ids, (pa.Array, pa.ChunkedArray)) or not pa.types.is_integer(row_ids.type):
+        raise TypeError('_ROW_ID input must be an integer Arrow array')
+    if row_ids.null_count:
+        raise ValueError('_ROW_ID value must not be null.')
+    return row_ids.cast(pa.int64(), safe=True)
+
+
 def capture_row_id_plan(table, plan=None):
     """Reuse a matching scan or capture complete file groups in the selected backend."""
     if plan is not None:
@@ -28,20 +38,37 @@ def capture_row_id_plan(table, plan=None):
     return table._write.create_row_id_plan(table, plan)
 
 
-def create_shard_update_execution(table, projection, columns, commit_user, shard, shard_count, *,
-                                  stream=False, plan=None, owner=None):
-    """Validate builder, direct and worker requests before capturing files."""
+def create_shard_update_execution(table, projection, columns, commit_user, shard, shard_count, *, plan=None):
+    """Restore a distributed batch request with the coordinator's projection."""
+    validate_shard(shard, shard_count, columns)
+    return table._write.create_shard_update(table, projection, columns, commit_user, shard, shard_count, plan)
+
+
+def validate_shard(shard, shard_count, columns):
     if not 0 <= shard < shard_count:
         raise ValueError('Shard index must be smaller than a positive shard count')
     if columns == []:
         raise ValueError('Shard update columns must not be empty')
-    return table._write.shard_update(table, projection, columns, commit_user, shard, shard_count,
-                                     stream=stream, plan=plan, owner=owner)
 
 
-def create_row_id_delete_execution(table, precomputed=None):
-    """Select one deleter, reusing captured metadata when supplied."""
-    return table._write.create_row_id_delete(table, precomputed)
+class RowIdExistenceConflict(RuntimeError):
+    """A staged row-ID file no longer matches the current base-file layout."""
+
+    def __init__(self, file_name, first_row_id, row_count, bucket,
+                 current_first_row_id=None, current_row_count=None, entry=None):
+        self.file_name = file_name
+        self.first_row_id = first_row_id
+        self.row_count = row_count
+        self.bucket = bucket
+        self.current_first_row_id = current_first_row_id
+        self.current_row_count = current_row_count
+        self.entry = entry
+        super().__init__(conflict_message(file_name, first_row_id, row_count, bucket,
+                                          current_first_row_id, current_row_count))
+
+    def __reduce__(self):
+        return type(self), (self.file_name, self.first_row_id, self.row_count, self.bucket,
+                            self.current_first_row_id, self.current_row_count, self.entry)
 
 
 def conflict_message(file_name, first_row_id, row_count, bucket, current_first_row_id, current_row_count):
@@ -62,16 +89,6 @@ def conflict_message(file_name, first_row_id, row_count, bucket, current_first_r
             "reassigned by a concurrent commit.".format(
                 file_name, first_id_text, row_count, bucket,
                 'null' if current_first_row_id is None else current_first_row_id, current_row_count))
-
-
-def _restore_row_id_conflict(entry, file_name, first_row_id, row_count, bucket,
-                             current_first_row_id, current_row_count):
-    from pypaimon.write.row_id_conflict import RowIdExistenceConflict
-    error = RowIdExistenceConflict._from_fields(
-        file_name, first_row_id, row_count, bucket,
-        current_first_row_id, current_row_count)
-    error.entry = entry
-    return error
 
 
 def message_snapshot(message):

@@ -25,6 +25,10 @@ import org.apache.paimon.data.shredding.MapSelectedKeysMetadataUtils;
 import org.apache.paimon.data.variant.VariantMetadataUtils;
 import org.apache.paimon.format.FileFormatDiscover;
 import org.apache.paimon.format.FormatReaderFactory;
+import org.apache.paimon.mergetree.compact.PartialUpdateMergeFunction;
+import org.apache.paimon.mergetree.compact.aggregate.factory.FieldMergeMapWithKeyTimeAggFactory;
+import org.apache.paimon.mergetree.compact.aggregate.factory.FieldNestedPartialUpdateAggFactory;
+import org.apache.paimon.mergetree.compact.aggregate.factory.FieldNestedUpdateAggFactory;
 import org.apache.paimon.partition.PartitionUtils;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateVisitor;
@@ -195,6 +199,80 @@ public class FormatReaderMapping {
             this.nestedFieldEnabled = nestedFieldEnabled;
         }
 
+        // Resolve names against the full target schema before projection. Sibling fields may
+        // have identical types but only the merge keys and ordering fields need the old cast.
+        public static Set<Integer> mergeFieldIds(TableSchema table) {
+            if (table.primaryKeys().isEmpty()) {
+                return Collections.emptySet();
+            }
+            CoreOptions options = new CoreOptions(table.options());
+            Set<String> ordering = new HashSet<>(options.sequenceField());
+            CoreOptions.MergeEngine engine = options.mergeEngine();
+            if (engine == CoreOptions.MergeEngine.PARTIAL_UPDATE) {
+                for (String key : table.options().keySet()) {
+                    if (PartialUpdateMergeFunction.isSequenceGroupOption(key)) {
+                        ordering.addAll(
+                                PartialUpdateMergeFunction.sequenceGroupOrderingFields(key));
+                    }
+                }
+            }
+
+            Set<Integer> ids = new HashSet<>();
+            for (DataField field : table.fields()) {
+                if (ordering.contains(field.name())) {
+                    addMergeField(ids, field);
+                } else if (engine == CoreOptions.MergeEngine.AGGREGATE
+                        || engine == CoreOptions.MergeEngine.PARTIAL_UPDATE) {
+                    addNestedMergeFields(ids, field, options);
+                }
+            }
+            return ids;
+        }
+
+        private static void addMergeField(Set<Integer> ids, DataField field) {
+            ids.add(field.id());
+            field.type().collectFieldIds(ids);
+        }
+
+        private static void addNestedMergeFields(
+                Set<Integer> ids, DataField field, CoreOptions options) {
+            if (!(field.type() instanceof ArrayType || field.type() instanceof MapType)) {
+                return;
+            }
+            String name = field.name();
+            String function = options.fieldAggFunc(name);
+            if (function == null) {
+                function = options.fieldsDefaultFunc();
+            }
+            if (field.type() instanceof ArrayType
+                    && (FieldNestedUpdateAggFactory.NAME.equals(function)
+                            || FieldNestedPartialUpdateAggFactory.NAME.equals(function))) {
+                DataType element = ((ArrayType) field.type()).getElementType();
+                if (element instanceof RowType) {
+                    Set<String> keys = new HashSet<>(options.fieldNestedUpdateAggNestedKey(name));
+                    if (FieldNestedUpdateAggFactory.NAME.equals(function)) {
+                        keys.addAll(options.fieldNestedUpdateAggNestedSequenceField(name));
+                    }
+                    for (DataField child : ((RowType) element).getFields()) {
+                        if (keys.contains(child.name())) {
+                            addMergeField(ids, child);
+                        }
+                    }
+                }
+            } else if (field.type() instanceof MapType
+                    && FieldMergeMapWithKeyTimeAggFactory.NAME.equals(function)) {
+                DataType value = ((MapType) field.type()).getValueType();
+                if (value instanceof RowType) {
+                    RowType row = (RowType) value;
+                    String ts = options.fieldMergeMapTsField(name);
+                    int index = ts == null ? row.getFieldCount() - 1 : row.getFieldIndex(ts);
+                    if (index >= 0) {
+                        addMergeField(ids, row.getFields().get(index));
+                    }
+                }
+            }
+        }
+
         /**
          * There are three steps here to build {@link FormatReaderMapping}:
          *
@@ -221,8 +299,7 @@ public class FormatReaderMapping {
                 boolean enabledFilterPushDown) {
 
             // extract the whole data fields in logic.
-            List<DataField> allDataFieldsInFile =
-                    new ArrayList<>(fieldsExtractor.apply(dataSchema));
+            List<DataField> allDataFieldsInFile = fieldsExtractor.apply(dataSchema);
             Map<String, Integer> systemFields = findSystemFields(expectedFields);
 
             Set<Integer> selectedKeysFieldIds = selectedKeysFieldIds(tableSchema, expectedFields);
@@ -233,15 +310,19 @@ public class FormatReaderMapping {
                             selectedKeysFieldIds,
                             nestedFieldEnabled);
             IndexCastMapping indexCastMapping =
-                    SchemaEvolutionUtil.createIndexCastMapping(expectedFields, readDataFields);
+                    SchemaEvolutionUtil.createIndexCastMapping(
+                            expectedFields,
+                            readDataFields,
+                            tableSchema.id() == dataSchema.id()
+                                    ? Collections.emptySet()
+                                    : mergeFieldIds(tableSchema));
 
             // map from key fields reading to value fields reading
-            Pair<int[], RowType> trimmedKeyPair =
-                    trimKeyFields(readDataFields, allDataFieldsInFile);
+            Pair<int[], List<DataField>> trimmedKeyPair =
+                    trimKeyFieldsForReadDataFields(readDataFields, allDataFieldsInFile);
             // build partition mapping and filter partition fields
             Pair<Pair<int[], RowType>, List<DataField>> trimmedResult =
-                    PartitionUtils.trimPartitionFields(
-                            dataSchema, trimmedKeyPair.getRight().getFields());
+                    PartitionUtils.trimPartitionFields(dataSchema, trimmedKeyPair.getRight());
             Pair<int[], RowType> partitionMapping = trimmedResult.getLeft();
 
             RowType actualReadRowType = new RowType(trimmedResult.getRight());
@@ -250,7 +331,8 @@ public class FormatReaderMapping {
             List<Predicate> readFilters =
                     enabledFilterPushDown ? readFilters(filters, tableSchema, dataSchema) : null;
             // a data filter may not be pushed down to this file, TopN and limit must wait for it
-            boolean pushTopNAndLimit = onlyPartitionFilters(tableSchema);
+            boolean pushTopNAndLimit =
+                    (topN != null || limit != null) && onlyPartitionFilters(tableSchema);
 
             return new FormatReaderMapping(
                     indexCastMapping.getIndexMapping(),
@@ -260,7 +342,7 @@ public class FormatReaderMapping {
                     formatDiscover
                             .discover(formatIdentifier)
                             .createReaderFactory(
-                                    new RowType(allDataFieldsInFile),
+                                    () -> new RowType(allDataFieldsInFile),
                                     actualReadRowType,
                                     readFilters),
                     dataSchema,
@@ -308,51 +390,104 @@ public class FormatReaderMapping {
         }
 
         private Map<String, Integer> findSystemFields(List<DataField> readTableFields) {
-            Map<String, Integer> systemFields = new HashMap<>();
+            Map<String, Integer> systemFields = null;
             for (int i = 0; i < readTableFields.size(); i++) {
                 DataField field = readTableFields.get(i);
                 if (SpecialFields.isSystemField(field.name())) {
+                    if (systemFields == null) {
+                        systemFields = new HashMap<>();
+                    }
                     systemFields.put(field.name(), i);
                 }
             }
-            return systemFields;
+            return systemFields == null ? Collections.emptyMap() : systemFields;
+        }
+
+        private static Pair<int[], List<DataField>> trimKeyFieldsForReadDataFields(
+                List<DataField> readDataFields, List<DataField> allDataFieldsInFile) {
+            if (readDataFields.isEmpty()) {
+                return Pair.of(null, readDataFields);
+            }
+            boolean hasKeyField = false;
+            boolean hasDuplicateIds = false;
+            Set<Integer> seenIds = new HashSet<>((int) (readDataFields.size() / 0.75f) + 1);
+            for (int i = 0; i < readDataFields.size(); i++) {
+                DataField field = readDataFields.get(i);
+                if (SpecialFields.isKeyField(field.name())) {
+                    hasKeyField = true;
+                    break;
+                }
+                if (!seenIds.add(field.id())) {
+                    hasDuplicateIds = true;
+                }
+            }
+            if (!hasKeyField && !hasDuplicateIds) {
+                return Pair.of(null, readDataFields);
+            }
+            return trimKeyFieldsInternal(readDataFields, allDataFieldsInFile);
         }
 
         static Pair<int[], RowType> trimKeyFields(
                 List<DataField> fieldsWithoutPartition, List<DataField> fields) {
-            int[] map = new int[fieldsWithoutPartition.size()];
-            List<DataField> trimmedFields = new ArrayList<>();
-            Map<Integer, DataField> fieldMap = new HashMap<>();
-            Map<Integer, Integer> positionMap = new HashMap<>();
+            Pair<int[], List<DataField>> trimmed =
+                    trimKeyFieldsInternal(fieldsWithoutPartition, fields);
+            return Pair.of(trimmed.getLeft(), new RowType(trimmed.getRight()));
+        }
 
-            for (DataField field : fields) {
-                fieldMap.put(field.id(), field);
+        private static Pair<int[], List<DataField>> trimKeyFieldsInternal(
+                List<DataField> fieldsWithoutPartition, List<DataField> fields) {
+            int size = fieldsWithoutPartition.size();
+            int[] map = new int[size];
+            if (size == 0) {
+                return Pair.of(map, Collections.emptyList());
             }
 
-            for (int i = 0; i < fieldsWithoutPartition.size(); i++) {
+            int[] targetIds = new int[size];
+            boolean[] isKeyFields = new boolean[size];
+            Map<Integer, DataField> fieldMap = new HashMap<>((int) (size / 0.75f) + 1);
+            for (int i = 0; i < size; i++) {
                 DataField field = fieldsWithoutPartition.get(i);
                 boolean keyField = SpecialFields.isKeyField(field.name());
                 int id = keyField ? field.id() - KEY_FIELD_ID_START : field.id();
+                isKeyFields[i] = keyField;
+                targetIds[i] = id;
+                fieldMap.put(id, null);
+            }
+
+            for (DataField field : fields) {
+                int id = field.id();
+                if (fieldMap.containsKey(id)) {
+                    fieldMap.put(id, field);
+                }
+            }
+
+            List<DataField> trimmedFields = new ArrayList<>(fieldMap.size());
+            Map<Integer, Integer> positionMap = new HashMap<>((int) (fieldMap.size() / 0.75f) + 1);
+            for (int i = 0; i < size; i++) {
+                int id = targetIds[i];
                 // field in data schema
                 DataField f = fieldMap.get(id);
 
                 if (f != null) {
-                    if (positionMap.containsKey(id)) {
-                        map[i] = positionMap.get(id);
+                    Integer existingPosition = positionMap.get(id);
+                    if (existingPosition != null) {
+                        map[i] = existingPosition;
                     } else {
-                        map[i] = positionMap.computeIfAbsent(id, k -> trimmedFields.size());
+                        int newPosition = trimmedFields.size();
+                        positionMap.put(id, newPosition);
+                        map[i] = newPosition;
                         // If the target field is not key field, we remain what it is, because it
                         // may be projected. Example: the target field is a row type, but only read
                         // the few fields in it. If we simply trimmedFields.add(f), we will read
                         // more fields than we need.
-                        trimmedFields.add(keyField ? f : field);
+                        trimmedFields.add(isKeyFields[i] ? f : fieldsWithoutPartition.get(i));
                     }
                 } else {
                     throw new RuntimeException("Can't find field with id: " + id + " in fields.");
                 }
             }
 
-            return Pair.of(map, new RowType(trimmedFields));
+            return Pair.of(map, trimmedFields);
         }
 
         private List<DataField> readDataFields(
@@ -367,28 +502,33 @@ public class FormatReaderMapping {
                 List<DataField> expectedFields,
                 Set<Integer> selectedKeysFieldIds,
                 boolean nestedFieldEnabled) {
-            List<DataField> readDataFields = new ArrayList<>();
-            for (DataField dataField : allDataFields) {
-                expectedFields.stream()
-                        .filter(f -> f.id() == dataField.id())
-                        .findFirst()
-                        .ifPresent(
-                                field -> {
-                                    if (selectedKeysFieldIds.contains(field.id())) {
-                                        checkSelectedKeysDataField(dataField);
-                                        readDataFields.add(selectedKeysDataField(field, dataField));
-                                        return;
-                                    }
+            if (expectedFields.isEmpty()) {
+                return new ArrayList<>();
+            }
+            Map<Integer, DataField> expectedFieldsById =
+                    new HashMap<>((int) (expectedFields.size() / 0.75f) + 1);
+            for (DataField expectedField : expectedFields) {
+                expectedFieldsById.putIfAbsent(expectedField.id(), expectedField);
+            }
 
-                                    DataType prunedType =
-                                            pruneDataType(
-                                                    field.type(),
-                                                    dataField.type(),
-                                                    nestedFieldEnabled);
-                                    if (prunedType != null) {
-                                        readDataFields.add(dataField.newType(prunedType));
-                                    }
-                                });
+            List<DataField> readDataFields =
+                    new ArrayList<>(Math.min(allDataFields.size(), expectedFieldsById.size()));
+            for (DataField dataField : allDataFields) {
+                DataField field = expectedFieldsById.get(dataField.id());
+                if (field == null) {
+                    continue;
+                }
+                if (selectedKeysFieldIds.contains(field.id())) {
+                    checkSelectedKeysDataField(dataField);
+                    readDataFields.add(selectedKeysDataField(field, dataField));
+                    continue;
+                }
+
+                DataType prunedType =
+                        pruneDataType(field.type(), dataField.type(), nestedFieldEnabled);
+                if (prunedType != null) {
+                    readDataFields.add(dataField.newType(prunedType));
+                }
             }
             return readDataFields;
         }
@@ -416,24 +556,32 @@ public class FormatReaderMapping {
 
         private Set<Integer> selectedKeysFieldIds(
                 TableSchema tableSchema, List<DataField> expectedFields) {
-            CoreOptions options = CoreOptions.fromMap(tableSchema.options());
-            Map<Integer, DataField> tableFields = tableSchema.idToFieldMap();
-            Set<Integer> selectedKeysFieldIds = new HashSet<>();
+            CoreOptions options = null;
+            Map<Integer, DataField> tableFields = null;
+            Set<Integer> selectedKeysFieldIds = null;
             for (DataField expectedField : expectedFields) {
+                if (!MapSelectedKeysMetadataUtils.isMapSelectedKeysField(expectedField)) {
+                    continue;
+                }
+                if (tableFields == null) {
+                    options = CoreOptions.fromMap(tableSchema.options());
+                    tableFields = tableSchema.idToFieldMap();
+                }
                 DataField tableField = tableFields.get(expectedField.id());
-                if (MapSelectedKeysMetadataUtils.isMapSelectedKeysField(expectedField)
-                        && tableField != null
-                        && tableField.type() instanceof MapType) {
+                if (tableField != null && tableField.type() instanceof MapType) {
                     checkArgument(
                             options.mapStorageLayout(tableField.name())
                                     == MapStorageLayout.SHARED_SHREDDING,
                             "Selected-key MAP pushdown only supports top-level shared-shredding MAP field: %s.",
                             tableField.name());
                     validateSelectedKeyValueTypes(expectedField, tableField);
+                    if (selectedKeysFieldIds == null) {
+                        selectedKeysFieldIds = new HashSet<>();
+                    }
                     selectedKeysFieldIds.add(expectedField.id());
                 }
             }
-            return selectedKeysFieldIds;
+            return selectedKeysFieldIds == null ? Collections.emptySet() : selectedKeysFieldIds;
         }
 
         private void validateSelectedKeyValueTypes(DataField expectedField, DataField tableField) {

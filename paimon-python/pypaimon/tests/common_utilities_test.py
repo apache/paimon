@@ -16,14 +16,16 @@
 # under the License.
 
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import List, Optional
 
 import pytest
 
 from pypaimon.common.json_util import JSON, json_field, json_field_with_codec
 from pypaimon.common.memory_size import MemorySize
-from pypaimon.write import commit_options
+from pypaimon.execution.common import commit_options
 from pypaimon.common.options import ConfigOption, ConfigOptions, CoreOptions, Description, Options
+from pypaimon.common.options.options_utils import OptionsUtils
 from pypaimon.common.time_utils import parse_duration, parse_duration_nanos
 
 
@@ -39,6 +41,15 @@ def test_direct_and_fluent_options_share_conversion_and_defaults():
     assert commit_options.commit_timeout(CoreOptions.from_dict({"commit.timeout": "1500micro"})) == 2
 
 
+def test_option_enabled_preserves_strict_boolean_conversion():
+    assert OptionsUtils.is_enabled(" yes ")
+    assert not OptionsUtils.is_enabled("off")
+    assert not OptionsUtils.is_enabled(None)
+    assert not OptionsUtils.is_enabled("unknown")
+    with pytest.raises(ValueError):
+        OptionsUtils.convert_to_boolean("unknown")
+
+
 def test_table_options_use_one_map_and_keep_overrides_local():
     from pypaimon.table.table import TableOptions
 
@@ -49,6 +60,28 @@ def test_table_options_use_one_map_and_keep_overrides_local():
     local = options.copy()
     local.set(CoreOptions.BUCKET, 5)
     assert options() == {"bucket": "3", "scan.tag-name": "v1"}
+
+
+@pytest.mark.parametrize("value,millis", [
+    (timedelta(0), 0), (timedelta(seconds=3), 3000), (timedelta(days=1, milliseconds=250), 86_400_250),
+    (timedelta(microseconds=1500), 2), (timedelta(microseconds=2500), 2), (timedelta(microseconds=501500), 502),
+])
+def test_duration_option_round_trip(value, millis):
+    options = CoreOptions.from_dict({})
+    options.set(commit_options.COMMIT_TIMEOUT, value)
+    assert options.get(commit_options.COMMIT_TIMEOUT) == timedelta(milliseconds=millis)
+    assert commit_options.commit_timeout(options) == millis
+
+
+def test_timedelta_serialization_respects_option_type():
+    duration = ConfigOptions.key("delay").duration_type().no_default_value()
+    text = ConfigOptions.key("label").string_type().no_default_value()
+    options = Options({})
+    value = timedelta(microseconds=1500)
+    options.set(duration, value)
+    options.set(text, value)
+    assert parse_duration_nanos(options.to_map()["delay"]) == 1_500_000
+    assert options.get(text) == str(value)
 
 
 def test_python_file_size_defaults_and_overrides():

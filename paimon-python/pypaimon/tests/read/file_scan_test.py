@@ -23,12 +23,12 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.table.source.split import split_files
+from pypaimon.table.source.split import split_files, split_partition
 from pypaimon.tests.commit_utils import message_files
+from pypaimon.tests.table_utils import partition_rows, python_table
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
-from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon.table.source.plan import is_native_plan
@@ -115,8 +115,9 @@ def test_native_partition_predicate_is_bound_by_rust(table):
                side_effect=AssertionError('bound partition indices in Python')):
         scan = builder.with_partition_filter(selector).new_scan()
         assert scan._request.partition_filter is selector
-        assert [entry.spec for entry in scan.list_partition_entries()] == [{'pt': 'b'}]
-        assert builder.new_read().to_arrow(scan.plan())['id'].to_pylist() == [2]
+        plan = scan.plan()
+        assert [split.partition() for split in plan.splits()] == [{'pt': 'b'}]
+        assert builder.new_read().to_arrow(plan)['id'].to_pylist() == [2]
 
 
 def test_partition_metadata_ignores_result_transforms_and_never_loads_the_other_backend(table):
@@ -124,16 +125,16 @@ def test_partition_metadata_ignores_result_transforms_and_never_loads_the_other_
     builder = table.new_read_builder().with_projection(['id']).with_limit(0)
     scan = builder.new_scan().with_shard(0, 2)
     target = ('pypaimon.execution.python.read.table_scan.FileScanner' if isinstance(table, RustTable)
-              else 'pypaimon.execution.native.read.builder._native_read_builder')
+              else 'pypaimon.execution.native.rust_table.RustTable._native_table')
     with patch(target, side_effect=AssertionError('Entered the other execution backend')):
-        assert sorted(entry.spec['pt'] for entry in scan.list_partition_entries()) == ['a', 'b']
+        assert sorted(row['partition'] for row in partition_rows(table)) == ['pt=a', 'pt=b']
         assert builder.new_read().to_arrow(scan.plan()).num_rows == 0
 
 
 def test_metadata_ignores_query_only_shuffle_validation(table):
     _append(table, [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}])
     scan = table.new_read_builder().with_limit(1).new_scan().with_chunk_shuffle(1, 2)
-    assert sorted(entry.spec['pt'] for entry in scan.list_partition_entries()) == ['a', 'b']
+    assert sorted(row['partition'] for row in partition_rows(table)) == ['pt=a', 'pt=b']
     with pytest.raises(ValueError, match='chunk_shuffle cannot combine with limit'):
         scan.plan()
 
@@ -144,9 +145,9 @@ def test_scan_keeps_the_filter_captured_before_the_builder_is_reused(table):
     predicates = table.new_read_builder().new_predicate_builder()
     first = builder.with_partition_filter({'pt': 'b'}).new_scan()
     second = builder.with_partition_filter(None).with_filter(predicates.equal('pt', 'a')).new_scan()
-    assert [entry.spec for entry in first.list_partition_entries()] == [{'pt': 'b'}]
-    assert [entry.spec for entry in second.list_partition_entries()] == [{'pt': 'a'}]
-    assert [entry.spec for entry in first.list_partition_entries()] == [{'pt': 'b'}]
+    for scan, expected in [(first, 'b'), (second, 'a'), (first, 'b')]:
+        split, = scan.plan().splits()
+        assert split_partition(split).values == [expected]
 
 
 @pytest.mark.python_only
@@ -175,7 +176,7 @@ def test_incremental_facade_retains_level_zero(tmp_path):
     selected = table.copy({'incremental-between-timestamp': '0,9223372036854775807'})
     scan = selected.new_read_builder().new_scan()
     if isinstance(table, RustTable):
-        with patch('pypaimon.execution.native.read.plan.native_plan', side_effect=OSError('planning failed')):
+        with patch('pypaimon.execution.native.read.create_scan', side_effect=OSError('planning failed')):
             with pytest.raises(OSError, match='planning failed'):
                 scan.plan()
     plan = scan.plan()
@@ -185,35 +186,31 @@ def test_incremental_facade_retains_level_zero(tmp_path):
 
 def test_file_metadata_bridge_keeps_partition_sequence_and_path(table):
     messages = _append(table, [{'id': 1, 'pt': '甲🙂'}])
-    entry_message = messages[0]
-    execution = table.new_read_builder().new_scan()._execution
-    if isinstance(table, RustTable):
-        from pypaimon.execution.native.read.file_scan import manifest_entries
-        decoded, = manifest_entries(table, execution._file_scan().plan_files().files())
-    else:
-        decoded, = execution.plan_files()
-    assert decoded.partition.values == ['甲🙂'] and decoded.total_buckets == table.total_buckets
-    assert decoded.file.file_name == entry_message.written_files()[0].file_name
-    if isinstance(table, RustTable):
-        assert decoded.file.file_path == message_files(entry_message)[0].file_path
-    assert decoded.file.max_sequence_number == message_files(entry_message)[0].max_sequence_number
-    assert decoded.file.schema_id == message_files(entry_message)[0].schema_id
-
-
-def test_raw_metadata_never_falls_back_past_restricted_authorization(table):
+    written, = message_files(messages[0])
     scan = table.new_read_builder().new_scan()
-    scan._execution._query_auth_fn = object()
-    with patch.object(NativeTableScan, '_file_scan', side_effect=PermissionError('access denied')), \
+    split, = scan.plan().splits()
+    file, = split_files(split)
+    partition, = partition_rows(table)
+    assert split_partition(split).values == ['甲🙂']
+    assert partition['partition'] == 'pt=甲🙂'
+    assert partition['total_buckets'] == table.total_buckets
+    assert file.file_name == written.file_name
+    assert file.max_sequence_number == written.max_sequence_number
+    assert file.schema_id == written.schema_id
+    if isinstance(table, RustTable):
+        assert file.file_path == written.file_path
+
+
+@pytest.mark.python_only
+def test_catalog_partition_listing_checks_unrestricted_access_before_file_scan(table):
+    from pypaimon.execution.python.catalog.catalog import list_partitions_from_file_system
+
+    with patch('pypaimon.execution.python.read.auth_support.table_query_auth', return_value=object()), \
             patch('pypaimon.execution.python.read.table_scan.authorize', return_value=object()) as authorize, \
             patch.object(PythonTableScan, '_file_scanner', side_effect=AssertionError('Raw metadata leaked')):
-        if isinstance(table, RustTable):
-            with pytest.raises(PermissionError, match='access denied'):
-                scan.list_partition_entries()
-            authorize.assert_not_called()
-        else:
-            with pytest.raises(TableNoPermissionException):
-                scan.list_partition_entries()
-            assert authorize.call_args[0][2] is None
+        with pytest.raises(TableNoPermissionException):
+            list_partitions_from_file_system(table)
+        assert authorize.call_args[0][2] is None
 
 
 @pytest.mark.execution_defaults
@@ -243,11 +240,13 @@ def test_rest_raw_file_authorization_matches_both_backends(rest_catalog, policy)
         if policy == 'denied':
             denied = server._mock_response(ErrorResponse('TABLE', 'files', 'permission denied', 403), 403)
             stack.enter_context(patch.object(server, '_table_query_auth_handle', return_value=denied))
-        scan = table.new_read_builder().with_projection(['id']).new_scan()
-        for read in (scan.plan_all, scan.list_partition_entries):
+        for view in (table, python_table(table)):
+            scan = view.new_read_builder().with_projection(['id']).new_scan()
             if policy == 'unrestricted':
-                result = read()
-                assert len(result if isinstance(result, list) else result.splits()) == 1
+                assert len(scan.plan(all_files=True).splits()) == 1
             else:
                 with pytest.raises(Exception, match='[Pp]ermission|denied|unrestricted|403'):
-                    read()
+                    scan.plan(all_files=True)
+        # Native system reads reject query-auth tables even for unrestricted users.
+        with pytest.raises(NotImplementedError, match='query-auth.enabled'):
+            partition_rows(table)

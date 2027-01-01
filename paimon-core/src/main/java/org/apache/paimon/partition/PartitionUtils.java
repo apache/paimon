@@ -37,13 +37,22 @@ public class PartitionUtils {
 
     public static Pair<Pair<int[], RowType>, List<DataField>> trimPartitionFields(
             TableSchema dataSchema, List<DataField> dataFields) {
-        if (dataSchema.partitionKeys().isEmpty()) {
+        List<String> partitionKeys = dataSchema.partitionKeys();
+        if (partitionKeys.isEmpty()) {
+            return Pair.of(null, dataFields);
+        }
+        boolean hasPartitionField = false;
+        for (int i = 0; i < dataFields.size(); i++) {
+            if (partitionKeys.contains(dataFields.get(i).name())) {
+                hasPartitionField = true;
+                break;
+            }
+        }
+        if (!hasPartitionField) {
             return Pair.of(null, dataFields);
         }
         return getPartitionMapping2fieldsWithoutPartition(
-                dataSchema.partitionKeys(),
-                dataFields,
-                dataSchema.projectedLogicalRowType(dataSchema.partitionKeys()));
+                partitionKeys, dataFields, dataSchema.projectedLogicalRowType(partitionKeys));
     }
 
     public static Pair<int[], RowType> getPartitionMapping(

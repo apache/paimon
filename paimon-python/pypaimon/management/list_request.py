@@ -31,10 +31,14 @@ class _ListRequest:
 
     def __init__(self, principal: Optional[str], page_token: Optional[str], max_results: Optional[int]):
         self._principal = None if is_blank(principal) else PermissionAssignment.validate_principal(principal)
-        if max_results is not None and max_results <= 0:
-            raise ValueError("maxResults must be greater than 0.")
-        if max_results is not None and max_results > self.MAX_PAGE_SIZE:
-            raise ValueError("maxResults must be at most {}.".format(self.MAX_PAGE_SIZE))
+        if max_results is not None:
+            if isinstance(max_results, bool) or not isinstance(max_results, int):
+                raise ValueError("maxResults must be an integer.")
+            max_results = int(max_results)
+            if max_results <= 0:
+                raise ValueError("maxResults must be greater than 0.")
+            if max_results > self.MAX_PAGE_SIZE:
+                raise ValueError("maxResults must be at most {}.".format(self.MAX_PAGE_SIZE))
         self._page_token = page_token
         self._max_results = max_results
 

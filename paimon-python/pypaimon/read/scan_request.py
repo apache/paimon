@@ -39,4 +39,4 @@ class ScanRequest:
     row_slice: Optional[Tuple[int, int]] = None
     chunk_shuffle: Optional[Tuple[int, int]] = None
     global_index_result: Any = None
-    row_ranges: Optional[Union[Tuple[Tuple[int, int], ...], pa.Int64Array]] = None
+    row_ranges: Optional[Union[Tuple[Tuple[int, int], ...], pa.Int64Array, pa.ChunkedArray]] = None

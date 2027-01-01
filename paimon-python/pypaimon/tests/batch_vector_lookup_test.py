@@ -186,8 +186,10 @@ def test_index_batch_uses_shared_lookup(docs):
     calls = []
 
     def read(execution, result):
-        calls.append(result.results().cardinality() if hasattr(result, "results") else len(result))
-        return lookup(execution, result)
+        # A shared lookup can use unscored row ranges. Count the rows actually read.
+        rows = lookup(execution, result)
+        calls.append(rows.num_rows)
+        return rows
 
     with patch.object(ScanQuery, "_read_global_index_result", read):
         actual = query.to_list()

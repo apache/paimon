@@ -17,7 +17,7 @@
 
 """Native Variant projections retain the public InternalRow iterator contract."""
 
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pyarrow as pa
 import pytest
@@ -28,7 +28,7 @@ from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.execution.native.read.table_read import native_read
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.read.table_read import PythonTableRead
-from pypaimon.common.read_support import _add_row_kind_to_schema
+from pypaimon.common.read_projection import _add_row_kind_to_schema
 from pypaimon.table.row.row_kind import RowKind
 
 
@@ -78,7 +78,7 @@ def variant_table(tmp_path, request):
             writer.close()
             commit.close()
     with patch.object(PythonTableRead, 'read_rows', side_effect=AssertionError('Python fallback')), \
-            patch.object(PythonTableRead, 'to_arrow_batch_reader', side_effect=AssertionError('Python fallback')):
+            patch.object(PythonTableRead, '_arrow_reader', side_effect=AssertionError('Python fallback')):
         yield table
 
 
@@ -142,11 +142,13 @@ def test_variant_iterator_propagates_strict_cast_errors(variant_builder):
 
 def variant_read_failure(failure):
     if failure == 'setup':
-        return patch('pypaimon.execution.native.read.builder._native_read_builder',
+        return patch('pypaimon.execution.native.rust_table.RustTable._native_table',
                      side_effect=RuntimeError('Native setup failed'))
     if failure == 'unsupported_split':
-        return patch('pypaimon.execution.native.read.split_adapter.read_split',
-                     side_effect=RuntimeError('Unsupported native split'))
+        # Native split lists reach the SDK directly, including Torch row-ID reads.
+        return patch.multiple('pypaimon_rust.TableRead',
+                              read_arrow=Mock(side_effect=RuntimeError('Unsupported native split')),
+                              read_row_ids=Mock(side_effect=RuntimeError('Unsupported native split')))
     raise ValueError(failure)
 
 

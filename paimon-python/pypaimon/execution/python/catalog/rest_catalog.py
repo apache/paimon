@@ -20,7 +20,8 @@ from copy import deepcopy
 from typing import Any, Callable, Dict, List, Optional, Union
 
 from pypaimon.execution.python.common import table_options as py_options
-from pypaimon.catalog.metadata import GetTagResponse, PagedList, Partition, SemanticView, SemanticViewDefinition
+from pypaimon.catalog.metadata import (
+    GetTagResponse, PagedList, Partition, PartitionStatistics, SemanticView, SemanticViewDefinition, TableSnapshot)
 from pypaimon.execution.python.rest.api_response import ErrorResponse, GetTableResponse
 from pypaimon.execution.python.rest.model import CreateModelRequest
 from pypaimon.execution.python.rest.rest_api import RESTApi
@@ -69,8 +70,6 @@ from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.execution.python.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot import Snapshot
-from pypaimon.snapshot.snapshot_commit import PartitionStatistics
-from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.execution.python.table.format.format_table import FormatTable, Format
 from pypaimon.execution.python.table.iceberg.iceberg_table import IcebergTable
 from pypaimon.table.instant import Instant

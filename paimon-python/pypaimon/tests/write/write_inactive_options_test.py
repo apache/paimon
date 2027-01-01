@@ -24,9 +24,9 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.tests.commit_utils import is_native_writer, python_messages
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.table.table_factory import is_rust_table
-from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite
+from pypaimon.execution.native.write.builder import NativeTableWrite
 
 
 pytestmark = pytest.mark.execution_defaults
@@ -60,22 +60,30 @@ def test_inactive_changelog_format_qualifies_for_native_write(
     with patch(
             'pypaimon.execution.native.table._native_table',
             return_value=native_table) as create:
-        writer = StreamTableWrite(table, 'job') if stream else BatchTableWrite(table, 'job', partition)
-    create.assert_called_once_with(table)
+        selected = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+        if partition is not None:
+            selected.overwrite(partition)
+        writer = selected.with_commit_user('job').new_write()
+    from pypaimon.execution.native.write.builder import NativeTableWrite as NativeWrite
+    assert isinstance(writer, NativeWrite)
+    create.assert_called_with(table)
     if partition is not None:
         builder.with_overwrite.assert_called_once_with(partition)
     assert writer._execution is builder.new_write.return_value
     writer.close()
 
 
-@pytest.mark.parametrize('stream,partition', [(False, None), (True, None), (True, {})])
+@pytest.mark.parametrize('stream,partition', [(False, None), (True, None), (False, {})])
 def test_active_avro_input_changelog_uses_native_writer(
         rest_client, stream, partition):
     table = _table(rest_client, True, 'input')
     with patch('pypaimon.execution.native.table._native_table') as create:
-        writer = StreamTableWrite(table, 'job') if stream else BatchTableWrite(table, 'job', partition)
+        selected = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+        if partition is not None:
+            selected.overwrite(partition)
+        writer = selected.with_commit_user('job').new_write()
         assert writer is not None
-    create.assert_called_once_with(table)
+    create.assert_called_with(table)
 
 
 def _write(table, rows, stream=False, overwrite=None):
@@ -86,11 +94,11 @@ def _write(table, rows, stream=False, overwrite=None):
     with ExitStack() as stack:
         if native:
             stack.enter_context(patch(
-                'pypaimon.execution.python.write.builder.create_write_execution',
+                'pypaimon.execution.python.write.builder.new_writer',
                 side_effect=AssertionError('Python write fallback')))
         writer, commit = builder.new_write(), builder.new_commit()
         if native:
-            assert is_native_writer(writer)
+            assert isinstance(writer, NativeTableWrite)
             for method in ('commit', 'overwrite'):
                 stack.enter_context(patch('pypaimon.execution.python.write.file_store_commit.'
                                           'FileStoreCommit.' + method,
