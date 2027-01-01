@@ -38,28 +38,25 @@ blob_as_descriptor = False
 
 
 class NativeReadBuilder(ReadBuilder):
-    reader_type = staticmethod(new_reader)
     schema_for_fields = staticmethod(schema_for_fields)
 
     scan_stats = staticmethod(ScanStats.from_native)
 
     def new_scan(self):
-        self._validate_map_key_filter()
         builder = new_read_builder(
-            self.table, predicate=self._predicate, limit=self._limit, update_read=self._update_read)
+            self.table, predicate=self._validated_filter(), limit=self._limit, update_read=self._update_read)
         if self._read_type is not None:
             builder.with_projection([field.name for field in self._read_type])
         if isinstance(self._partition_filter, dict):
             builder.with_partition_filter(spec=self._partition_filter)
         elif self._partition_filter is not None:
             builder.with_partition_filter(self._partition_filter)
-        # Capture only the portable builder inputs. Rust owns mutable scan selectors.
+        # Internal point lookups also support row-tracked append tables.
+        if self._row_ranges is not None:
+            builder.with_row_ranges(self._row_ranges)
         context = copy(self)
         context._row_ranges = None
-        scan = builder.new_scan(context=context)
-        if self._row_ranges is not None:
-            scan.with_row_ranges(self._row_ranges)
-        return scan
+        return builder.new_scan(context=context)
 
     def index_result(self, result):
         from pypaimon.execution.native.read.search_result import to_native_index_result
@@ -77,13 +74,10 @@ class NativeReadBuilder(ReadBuilder):
 
 
 class NativeStreamReadBuilder(StreamReadBuilder):
-    reader_type = staticmethod(new_reader)
-
     def new_streaming_scan(self):
         from pypaimon.execution.native import runtime
-        self._validate_map_key_filter()
         try:
-            builder = new_read_builder(self.table, predicate=self._predicate)
+            builder = new_read_builder(self.table, predicate=self._validated_filter())
             scan = builder.with_read_type(self._read_type).new_stream_scan()
             scan.poll_interval = self._poll_interval_ms / 1000.0
             if self._bucket_filter is not None:

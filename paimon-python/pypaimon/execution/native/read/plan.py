@@ -20,15 +20,16 @@
 
 def restore_scan(builder, ranges, result, shuffle, shard, row_slice):
     """Recreate a worker-local SDK scan with the captured selectors."""
-    scan = builder.new_scan()
     if ranges is not None:
-        scan.with_row_ranges(ranges)
+        builder._with_row_ids(ranges)
+    scan = builder.new_scan()
     if result is not None:
         scan.with_global_index_result(result)
     if shuffle is not None:
-        scan.with_chunk_shuffle(int(shuffle[0]), shuffle[1])
+        from decimal import Decimal
+        scan.with_chunk_shuffle(int(Decimal(shuffle[0])), shuffle[1])
     if shard is not None:
-        scan.with_shard(*shard)
+        scan.with_shard(*shard[:2], balanced=shard[2])
     if row_slice is not None:
         scan.with_slice(*row_slice)
     return scan

@@ -50,6 +50,40 @@ def test_native_read_and_scan_reuse_sdk_handles(tmp_path):
     assert read.to_arrow(scan.plan()).num_rows == 2
 
 
+@pytest.mark.parametrize("balanced,counts", [(True, [1, 2]), (False, [0, 3])])
+def test_native_worker_preserves_shard_mode(tmp_path, balanced, counts):
+    builder = _table(tmp_path, True).new_read_builder()
+    read = builder.new_read()
+    sizes = []
+    for index in range(2):
+        scan = builder.new_scan().with_shard(index, 2, balanced=balanced)
+        restored = pickle.loads(pickle.dumps(scan))
+        rows = read.to_arrow(scan.plan())
+        assert read.to_arrow(restored.plan()).equals(rows)
+        sizes.append(rows.num_rows)
+    assert sorted(sizes) == counts
+
+
+@pytest.mark.parametrize('native', [False, True])
+def test_rejected_selection_keeps_previous_shuffle(tmp_path, native):
+    table = _table(tmp_path, native, options={
+        'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'bucket': '-1'})
+    builder = table.new_read_builder()
+    scan = builder.new_scan().with_chunk_shuffle(10 ** 5000, 1)
+    read = builder.new_read()
+    expected = read.to_arrow(scan.plan())
+    with pytest.raises(ValueError, match='seed'):
+        scan.with_chunk_shuffle(True, 1)
+    with pytest.raises(ValueError, match='chunk_size'):
+        scan.with_chunk_shuffle(7, 2 ** 63)
+    with pytest.raises(ValueError, match='chunk_shuffle'):
+        scan.with_row_ranges([(0, 0)])
+    with pytest.raises(ValueError, match='chunk_shuffle'):
+        scan.with_slice(0, 1)
+    assert read.to_arrow(scan.plan()).equals(expected)
+    assert read.to_arrow(pickle.loads(pickle.dumps(scan)).plan()).equals(expected)
+
+
 @pytest.fixture
 def table(tmp_path):
     return _table(tmp_path, native=False)
@@ -551,6 +585,16 @@ def test_table_scan_validates_selection_for_each_table_type(tmp_path, native):
     table = _table(tmp_path / 'tracked', native, options={'row-tracking.enabled': 'true', 'bucket': '-1'})
     with pytest.raises(ValueError, match='data evolution'):
         table.new_read_builder().new_scan().with_row_ranges([Range(0, 1)])
+
+
+def test_native_row_id_lookup_survives_worker_transfer_on_append_table(tmp_path):
+    table = _table(tmp_path, True, options={'row-tracking.enabled': 'true'})
+    builder = table.new_read_builder().with_projection(['id'])
+    scan = builder._with_row_ids(pa.chunked_array([[0], [2]], type=pa.int64())).new_scan()
+    builder._with_row_ids(pa.array([1], type=pa.int64()))
+    read = builder.new_read()
+    assert read.to_arrow(pickle.loads(pickle.dumps(scan)).plan()).to_pydict() == {'id': [1, 3]}
+    assert read.to_arrow(builder.new_scan().plan()).to_pydict() == {'id': [2]}
 
 
 def test_point_reads_reuse_native_reader_and_restore_it_on_worker(tmp_path):

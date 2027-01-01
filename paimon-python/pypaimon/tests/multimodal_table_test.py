@@ -1646,11 +1646,8 @@ class MultimodalTableTest(unittest.TestCase):
             captured["kwargs"] = kwargs
             return sentinel
 
-        with patch(
-            "pypaimon.execution.python.read.table_read.PythonReader.to_torch",
-            autospec=True,
-            side_effect=fake_to_torch,
-        ):
+        reader_type = type(table.raw_table.new_read_builder().new_read())
+        with patch.object(reader_type, "to_torch", new=fake_to_torch):
             result = table.scan().select(
                 ["episode_id", "video"]
             ).to_torch(

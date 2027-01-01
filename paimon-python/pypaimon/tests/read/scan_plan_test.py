@@ -182,7 +182,9 @@ class PlanTest(unittest.TestCase):
         fake_df.Split = type('Split', (), {'serialize': lambda self: b''})
         fake_df.TableScan = type('TableScan', (), {'with_global_index_result': lambda self, result: self})
         fake_mod = ModuleType('pypaimon_rust')
-        from pypaimon_rust import TableSchema as NativeTableSchema, TableType
+        from pypaimon_rust import TableRead, TableScan, TableSchema as NativeTableSchema, TableType
+        fake_mod.TableRead = TableRead
+        fake_mod.TableScan = TableScan
         fake_mod.TableSchema = NativeTableSchema
         fake_mod.TableType = TableType
         fake_mod.GlobalIndexResult = type("GlobalIndexResult", (), {})

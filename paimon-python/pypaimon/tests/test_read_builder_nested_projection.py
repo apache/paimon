@@ -30,6 +30,7 @@ from pypaimon.ray.split_provider import (
     CatalogSplitProvider, PreResolvedSplitProvider)
 from pypaimon.common.read_projection import OutputProjection
 from pypaimon.execution.python.read.table_read import PythonReader as TableRead
+from pypaimon.execution.native import read as native_read
 from pypaimon.execution.native.read import NativeReadBuilder as ReadBuilder
 from pypaimon.execution.native.read import NativeStreamReadBuilder as StreamReadBuilder
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
@@ -106,6 +107,7 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
             DataField(0, 'id', AtomicType('INT')),
             DataField(1, 'payload', AtomicType('VARIANT')),
         ]
+        table._read = native_read
         table.new_read_builder.side_effect = lambda: ReadBuilder(table)
         table.options.get.return_value = False
         expressions = {
@@ -214,6 +216,7 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
         ]
         table.options.get.return_value = False
 
+        table._read = native_read
         table.new_read_builder.side_effect = lambda: ReadBuilder(table)
         for projection, column, sources in (
             ({'x': 'try_variant_get("payload.dot", "$.ratio", "float")'},

@@ -39,7 +39,6 @@ _Builder = TypeVar('_Builder', bound='_ReadOptions')
 class _ReadOptions:
     """Row filtering, projection and reader creation shared by batch and streaming reads."""
 
-    reader_type: type
     _include_row_kind = False
     _update_read = False
     _limit: Optional[int] = None
@@ -51,12 +50,9 @@ class _ReadOptions:
         self._output_projection: Optional[OutputProjection] = None
 
     def with_filter(self: _Builder, predicate: Union[str, Predicate]) -> _Builder:
-        """Set the row filter from a Predicate or a SQL-like WHERE string.
+        """Filter rows by Predicate or SQL WHERE expression. An empty string clears the filter.
 
-        A string is parsed against the table schema. Supported syntax:
-        ``=, !=, <>, <, <=, >, >=, IS [NOT] NULL, [NOT] IN, [NOT] BETWEEN,
-        LIKE`` combined with ``AND``/``OR`` and parentheses; see
-        :mod:`pypaimon.common.where_parser`. An empty string clears the filter.
+        See :mod:`pypaimon.common.where_parser` for supported operators and syntax.
         """
         self._predicate = normalize_filter(predicate, self.table.fields)
         return self
@@ -65,48 +61,39 @@ class _ReadOptions:
         self: _Builder,
         projection: Union[List[str], Dict[str, str]],
     ) -> _Builder:
-        """Project columns, nested ROW fields, MAP values or VARIANT expressions.
+        """Select columns, nested ROW fields and MAP keys by name.
 
-        Lists retain column, nested ROW and MAP-key projection semantics.
-        A mapping assigns output names to source columns or float32
-        ``variant_get`` / ``try_variant_get`` expressions. Variant
-        expressions require native reading.
+        A mapping assigns output aliases to columns or to native float32
+        ``variant_get`` and ``try_variant_get`` expressions.
         """
-        return self._set_projection(*parse_projection(self.table, projection))
+        return self.with_read_type(*parse_projection(self.table, projection))
 
-    def with_read_type(self: _Builder, read_type: List[DataField]) -> _Builder:
-        """Set one complete reader request, resetting the result projection."""
-        return self._set_projection(read_type)
-
-    def _set_projection(self: _Builder, read_type, output_projection=None) -> _Builder:
+    def with_read_type(self: _Builder, read_type: List[DataField],
+                       output_projection: Optional[OutputProjection] = None) -> _Builder:
+        """Replace the complete reader request, including any output mapping."""
         self._read_type = tuple(read_type) if read_type is not None else None
         self._output_projection = output_projection
         return self
 
     def read_type(self) -> List[DataField]:
-        """Return the structured reader request, preserving source field IDs.
-
-        Nested ROWs are pruned in place. Selected MAP keys and VARIANT
-        extractions use field-description metadata, as in Java. Result aliases
-        and flat list-projection outputs are applied separately by TableRead.
-        """
+        """Return source fields with their original IDs, before output aliasing and flattening."""
         return list(self.table.fields if self._read_type is None else self._read_type)
 
     def new_predicate_builder(self) -> PredicateBuilder:
         return ReadPredicateBuilder.for_projection(self.table, self._read_type, self._output_projection)
 
-    def _validate_map_key_filter(self):
+    def _validated_filter(self, *, reading=False):
         if isinstance(self._predicate, Predicate):
             validate_map_key_filter(self.table, self._predicate, self._output_projection)
+            if reading:
+                validate_predicate_paths(self._predicate, self._output_projection)
+        return self._predicate
 
     def new_read(self) -> source.TableRead:
         """Create a reader with this builder's current settings."""
-        self._validate_map_key_filter()
-        if isinstance(self._predicate, Predicate):
-            validate_predicate_paths(self._predicate, self._output_projection)
-        return self.reader_type(
+        return self.table._read.reader_type(
             table=self.table,
-            predicate=self._predicate,
+            predicate=self._validated_filter(reading=True),
             read_type=self.table.fields if self._read_type is None else self.read_type(),
             output_projection=self._output_projection,
             include_row_kind=self._include_row_kind,
@@ -122,11 +109,9 @@ class ReadBuilder(_ReadOptions, source.ReadBuilder):
     _row_ranges = None
 
     def with_partition_filter(self, partition_filter: Optional[Union[Predicate, dict]]) -> 'ReadBuilder':
-        """Replace scan-only partition selection; None restores derived pruning.
+        """Restrict scan partitions independently of the row filter.
 
-        A dictionary maps partition names to values, for example {"pt": "10"}.
-        An empty dictionary clears the selector. Only partition fields are allowed.
-        Ordinary row predicates remain independent and are checked by the reader.
+        A dict selects partition values, {} clears the selector and None restores derived pruning.
         """
         self._partition_filter = partition_selector(self.table, partition_filter)
         return self
@@ -169,12 +154,7 @@ class StreamReadBuilder(_ReadOptions, ABC):
         return self
 
     def with_include_row_kind(self, include: bool = True) -> 'StreamReadBuilder':
-        """Include row kind column (_row_kind) in the output.
-
-        When enabled, the output will include a _row_kind column as the first
-        column with values: +I (insert), -U (update before), +U (update after),
-        -D (delete).
-        """
+        """Prepend _row_kind with +I, -U, +U or -D for each change."""
         self._include_row_kind = include
         return self
 

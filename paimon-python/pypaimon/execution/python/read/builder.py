@@ -31,8 +31,6 @@ blob_as_descriptor = True
 
 
 class PythonReadBuilder(ReadBuilder):
-    reader_type = PythonReader
-
     def _with_row_ids(self, ids):
         if self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
             return super()._with_row_ids(ids)
@@ -47,22 +45,18 @@ class PythonReadBuilder(ReadBuilder):
     def new_scan(self):
         from pypaimon.execution.python.read.scan_config import validate_scan_options
         validate_scan_options(self.table)
-        self._validate_map_key_filter()
         return PythonTableScan(
-            self.table, read_predicate=self._predicate, read_limit=self._limit, update_read=self._update_read,
+            self.table, read_predicate=self._validated_filter(), read_limit=self._limit, update_read=self._update_read,
             partition_filter=self._partition_filter, row_ranges=self._row_ranges, read_type=self._read_type)
 
 
 class PythonStreamReadBuilder(StreamReadBuilder):
-    reader_type = PythonReader
-
     def new_streaming_scan(self):
         from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
-        self._validate_map_key_filter()
         if self.table.options.get(CoreOptions.SCAN_MODE) == StartupMode.LATEST_DELTA:
             raise ValueError("scan.mode 'latest-delta' is only supported for batch reads.")
         return AsyncStreamingTableScan(
-            self.table, predicate=self._predicate, read_type=self.read_type(),
+            self.table, predicate=self._validated_filter(), read_type=self.read_type(),
             poll_interval_ms=self._poll_interval_ms, bucket_filter=self._bucket_filter,
             consumer_id=self._consumer_id)
 

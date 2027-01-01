@@ -31,8 +31,11 @@ class RustTable(Table):
 
     def __init__(self, file_io, identifier, table_path, table_schema, *,
                  catalog_loader=None, table_type=None, native=None):
-        from pypaimon_rust import TableType
+        from pypaimon_rust import TableRead, TableScan, TableType
+        from pypaimon.table import source
 
+        source.TableScan.register(TableScan)
+        source.TableRead.register(TableRead)
         self.catalog_loader = catalog_loader
         self.table_type = table_type or TableType(table_schema.options.get('type', TableType.TABLE))
         if native is not None and table_schema.options.get('query-auth.enabled', 'false') not in ('true', 'false'):

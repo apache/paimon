@@ -204,10 +204,8 @@ class SimpleTableTest(unittest.TestCase):
         # Try to read from a non-existing tag
         table_with_tag = table.copy({CoreOptions.SCAN_TAG_NAME.key(): "non-existing"})
         read_builder = table_with_tag.new_read_builder()
-        table_scan = read_builder.new_scan()
-
         with self.assertRaises(ValueError) as context:
-            table_scan.plan()
+            read_builder.new_scan().plan()
 
         self.assertIn("non-existing", str(context.exception))
         self.assertIn("doesn't exist", str(context.exception))

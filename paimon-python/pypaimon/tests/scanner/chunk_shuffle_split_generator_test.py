@@ -757,9 +757,8 @@ class ChunkShuffleCompatibilityTest(unittest.TestCase):
     def test_pk_table_rejected(self):
         table = self._pk_table('cs_pk')
         scan = table.new_read_builder().new_scan()
-        scan.with_chunk_shuffle(seed=1, chunk_size=100)
         with self.assertRaisesRegex(ValueError, "only supports append tables"):
-            scan.plan()
+            scan.with_chunk_shuffle(seed=1, chunk_size=100).plan()
 
     def test_dv_table_supported(self):
         table = self._append_table('cs_dv', options={'deletion-vectors.enabled': 'true'})
@@ -770,16 +769,16 @@ class ChunkShuffleCompatibilityTest(unittest.TestCase):
     def test_with_slice_then_chunk_shuffle_rejected(self):
         table = self._append_table('cs_slice')
         scan = table.new_read_builder().new_scan()
-        scan.with_slice(0, 100).with_chunk_shuffle(seed=1, chunk_size=100)
-        with self.assertRaisesRegex(ValueError, "with_slice|row-position selection"):
-            scan.plan()
+        scan.with_slice(0, 100)
+        with self.assertRaisesRegex(ValueError, "with_slice|positional selection"):
+            scan.with_chunk_shuffle(seed=1, chunk_size=100)
+        self.assertEqual(scan.row_slice, (0, 100))
 
     def test_limit_with_chunk_shuffle_rejected(self):
         table = self._append_table('cs_limit')
         scan = table.new_read_builder().with_limit(50).new_scan()
-        scan.with_chunk_shuffle(seed=1, chunk_size=100)
         with self.assertRaisesRegex(ValueError, "limit"):
-            scan.plan()
+            scan.with_chunk_shuffle(seed=1, chunk_size=100).plan()
 
     def test_invalid_chunk_size(self):
         table = self._append_table('cs_invalid')
@@ -796,9 +795,8 @@ class ChunkShuffleCompatibilityTest(unittest.TestCase):
         rb = table.new_read_builder()
         col_pred = rb.new_predicate_builder().equal('id', 5)
         rb = rb.with_filter(col_pred)
-        scan = rb.new_scan().with_chunk_shuffle(seed=1, chunk_size=10)
         with self.assertRaisesRegex(ValueError, "partition (keys|predicates)"):
-            scan.plan()
+            rb.new_scan().with_chunk_shuffle(seed=1, chunk_size=10).plan()
 
     def test_partition_predicate_allowed(self):
         # Filter is partition-only → must succeed and read only the
@@ -1237,11 +1235,10 @@ class DataEvolutionChunkShuffleEndToEndTest(unittest.TestCase):
 
     def test_row_ranges_with_chunk_shuffle_rejected(self):
         table, _ = self._create_de_table('cs_de_row_ranges')
-        scan = table.new_read_builder().new_scan() \
-            .with_row_ranges([Range(0, 0)]) \
-            .with_chunk_shuffle(seed=1, chunk_size=10)
+        scan = table.new_read_builder().new_scan().with_row_ranges([Range(0, 0)])
         with self.assertRaisesRegex(ValueError, "row ranges"):
-            scan.plan()
+            scan.with_chunk_shuffle(seed=1, chunk_size=10)
+        self.assertEqual(list(scan.row_ranges), [(0, 0)])
 
     def test_deterministic_plan_across_calls(self):
         table, pa_schema = self._create_de_table('cs_de_determinism')

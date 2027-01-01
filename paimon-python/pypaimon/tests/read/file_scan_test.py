@@ -132,10 +132,10 @@ def test_partition_metadata_ignores_result_transforms_and_never_loads_the_other_
 
 def test_metadata_ignores_query_only_shuffle_validation(table):
     _append(table, [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}])
-    scan = table.new_read_builder().with_limit(1).new_scan().with_chunk_shuffle(1, 2)
-    assert sorted(row['partition'] for row in partition_rows(table)) == ['pt=a', 'pt=b']
+    scan = table.new_read_builder().with_limit(1).new_scan()
     with pytest.raises(ValueError, match='chunk_shuffle cannot combine with limit'):
-        scan.plan()
+        scan.with_chunk_shuffle(1, 2).plan()
+    assert sorted(row['partition'] for row in partition_rows(table)) == ['pt=a', 'pt=b']
 
 
 def test_scan_keeps_the_filter_captured_before_the_builder_is_reused(table):

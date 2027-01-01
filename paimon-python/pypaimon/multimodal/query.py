@@ -454,7 +454,7 @@ class ScanQuery:
             else:
                 scalar_indices.append(len(columns))
             columns.append((alias, path))
-        read_builder._set_projection(*project_columns(fields, columns))
+        read_builder.with_read_type(*project_columns(fields, columns))
         return scalar_indices, blob_indices
 
     def _coerce_predicate(self, predicate, method):

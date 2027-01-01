@@ -81,6 +81,10 @@ class PythonTableScan(source.TableScan):
         return {f.name: getattr(self, f.name) for f in fields(self)}
 
     def _configure(self, **options):
+        if (options.get("chunk_shuffle", self.chunk_shuffle) is not None and
+                any(options.get(key, getattr(self, key)) is not None
+                    for key in ("row_slice", "row_ranges", "global_index_result"))):
+            raise ValueError("chunk_shuffle cannot combine with row ranges, global index results or with_slice")
         vars(self).update(options)
         return self
 
@@ -121,10 +125,10 @@ class PythonTableScan(source.TableScan):
         return self._configure(row_ranges=row_ranges)
 
     def with_chunk_shuffle(self, seed: int, chunk_size: int):
-        if not isinstance(seed, int):
+        if not isinstance(seed, int) or isinstance(seed, bool):
             raise ValueError("chunk_shuffle seed must be an int")
-        if not isinstance(chunk_size, int) or chunk_size <= 0:
-            raise ValueError("chunk_shuffle chunk_size must be a positive int")
+        if not isinstance(chunk_size, int) or not 0 < chunk_size < 2 ** 63:
+            raise ValueError("chunk_shuffle chunk_size must be a positive int within int64")
         return self._configure(chunk_shuffle=(seed, chunk_size))
 
     _file_scanner_cache = None
