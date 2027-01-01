@@ -217,3 +217,10 @@ The latest schema defines the current table, while existing snapshots and data f
 reference earlier schema IDs. Retain schema files that are needed to interpret existing data.
 Use the supported [Flink schema changes](../../flink/sql-alter) or
 [Spark schema changes](../../spark/sql-alter) instead of editing schema JSON directly.
+
+When `disable-explicit-type-casting` is `true`, Paimon rejects column type changes that
+shorten character or binary strings or reduce timestamp precision within the same type family.
+A change from one `DECIMAL` type to another must preserve space for both the integer and
+fractional digits. For example, `DECIMAL(9, 3)` can widen to `DECIMAL(10, 4)`. Changing it to
+`DECIMAL(10, 5)` would leave only five integer digits, so Paimon rejects the change. Enabling
+the option does not affect reads of previously committed schemas.
