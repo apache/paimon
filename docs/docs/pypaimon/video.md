@@ -66,10 +66,10 @@ PyPaimon remuxes raw H.264/H.265 streams to a temporary MP4 without re-encoding
 to build `moov`. Some frame rates also require a temporary local copy of the
 input.
 
-Automatic raw HEVC import infers display order from packets by default and
-assumes one frame per packet. Invalid timing can trigger a second read to
-decode the source. Packet checks can miss corruption. Set `validate_frames=True`
-to decode and check every frame during automatic raw HEVC import.
+Automatic raw HEVC import assumes one frame per packet and may reread the
+source if frame order is unclear. Packet checks can miss corruption.
+Set `validate_frames=True` to decode every frame during automatic import.
+MP4 and raw H.264 always decode every frame.
 
 Configure remote credentials on the connection and keep the source unchanged
 during import. To supply frame metadata yourself, pass `frames` as shown below.

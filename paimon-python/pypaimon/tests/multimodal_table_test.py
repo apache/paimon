@@ -891,16 +891,29 @@ class MultimodalTableTest(unittest.TestCase):
                 table.add_video(path, source_fps=30)
         self.assertIsNone(table.raw_table.snapshot_manager().get_latest_snapshot())
 
-    def test_validate_frames_requires_automatic_raw_hevc_import(self):
+    def test_mp4_and_raw_h264_always_decode_frames(self):
+        from pypaimon.multimodal import video
+
+        for validate in (False, True):
+            with self.subTest(validate=validate):
+                mp4 = self._auto_video_table("mp4_%d" % validate)
+                with patch.object(video, "_inspect_video_frames", wraps=video._inspect_video_frames) as inspect:
+                    mp4.add_video(self._auto_video_file(), validate_frames=validate)
+                    inspect.assert_called_once()
+                h264 = self._auto_video_table("raw_h264_%d" % validate)
+                with patch.object(video, "_hevc_packets", wraps=video._hevc_packets) as decode:
+                    h264.add_video(self._raw_h264_file(), source_fps=30, validate_frames=validate)
+                    decode.assert_called_once()
+
+    def test_validate_frames_with_supplied_frames(self):
         table = self._auto_video_table()
-        path = self._auto_video_file(tuple(range(24)))
-        rows = [dict(frame_index=i, timestamp=i / 30, episode_id=1) for i in range(25)]
-        for validate in (True, False):
-            for options in ({}, {"frames": rows}, {"frames": rows, "source_fps": 30}):
-                with self.subTest(validate=validate, options=list(options)):
-                    with self.assertRaisesRegex(ValueError, "validate_frames"):
-                        table.add_video(path, validate_frames=validate, **options)
+        path = self._auto_video_file()
+        rows = [dict(frame_index=i, timestamp=i / 10, episode_id=1) for i in range(5)]
+        with self.assertRaisesRegex(ValueError, "validate_frames"):
+            table.add_video(path, rows, validate_frames=True)
         self.assertIsNone(table.raw_table.snapshot_manager().get_latest_snapshot())
+        table.add_video(path, rows, validate_frames=False)
+        self.assertEqual(5, len(table.scan().to_list()))
 
     def test_auto_video_raw_hevc_frame_count_mismatch(self):
         from unittest.mock import MagicMock
@@ -932,7 +945,7 @@ class MultimodalTableTest(unittest.TestCase):
             create.assert_not_called()
         with patch.object(factory, "create") as create:
             with self.assertRaisesRegex(ValueError, "validate_frames"):
-                table.add_video("video.mp4", validate_frames=False)
+                table.add_video("video.mp4", validate_frames=0)
             with self.assertRaisesRegex(ValueError, "validate_frames"):
                 table.add_video("video.h265", source_fps=30, validate_frames="false")
             for fps in [0, -1, True, "30", float("nan"), float("inf"), 1e20]:

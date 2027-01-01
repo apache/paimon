@@ -554,8 +554,6 @@ def _prepare_video_import(table, video, source_fps, validate_frames):
     from pypaimon.multimodal.blob_read import open_blob
     from pypaimon.table.row.blob import BlobDescriptor
 
-    if validate_frames is not None and (source_fps is None or not isinstance(validate_frames, bool)):
-        raise ValueError("validate_frames requires source_fps and must be a boolean.")
     time_base = _raw_video_time_base(source_fps) if source_fps is not None else None
     _require_video_av()
     source_path = local_path(video.uri) if _is_local_path(video.uri) else None
