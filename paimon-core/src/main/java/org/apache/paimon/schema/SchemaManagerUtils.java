@@ -327,6 +327,11 @@ final class SchemaManagerUtils {
                                             field.generationExpression());
                             newFields.set(i, newField);
                             if (rename.fieldNames().length == 1) {
+                                // Follow the field before a later change can reuse its old name.
+                                newOptions.replace(
+                                        CoreOptions.ROWKIND_FIELD.key(),
+                                        fieldName,
+                                        rename.newName());
                                 moveStatsMode(rename, newOptions, statsModeSources);
                             }
                             return;

@@ -32,6 +32,7 @@ import org.apache.paimon.options.ConfigOption;
 import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
+import org.apache.paimon.table.sink.RowKindGenerator;
 import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.types.ArrayType;
@@ -42,6 +43,7 @@ import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.DoubleType;
 import org.apache.paimon.types.IntType;
 import org.apache.paimon.types.MapType;
+import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VarCharType;
 import org.apache.paimon.types.VariantType;
@@ -909,6 +911,34 @@ public class SchemaManagerTest {
         assertThat(latest.get().options())
                 .doesNotContainKey("fields.metrics.map.storage-layout")
                 .containsEntry("fields.renamed_metrics.map.storage-layout", "shared-shredding");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testRenameRowKindField(boolean reuseName) throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("op", DataTypes.STRING())
+                        .column("other", DataTypes.STRING())
+                        .primaryKey("id")
+                        .option(CoreOptions.ROWKIND_FIELD.key(), "op")
+                        .build();
+        retryArtificialException(() -> manager.createTable(schema));
+
+        List<SchemaChange> changes = new ArrayList<>();
+        changes.add(SchemaChange.renameColumn("op", "operation"));
+        if (reuseName) {
+            changes.add(SchemaChange.renameColumn("other", "op"));
+        }
+        TableSchema renamed = retryArtificialException(() -> manager.commitChanges(changes));
+
+        RowKindGenerator generator =
+                RowKindGenerator.create(renamed, CoreOptions.fromMap(renamed.options()));
+        GenericRow row =
+                GenericRow.of(1, BinaryString.fromString("-D"), BinaryString.fromString("+I"));
+        assertThat(RowKindGenerator.getRowKind(generator, row)).isEqualTo(RowKind.DELETE);
+        assertThat(renamed.options()).containsEntry(CoreOptions.ROWKIND_FIELD.key(), "operation");
     }
 
     @Test
