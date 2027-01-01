@@ -231,7 +231,9 @@ def test_native_simple_shard_projects_in_core(tmp_path):
     update = builder.new_update()
     update.with_update_type(['value'])
     update.with_read_projection(['_ROW_ID', 'id'])
-    with patch.object(table, 'new_read_builder', side_effect=AssertionError('Python projection')):
+    with patch.object(table, 'new_read_builder', side_effect=AssertionError('Python projection')), \
+            patch('pypaimon.execution.native.write.native_update.parse_projection',
+                  side_effect=AssertionError('Resolved simple column names in Python')):
         shard = update.new_shard_updator(0, 1)
         try:
             assert shard.arrow_reader().read_all().to_pydict() == {'_ROW_ID': [0], 'id': [7]}
