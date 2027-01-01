@@ -40,8 +40,12 @@ paimon table read mydb.users
 - `--select, -s`: Select specific columns to read (comma-separated)
 - `--snapshot-id` reads all rows visible at the specified positive snapshot ID on the table's branch. Use the column names from that snapshot in `--select` and `--where`.
 - `--where, -w`: Filter condition in SQL-like syntax
-- `--limit, -l`: Maximum number of results to display (default: 100)
+- `--limit, -l`: Maximum number of rows to display (default: 100)
 - `--format, -f`: Output format: `table` (default) or `json`
+
+Use a positive limit to preview a large table. Unlike SQL `LIMIT 0`, passing
+`--limit 0` removes the row limit. The CLI then collects all matching rows in
+memory before printing them, even when you specify `--where`.
 
 **Examples:**
 
