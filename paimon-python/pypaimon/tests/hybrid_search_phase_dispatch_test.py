@@ -19,7 +19,7 @@
 
 import pickle
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import pyarrow as pa
@@ -91,21 +91,42 @@ def test_route_capture_delegates_authorization_to_rust(search_table):
     native.assert_called_once()
 
 
+@pytest.mark.parametrize('captured', [False, True])
+def test_routes_return_sdk_builders_and_captured_metadata(search_table, captured):
+    from pypaimon.execution.native.read.native_hybrid_search import native_hybrid_routes
+
+    builder = _builder(search_table)
+    predicate = search_table.new_read_builder().new_predicate_builder().equal('body', 'keep')
+    builder.with_filter(predicate)
+    snapshot = object() if captured else None
+    native = Mock()
+    native.route_builders.return_value = [SimpleNamespace(snapshot=lambda: snapshot) for _ in range(2)]
+    with patch('pypaimon.execution.native.read.native_hybrid_search._native_builder',
+               return_value=native), \
+            patch('pypaimon.execution.python.snapshot.time_travel_util.TimeTravelUtil.resolve_snapshot',
+                  side_effect=AssertionError('Resolved a captured snapshot again')):
+        routes = native_hybrid_routes(builder)
+    assert routes is native.route_builders.return_value
+    assert [route.snapshot() for route in routes] == [snapshot, snapshot]
+    assert '_read_snapshot' not in vars(search_table)
+    native.route_builders.assert_called_once_with()
+
+
 def test_captured_routes_keep_reconfigured_queries_on_workers(search_table):
     builder = _builder(search_table)
     routes = builder.route_builders()
-    assert [route.route for route in routes] == builder._routes
+    assert [r.route().field_name() for r in routes] == [r.field_name for r in builder._routes]
     vector, text = routes
-    assert vector.search_builder.with_limit(1).with_query_vector([0., 1.]) is vector.search_builder
-    text.search_builder.with_query('body', 'changed')
+    assert vector.search_builder().with_limit(1).with_query_vector([0., 1.]) is vector.search_builder()
+    text.search_builder().with_query('body', 'changed')
     write = search_table.new_batch_write_builder()
     writer = write.new_write()
     writer.write_arrow(pa.table({'embedding': pa.array([[0., 1.]], pa.list_(pa.float32())), 'body': ['changed']}))
     write.new_commit().commit(writer.prepare_commit())
     restored = pickle.loads(pickle.dumps(routes))
     for route in restored:
-        assert not route.execute_local().row_ids()
-    assert builder.route_builders()[0].execute_local().row_ids()
+        assert not route.execute().row_ids()
+    assert builder.route_builders()[0].execute().row_ids()
 
 
 def test_result_conversion_is_shared_validation_without_selecting_a_backend():

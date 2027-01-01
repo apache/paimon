@@ -44,7 +44,7 @@ def indexed_table(rest_catalog, golden_catalog):
     golden = golden_catalog.get_table('default.test_pk_global_index_golden')
     schema = golden.table_schema
     catalog.create_table('default.indexed', Schema(
-        schema.fields, schema.partition_keys, schema.primary_keys, schema.options), False)
+        golden.fields, schema.partition_keys, schema.primary_keys, schema.options), False)
     source = Path(golden.table_path)
     destination = Path(server.data_path) / server.warehouse / 'default' / 'indexed'
     for directory in ('bucket-0', 'index', 'manifest', 'snapshot'):

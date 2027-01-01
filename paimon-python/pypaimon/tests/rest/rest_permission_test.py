@@ -15,7 +15,6 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import time
 
 import pyarrow as pa
 
@@ -27,7 +26,6 @@ from pypaimon.catalog.catalog_exception import (
 from pypaimon.common.identifier import Identifier
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_commit import PartitionStatistics
 from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
@@ -138,19 +136,7 @@ class RESTPermissionTest(RESTBaseTest):
         identifier = Identifier.create("test_db_commit", "forbidden_table")
         self.server.add_no_permission_table(identifier)
 
-        test_snapshot = Snapshot(
-            version=3,
-            id=1,
-            schema_id=0,
-            base_manifest_list="manifest-list-base",
-            delta_manifest_list="manifest-list-delta",
-            total_record_count=100,
-            delta_record_count=100,
-            commit_user="test_user",
-            commit_identifier=1,
-            commit_kind="APPEND",
-            time_millis=int(time.time() * 1000)
-        )
+        test_snapshot = self.table.latest_snapshot()
         test_statistics = [PartitionStatistics.create({"dt": "p1"}, 100, 1)]
 
         with raises_catalog_error(self.rest_catalog, TableNoPermissionException, 403) as context:

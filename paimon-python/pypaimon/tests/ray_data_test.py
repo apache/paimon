@@ -776,7 +776,7 @@ class RayDataTest(unittest.TestCase):
             break
 
         # Verify Paimon table schema is large_binary (BLOB)
-        table_pa_schema = PyarrowFieldParser.from_paimon_schema(table.table_schema.fields)
+        table_pa_schema = PyarrowFieldParser.from_paimon_schema(table.fields)
         self.assertTrue(
             pa_types.is_large_binary(table_pa_schema.field('data').type),
             "Paimon table should have large_binary() for BLOB field"

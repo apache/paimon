@@ -58,8 +58,7 @@ modules = [
     'pypaimon.table.data_evolution_merge_into',
     'pypaimon.globalindex.index_types',
     'pypaimon.table.system.system_table_read', 'pypaimon.table.system.system_table_scan',
-    'pypaimon.table.metadata_reader', 'pypaimon.manifest.index_manifest_entry',
-    'pypaimon.manifest.schema.manifest_entry',
+    'pypaimon.manifest.index_manifest_entry', 'pypaimon.manifest.schema.manifest_entry',
     'pypaimon.catalog.catalog_utils', 'pypaimon.catalog.catalog_factory',
     'pypaimon.catalog.catalog_context', 'pypaimon.catalog.metadata',
     'pypaimon.multimodal.query', 'pypaimon.multimodal.temporal',
@@ -71,7 +70,7 @@ modules = [
     'pypaimon.changelog.changelog_manager', 'pypaimon.branch.branch_manager',
     'pypaimon.snapshot.time_travel_util',
     'pypaimon.schema.arrow_schema', 'pypaimon.schema.data_types',
-    'pypaimon.schema.schema_manager', 'pypaimon.table.paths', 'pypaimon.table.simple_table',
+    'pypaimon.schema.table_schema', 'pypaimon.table.simple_table',
     'pypaimon.common.auth_transform',
     'pypaimon.common.predicate',
     'pypaimon.common.uri_reader', 'pypaimon.table.format',
@@ -84,15 +83,6 @@ for name in modules:
 
 from pypaimon.table.table_factory import is_rust_table
 assert not is_rust_table(object())
-from pypaimon.table.paths import TablePaths
-from types import SimpleNamespace
-from pypaimon.common.options import CoreOptions
-paths = TablePaths('/warehouse', CoreOptions.from_dict({}))
-index = SimpleNamespace(file_name='existing', external_path=None)
-assert paths.index_file_path(index) == '/warehouse/index/existing'
-assert paths.bucket_index_path(('x',), 0, index) == '/warehouse/index/existing'
-index.external_path = '/external/existing'
-assert paths.index_file_path(index) == paths.bucket_index_path(('x',), 0, index) == index.external_path
 assert not any(name == 'pypaimon.execution' or name.startswith('pypaimon.execution.')
                for name in sys.modules)
 """

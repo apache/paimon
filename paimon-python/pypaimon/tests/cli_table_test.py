@@ -46,6 +46,7 @@ from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.execution.python.snapshot_manager import SnapshotManager
 from pypaimon.table.row.generic_row import GenericRow
+from pypaimon.tests.table_utils import schema_file_path
 
 
 class CliTableTest(unittest.TestCase):
@@ -164,7 +165,7 @@ class CliTableTest(unittest.TestCase):
                 partition_keys=['region'], options={'bucket': '-1', 'custom': '值'},
                 comment='Schema {}'.format(schema_id)))
             schema.time_millis = 1700000000123 + schema_id
-            with open(table.schema_manager._to_schema_path(schema_id), 'w') as f:
+            with open(schema_file_path(table, schema_id), 'w') as f:
                 f.write(JSON.to_json(schema))
         return identifier, table
 
@@ -415,7 +416,7 @@ class CliTableTest(unittest.TestCase):
             self._append_table_row(identifier, id=2, pt=pt)
 
             # Time travel preserves the current partition options, including overrides.
-            _, historical = table.metadata_reader().snapshot_view(1)
+            _, historical = table.snapshot_view(1)
             assert historical.table_schema.options[option] == value
             assert table.copy({'scan.snapshot-id': '1'}).table_schema.options[option] == value
 
@@ -705,7 +706,7 @@ class CliTableTest(unittest.TestCase):
         schemas = json.loads(self._run_table_command_success('list-schemas', identifier, '-l', '2'))
         self.assertEqual([0, 2], [s['id'] for s in schemas])
         # The manager must stop before reading an unselected, corrupt schema.
-        with open(table.schema_manager._to_schema_path(5), 'w') as f:
+        with open(schema_file_path(table, 5), 'w') as f:
             f.write('{invalid json')
         schemas = json.loads(self._run_table_command_success('list-schemas', identifier, '-l', '2'))
         self.assertEqual([0, 2], [s['id'] for s in schemas])
@@ -733,14 +734,14 @@ class CliTableTest(unittest.TestCase):
     def test_cli_table_list_schemas_empty(self):
         table = self.catalog.get_table('test_db.users')
         with patch('pypaimon.cli.cli_table._open_schema_table', return_value=table):
-            with patch.object(type(table.metadata_reader()), 'list_schemas', return_value=[]):
+            with patch.object(type(table.schema_manager), 'list_all', return_value=[]):
                 self.assertEqual([], json.loads(self._run_table_command_success('list-schemas', 'test_db.users')))
                 self.assertIn('No schemas', self._run_table_command_success(
                     'list-schemas', 'test_db.users', '-f', 'table'))
 
     def test_cli_table_get_missing_schema_or_snapshot(self):
         identifier, table = self._create_schema_table()
-        os.remove(table.schema_manager._to_schema_path(2))
+        os.remove(schema_file_path(table, 2))
         for option, value, target in (('--schema-id', '7', '7'), ('--snapshot-id', '99', '99'),
                                       ('--snapshot-id', '5', '2')):
             with self.subTest(option=option, value=value):
@@ -791,7 +792,7 @@ class CliTableTest(unittest.TestCase):
 
     def test_cli_table_schemas_corrupt_metadata(self):
         identifier, table = self._create_schema_table()
-        cases = [(table.schema_manager._to_schema_path(2),
+        cases = [(schema_file_path(table, 2),
                   [('get', '--schema-id', '2'), ('get', '--snapshot-id', '5'), ('list-schemas',)]),
                  (table.snapshot_manager().get_snapshot_path(5), [('get', '--snapshot-id', '5')])]
         for path, commands in cases:
@@ -1164,7 +1165,7 @@ class CliTableTest(unittest.TestCase):
                    DataField.from_dict({'id': 1, 'name': 'new_column', 'type': 'STRING'})]
         schema = TableSchema.from_schema(1, Schema(
             fields=renamed, primary_keys=['renamed_id'], options={'bucket': '1'}))
-        with open(table.schema_manager._to_schema_path(1), 'w') as f:
+        with open(schema_file_path(table, 1), 'w') as f:
             f.write(JSON.to_json(schema))
         meta = replace(entry.file, value_stats=replace(entry.file.value_stats, null_counts=None),
                        value_stats_cols=['id'])
@@ -2386,7 +2387,7 @@ class CliTableTest(unittest.TestCase):
                 self.assertIn('altered successfully', output)
 
         table = self.catalog.get_table('test_db.alter_col_type')
-        score_field = [f for f in table.table_schema.fields if f.name == 'score'][0]
+        score_field = table.field_dict['score']
         self.assertEqual(score_field.type.type, 'BIGINT')
 
     def test_cli_table_alter_column_comment(self):

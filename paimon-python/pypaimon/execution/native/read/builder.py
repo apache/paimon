@@ -77,8 +77,7 @@ def configure_search_filters(native, builder):
 def _with_snapshot(table, builder):
     """Attach a captured head to this read only. None captures an empty table."""
     if '_read_snapshot' in vars(table):
-        from pypaimon.execution.native.metadata import _native_snapshot
-        return builder.with_snapshot(_native_snapshot(table._read_snapshot))
+        return builder.with_snapshot(table._read_snapshot)
     return builder
 
 
@@ -132,6 +131,11 @@ def prepare_blob_read(query, names, parallelism):
         return batch.select(scalar), bodies
 
     return builder, materialize, parallelism
+
+
+def load_system_table(table, name):
+    from pypaimon.execution.native.read.system_table import RustSystemTable
+    return RustSystemTable(table, name)
 
 
 def system_table_type(table):

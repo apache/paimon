@@ -188,7 +188,7 @@ def test_rest_alter_nested_fields_and_nullable_metadata_stays_native(rest_catalo
     catalog, _ = rest_catalog
     schema = pa.schema([('id', pa.int64()), ('r', pa.struct([('n', pa.int32())]))])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema), False)
-    original = catalog.get_table('default.t').table_schema
+    original = catalog.get_table('default.t')
     with patch('pypaimon.execution.python.rest.rest_api.RESTApi.alter_table',
                side_effect=AssertionError('unexpected Python ALTER')):
         catalog.alter_table('default.t', [
@@ -198,8 +198,8 @@ def test_rest_alter_nested_fields_and_nullable_metadata_stays_native(rest_catalo
             SchemaChange.update_column_type(['r', 'value'], AtomicType('BIGINT')),
             SchemaChange.update_column_comment(['r', 'value'], 'nested'),
         ])
-        changed = catalog.get_table('default.t').table_schema
-        assert changed.id == original.id + 1
+        changed = catalog.get_table('default.t')
+        assert changed.schema().id == original.schema().id + 1
         assert changed.fields[0].default_value == '42'
         assert changed.fields[0].description == 'identifier'
         nested = changed.fields[1].type.fields[0]
@@ -210,15 +210,15 @@ def test_rest_alter_nested_fields_and_nullable_metadata_stays_native(rest_catalo
             SchemaChange.update_column_comment('id', None),
             SchemaChange.update_column_comment(['r', 'value'], None),
         ])
-        cleared = catalog.get_table('default.t').table_schema
-        assert cleared.id == changed.id + 1
+        cleared = catalog.get_table('default.t')
+        assert cleared.schema().id == changed.schema().id + 1
         assert cleared.fields[0].default_value is None
         assert cleared.fields[0].description is None
         assert cleared.fields[1].type.fields[0].description is None
 
 
 def test_rest_commit_without_table_uuid_stays_native(request):
-    from dataclasses import replace
+    from pypaimon.snapshot.snapshot_commit import PartitionStatistics
 
     pytest.importorskip('pypaimon_rust.datafusion')
     cat, _ = request.getfixturevalue('rest_catalog')
@@ -226,11 +226,12 @@ def test_rest_commit_without_table_uuid_stays_native(request):
     table = cat.get_table('default.t')
     _write(table, [{'id': 1}])
     latest = table.snapshot_manager().get_latest_snapshot()
-    following = replace(latest, id=latest.id + 1, uuid='next-snapshot')
+    following = latest.from_dict(dict(latest.to_dict(), id=latest.id + 1, uuid='next-snapshot'))
+    statistics = [PartitionStatistics.create(record_count=1, file_count=1)]
     with patch('pypaimon.execution.python.rest.rest_api.RESTApi.commit_snapshot',
                side_effect=AssertionError('unexpected Python commit')):
         assert not cat.commit_snapshot(table.identifier, None, 'wrong-base', following, [])
-        assert cat.commit_snapshot(table.identifier, None, latest.uuid, following, [])
+        assert cat.commit_snapshot(table.identifier, None, latest.uuid, following, statistics)
     assert table.snapshot_manager().get_latest_snapshot().id == following.id
 
 
@@ -265,25 +266,25 @@ def test_rust_table_metadata_and_copies_use_native_handles(catalog):
     table = catalog.get_table('default.t')
     _write(table, [{'id': 1}])
     _write(table, [{'id': 2}])
-    with patch.object(RustTable, 'snapshot_manager', side_effect=AssertionError('Python snapshots')), \
-            patch.object(RustTable, 'tag_manager', side_effect=AssertionError('Python tags')), \
-            patch('pypaimon.execution.python.schema_manager.SchemaManager.latest',
-                  side_effect=AssertionError('Python schema')):
+    from pypaimon_rust import SnapshotManager, TagManager
+    assert type(table.snapshot_manager()) is SnapshotManager
+    assert type(table.tag_manager()) is TagManager
+    with patch('pypaimon.execution.python.schema_manager.SchemaManager.latest',
+               side_effect=AssertionError('Python schema')):
         assert table.latest_snapshot().id == 2
         assert table.snapshot(1).id == 1
         assert table.copy({'scan.snapshot-id': '1'}).resolve_snapshot().id == 1
         assert table.copy_with_snapshot(None).resolve_snapshot() is None
         assert table.copy_with_latest_schema() is table
-        metadata = table.metadata_reader()
-        assert metadata.schema(0).id == 0
-        assert metadata.schema(99) is None
-        assert [s.id for s in metadata.list_schemas()] == [0]
-        assert metadata.list_schemas(0) == []
+        assert table.schema_manager.get_schema(0).id == 0
+        assert table.schema_manager.get_schema(99) is None
+        assert [s.id for s in table.schema_manager.list_all()] == [0]
+        assert table.schema_manager.list_all(0) == []
         assert table.schema_manager.latest().id == 0
         assert table.schema_manager.earliest_creation_time() > 0
-        assert [s.id for s in metadata.list_snapshots()] == [1, 2]
-        assert [s.id for s in metadata.list_snapshots(1)] == [1]
-        assert metadata.snapshot(99) is None
+        assert [s.id for s in table.snapshot_manager().list_snapshots()] == [1, 2]
+        assert [s.id for s in table.snapshot_manager().list_snapshots(1)] == [1]
+        assert table.snapshot_manager().get_snapshot_by_id(99) is None
         table.create_tag('first', 1)
         assert table.get_tag('first').id == 1
         assert table.delete_tag('first')
@@ -325,7 +326,7 @@ def test_schema_copies_keep_native_handles_and_read_state(catalog):
     _write(current, [{'id': 2, 'extra': 'new'}])
     _native_table(current)
     with patch.object(native, '_resolved_schema_json', side_effect=AssertionError('rebuilt from Python schema')):
-        _, previous = current.metadata_reader().snapshot_view(1)
+        _, previous = current.snapshot_view(1)
         selected = current.copy({'scan.snapshot-id': '1'})
         for historical in (previous, selected):
             assert historical.field_names == ['id']

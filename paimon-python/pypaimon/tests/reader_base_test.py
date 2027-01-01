@@ -1060,7 +1060,7 @@ class ReaderBasicTest(unittest.TestCase):
             null_counts = [0, 0]
         else:
             # All fields case
-            test_fields = table.table_schema.fields
+            test_fields = table.fields
             min_values = [1, "apple", 10.5, "electronics"]
             max_values = [100, "zebra", 999.9, "toys"]
             null_counts = [0, 0, 0, 0]

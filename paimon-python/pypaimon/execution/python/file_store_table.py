@@ -34,7 +34,6 @@ from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.execution.python.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.bucket_mode import BucketMode
-from pypaimon.table.metadata_reader import TableMetadataReader
 from pypaimon.table.table import Table
 
 
@@ -80,6 +79,10 @@ class PythonReadBuilder(ReadBuilder):
             return batch.select(scalar), bodies
 
         return builder, materialize, None
+
+    @staticmethod
+    def load_system_table(table, name):
+        return None
 
     @staticmethod
     def system_table_type(table):
@@ -193,8 +196,32 @@ class FileStoreTable(Table):
         from pypaimon.execution.python.table_paths import PythonTablePaths
         return PythonTablePaths(self)
 
-    def metadata_reader(self):
-        return FileStoreTableMetadata(self)
+    def new_snapshot_commit(self):
+        return self.catalog_environment.snapshot_commit(self.snapshot_manager())
+
+    def consumer_manager(self):
+        from pypaimon.execution.python.consumer_manager import PythonConsumerManager
+        return PythonConsumerManager(self.file_io, self.table_path, self.current_branch())
+
+    def snapshot_manager(self):
+        """Get the snapshot manager for this table."""
+        from pypaimon.execution.python.snapshot_manager import SnapshotManager
+        return SnapshotManager(
+            self.file_io,
+            self.table_path,
+            self.current_branch(),
+            self.catalog_environment.snapshot_loader(),
+        )
+
+    def tag_manager(self):
+        """Get the tag manager for this table."""
+        from pypaimon.execution.python.tag_manager import PythonTagManager
+        return PythonTagManager(self.file_io, self.table_path, self.current_branch())
+
+    def changelog_manager(self):
+        """Get the changelog manager for this table."""
+        from pypaimon.execution.python.changelog_manager import PythonChangelogManager
+        return PythonChangelogManager(self.file_io, self.table_path, self.current_branch())
 
     def branch_manager(self):
         historical = self.is_snapshot_pinned() or any(
@@ -474,7 +501,7 @@ class FileStoreTable(Table):
                         and LocalFileIO._to_file(location) == LocalFileIO._to_file(table.table_path)):
                     raise ValueError("REST resolved a different table location. Reopen the table.")
         else:
-            schema = table.metadata_reader().latest_schema()
+            schema = table.schema_manager.latest()
             if schema is None:
                 return table
 
@@ -521,7 +548,8 @@ class FileStoreTable(Table):
 
     def _copy_with_snapshot(self, snapshot):
         """Keep one resolved read view, including tag metadata and empty tables."""
-        options = time_travel_util.full_snapshot_options(self.table_schema.options, snapshot)
+        options = time_travel_util.full_snapshot_options(
+            self.table_schema.options, snapshot.id if snapshot is not None else None)
         table = self.copy_without_time_travel(options)
         table._read_snapshot = snapshot
         return table
@@ -614,7 +642,7 @@ class FileStoreTable(Table):
         return view
 
     def copy_with_latest_schema(self) -> Table:
-        latest = self.metadata_reader().latest_schema()
+        latest = self.schema_manager.latest()
         if latest is None:
             return self
         options = {**latest.options, **self.table_schema.options}
@@ -626,7 +654,7 @@ class FileStoreTable(Table):
         return view
 
     def _snapshot_schema(self, snapshot) -> TableSchema:
-        historical_schema = self.metadata_reader().schema(snapshot.schema_id)
+        historical_schema = self.schema_manager.get_schema(snapshot.schema_id)
         if historical_schema is None:
             raise ValueError(f"Schema {snapshot.schema_id} not found for snapshot {snapshot.id}.")
         historical_options = self.options()
@@ -646,38 +674,6 @@ class FileStoreTable(Table):
                 else:
                     historical_options.pop(key, None)
         return historical_schema.copy(new_options=historical_options)
-
-
-class FileStoreTableMetadata(TableMetadataReader):
-    def partition_spec(self, partition) -> dict:
-        return self.path_factory().partition_spec(tuple(partition.values))
-
-    def new_snapshot_commit(self):
-        return self._table.catalog_environment.snapshot_commit(self.snapshot_manager())
-
-    def consumer_manager(self):
-        from pypaimon.execution.python.consumer_manager import PythonConsumerManager
-        return PythonConsumerManager(self._table.file_io, self._table.table_path, self._table.current_branch())
-
-    def snapshot_manager(self):
-        """Get the snapshot manager for this table."""
-        from pypaimon.execution.python.snapshot_manager import SnapshotManager
-        return SnapshotManager(
-            self._table.file_io,
-            self._table.table_path,
-            self._table.current_branch(),
-            self._table.catalog_environment.snapshot_loader(),
-        )
-
-    def tag_manager(self):
-        """Get the tag manager for this table."""
-        from pypaimon.execution.python.tag_manager import PythonTagManager
-        return PythonTagManager(self._table.file_io, self._table.table_path, self._table.current_branch())
-
-    def changelog_manager(self):
-        """Get the changelog manager for this table."""
-        from pypaimon.execution.python.changelog_manager import PythonChangelogManager
-        return PythonChangelogManager(self._table.file_io, self._table.table_path, self._table.current_branch())
 
 
 def _parse_boolean(value) -> bool:

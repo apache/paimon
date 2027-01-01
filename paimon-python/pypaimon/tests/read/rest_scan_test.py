@@ -263,7 +263,6 @@ def test_reused_rest_environment_sees_new_snapshot(rest_source):
 @pytest.mark.parametrize('recorded_sizes', [True, False], ids=['recorded', 'legacy'])
 def test_repeated_plans_reuse_remote_file_sizes(rest_source, rest_catalog, tmp_path, recorded_sizes):
     from collections import Counter
-    from dataclasses import replace
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from pathlib import Path
     from threading import Thread
@@ -278,7 +277,7 @@ def test_repeated_plans_reuse_remote_file_sizes(rest_source, rest_catalog, tmp_p
     if recorded_sizes:
         assert snapshot.base_manifest_list_size > 0 and snapshot.delta_manifest_list_size > 0
     else:
-        snapshot = replace(snapshot, base_manifest_list_size=None, delta_manifest_list_size=None)
+        snapshot = snapshot.from_dict(dict(snapshot.to_dict(), baseManifestListSize=None, deltaManifestListSize=None))
     reply = GetTableSnapshotResponse(
         TableSnapshot(snapshot, snapshot.total_record_count, 0, 0, snapshot.time_millis))
     requests = Counter()

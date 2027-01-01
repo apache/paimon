@@ -21,7 +21,6 @@ import json
 import time
 import unittest
 import uuid
-from dataclasses import replace
 from unittest.mock import Mock, patch
 
 import pyarrow as pa
@@ -263,11 +262,8 @@ class TestRESTCommit(RESTBaseTest):
 
     def test_commit_snapshot_checks_base_uuid(self):
         latest = self.table.snapshot_manager().get_latest_snapshot()
-        next_snapshot = replace(
-            latest,
-            id=latest.id + 1,
-            uuid=str(uuid.uuid4()),
-        )
+        next_snapshot = JSON.from_dict(
+            dict(JSON.to_dict(latest), id=latest.id + 1, uuid=str(uuid.uuid4())), type(latest))
         table_uuid = self.table.uuid()
 
         self.assertFalse(

@@ -138,7 +138,7 @@ def test_empty_search_keeps_batch_arity(vector_table, rest_catalog, empty):
         options = {key: value for key, value in schema.options.items()
                    if key not in ('path', 'createdBy', 'createdAt', 'updatedBy', 'updatedAt')}
         catalog.create_table('default.empty_vectors', Schema(
-            schema.fields, schema.partition_keys, schema.primary_keys, options), False)
+            vector_table.fields, schema.partition_keys, schema.primary_keys, options), False)
         native = catalog.get_table('default.empty_vectors')
         assert native.table_path != vector_table.table_path
         assert native.snapshot_manager().get_latest_snapshot() is None
@@ -188,7 +188,7 @@ def pk_vector_table(rest_catalog, golden_catalog):
     # ivf-flat.metric setting. Use that same metric for the REST table.
     options['ivf-flat.metric'] = 'inner_product'
     catalog.create_table('default.pk_vectors', Schema(
-        schema.fields, schema.partition_keys, schema.primary_keys, options), False)
+        golden.fields, schema.partition_keys, schema.primary_keys, options), False)
     source = Path(golden.table_path)
     destination = Path(server.data_path) / server.warehouse / 'default' / 'pk_vectors'
     for directory in ('bucket-0', 'index', 'manifest', 'snapshot'):

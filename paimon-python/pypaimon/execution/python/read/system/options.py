@@ -21,7 +21,7 @@ import pyarrow
 
 
 def build_rows(table, predicate) -> pyarrow.Table:
-    schema = table.metadata_reader().latest_schema()
+    schema = table.schema_manager.latest()
     options = schema.options if schema is not None else {}
     keys: List[str] = []
     values: List[str] = []

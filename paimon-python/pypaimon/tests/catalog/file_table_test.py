@@ -87,10 +87,15 @@ def test_rest_format_table_shares_metadata_and_stages_files(rest_catalog, manage
         assert _native_table(table) is base
         batch = table.new_batch_write_builder()
         messages = _prepare(batch, pa.table({'id': [1, 2], 'dt': ['a/b', 'b']}, schema=schema))
-        paths = messages[0].written_paths
+        from pypaimon_rust import TwoPhaseCommitMessage
+        from pypaimon.utils.path import to_file_io_path
+        assert all(isinstance(m, TwoPhaseCommitMessage) for m in messages)
+        messages = pickle.loads(pickle.dumps(messages))
+        paths = [to_file_io_path(m.target_path()) for m in messages]
         assert len(paths) == 2
-        assert [f.row_count for f in messages[0].written_files()] == [1, 1]
-        assert all(f.file_size > 0 for f in messages[0].written_files())
+        files = [f for m in messages for f in m.written_files()]
+        assert [f.row_count for f in files] == [1, 1]
+        assert all(f.file_size > 0 for f in files)
         assert all(not table.file_io.exists(p) for p in paths)
         batch.new_commit().commit(messages)
         assert all(table.file_io.exists(p) for p in paths)
@@ -379,7 +384,7 @@ def test_format_default_partition_filter(tmp_path, value):
 
 def test_format_ray_tasks_share_commit_identity(tmp_path):
     pytest.importorskip("ray")
-    from pypaimon.table.format.format_commit_message import FormatTableCommitMessage
+    from pypaimon.execution.python.write.format_commit_message import FormatTableCommitMessage
     from pypaimon.ray.datasink import PaimonDatasink
 
     table = _format_table(tmp_path, pa.schema([('id', pa.int64())]))

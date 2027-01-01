@@ -39,7 +39,7 @@ class RejectExecutors(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, RejectExecutors())
 for name in (
     'pypaimon.multimodal', 'pypaimon.catalog.metadata', 'pypaimon.table.table',
-    'pypaimon.table.table_factory', 'pypaimon.table.metadata_reader',
+    'pypaimon.table.table_factory',
     'pypaimon.catalog.table_query_auth',
     'pypaimon.common.file_io', 'pypaimon.common.uri_utils',
     'pypaimon.ray.global_index_build', 'pypaimon.execution.common.catalog',

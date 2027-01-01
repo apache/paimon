@@ -91,7 +91,7 @@ class RayRowIdConflictRewriterTest(unittest.TestCase):
                     historical = TableSchema(id=0, fields=[DataField(1, 'nest', old_type)])
                     current = TableSchema(id=1, fields=[DataField(1, 'renamed_nest', current_type)])
                     table = Mock(fields=current.fields, schema=Mock(return_value=current))
-                    table.metadata_reader.return_value.schema.return_value = historical
+                    table.schema_manager.get_schema.return_value = historical
                     file = Mock(schema_id=0, write_cols=['nest'], first_row_id=0)
                     if added_child:
                         with self.assertRaisesRegex(RuntimeError, 'cannot expand ROW field'):

@@ -160,7 +160,6 @@ pypaimon/
       runtime.py                Lazy SDK discovery and process safety
       schema.py                 Rust field conversion and Arrow schemas for reads and writes
       table.py                  Rust table/configuration bridge
-      metadata.py               Rust metadata managers and table paths
       read/                     Rust scan/read/search, temporal and system metadata adapters
       write/                    Rust write/commit/update/index adapters
 ```

@@ -129,7 +129,7 @@ def test_cli_system_reads_keep_native_table_and_snapshot(source):
     _, table, _ = source
     _append(table, [{'id': 1, 'value': 'a', 'pt': 'old'}])
     _append(table, [{'id': 2, 'value': 'b', 'pt': 'new'}])
-    _, view = table.metadata_reader().snapshot_view(1)
+    _, view = table.snapshot_view(1)
     with patch('pypaimon.execution.python.read.system.reader.read_system_table',
                side_effect=AssertionError('CLI used a Python metadata reader')):
         assert _read_system_table(view, 'files', 1, bucket=0)['partition'].to_pylist() == ['{old}']

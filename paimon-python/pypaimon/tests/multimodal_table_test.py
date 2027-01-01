@@ -38,6 +38,7 @@ from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon import Schema as PaimonSchema
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
+from pypaimon.tests.table_utils import schema_file_path
 from pypaimon.utils.range import Range
 
 try:
@@ -2285,7 +2286,7 @@ class MultimodalTableTest(unittest.TestCase):
         table = self.conn.catalog.get_table("default.pk")
         legacy_schema = replace(table.table_schema, primary_keys=["id"])
         table.file_io.overwrite_file_utf8(
-            table.schema_manager._to_schema_path(legacy_schema.id),
+            schema_file_path(table, legacy_schema.id),
             JSON.to_json(legacy_schema, indent=2))
 
         with self.assertRaisesRegex(ValueError, "primary keys"):

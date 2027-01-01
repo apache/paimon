@@ -275,9 +275,8 @@ def test_native_rewrite_returns_the_sdk_plan_without_materializing_groups():
     committer.plan_row_id_rewrite.return_value = sdk_plan
     messages, snapshot = [object()], object()
     with patch('pypaimon.execution.native.write.native_commit.prepare_native_row_id_conflict_check',
-               return_value=(committer, messages)), \
-            patch('pypaimon.execution.native.metadata._native_snapshot', return_value=snapshot):
-        assert plan_row_id_rewrite(object(), [], object()) is sdk_plan
+               return_value=(committer, messages)):
+        assert plan_row_id_rewrite(object(), [], snapshot) is sdk_plan
     committer.plan_row_id_rewrite.assert_called_once_with(messages, snapshot)
     committer.close.assert_called_once_with()
 

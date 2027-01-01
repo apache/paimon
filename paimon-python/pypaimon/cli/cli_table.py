@@ -100,7 +100,7 @@ def cmd_table_read(args):
         table = catalog.get_table(table_identifier)
         if snapshot_id is not None:
             target += f" at snapshot {snapshot_id}"
-            _, table = table.metadata_reader().snapshot_view(snapshot_id)
+            _, table = table.snapshot_view(snapshot_id)
     except Exception as e:
         print(f"Error: Failed to get {target}: {e}", file=sys.stderr)
         sys.exit(1)
@@ -215,7 +215,7 @@ def cmd_table_explain(args):
         table = catalog.get_table(table_identifier)
         if snapshot_id is not None:
             target += f" at snapshot {snapshot_id}"
-            _, table = table.metadata_reader().snapshot_view(snapshot_id)
+            _, table = table.snapshot_view(snapshot_id)
     except Exception as e:
         print(f"Error: Failed to get {target}: {e}", file=sys.stderr)
         sys.exit(1)
@@ -368,7 +368,7 @@ def cmd_table_get(args):
             schema_id = snapshot.schema_id
             if schema_id is None:
                 raise ValueError(f"Snapshot {snapshot_id} does not contain a schema ID.")
-        table_schema = table.schema() if schema_id is None else table.metadata_reader().schema(schema_id)
+        table_schema = table.schema() if schema_id is None else table.schema_manager.get_schema(schema_id)
         if table_schema is None:
             raise ValueError(f"Schema {schema_id} not found for table '{args.table}'.")
         
@@ -400,10 +400,15 @@ def cmd_table_list_schemas(args):
     """
     table = _open_schema_table(args)
     try:
-        schemas = table.metadata_reader().list_schemas(args.limit)
+        schemas = table.schema_manager.list_all(args.limit)
 
         if args.format == 'json':
-            print(json.dumps([json.loads(JSON.to_json(s)) for s in schemas], ensure_ascii=False, indent=2))
+            from pypaimon.schema.data_types import DataField
+            records = [JSON.to_dict(schema) for schema in schemas]
+            for record in records:
+                # The CLI always spells out nullability for nested types.
+                record['fields'] = [DataField.from_dict(f).to_dict() for f in record['fields']]
+            print(json.dumps(records, ensure_ascii=False, indent=2))
         elif not schemas:
             print(f"No schemas found for table '{args.table}'.")
         else:
@@ -470,7 +475,7 @@ def cmd_table_list_snapshots(args):
     """
     table = _open_schema_table(args)
     try:
-        snapshots = table.metadata_reader().list_snapshots(args.limit)
+        snapshots = table.snapshot_manager().list_snapshots(args.limit)
 
         if args.format == 'json':
             # Preserve Snapshot's JSON field names, optional values and integers.
@@ -583,15 +588,15 @@ def cmd_table_manifest(args):
         _check_raw_file_access(table)
         name = args.file
         _check_manifest_name(name)
-        metadata = table.metadata_reader()
+        paths = table.path_factory()
         # A named manifest can be unreferenced. The files system table merges away DELETE entries.
         entries = ManifestFileManager(table).read(name, drop_stats=False)
         key_fields = {}
         result = {
             'table': args.table,
             'manifest_file': name,
-            'manifest_path': metadata.path_factory().manifest_path() + '/' + name,
-            'entries': [_manifest_entry_to_dict(table, entry, metadata, key_fields) for entry in entries],
+            'manifest_path': paths.manifest_path() + '/' + name,
+            'entries': [_manifest_entry_to_dict(table, entry, paths, key_fields) for entry in entries],
         }
         result = _manifest_json_value(result)
         if getattr(args, 'format', 'json') == 'json':
@@ -607,7 +612,7 @@ def cmd_table_manifest(args):
 
 def _file_metadata_view(table, snapshot_id):
     _check_raw_file_access(table)
-    return table.metadata_reader().snapshot_view(snapshot_id)
+    return table.snapshot_view(snapshot_id)
 
 
 def _read_system_table(view, name, limit, bucket=None):
@@ -763,14 +768,14 @@ def cmd_table_list_indexes(args):
     """
     table = _open_schema_table(args)
     try:
-        snapshot, view = table.metadata_reader().snapshot_view(args.snapshot_id)
+        snapshot, view = table.snapshot_view(args.snapshot_id)
         snapshot_id = snapshot.id if snapshot is not None else None
         rows = []
         if snapshot is not None and snapshot.index_manifest:
             indexes = _read_system_table(view, 'table_indexes', args.limit)
             if indexes.num_rows == 0:
                 # Distinguish an empty manifest from a missing file for the CLI.
-                view.metadata_reader().check_manifest_exists(snapshot.index_manifest)
+                view.file_io.get_file_status(f"{view.path_factory().manifest_path()}/{snapshot.index_manifest}")
             # Keep nullable integers and nested deletion-vector ranges on PyArrow 6.
             columns = indexes.to_pydict()
             rows = [dict(snapshot_id=snapshot_id, **dict(zip(columns, values))) for values in zip(*columns.values())]
@@ -1359,7 +1364,7 @@ def _open_schema_table(args):
         sys.exit(1)
 
 
-def _manifest_entry_to_dict(table, entry, metadata, key_fields):
+def _manifest_entry_to_dict(table, entry, paths, key_fields):
     """Keep all stored file metadata and add the resolved data-file path and format."""
     from dataclasses import fields
     from pypaimon.execution.python.table_paths import manifest_data_file_path
@@ -1369,14 +1374,14 @@ def _manifest_entry_to_dict(table, entry, metadata, key_fields):
     file = {field.name: getattr(meta, field.name) for field in fields(meta)}
     if table.primary_keys and meta.schema_id != table.schema().id:
         if meta.schema_id not in key_fields:
-            schema = metadata.schema(meta.schema_id)
+            schema = table.schema_manager.get_schema(meta.schema_id)
             key_fields[meta.schema_id] = [name for name in schema.primary_keys if name not in schema.partition_keys]
         key_names = key_fields[meta.schema_id]
         # Key types cannot change, but the reader uses the latest key names.
         # Restore the names recorded by this file's schema after a rename.
         for name in ('min_key', 'max_key', 'key_stats'):
             file[name] = _manifest_json_value(file[name], key_names)
-    file['file_path'] = file['logical_path'] = manifest_data_file_path(metadata.path_factory(), entry)
+    file['file_path'] = file['logical_path'] = manifest_data_file_path(paths, entry)
     file['file_format'] = format_identifier(meta.file_name)
     file['file_source'] = {0: 'APPEND', 1: 'COMPACT'}.get(meta.file_source, meta.file_source)
     return {

@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from ray.data.block import BlockAccessor
 from ray.data.datasource.datasink import Datasink
 
-from pypaimon.execution.common.commit import SnapshotIdRecorder
+from pypaimon.write.commit_callback import SnapshotIdRecorder
 from pypaimon.execution.common.commit_options import SNAPSHOT_IGNORE_EMPTY_COMMIT
 from pypaimon.execution.common.write import require_format_columns
 from pypaimon.ray.write_schema import _cast_to_table_schema

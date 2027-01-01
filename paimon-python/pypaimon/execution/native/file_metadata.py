@@ -64,23 +64,6 @@ def data_file(value, *, bucket_path=None):
     return file
 
 
-def index_file(value):
-    from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
-    from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
-    from pypaimon.index.index_file_meta import IndexFileMeta
-
-    ranges = value.deletion_vectors_ranges()
-    if ranges is not None:
-        ranges = {name: DeletionVectorMeta(name, dv.offset, dv.length, dv.cardinality)
-                  for name, dv in ranges.items()}
-    meta = value.global_index_meta()
-    if meta is not None:
-        meta = GlobalIndexMeta(meta.row_range_start, meta.row_range_end, meta.index_field_id,
-                               meta.extra_field_ids, meta.index_meta, meta.source_meta)
-    return IndexFileMeta(value.index_type(), value.file_name(), value.file_size(), value.row_count(),
-                         ranges, value.external_path(), meta)
-
-
 class SplitMetadata:
     """Lazy property access for split diagnostics and explicit Python selections."""
 

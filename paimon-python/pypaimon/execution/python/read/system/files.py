@@ -125,13 +125,13 @@ def build_rows(table, predicate) -> pyarrow.Table:
         "write_cols": [],
     }
 
-    metadata = table.metadata_reader()
+    paths = table.path_factory()
     columns = [field.name for field in table.fields]
     for entry in entries:
         meta = entry.file
         rows["partition"].append(_render_partition(entry.partition))
         rows["bucket"].append(int(entry.bucket))
-        rows["file_path"].append(manifest_data_file_path(metadata.path_factory(), entry))
+        rows["file_path"].append(manifest_data_file_path(paths, entry))
         rows["file_format"].append(format_identifier(meta.file_name))
         rows["schema_id"].append(int(meta.schema_id))
         rows["level"].append(int(meta.level))
@@ -140,7 +140,7 @@ def build_rows(table, predicate) -> pyarrow.Table:
         rows["min_key"].append(_render_key(meta.min_key))
         rows["max_key"].append(_render_key(meta.max_key))
 
-        nulls, lower, upper = _file_stats(table, meta, metadata.schema(meta.schema_id))
+        nulls, lower, upper = _file_stats(table, meta, table.schema_manager.get_schema(meta.schema_id))
         rows["null_value_counts"].append(_render_null_counts(nulls, columns))
         rows["min_value_stats"].append(_render_stats_map(lower, columns, table.fields))
         rows["max_value_stats"].append(_render_stats_map(upper, columns, table.fields))

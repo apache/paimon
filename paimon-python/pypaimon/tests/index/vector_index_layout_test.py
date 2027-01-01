@@ -250,7 +250,7 @@ def test_filesystem_hybrid_search_after_centroid_rebuild(filesystem_catalog):
     builder.with_filter(predicate)
     assert _ids(table, builder.execute_local()) == [1]
     route, = builder.route_builders()
-    assert _ids(table, route.execute_local()) == [1]
+    assert _ids(table, route.execute()) == [1]
 
 
 def test_captured_hybrid_routes_keep_native_range_semantics(filesystem_catalog):
@@ -269,8 +269,8 @@ def test_captured_hybrid_routes_keep_native_range_semantics(filesystem_catalog):
     expected = builder.execute_local()
     assert expected.is_empty()
     routes = pickle.loads(pickle.dumps(builder.route_builders()))
-    assert builder.rank([builder.to_route_result(route, route.execute_local()) for route in routes]).is_empty()
-    captured = routes[0].search_builder.new_vector_search_scan().scan()
+    assert builder.rank([builder.to_route_result(route, route.execute()) for route in routes]).is_empty()
+    captured = routes[0].search_builder().new_vector_search_scan().scan()
     standalone = (_single(table, [0, 0], 3).with_filter(predicate).with_option('ivf.nprobe', 1))
     assert standalone.new_vector_search_read().read_plan(captured).is_empty()
 
@@ -288,7 +288,7 @@ def test_captured_hybrid_text_route_uses_native_index(filesystem_catalog):
     with patch.dict(sys.modules, {'paimon_ftindex': None}):
         expected = builder.execute_local()
         routes = pickle.loads(pickle.dumps(builder.route_builders()))
-        actual = builder.rank([builder.to_route_result(route, route.execute_local()) for route in routes])
+        actual = builder.rank([builder.to_route_result(route, route.execute()) for route in routes])
     assert len(expected.results().to_list()) == 2
     assert _scores(actual) == pytest.approx(_scores(expected))
 

@@ -25,7 +25,6 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.tests.split_utils import python_split
 from pypaimon.table.source.split import split_files, split_partition
-from pypaimon.changelog.changelog import Changelog
 from pypaimon.consumer.consumer import Consumer
 from pypaimon.execution.native.runtime import native_runtime_available
 
@@ -82,14 +81,15 @@ def test_native_partition_spec_and_bucket_paths_use_the_captured_schema(tmp_path
     table = _write_table(tmp_path, data, callback=callback, partition_keys=['pt', 'amount', 'created'],
                          options={'data-file.path-directory': 'data', 'partition.legacy-name': 'false'})
     entry, = callback.call.call_args.args[0].commit_entries
-    metadata = table.metadata_reader()
+    from pypaimon_rust import FileStorePathFactory
+    paths = table.path_factory()
+    assert type(paths) is FileStorePathFactory
     split, = table.new_read_builder().new_scan().plan().splits()
     row = split_partition(split)
     assert split.partition_bytes() == entry.partition
-    assert metadata.partition_spec(row) == entry.partition_spec
-    assert list(metadata.partition_spec(row).items()) == [
+    assert paths.partition_spec(row.values) == entry.partition_spec
+    assert list(paths.partition_spec(row.values).items()) == [
         ('pt', 'a/b'), ('amount', '2.30'), ('created', '2024-01-02 03:04:05.123456')]
-    paths = metadata.path_factory()
     partition = tuple(row.values)
     assert paths.relative_bucket_path(partition, entry.bucket) == (
         'data/pt=a%2Fb/amount=2.30/created=2024-01-02 03%3A04%3A05.123456/bucket-0')
@@ -197,7 +197,7 @@ def test_native_layout_uses_each_files_schema_version(tmp_path):
     catalog.alter_table("db.t", [SchemaChange.add_column("v", AtomicType("INT"))], False)
     current = catalog.get_table("db.t")
     assert current.schema().id != original.schema().id
-    with patch.object(current.schema_manager, 'get_schema', side_effect=AssertionError("extra schema lookup")):
+    with patch.object(type(current.schema_manager), 'get_schema', side_effect=AssertionError("extra schema lookup")):
         split, = current.new_read_builder().new_scan().plan().splits()
         planned, = split_files(split)
         restored = pickle.loads(pickle.dumps(split))
@@ -233,6 +233,8 @@ def test_callback_resolves_all_partition_paths(tmp_path):
 
 
 def test_managers_share_native_storage(table):
+    import pypaimon_rust as sdk
+
     with ExitStack() as stack:
         for method in ("exists", "list_status", "read_file_utf8", "write_file", "overwrite_file_utf8"):
             stack.enter_context(patch.object(
@@ -245,18 +247,21 @@ def test_managers_share_native_storage(table):
         assert snapshots.get_snapshots_batch([snapshot.id, snapshot.id + 1])[snapshot.id + 1] is None
         tags = table.tag_manager()
         tags.create_tag(snapshot, "saved")
+        assert isinstance(tags.get("saved"), sdk.Tag)
         assert tags.get_or_throw("saved").id == snapshot.id
         tags.rename_tag("saved", "renamed")
         assert tags.list_tags() == ["renamed"]
         assert tags.delete_tag("renamed")
         consumers = table.consumer_manager()
         consumers.reset_consumer("job", Consumer(snapshot.id))
+        assert isinstance(consumers.consumer("job"), sdk.Consumer)
         assert consumers.consumer("job").next_snapshot == consumers.min_next_snapshot() == snapshot.id
         assert consumers.consumers() == {"job": snapshot.id}
         consumers.delete_consumer("job")
         assert consumers.list_all_ids() == []
         logs = table.changelog_manager()
-        logs.commit_changelog(Changelog.from_snapshot(snapshot), snapshot.id)
+        logs.commit_changelog(snapshot, snapshot.id)
+        assert isinstance(logs.changelog(snapshot.id), sdk.Snapshot)
         logs.commit_long_lived_changelog_earliest_hint(snapshot.id)
         logs.commit_long_lived_changelog_latest_hint(snapshot.id)
         assert logs.latest_long_lived_changelog_id() == logs.earliest_long_lived_changelog_id() == snapshot.id
@@ -296,9 +301,8 @@ def test_tag_manager_keeps_the_supplied_snapshot_across_branches(tmp_path):
     current = main.latest_snapshot()
     assert source.id == current.id
     assert source.delta_manifest_list != current.delta_manifest_list
-    source.operation = "INSERT"
-    source.refresh_state = {"sourceSnapshots": {"db.source": 42}}
-    source.log_offsets = {"1": 123}
+    source = source.from_dict(dict(source.to_dict(), operation="INSERT", logOffsets={1: 123},
+                                   refreshState={"sourceSnapshots": {"db.source": 42}}))
     tags = main.tag_manager()
     tags.create_tag(source, "selected")
     assert tags.get("selected").trim_to_snapshot() == source
@@ -478,12 +482,11 @@ def test_empty_copy_resolves_inherited_snapshot_schema(tmp_path):
 
 
 def test_tag_reflects_nested_refresh_state_changes(table):
-    from dataclasses import replace
     from uuid import uuid4
 
     previous = table.latest_snapshot()
-    snapshot = replace(previous, id=2, commit_identifier=2, uuid=str(uuid4()),
-                       refresh_state={"sourceSnapshots": {"db.source": 42}})
+    snapshot = previous.from_dict(dict(previous.to_dict(), id=2, commitIdentifier=2, uuid=str(uuid4()),
+                                       refreshState={"sourceSnapshots": {"db.source": 42}}))
     commit = table.new_snapshot_commit()
     try:
         assert commit.commit(previous.uuid, snapshot, [])

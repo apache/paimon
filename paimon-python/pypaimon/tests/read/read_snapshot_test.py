@@ -229,7 +229,7 @@ def test_metadata_full_read_preserves_window_and_shared_table(rest_catalog):
     table = hybrid._table(catalog).copy({'scan.file-creation-time-millis': '4102444800000'})
     snapshot = table.latest_snapshot()
     window = table.copy_with_snapshot(snapshot)
-    _, full = table.metadata_reader().snapshot_view(snapshot.id)
+    _, full = table.snapshot_view(snapshot.id)
     restored = pickle.loads(pickle.dumps(full))
 
     assert window._native_table() is full._native_table() is table._native_table()

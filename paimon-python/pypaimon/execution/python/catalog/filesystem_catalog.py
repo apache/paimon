@@ -154,7 +154,7 @@ class FileSystemCatalog(PythonCatalog):
         for status in self.file_io.list_status(db_path):
             if status.type == pafs.FileType.Directory and status.base_name:
                 schemas = SchemaManager(self.file_io, f"{db_path}/{status.base_name}")
-                if self.file_io.exists(schemas._to_schema_path(0)) or schemas._list_versioned_files():
+                if self.file_io.exists(schemas.get_schema_path(0)) or schemas._list_versioned_files():
                     tables.append(status.base_name)
         return sorted(tables)
 

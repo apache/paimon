@@ -20,7 +20,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
-from pypaimon.common.json_util import json_field
+from pypaimon.common.json_util import JSON, json_field
 from pypaimon.snapshot.snapshot import Snapshot
 
 
@@ -39,6 +39,9 @@ class PartitionStatistics:
     file_count: int = json_field("fileCount", default=0)
     last_file_creation_time: int = json_field("lastFileCreationTime", default_factory=lambda: int(time.time() * 1000))
     total_buckets: int = json_field("totalBuckets", default=0)
+
+    def to_dict(self):
+        return JSON.dataclass_to_dict(self)
 
     @classmethod
     def create(cls, partition_spec: Dict[str, str] = None, record_count: int = 0,

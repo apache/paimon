@@ -24,6 +24,7 @@ from unittest import mock
 import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.common.options.core_options import CoreOptions
 
 
@@ -147,7 +148,10 @@ class FileStoreTableTest(unittest.TestCase):
         consumer_manager = self.table.consumer_manager()
 
         # Verify consumer_manager type
-        from pypaimon.consumer.consumer_manager import ConsumerManager
+        if is_rust_table(self.table):
+            from pypaimon_rust import ConsumerManager
+        else:
+            from pypaimon.consumer.consumer_manager import ConsumerManager
         self.assertIsInstance(consumer_manager, ConsumerManager)
 
         # Verify consumer_manager has correct branch
@@ -201,7 +205,10 @@ class FileStoreTableTest(unittest.TestCase):
         # Get branch_manager
         branch_manager = self.table.branch_manager()
 
-        from pypaimon.branch.branch_manager import BranchManager
+        if is_rust_table(self.table):
+            from pypaimon_rust import BranchManager
+        else:
+            from pypaimon.branch.branch_manager import BranchManager
         self.assertIsInstance(branch_manager, BranchManager)
 
         # Test basic branch operations
@@ -273,7 +280,10 @@ class FileStoreTableTest(unittest.TestCase):
         changelog_manager = self.table.changelog_manager()
 
         # Verify changelog_manager type
-        from pypaimon.changelog.changelog_manager import ChangelogManager
+        if is_rust_table(self.table):
+            from pypaimon_rust import ChangelogManager
+        else:
+            from pypaimon.changelog.changelog_manager import ChangelogManager
         self.assertIsInstance(changelog_manager, ChangelogManager)
 
         # Verify changelog_manager has correct branch

@@ -65,7 +65,7 @@ def plan_row_id_rewrite(table, update_messages, latest_snapshot):
         return None
     baseline = next(message.check_from_snapshot for message in update_messages
                     if message.check_from_snapshot is not None and message.check_from_snapshot >= 0)
-    base_snapshot = table.metadata_reader().snapshot(baseline)
+    base_snapshot = table.snapshot_manager().get_snapshot_by_id(baseline)
     if base_snapshot is None:
         return None
     _validate_update_fields(table, update_messages)
@@ -186,7 +186,7 @@ def _update_partition_filter(table, update_messages):
 
 def _validate_update_fields(table, update_messages):
     validate_row_id_update_fields(
-        table.schema(), table.metadata_reader().schema,
+        table.schema(), table.schema_manager.get_schema,
         (file for message in update_messages for file in message.new_files))
 
 
@@ -225,7 +225,7 @@ def _partial_file_write_cols(table, file: DataFileMeta):
     schema = (
         table.schema()
         if file.schema_id == table.schema().id
-        else table.metadata_reader().schema(file.schema_id)
+        else table.schema_manager.get_schema(file.schema_id)
     )
     if schema is None:
         raise RuntimeError(f"Schema {file.schema_id} not found")
@@ -239,7 +239,7 @@ def _partial_file_write_cols(table, file: DataFileMeta):
         if name not in file_fields:
             raise RuntimeError("Column '{}' not found in schema {}".format(name, file.schema_id))
         fields.append(file_fields[name])
-    validate_row_id_update_fields(table.schema(), table.metadata_reader().schema, [file])
+    validate_row_id_update_fields(table.schema(), table.schema_manager.get_schema, [file])
     if columns is not None:
         for field in fields:
             if isinstance(field.type, RowType):

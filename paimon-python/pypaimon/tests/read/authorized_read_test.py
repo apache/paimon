@@ -111,7 +111,7 @@ def test_authorized_full_read_preserves_scan_mode_across_transport(guarded_table
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
         filter=[_filter('id', 'EQUAL', [2])])
     table = table.copy({'scan.file-creation-time-millis': '4102444800000'})
-    _, full = table.metadata_reader().snapshot_view(None)
+    _, full = table.snapshot_view(None)
     splits = full.new_read_builder().new_scan().plan().splits()
     wire = [deserialize_split_v1(serialize_split_v1(split), [], table.trimmed_primary_keys_fields)
             for split in splits]
@@ -163,7 +163,7 @@ def test_authorized_captured_snapshot_survives_expiration(guarded_table, retaine
         # without planning the first read until after the snapshot file expires.
         selected = table.copy({'scan.snapshot-id': str(snapshot.id)}).copy_with_latest_schema()
         assert selected.table_schema.id != snapshot.schema_id
-        _, fixed = selected.metadata_reader().snapshot_view(snapshot.id)
+        _, fixed = selected.snapshot_view(snapshot.id)
         assert fixed.table_schema.id == snapshot.schema_id
     else:
         fixed = table.copy_with_snapshot(snapshot)

@@ -490,12 +490,11 @@ def test_pk_transported_pruned_plan_preserves_coverage_in_fast_and_detail(
     from pypaimon_rust import IndexFileMeta, PrimaryKeyVectorSearchSplit as SdkSplit, VectorScanPlan
     from pypaimon.execution.common.commit_rows import _index_row
     from pypaimon.execution.native.read.split_adapter import plan_split
-    from pypaimon.execution.native.metadata import _native_snapshot
 
     sdk_split = SdkSplit(plan_split(pruned_split.data_split), [IndexFileMeta._deserialize(_index_row(pruned_payload))],
                          [], {name: [(r.from_, r.to) for r in ranges]
                               for name, ranges in pruned_split.row_ranges_by_file.items()})
-    transported = VectorScanPlan([sdk_split], _native_snapshot(pruned_plan.snapshot()))
+    transported = VectorScanPlan([sdk_split], pk_vector_table.snapshot(pruned_plan.snapshot_id))
     native_reader = pickle.loads(pickle.dumps(builder(pk_vector_table, filtered=False).new_vector_search_read()))
     with _native_only():
         actual = native_reader.read_plan(transported)
@@ -564,7 +563,7 @@ def test_public_sdk_plan_constructs_from_typed_sources_and_snapshot(table, famil
         assert not hasattr(reconstructed, 'metadata') and not hasattr(reconstructed, 'snapshot_id')
         transported = reconstructed
         # Enumerating the tasks and shipping each source must not unpack index files.
-        with patch('pypaimon.execution.native.file_metadata.index_file',
+        with patch('pypaimon.index.index_file_meta.IndexFileMeta.__init__',
                    side_effect=AssertionError("Decoded index metadata in Python")):
             transported.splits()
             actual = _read(pickle.loads(pickle.dumps(reader)), family, pickle.loads(pickle.dumps(transported)))

@@ -81,14 +81,6 @@ class _NativeUpdate:
     def update_cols(self):
         return self._update.update_columns
 
-    def __getstate__(self):
-        return self.table, self.commit_user, self.projection, self.update_cols
-
-    def __setstate__(self, state):
-        self.table, self.commit_user, self.projection, columns = state
-        self._update = worker_update(self.table, self.commit_user, None, columns=columns,
-                                     stream=isinstance(self, StreamUpdate))
-
     def with_update_type(self, update_cols):
         prepare_native(self._update.with_update_type, list(update_cols))
         return self
