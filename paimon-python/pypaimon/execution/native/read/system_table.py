@@ -54,6 +54,8 @@ def read_system_table(read, splits):
     table = read.system_table
     base = read._base_table(splits[0])
     reader = _native_table(base).new_system_read(table.system_table_name())
+    if base.is_snapshot_pinned():
+        reader.with_snapshot(base.resolve_snapshot())
     if read.predicate is not None:
         reader.with_filter(read.predicate)
     reader.with_projection([field.name for field in read.read_type])

@@ -34,7 +34,9 @@ def with_partition_filter(request, predicate):
     request._partition_filter = _and(request._partition_filter, predicate)
 
 
-def configure_search_filters(native, request):
+def configure_search(native, request):
+    if request._table.is_snapshot_pinned():
+        native.with_snapshot(request._table.resolve_snapshot())
     if request._partition_filter is not None:
         native.with_partition_filter(request._partition_filter)
     if request._filter is not None:

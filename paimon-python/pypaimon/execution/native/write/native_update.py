@@ -17,6 +17,7 @@
 
 """Native row-ID updates for data-evolution tables."""
 
+from pypaimon.common.projection_parser import parse_projection
 from pypaimon.execution.common.merge_inputs import check_merge_backend, _is_table_like
 from pypaimon.execution.common.write import BatchUpdate, StreamUpdate
 from pypaimon.execution.native.write.builder import prepare_native
@@ -40,13 +41,9 @@ def worker_update(table, commit_user, plan, *, columns=None, stream=False):
 
 
 def shard_updator(table, update, projection, shard, shard_count):
-    read_builder = table.new_read_builder()
-    if projection is not None:
-        read_builder.with_projection(projection)
-    projected = read_builder.new_read().output_projection
-    output = projected.columns if projected is not None else None
-    return update.new_shard_updator(
-        shard, shard_count, read_type=read_builder.read_type()).with_pyarrow_reader(output)
+    fields, output = parse_projection(table, projection)
+    return update.new_shard_updator(shard, shard_count, read_type=fields).with_pyarrow_reader(
+        output.columns if output is not None else None)
 
 
 class _NativeUpdate:
@@ -71,11 +68,11 @@ class _NativeUpdate:
 
     def _merge(self, source, on, matched, inserts):
         from pypaimon.execution.common.merge_arrow import _normalize_memory_source
+        from pypaimon.execution.native.table import new_read_builder
         from pypaimon.execution.native.write.merge_transform import native_clauses
 
         check_merge_backend(self.table, source)
-        source = (source._native_table().new_read_builder() if _is_table_like(source)
-                  else _normalize_memory_source(source))
+        source = new_read_builder(source) if _is_table_like(source) else _normalize_memory_source(source)
         return prepare_native(
             self._update.merge_from, source, on=on,
             preserve_user_errors=True, **native_clauses(matched, inserts))

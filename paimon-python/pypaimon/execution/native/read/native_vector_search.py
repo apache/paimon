@@ -18,7 +18,7 @@
 """Local vector search through the Rust core Scan -> Plan -> Read path."""
 
 from pypaimon.execution.native.table import _native_table, _options_to_native
-from pypaimon.execution.native.read.native_search_plan import configure_search_filters
+from pypaimon.execution.native.read.native_search_plan import configure_search
 
 
 def _native_vector_builder(builder, batch=False):
@@ -29,7 +29,7 @@ def _native_vector_builder(builder, batch=False):
     if builder._vector_column is not None:
         native.with_vector_column(builder._vector_column.name)
     native.with_limit(builder._limit).with_options(_options_to_native(builder._options))
-    return configure_search_filters(native, builder)
+    return configure_search(native, builder)
 
 
 def vector_query(builder):

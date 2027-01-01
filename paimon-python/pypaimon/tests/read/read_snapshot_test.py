@@ -230,7 +230,7 @@ def test_metadata_full_read_preserves_window_and_shared_table(rest_catalog):
     snapshot = table.latest_snapshot()
     window = table.copy_with_snapshot(snapshot)
     _, full = table.snapshot_view(snapshot.id)
-    restored = pickle.loads(pickle.dumps(full))
+    restored = pickle.loads(pickle.dumps(full.copy({'read.batch-size': '2'})))
 
     assert window.file_io is full.file_io is table.file_io
     assert window.is_snapshot_pinned() and full.is_snapshot_pinned()
@@ -243,7 +243,6 @@ def test_metadata_full_read_preserves_window_and_shared_table(rest_catalog):
 
 
 def test_snapshot_selection_is_local_to_each_read(rest_catalog):
-
     catalog, _ = rest_catalog
     table = hybrid._table(catalog)
     head = table.latest_snapshot()
@@ -253,9 +252,14 @@ def test_snapshot_selection_is_local_to_each_read(rest_catalog):
 
     native = table._native_table()
     assert fixed.is_snapshot_pinned() and empty.is_snapshot_pinned()
-    assert not native.is_snapshot_pinned()
-    assert fixed._native_table().new_read_builder().new_scan().plan().snapshot_id() == head.id
-    assert empty._native_table().new_read_builder().new_scan().plan().snapshot_id() is None
+    assert fixed._native_table() is empty._native_table() is native
+    assert fixed.resolve_snapshot() is head
+    assert not table.is_snapshot_pinned()
+    for view in (fixed, pickle.loads(pickle.dumps(fixed))):
+        assert plan_snapshot_id(view.new_read_builder().new_scan().plan()) == head.id
+    for view in (empty, pickle.loads(pickle.dumps(empty))):
+        assert view.is_snapshot_pinned()
+        assert plan_snapshot_id(view.new_read_builder().new_scan().plan()) is None
     assert native.new_read_builder().new_scan().plan().snapshot_id() > head.id
 
 

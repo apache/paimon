@@ -37,7 +37,7 @@ from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.globalindex.vector_search_result import ScoredGlobalIndexResult
 from pypaimon.execution.native.runtime import native_runtime_available
-from pypaimon.execution.native.table import _native_table, _resolved_schema_json
+from pypaimon.execution.native.table import _native_table, _resolved_schema_json, new_read_builder
 from pypaimon.read.table_scan import TableScan
 from pypaimon.schema.variant_read_type import with_variant_extractions
 from pypaimon.schema.data_types import AtomicType, DataField, MapType, MultisetType, RowType
@@ -73,6 +73,7 @@ def _rust_plan_table():
 
 def _scan(planner=None, predicate=None, limit=None, **kwargs):
     table = Mock()
+    table.is_snapshot_pinned.return_value = False
     table._read = native_builder if planner is None else SimpleNamespace(create_scan=planner)
     scan = TableScan(table, ScanRequest(read_predicate=predicate, read_limit=limit, **kwargs))
     scan.table.options.contains_key.return_value = False   # no time-travel
@@ -638,13 +639,18 @@ class PlanTest(unittest.TestCase):
                 patch('pypaimon.execution.native.table._resolved_schema_json',
                       side_effect=AssertionError('rebuilt schema')):
             for _ in range(3):
-                self.assertIs(table._native_table().new_read_builder(), builder)
+                self.assertIs(new_read_builder(table), builder)
             pinned = table.copy_with_snapshot(None)
-            native.copy_with_snapshot.assert_called_once_with(None, full_scan=False)
-            self.assertIs(pinned._native_table(), native.copy_with_snapshot.return_value)
+            self.assertIs(pinned._native_table(), native)
             self.assertIs(table._native_table(), native)
+            builder.reset_mock()
+            self.assertIs(new_read_builder(pinned), builder)
+            builder.with_snapshot.assert_called_once_with(None)
+            builder.with_full_scan.assert_not_called()
+            builder.reset_mock()
+            self.assertIs(new_read_builder(table), builder)
+            builder.with_snapshot.assert_not_called()
         native._with_catalog.assert_not_called()
-        self.assertEqual(native.new_read_builder.call_count, 3)
 
     def test_plan_keeps_split_and_delays_file_conversion(self):
         table = Mock()
@@ -701,7 +707,7 @@ class PlanTest(unittest.TestCase):
         rt.new_read_builder.return_value.new_scan.return_value = scan
         from_schema = table.catalog_loader.native_catalog().table_from_resolved_schema
         from_schema.return_value = rt
-        plan = table._native_table().new_read_builder().new_scan().plan()
+        plan = new_read_builder(table).new_scan().plan()
         self.assertEqual(plan.snapshot_id(), 7)
         scan.plan.assert_called_once_with()
         rt.new_read_builder.return_value.with_snapshot.assert_not_called()
@@ -720,7 +726,7 @@ class PlanTest(unittest.TestCase):
                                           get_table=lambda _: incomplete_table)
                 table.catalog_loader = RustCatalogLoader(catalog)
                 with self.assertRaises(AttributeError):
-                    table._native_table().new_read_builder()
+                    new_read_builder(table)
                 incomplete_table.new_read_builder.assert_not_called()
 
     def test_explicit_row_ranges_are_forwarded(self):

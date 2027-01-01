@@ -19,7 +19,7 @@
 
 from pypaimon.execution.native.read.search_result import to_native_scored_result
 from pypaimon.execution.native.table import _native_table, _options_to_native
-from pypaimon.execution.native.read.native_search_plan import configure_search_filters
+from pypaimon.execution.native.read.native_search_plan import configure_search
 
 
 def _native_builder(builder):
@@ -33,7 +33,7 @@ def _native_builder(builder):
             native.add_vector_route(route.field_name, route.vector, route.limit, route.weight, options)
         else:
             native.add_full_text_route(route.field_name, route.full_text_query, route.limit, route.weight, options)
-    return configure_search_filters(native, builder)
+    return configure_search(native, builder)
 
 
 def native_hybrid_search(builder, executor=None):

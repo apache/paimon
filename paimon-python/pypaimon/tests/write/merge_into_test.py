@@ -131,7 +131,6 @@ def test_projected_upsert_and_merge_share_builder_but_capture_independent_snapsh
     source = pa.Table.from_pylist([dict(id=1, value=11, name='new'), dict(id=3, value=30, name='insert')],
                                   schema=_SCHEMA)
     # MERGE has its own assignment list. It must not inherit the upsert projection.
-    request = update._write_context
     messages = update.merge_into(
         source.rename_columns(['key', 'value', 'name']), on={'id': 'key'},
         when_matched=[WhenMatched.update({'name': 's.name', 'value': 't.value'})],
@@ -139,8 +138,10 @@ def test_projected_upsert_and_merge_share_builder_but_capture_independent_snapsh
     builder.new_commit().commit(messages)
     assert _rows(table) == [dict(id=1, value=10, name='new'), dict(id=2, value=20, name='keep'),
                             dict(id=3, value=30, name='s.name')]
+    assert update.update_cols == ['value']
+    merged = table.latest_snapshot()
     builder.new_commit().commit(update.upsert_by_key(source, ['id']))
-    assert request is update._write_context
+    assert table.latest_snapshot().id > merged.id
     assert _rows(table) == [dict(id=1, value=11, name='new'), dict(id=2, value=20, name='keep'),
                             dict(id=3, value=30, name='s.name')]
 

@@ -19,12 +19,13 @@
 
 from pypaimon.diagnostics.scan_stats import ScanStats
 from pypaimon.execution.native import runtime
+from pypaimon.execution.native.table import new_read_builder
 
 
 def create_scan(scan):
     """Apply the captured request directly to the Rust builder and scan."""
     table, request = scan.table, scan._request
-    builder = table._native_table().new_read_builder()
+    builder = new_read_builder(table)
     if request.update_read:
         builder.for_update()
     if request.read_type is not None and request.chunk_shuffle is None:
@@ -61,7 +62,7 @@ def create_scan(scan):
 
 def stream_scan(table, *, predicate, read_type, poll_interval_ms, bucket_filter, consumer_id):
     try:
-        builder = table._native_table().new_read_builder().with_read_type(read_type)
+        builder = new_read_builder(table).with_read_type(read_type)
         if predicate is not None:
             builder.with_filter(predicate)
         scan = builder.new_stream_scan()

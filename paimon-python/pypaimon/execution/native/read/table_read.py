@@ -22,12 +22,13 @@ import pyarrow as pa
 from pypaimon.common.read_projection import ROW_KIND_COLUMN
 from pypaimon.common.read_support import _resolve_blob_parallelism, close_read_source
 from pypaimon.execution.native import runtime
+from pypaimon.execution.native.table import new_read_builder
 from pypaimon.table.source.plan import SplitPlan
 from pypaimon.execution.native.schema import arrow_schema
 
 
 def prepare_read(read):
-    builder = read.table._native_table().new_read_builder()
+    builder = new_read_builder(read.table)
     if read.update_read:
         builder.for_update()
     builder.with_read_type(None if read.read_type is read.table.fields else read.read_type)

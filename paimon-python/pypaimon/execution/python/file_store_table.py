@@ -571,11 +571,6 @@ class FileStoreTable(Table):
 
         new_table_schema = self.table_schema.copy(new_options=new_options)
 
-        from pypaimon.snapshot.time_travel_util import SCAN_KEYS
-        preserve_snapshot = hasattr(self, "_read_snapshot") and not any(
-            key in options for key in SCAN_KEYS + time_travel_util.INCREMENTAL_SCAN_KEYS + [
-                CoreOptions.SCAN_MODE.key(), py_options.BRANCH.key()])
-
         # Re-encode the branch into the identifier when the option changes, so
         # current_branch() and any catalog-routed snapshot commit see the
         # branched object name without an extra side channel.
@@ -595,9 +590,9 @@ class FileStoreTable(Table):
                                new_table_schema, catalog_env)
         # Cumulative copy() overrides include explicit removals.
         new_table._applied_dynamic_options = {**self._applied_dynamic_options, **options}
-        if preserve_snapshot:
+        if self.is_snapshot_pinned() and time_travel_util.SNAPSHOT_SELECTION_KEYS.isdisjoint(options):
             self._copy_read_state(new_table)
-        elif resolve_time_travel and any(key in new_options for key in SCAN_KEYS):
+        elif resolve_time_travel and any(key in new_options for key in time_travel_util.SCAN_KEYS):
             schema = new_table._try_time_travel()
             if schema is not None:
                 new_table._set_schema(schema)

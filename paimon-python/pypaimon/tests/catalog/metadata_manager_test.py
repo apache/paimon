@@ -418,8 +418,11 @@ def test_snapshot_publication_uses_the_table_branch_and_rejects_pinned_reads(tab
             assert not publisher.commit(None, snapshot, [])
     assert table.snapshot_manager().list_snapshots(limit=0) == []
     assert [s.id for s in table.snapshot_manager().list_snapshots(limit=1)] == [1]
-    with pytest.raises(ValueError, match="pinned"):
-        table.copy_with_snapshot(snapshot).new_snapshot_commit()
+    for selected in (snapshot, None):
+        with pytest.raises(ValueError, match="pinned"):
+            table.copy_with_snapshot(selected).new_snapshot_commit()
+    with pytest.raises(ValueError, match="historical"):
+        table.copy({'scan.snapshot-id': str(snapshot.id)}).new_snapshot_commit()
 
 
 def test_blob_reads_keep_the_source_file_io(table, tmp_path):

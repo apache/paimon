@@ -37,6 +37,8 @@ TIME_TRAVEL_KEYS = [
     SCAN_WATERMARK, SCAN_TIMESTAMP, SCAN_TIMESTAMP_MILLIS,
 ]
 SCAN_KEYS = TIME_TRAVEL_KEYS + [SCAN_FILE_CREATION_TIME_MILLIS, SCAN_CREATION_TIME_MILLIS]
+# Even removing one of these options explicitly selects a new read view.
+SNAPSHOT_SELECTION_KEYS = frozenset(SCAN_KEYS + INCREMENTAL_SCAN_KEYS + [CoreOptions.SCAN_MODE.key(), "branch"])
 
 
 def full_snapshot_options(options: dict, snapshot_id: Optional[int] = None) -> dict:

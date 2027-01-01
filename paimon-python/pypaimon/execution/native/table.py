@@ -36,6 +36,16 @@ def _native_table(table):
     return native
 
 
+def new_read_builder(table):
+    """Bind only this read. An explicitly empty snapshot must stay empty."""
+    builder = table._native_table().new_read_builder()
+    if table.is_snapshot_pinned():
+        builder.with_snapshot(table.resolve_snapshot())
+        if table._read_full_scan:
+            builder.with_full_scan()
+    return builder
+
+
 def _from_schema(table):
     """Only manually constructed tables lack a Rust handle."""
     loader = table.catalog_loader
