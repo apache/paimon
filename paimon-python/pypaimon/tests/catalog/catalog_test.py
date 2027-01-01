@@ -218,7 +218,7 @@ def test_rest_alter_nested_fields_and_nullable_metadata_stays_native(rest_catalo
 
 
 def test_rest_commit_without_table_uuid_stays_native(request):
-    from pypaimon.snapshot.snapshot_commit import PartitionStatistics
+    from pypaimon.catalog.metadata import PartitionStatistics
 
     pytest.importorskip('pypaimon_rust.datafusion')
     cat, _ = request.getfixturevalue('rest_catalog')
@@ -227,7 +227,7 @@ def test_rest_commit_without_table_uuid_stays_native(request):
     _write(table, [{'id': 1}])
     latest = table.snapshot_manager().get_latest_snapshot()
     following = latest.from_dict(dict(latest.to_dict(), id=latest.id + 1, uuid='next-snapshot'))
-    statistics = [PartitionStatistics.create(record_count=1, file_count=1)]
+    statistics = [PartitionStatistics(record_count=1, file_count=1)]
     with patch('pypaimon.execution.python.rest.rest_api.RESTApi.commit_snapshot',
                side_effect=AssertionError('unexpected Python commit')):
         assert not cat.commit_snapshot(table.identifier, None, 'wrong-base', following, [])

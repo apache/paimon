@@ -26,7 +26,7 @@ from pypaimon.catalog.catalog_exception import (
 from pypaimon.common.identifier import Identifier
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.snapshot.snapshot_commit import PartitionStatistics
+from pypaimon.catalog.metadata import PartitionStatistics
 from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
@@ -137,7 +137,7 @@ class RESTPermissionTest(RESTBaseTest):
         self.server.add_no_permission_table(identifier)
 
         test_snapshot = self.table.latest_snapshot()
-        test_statistics = [PartitionStatistics.create({"dt": "p1"}, 100, 1)]
+        test_statistics = [PartitionStatistics(spec={"dt": "p1"}, record_count=100, file_count=1)]
 
         with raises_catalog_error(self.rest_catalog, TableNoPermissionException, 403) as context:
             self.rest_catalog.commit_snapshot(

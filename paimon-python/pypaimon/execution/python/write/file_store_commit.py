@@ -31,11 +31,11 @@ from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFil
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
 
 from pypaimon.snapshot.snapshot import Snapshot
-from pypaimon.snapshot.snapshot_commit import (PartitionStatistics,
-                                               SnapshotCommit)
+from pypaimon.catalog.metadata import PartitionStatistics
+from pypaimon.execution.python.snapshot.snapshot_commit import SnapshotCommit
 from pypaimon.table.row.generic_row import GenericRow, GenericRowSerializer
 from pypaimon.table.row.offset_row import OffsetRow
 from pypaimon.execution.python.write.commit.commit_scanner import CommitScanner, merge_entries
@@ -1085,19 +1085,7 @@ class FileStoreCommit:
             self.snapshot_commit.close()
 
     def _generate_partition_statistics(self, commit_entries: List[ManifestEntry]) -> List[PartitionStatistics]:
-        """
-        Generate partition statistics from commit entries.
-
-        This method follows the Java implementation pattern from
-        org.apache.paimon.manifest.PartitionEntry.fromManifestEntry() and
-        PartitionEntry.merge() methods.
-
-        Args:
-            commit_entries: List of commit entries to analyze
-
-        Returns:
-            List of PartitionStatistics for each unique partition
-        """
+        """Aggregate signed file deltas for each partition in a catalog commit."""
         partition_stats = {}
         path_factory = self.table.path_factory()
 
@@ -1114,50 +1102,19 @@ class FileStoreCommit:
             file_creation_time = (file_meta.creation_time_epoch_millis()
                                   if file_meta.creation_time is not None else int(time.time() * 1000))
 
-            if partition_key not in partition_stats:
-                partition_stats[partition_key] = {
-                    'partition_spec': path_factory.partition_spec(partition_value),
-                    'record_count': 0,
-                    'file_count': 0,
-                    'file_size_in_bytes': 0,
-                    # Java starts with the first entry, including times before
-                    # the epoch, rather than clamping negative times to zero.
-                    'last_file_creation_time': file_creation_time,
-                    'total_buckets': entry.total_buckets
-                }
-            partition_stats[partition_key]['total_buckets'] = (
-                entry.total_buckets)
-
-            # Following Java implementation: PartitionEntry.fromDataFile()
-            # Extract actual file metadata (following Java DataFileMeta pattern)
-            record_count = file_meta.row_count if entry.kind == 0 else file_meta.row_count * -1
-            file_size_in_bytes = file_meta.file_size if entry.kind == 0 else file_meta.file_size * -1
-            file_count = 1 if entry.kind == 0 else -1
-
-            # Accumulate statistics (following Java PartitionEntry.merge() logic)
-            partition_stats[partition_key]['record_count'] += record_count
-            partition_stats[partition_key]['file_size_in_bytes'] += file_size_in_bytes
-            partition_stats[partition_key]['file_count'] += file_count
-
-            # Keep the latest creation time
-            partition_stats[partition_key]['last_file_creation_time'] = max(
-                partition_stats[partition_key]['last_file_creation_time'],
-                file_creation_time
-            )
-
-        # Convert to PartitionStatistics objects
-        # Following Java PartitionEntry.toPartitionStatistics() pattern
-        return [
-            PartitionStatistics.create(
-                partition_spec=stats['partition_spec'],
-                record_count=stats['record_count'],
-                file_count=stats['file_count'],
-                file_size_in_bytes=stats['file_size_in_bytes'],
-                last_file_creation_time=stats['last_file_creation_time'],
-                total_buckets=stats['total_buckets']
-            )
-            for stats in partition_stats.values()
-        ]
+            stats = partition_stats.get(partition_key)
+            if stats is None:
+                # Start with the first file so timestamps before the epoch remain negative.
+                stats = PartitionStatistics(spec=path_factory.partition_spec(partition_value),
+                                            last_file_creation_time=file_creation_time)
+                partition_stats[partition_key] = stats
+            sign = 1 if entry.kind == 0 else -1
+            stats.record_count += sign * file_meta.row_count
+            stats.file_size_in_bytes += sign * file_meta.file_size
+            stats.file_count += sign
+            stats.last_file_creation_time = max(stats.last_file_creation_time, file_creation_time)
+            stats.total_buckets = entry.total_buckets
+        return list(partition_stats.values())
 
     def _assign_snapshot_id(self, snapshot_id: int, commit_entries: List[ManifestEntry]) -> List[ManifestEntry]:
         """Replace pending sequence numbers as in Java RowTrackingCommitUtils."""

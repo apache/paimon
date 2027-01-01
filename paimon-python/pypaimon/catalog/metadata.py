@@ -15,19 +15,45 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import time
 from dataclasses import dataclass
 from typing import Dict, Generic, List, Optional
 
 from pypaimon.common.java_string import is_blank
-from pypaimon.common.json_util import T, json_field
+from pypaimon.common.json_util import JSON, T, json_field
 from pypaimon.snapshot.snapshot import Snapshot
-from pypaimon.snapshot.snapshot_commit import PartitionStatistics
 
 
 @dataclass
 class PagedList(Generic[T]):
     elements: List[T]
     next_page_token: Optional[str] = None
+
+
+@dataclass
+class TableSnapshot:
+    """Snapshot and aggregate statistics returned by a catalog."""
+
+    snapshot: Snapshot = json_field("snapshot")
+    record_count: int = json_field("recordCount")
+    file_size_in_bytes: int = json_field("fileSizeInBytes")
+    file_count: int = json_field("fileCount")
+    last_file_creation_time: int = json_field("lastFileCreationTime")
+
+
+@dataclass
+class PartitionStatistics:
+    """Partition changes published with a snapshot in the REST catalog."""
+
+    spec: Dict[str, str] = json_field("spec", default_factory=dict)
+    record_count: int = json_field("recordCount", default=0)
+    file_size_in_bytes: int = json_field("fileSizeInBytes", default=0)
+    file_count: int = json_field("fileCount", default=0)
+    last_file_creation_time: int = json_field("lastFileCreationTime", default_factory=lambda: int(time.time() * 1000))
+    total_buckets: int = json_field("totalBuckets", default=0)
+
+    def to_dict(self):
+        return JSON.dataclass_to_dict(self)
 
 
 @dataclass

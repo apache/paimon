@@ -27,7 +27,7 @@ from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.execution.python.rest.api_response import ErrorResponse, GetTableSnapshotResponse
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.snapshot.table_snapshot import TableSnapshot
+from pypaimon.catalog.metadata import TableSnapshot
 from pypaimon.table.row.blob import BlobViewStruct
 
 

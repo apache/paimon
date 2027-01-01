@@ -30,7 +30,7 @@ from pypaimon.execution.python.rest.api_response import ErrorResponse, GetTableS
 from pypaimon.multimodal.table import MultimodalTable, text_route, vector_route
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.snapshot.table_snapshot import TableSnapshot
+from pypaimon.catalog.metadata import TableSnapshot
 from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilderImpl
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult, ScoredGlobalIndexResult
 from pypaimon.table.source.hybrid_search_builder import HybridSearchRoute, HybridSearchRouteBuilder

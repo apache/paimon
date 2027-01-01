@@ -36,7 +36,7 @@ from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 from pypaimon.snapshot.snapshot import Snapshot
-from pypaimon.snapshot.snapshot_commit import PartitionStatistics
+from pypaimon.catalog.metadata import PartitionStatistics
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 
@@ -74,7 +74,7 @@ class TestRESTCatalogCommitSnapshot(unittest.TestCase):
 
         # Create test statistics
         self.test_statistics = [
-            PartitionStatistics.create({"partition": "2024-01-01"}, 1000, 5)
+            PartitionStatistics(spec={"partition": "2024-01-01"}, record_count=1000, file_count=5)
         ]
 
     def test_rest_catalog_supports_version_management(self):

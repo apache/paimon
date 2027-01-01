@@ -41,7 +41,7 @@ from pypaimon.execution.python.manifest.manifest_sidecar import (
     Block, Builder, Selection, Settings, SUFFIX, MAX_ROW_ID, Query, select, read_sidecar,
     read_selected_bytes, sidecar_file_name,
 )
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.manifest.avro import MANIFEST_FILE_META_SCHEMA

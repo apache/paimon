@@ -17,10 +17,12 @@
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import List
+from typing import List, TYPE_CHECKING
 
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.snapshot.snapshot import Snapshot
+
+if TYPE_CHECKING:
+    from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
 
 
 @dataclass
@@ -32,7 +34,7 @@ class CommitCallbackContext:
     """
 
     snapshot: Snapshot
-    commit_entries: List[ManifestEntry]
+    commit_entries: List['ManifestEntry']
     identifier: int
 
     @property

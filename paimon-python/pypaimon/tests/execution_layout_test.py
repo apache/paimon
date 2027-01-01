@@ -58,7 +58,7 @@ modules = [
     'pypaimon.table.data_evolution_merge_into',
     'pypaimon.globalindex.index_types',
     'pypaimon.table.system.system_table_read', 'pypaimon.table.system.system_table_scan',
-    'pypaimon.manifest.index_manifest_entry', 'pypaimon.manifest.schema.manifest_entry',
+    'pypaimon.manifest.schema.data_file_meta', 'pypaimon.manifest.schema.simple_stats',
     'pypaimon.catalog.catalog_utils', 'pypaimon.catalog.catalog_factory',
     'pypaimon.catalog.catalog_context', 'pypaimon.catalog.metadata',
     'pypaimon.multimodal.query', 'pypaimon.multimodal.temporal',

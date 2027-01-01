@@ -37,8 +37,8 @@ from pypaimon.data.timestamp import Timestamp
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
-from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
+from pypaimon.execution.python.manifest.manifest_file_meta import ManifestFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.schema.data_types import DataField
 from pypaimon.execution.python.schema_manager import SchemaManager
@@ -1398,7 +1398,7 @@ class CliTableTest(unittest.TestCase):
         from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
         from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
         from pypaimon.index.index_file_meta import IndexFileMeta
-        from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+        from pypaimon.execution.python.manifest.index_manifest_entry import IndexManifestEntry
         from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
         from pypaimon.schema.data_types import AtomicType
         from pypaimon.schema.schema_change import SchemaChange

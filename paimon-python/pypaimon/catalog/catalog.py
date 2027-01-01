@@ -19,15 +19,13 @@ from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional, Union
 
 from pypaimon.catalog.database import Database
-from pypaimon.catalog.metadata import GetTagResponse, PagedList, Partition
+from pypaimon.catalog.metadata import GetTagResponse, PagedList, Partition, PartitionStatistics, TableSnapshot
 from pypaimon.catalog.property_change import PropertyChange
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.common.identifier import Identifier
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.snapshot.snapshot import Snapshot
-from pypaimon.snapshot.snapshot_commit import PartitionStatistics
-from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.table.instant import Instant
 from pypaimon.table.table import Table
 

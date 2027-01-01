@@ -264,7 +264,7 @@ def test_prepared_predicate_delete_preserves_later_appends(rest_client, partitio
 
 def test_match_reader_and_dv_writer_share_one_catalog_snapshot(rest_catalog):
     from pypaimon.execution.python.rest.api_response import GetTableSnapshotResponse
-    from pypaimon.snapshot.table_snapshot import TableSnapshot
+    from pypaimon.catalog.metadata import TableSnapshot
 
     catalog, server = rest_catalog
     table = _table(catalog)

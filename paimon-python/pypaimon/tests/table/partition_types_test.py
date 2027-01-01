@@ -213,7 +213,7 @@ def test_binary_partition_string_conversion_matches_java(tmp_path, value, expect
 
 
 def test_python_partition_statistics_keep_java_values_and_typed_identity(tmp_path):
-    from pypaimon.manifest.schema.manifest_entry import ManifestEntry
+    from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
     from pypaimon.table.row.generic_row import GenericRow
     from pypaimon.execution.python.write.file_store_commit import FileStoreCommit
 
@@ -240,7 +240,7 @@ def test_python_partition_statistics_keep_java_values_and_typed_identity(tmp_pat
         datetime(2024, 1, 2, tzinfo=timezone.utc)], [4, 2]),
 ])
 def test_python_partition_statistics_group_by_schema_encoded_values(tmp_path, partition_type, values, counts):
-    from pypaimon.manifest.schema.manifest_entry import ManifestEntry
+    from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
     from pypaimon.table.row.generic_row import GenericRow
     from pypaimon.execution.python.write.file_store_commit import FileStoreCommit
 

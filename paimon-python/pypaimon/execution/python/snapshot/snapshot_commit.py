@@ -15,24 +15,31 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import NamedTuple, Optional, Tuple
+from abc import ABC, abstractmethod
+from typing import List, Optional
 
-from pypaimon.table.row.generic_row import GenericRow
+from pypaimon.catalog.metadata import PartitionStatistics
+from pypaimon.snapshot.snapshot import Snapshot
 
 
-class FileEntry:
-    """File identity shared by manifest entries and their deletion records."""
+class SnapshotCommit(ABC):
+    """Interface to commit snapshot atomically."""
 
-    class Identifier(NamedTuple):
-        partition: GenericRow
-        bucket: int
-        level: int
-        file_name: str
-        extra_files: Tuple[str, ...]
-        embedded_index: Optional[bytes]
-        external_path: Optional[str]
+    @abstractmethod
+    def commit(
+            self,
+            base_snapshot_uuid: Optional[str],
+            snapshot: Snapshot,
+            statistics: List[PartitionStatistics],
+    ) -> bool:
+        """Publish the snapshot if its base is still current."""
 
-    def identifier(self):
-        file = self.file
-        return self.Identifier(self.partition, self.bucket, file.level, file.file_name,
-                               tuple(file.extra_files or ()), file.embedded_index, file.external_path)
+    @abstractmethod
+    def close(self):
+        """Release resources held by the publisher."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()

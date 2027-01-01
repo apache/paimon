@@ -16,19 +16,33 @@
 # under the License.
 
 from dataclasses import dataclass, replace
+from typing import NamedTuple, Optional, Tuple
 
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.manifest.schema.file_entry import FileEntry
 from pypaimon.table.row.generic_row import GenericRow
 
 
 @dataclass
-class ManifestEntry(FileEntry):
+class ManifestEntry:
     kind: int
     partition: GenericRow
     bucket: int
     total_buckets: int
     file: DataFileMeta
+
+    class Identifier(NamedTuple):
+        partition: GenericRow
+        bucket: int
+        level: int
+        file_name: str
+        extra_files: Tuple[str, ...]
+        embedded_index: Optional[bytes]
+        external_path: Optional[str]
+
+    def identifier(self):
+        file = self.file
+        return self.Identifier(self.partition, self.bucket, file.level, file.file_name,
+                               tuple(file.extra_files or ()), file.embedded_index, file.external_path)
 
     def copy_without_stats(self) -> 'ManifestEntry':
         """Create a new ManifestEntry without value statistics."""

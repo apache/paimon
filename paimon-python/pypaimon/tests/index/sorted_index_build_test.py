@@ -36,7 +36,7 @@ from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner i
 from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.snapshot.table_snapshot import TableSnapshot
+from pypaimon.catalog.metadata import TableSnapshot
 from pypaimon.schema.schema_change import SchemaChange
 
 pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(

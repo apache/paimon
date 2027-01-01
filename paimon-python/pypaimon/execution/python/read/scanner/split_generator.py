@@ -19,7 +19,7 @@ from abc import ABC, abstractmethod
 from typing import Callable, List, Optional, Dict, Tuple
 
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
 from pypaimon.utils.sharding import shard_range
 from pypaimon.utils.sharding import validate_shard, validate_slice
 from pypaimon.table.source.split import Split
