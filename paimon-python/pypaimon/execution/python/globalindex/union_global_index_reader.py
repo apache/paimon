@@ -24,8 +24,8 @@ internally) and combines the results via OR once all futures complete.
 from concurrent.futures import Future
 from typing import Callable, List, Optional
 
-from pypaimon.globalindex.global_index_reader import FieldRef, GlobalIndexReader, _collect_futures
-from pypaimon.execution.python.globalindex.futures import map_future
+from pypaimon.globalindex.global_index_reader import FieldRef, GlobalIndexReader
+from pypaimon.execution.python.globalindex.futures import collect_futures, map_future
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 
 
@@ -51,7 +51,7 @@ class UnionGlobalIndexReader(GlobalIndexReader):
                     merged = current if merged is None else merged.or_(current)
             return merged
 
-        return map_future(_collect_futures([visitor(reader) for reader in self._readers]), combine)
+        return map_future(collect_futures([visitor(reader) for reader in self._readers]), combine)
 
     def _union_scalar_futures(
             self, visitor: Callable[[GlobalIndexReader], 'Future[Optional[GlobalIndexResult]]']

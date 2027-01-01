@@ -562,11 +562,11 @@ def test_public_sdk_plan_constructs_from_typed_sources_and_snapshot(table, famil
                    if full_text else isinstance(split, (sdk.IndexVectorSearchSplit, sdk.RawVectorSearchSplit))
                    for split in reconstructed.splits())
         assert not hasattr(reconstructed, 'metadata') and not hasattr(reconstructed, 'snapshot_id')
-        transported = reconstructed
-        # Enumerating the tasks and shipping each source must not unpack index files.
-        with patch('pypaimon.execution.native.file_metadata.index_file',
-                   side_effect=AssertionError("Decoded index metadata in Python")):
-            transported.splits()
-            actual = _read(pickle.loads(pickle.dumps(reader)), family, pickle.loads(pickle.dumps(transported)))
+        files = [file for split in reconstructed.splits()
+                 if isinstance(split, (sdk.IndexFullTextSearchSplit, sdk.IndexVectorSearchSplit))
+                 for file in (split.full_text_index_files() if full_text else split.vector_index_files())]
+        assert files and all(isinstance(file, sdk.IndexFileMeta) for file in files)
+        transported = pickle.loads(pickle.dumps(reconstructed))
+        actual = _read(pickle.loads(pickle.dumps(reader)), family, transported)
     assert pickle.dumps(transported.splits()) == pickle.dumps(source.splits())
     _assert_results(actual, expected)

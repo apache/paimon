@@ -18,7 +18,6 @@
 """Accept user-supplied index selections and read SDK search results."""
 
 from pypaimon.execution.native.read.split_adapter import plan_split
-from pypaimon.globalindex.vector_search_result import ScoredGlobalIndexResult
 from pypaimon.table.source.global_index_split_result import GlobalIndexSplitResult
 
 
@@ -61,6 +60,7 @@ def to_native_index_result(table, result):
         raise TypeError("Expected a global-index result")
     if table.options.query_auth_enabled:
         return GlobalIndexResult.from_row_ranges([])
+    from pypaimon.globalindex.vector_search_result import ScoredGlobalIndexResult
     if isinstance(result, ScoredGlobalIndexResult):
         return to_native_scored_result(result)
     return GlobalIndexResult.from_bitmap(result.results().serialize())

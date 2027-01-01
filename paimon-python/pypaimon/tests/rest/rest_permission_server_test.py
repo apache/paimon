@@ -21,6 +21,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.rest.api_response import ConfigResponse
 from pypaimon.execution.python.rest.auth import BearTokenAuthProvider
 from pypaimon.execution.python.rest.rest_exception import (
@@ -73,20 +74,50 @@ def rest(tmp_path):
         server.shutdown()
 
 
-def test_listing_validates_the_resolved_resource_once(rest):
+def test_listing_uses_the_validated_permission_target(rest):
     catalog, _ = rest
+    permissions = catalog.permission_management()
+    permissions.grant_permission(PermissionAssignment(_table('users'), 'SELECT', 'analyst'))
 
-    class ViewRequest(ListPermissionsRequest):
-        calls = 0
-
+    class Request(ListPermissionsRequest):
         def resource(self):
-            self.calls += 1
             return PermissionResource(ResourceType.VIEW, 'default', view='recent')
 
-    request = ViewRequest(ResourceType.TABLE, 'default', table='users', access='update')
-    with pytest.raises(ValueError, match='not valid for VIEW'):
-        catalog.permission_management().list_permissions(request)
-    assert request.calls == 1
+        def get_access(self):
+            return 'UPDATE'
+
+    request = Request(ResourceType.TABLE, 'default', table='users', access='select')
+    grants = permissions.list_permissions(request).elements
+    assert [(g.get_resource(), g.get_access(), g.get_principal()) for g in grants] == [
+        (_table('users'), 'SELECT', 'analyst')]
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.skipif(not native_runtime_available(), reason="pypaimon-rust not installed")
+def test_native_management_accepts_sdk_requests_and_returns_public_records(rest):
+    import pypaimon_rust as sdk
+
+    catalog, _ = rest
+    permissions = catalog.permission_management()
+    resource = sdk.PermissionResource(sdk.ResourceType.TABLE, 'default', 'users')
+    request = sdk.ListPermissionsRequest(resource, access='SELECT')
+    permissions.grant_permission(sdk.PermissionAssignment(resource, 'SELECT', 'analyst'))
+    page = permissions.list_permissions(request)
+    assert [(grant.get_resource(), grant.get_principal()) for grant in page.elements] == [
+        (_table('users'), 'analyst')]
+    permissions.revoke_permission(resource, 'SELECT', 'analyst')
+    assert not permissions.list_permissions(request).elements
+
+    policies = catalog.policy_management()
+    kind = sdk.PolicyType.COLUMN_MASKING
+    query = sdk.ListPoliciesRequest(resource, kind)
+    mask = sdk.ColumnMask('email', STARS_MASK)
+    policies.create_policy(sdk.DataPolicy(resource, 'analyst', column_mask=mask))
+    policy, = policies.list_policies(query).elements
+    assert policy.get_resource() == _table('users')
+    assert json.loads(policy.get_column_mask().get_transform()) == json.loads(STARS_MASK)
+    policies.drop_policy(resource, kind, 'analyst', 'email', False)
+    assert not policies.list_policies(query).elements
 
 
 def _table(name):

@@ -25,6 +25,36 @@ import textwrap
 import pytest
 
 
+def test_batch_reader_collects_in_query_order_without_blocking():
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+
+    from pypaimon.globalindex import GlobalIndexReader
+
+    class Reader(GlobalIndexReader):
+        def visit_vector_search(self, vector_search):
+            return pending[vector_search]
+
+        def close(self):
+            pass
+
+    reader = Reader()
+    batch = SimpleNamespace(vector_count=2, for_index=lambda i: i)
+    pending = [Future(), Future()]
+    result = reader.visit_batch_vector_search(batch)
+    pending[1].set_result('second')
+    assert not result.done()
+    pending[0].set_result('first')
+    assert result.result(timeout=1) == ['first', 'second']
+
+    pending = [Future(), Future()]
+    result = reader.visit_batch_vector_search(batch)
+    pending[0].set_exception(ValueError("invalid vector"))
+    pending[1].set_result(None)
+    with pytest.raises(ValueError, match="invalid vector"):
+        result.result(timeout=1)
+
+
 def test_index_metadata_does_not_load_array_libraries_or_execution():
     script = r"""
 import sys
@@ -72,7 +102,7 @@ from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.globalindex.index_types import VINDEX_IDENTIFIERS
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField
-from pypaimon.execution.native.write import builder as native_write, native_index_build, native_index_drop
+from pypaimon.execution.native.write import builder as native_write, native_index_build
 
 runtime = ModuleType('pypaimon_rust')
 runtime.__path__ = []
@@ -103,11 +133,12 @@ def copy_table(values):
     return copied
 table.copy_without_time_travel = copy_table
 # An empty Native result is a successful build/drop, never a Python fallback.
-with patch.object(native_index_build, '_native_table', return_value=native_table), \
-        patch('pypaimon.execution.native.table._native_table', return_value=native_table):
+with patch.object(native_index_build, '_native_table', return_value=native_table):
     for kind in ('btree', 'bitmap', 'full-text') + VINDEX_IDENTIFIERS:
-        assert GlobalIndexBuilder(table, 'embedding', index_type=kind).build() == []
-        assert GlobalIndexDropper(table, 'embedding', index_type=kind).build() == []
+        for request in (GlobalIndexBuilder, GlobalIndexDropper):
+            assert request(table, 'embedding', index_type=kind).build() == []
+            native.with_index_columns.assert_called_with(['embedding'])
+            native.with_index_type.assert_called_with(kind)
 assert native.build.call_count == 2 * (3 + len(VINDEX_IDENTIFIERS))
 
 assert not any(name.startswith('pypaimon.execution.python') for name in sys.modules)

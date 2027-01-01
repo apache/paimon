@@ -84,26 +84,33 @@ class PermissionManagementJsonTest(unittest.TestCase):
         self.assertEqual("analyst", assignment.get_principal())
         self.assertEqual("2027-01-01T00:00:00Z", assignment.get_expire_time())
 
-    def test_resource_subclass_keeps_its_json_type_key(self):
+    def test_permission_json_uses_protocol_keys(self):
         class Resource(PermissionResource):
             FIELD_TYPE = "kind"
 
-        value = Resource(ResourceType.CATALOG)
-        self.assertEqual({"kind": "CATALOG"}, value.to_dict())
-        self.assertEqual(value, Resource.from_dict(value.to_dict()))
+        class Assignment(PermissionAssignment):
+            FIELD_RESOURCE = "target"
 
-    def test_listing_subclass_can_initialize_resource_after_super(self):
-        class Request(ListPermissionsRequest):
-            def __init__(self):
-                super().__init__(ResourceType.TABLE, "sales", "orders", access="select")
-                self.target = super().resource()
+            def to_dict(self):
+                raise AssertionError("REST must encode the grant itself")
 
-            def resource(self):
-                return self.target
+        class Columns(PermissionColumns):
+            FIELD_COLUMN_NAMES = "names"
 
-        request = Request().with_page_token("next")
-        self.assertEqual("orders", request.resource().get_table())
-        self.assertEqual("SELECT", request.get_access())
+        resource = Resource(ResourceType.COLUMN, "sales", "orders")
+        self.assertEqual("COLUMN", resource.to_dict()["type"])
+        self.assertEqual(resource, Resource.from_dict(resource.to_dict()))
+        grant = Assignment(resource, "SELECT", "analyst", Columns(["id"]))
+        self.assertEqual({"resource": resource.to_dict(), "principal": "analyst", "access": "SELECT",
+                          "columns": {"columnNames": ["id"]}}, GrantPermissionRequest(grant).to_dict())
+
+    def test_listing_pagination_preserves_validated_target(self):
+        request = ListPermissionsRequest(ResourceType.TABLE, "sales", "orders", access="select")
+        page = request.with_page_token("next")
+        self.assertIsNone(request.get_page_token())
+        self.assertEqual("next", page.get_page_token())
+        self.assertIs(request.resource(), page.resource())
+        self.assertEqual("SELECT", page.get_access())
 
     def test_assignment_deserializes(self):
         self.assert_assignment(JSON.from_json(ASSIGNMENT_JSON, PermissionAssignment))

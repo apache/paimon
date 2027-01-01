@@ -57,6 +57,22 @@ class PolicyManagementJsonTest(unittest.TestCase):
             data = {"resource": table_resource().to_dict(), field: wire, "principal": "analyst"}
             self.assertEqual(data, DataPolicy.from_dict(data).to_dict())
 
+    def test_policy_payload_uses_protocol_keys(self):
+        class Mask(ColumnMask):
+            FIELD_ON_COLUMN = "target"
+            FIELD_TRANSFORM = "expression"
+
+        class Policy(DataPolicy):
+            FIELD_COLUMN_MASK = "mask"
+            FIELD_PRINCIPAL = "subject"
+
+        policy = Policy(table_resource(), None, Mask("email", TRANSFORM_JSON), "analyst")
+        payload = {"columnMask": {"onColumn": "email", "transform": TRANSFORM_JSON}, "principal": "analyst"}
+        self.assertEqual(payload, PolicyRequest.from_policy(policy).to_dict())
+        payload["resource"] = table_resource().to_dict()
+        self.assertEqual(payload, policy.to_dict())
+        self.assertEqual(payload, Policy.from_dict(payload).to_dict())
+
     def test_policy_definitions_round_trip(self):
         policy = DataPolicy.column_mask(
             table_resource(), ColumnMask("email", TRANSFORM_JSON), "analyst")

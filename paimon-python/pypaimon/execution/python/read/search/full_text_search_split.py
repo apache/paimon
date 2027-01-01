@@ -20,7 +20,7 @@
 from dataclasses import dataclass, field
 from typing import List
 
-from pypaimon.index.index_file_meta import IndexFileMeta
+from pypaimon.manifest.schema.index_file_meta import IndexFileMeta
 from pypaimon.utils.range import Range
 
 

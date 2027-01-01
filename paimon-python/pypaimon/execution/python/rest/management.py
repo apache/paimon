@@ -24,61 +24,52 @@ from pypaimon.management.row_filter import RowFilter
 
 
 def permission_resource_to_dict(value):
-    result = {value.FIELD_TYPE: value.get_type().name}
-    for name, field in ((value.FIELD_DATABASE, value.get_database()),
-                        (value.FIELD_TABLE, value.get_table()),
-                        (value.FIELD_FUNCTION, value.get_function()),
-                        (value.FIELD_VIEW, value.get_view())):
-        if field is not None:
-            result[name] = field
-    return result
+    fields = {"type": value.get_type().name, "database": value.get_database(), "table": value.get_table(),
+              "function": value.get_function(), "view": value.get_view()}
+    return {key: field for key, field in fields.items() if field is not None}
 
 
 def permission_resource_from_dict(cls, data):
-    return cls(data.get(cls.FIELD_TYPE), data.get(cls.FIELD_DATABASE),
-               data.get(cls.FIELD_TABLE), data.get(cls.FIELD_FUNCTION),
-               data.get(cls.FIELD_VIEW))
+    return cls(data.get("type"), data.get("database"), data.get("table"), data.get("function"), data.get("view"))
 
 
 def permission_assignment_to_dict(value):
     resource = value.get_resource()
     columns = value.get_columns()
     result = {
-        value.FIELD_RESOURCE: None if resource is None else permission_resource_to_dict(resource),
-        value.FIELD_ACCESS: value.get_access(),
-        value.FIELD_PRINCIPAL: value.get_principal(),
+        "resource": None if resource is None else permission_resource_to_dict(resource),
+        "access": value.get_access(),
+        "principal": value.get_principal(),
     }
     if columns is not None:
         names = columns.get_column_names()
         if names is not None:
-            result[value.FIELD_COLUMNS] = {columns.FIELD_COLUMN_NAMES: list(names)}
+            result["columns"] = {"columnNames": list(names)}
         else:
-            result[value.FIELD_COLUMNS] = {
-                columns.FIELD_EXCLUDED_COLUMN_NAMES: list(columns.get_excluded_column_names())}
+            result["columns"] = {"excludedColumnNames": list(columns.get_excluded_column_names())}
     if value.get_expire_time() is not None:
-        result[value.FIELD_EXPIRE_TIME] = value.get_expire_time()
+        result["expireTime"] = value.get_expire_time()
     return result
 
 
-def assignment_fields(cls, data):
-    resource = data.get(cls.FIELD_RESOURCE)
+def assignment_fields(data):
+    resource = data.get("resource")
     if resource is not None:
         resource = permission_resource_from_dict(PermissionResource, resource)
-    columns = data.get(cls.FIELD_COLUMNS)
+    columns = data.get("columns")
     if columns is not None:
         if not isinstance(columns, dict):
             raise TypeError("columns must be a JSON object.")
-        for key in (PermissionColumns.FIELD_COLUMN_NAMES, PermissionColumns.FIELD_EXCLUDED_COLUMN_NAMES):
+        for key in ("columnNames", "excludedColumnNames"):
             if columns.get(key) is not None and not isinstance(columns[key], list):
                 raise TypeError("{} must be a JSON array.".format(key))
-        columns = PermissionColumns(columns.get(PermissionColumns.FIELD_COLUMN_NAMES),
-                                    columns.get(PermissionColumns.FIELD_EXCLUDED_COLUMN_NAMES))
-    return (resource, data.get(cls.FIELD_ACCESS), data.get(cls.FIELD_PRINCIPAL),
-            columns, data.get(cls.FIELD_EXPIRE_TIME))
+        columns = PermissionColumns(columns.get("columnNames"), columns.get("excludedColumnNames"))
+    return (resource, data.get("access"), data.get("principal"),
+            columns, data.get("expireTime"))
 
 
 def permission_assignment_from_dict(cls, data):
-    return cls._from_response_fields(*assignment_fields(cls, data))
+    return cls._from_response_fields(*assignment_fields(data))
 
 
 def policy_fields_to_dict(value):
@@ -86,32 +77,31 @@ def policy_fields_to_dict(value):
     row_filter = value.get_row_filter()
     column_mask = value.get_column_mask()
     if row_filter is not None:
-        result[value.FIELD_ROW_FILTER] = {row_filter.FIELD_PREDICATE: row_filter.get_predicate()}
+        result["rowFilter"] = {"predicate": row_filter.get_predicate()}
     if column_mask is not None:
-        result[value.FIELD_COLUMN_MASK] = {
-            column_mask.FIELD_ON_COLUMN: column_mask.get_on_column(),
-            column_mask.FIELD_TRANSFORM: column_mask.get_transform(),
+        result["columnMask"] = {
+            "onColumn": column_mask.get_on_column(),
+            "transform": column_mask.get_transform(),
         }
-    result[value.FIELD_PRINCIPAL] = value.get_principal()
+    result["principal"] = value.get_principal()
     return result
 
 
-def policy_fields_from_dict(cls, data):
-    row_filter = data.get(cls.FIELD_ROW_FILTER)
-    column_mask = data.get(cls.FIELD_COLUMN_MASK)
+def policy_fields_from_dict(data):
+    row_filter = data.get("rowFilter")
+    column_mask = data.get("columnMask")
     if row_filter is not None:
-        row_filter = RowFilter(row_filter.get(RowFilter.FIELD_PREDICATE))
+        row_filter = RowFilter(row_filter.get("predicate"))
     if column_mask is not None:
-        column_mask = ColumnMask(column_mask.get(ColumnMask.FIELD_ON_COLUMN),
-                                 column_mask.get(ColumnMask.FIELD_TRANSFORM))
-    return row_filter, column_mask, data.get(cls.FIELD_PRINCIPAL)
+        column_mask = ColumnMask(column_mask.get("onColumn"), column_mask.get("transform"))
+    return row_filter, column_mask, data.get("principal")
 
 
 def data_policy_to_dict(value):
-    return {value.FIELD_RESOURCE: permission_resource_to_dict(value.get_resource()), **policy_fields_to_dict(value)}
+    return {"resource": permission_resource_to_dict(value.get_resource()), **policy_fields_to_dict(value)}
 
 
 def data_policy_from_dict(cls, data):
-    resource = data.get(cls.FIELD_RESOURCE)
+    resource = data.get("resource")
     return cls(None if resource is None else permission_resource_from_dict(PermissionResource, resource),
-               *policy_fields_from_dict(cls, data))
+               *policy_fields_from_dict(data))

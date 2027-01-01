@@ -79,9 +79,8 @@ from pypaimon.management.column_mask import ColumnMask
 from pypaimon.management.data_policy import DataPolicy
 from pypaimon.management.list_permissions_request import ListPermissionsRequest
 from pypaimon.management.permission_access import PermissionAccess
-from pypaimon.management.permission_assignment import (PermissionAssignment, _INSTANT,
-                                                       _days_from_civil, _days_in_month,
-                                                       _parse_instant as _instant_nanos)
+from pypaimon.common.java_instant import _INSTANT, _days_from_civil, _days_in_month, _parse_instant as _instant_nanos
+from pypaimon.management.permission_assignment import PermissionAssignment
 from pypaimon.management.permission_columns import PermissionColumns
 from pypaimon.management.permission_resource import PermissionResource
 from pypaimon.management.resource_type import ResourceType

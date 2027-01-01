@@ -61,12 +61,6 @@ class ListPermissionsRequest(_ListRequest):
     def resource(self) -> PermissionResource:
         return self._resource
 
-    def _resolve_target(self):
-        # Subclasses can build the effective resource from the original getters.
-        resource = self.resource()
-        access = self.get_access()
-        return resource, None if access is None else PermissionAccess.canonicalize_for(resource, access)
-
 
 def _exact_resource(resource_type, database, table, function, view) -> PermissionResource:
     if resource_type is None:

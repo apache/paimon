@@ -464,6 +464,18 @@ to it through the Native adapters.
 
 ## Migrating index implementations
 
+* Use `table.create_global_index(...)` and `table.drop_global_index(...)` for
+  committed changes. Use `GlobalIndexBuilder.build()` or
+  `GlobalIndexDropper.build()` to stage messages for a later commit. Both
+  paths apply the same branch-head and partition checks. Pass `partitions`
+  or `partition_filter` to the public entry point instead of overriding
+  private request methods.
+* Native search splits expose the SDK's `IndexFileMeta` directly. For
+  example, read the name with `file.file_name()`. Python manifests use
+  `file.file_name`. The original `pypaimon.index.index_file_meta` and
+  `pypaimon.index.deletion_vector_meta` imports and old pickle references
+  still resolve. Upgrade workers before sending new Python metadata pickles
+  that refer to `pypaimon.manifest.schema.index_file_meta`.
 * Import shared identifiers such as `VINDEX_IDENTIFIERS` and
   `FULL_TEXT_IDENTIFIER` from `pypaimon.globalindex.index_types`. The
   `pypaimon.globalindex.vindex_options` and `pypaimon.globalindex.full_text_options`
@@ -555,14 +567,17 @@ to it through the Native adapters.
 
 ## Migrating management code
 
-REST and Native call `request.resource()` once when listing permissions and
-validate the access filter against that target. The constructor validates
-the original resource without calling the override. Subclasses can set up
-their target after `super().__init__()` or build it from the five getters
-for the original resource type, database, table, function and view.
-Custom JSON field names on a `PermissionResource` subclass affect its JSON
-representation only. The REST query uses `resourceType`, `database`, `table`,
-`function` and `view` for the target.
+Pass the target and access filter to `ListPermissionsRequest`. Both backends
+use those validated values on every page. `resource()` remains available for
+inspection. If a subclass previously redirected it, construct a new request
+for the desired target. Use `with_page_token(token)` to continue a listing.
+
+Permission and policy JSON use the REST protocol field names. Remove
+`FIELD_*` overrides and translate any application-specific keys before
+calling `from_dict()` or after calling `to_dict()`. For example, use `type`
+inside a resource JSON object and `resourceType` in a permission list query.
+The catalog still returns `PagedList` with `PermissionAssignment` or
+`DataPolicy` records and the server's next page token.
 
 The nested values below no longer have standalone `to_dict()` or `from_dict()`
 methods. Use the enclosing record for REST JSON. Each example assumes the

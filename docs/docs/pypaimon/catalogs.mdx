@@ -143,28 +143,39 @@ token paths, and inline AK/STS credentials take precedence over this environment
 variable. The discovered file uses the existing local-file loader, including
 credential refresh according to its `Expiration` field.
 
-When listing permissions or policies, set `max_results` to an integer from
-1 to 1000 or omit it. Booleans and floats raise `ValueError`. Permission
-listings preserve the access string and expiration timestamp returned by the
-server. New grants still require millisecond precision.
+To list permissions, specify one resource or scope in the request. For a
+table, supply the database and table names. The server returns permissions
+granted directly on that target. To query another target, create a new request.
+The [REST Management API](../concepts/rest/management-api#permission-model)
+defines the resource fields and valid access types.
 
-Use `ListPermissionsRequest.resource()` to access the target resource.
-Subclasses can implement it using the individual getters, which return the
-original constructor values. Both backends resolve the resource and validate
-the access filter before listing. Custom JSON field names on a
-`PermissionResource` subclass leave REST query parameter names unchanged.
+For example, to list direct `SELECT` grants on an existing `sales.orders` table,
+pass a request to the catalog's permission manager.
 
-When sending permission JSON, use an array of column names for
-`columnNames` or `excludedColumnNames`, for example
-`{"columns": {"columnNames": ["id", "region"]}}`. Python now rejects
-objects and strings in these fields. The Python `PermissionColumns`
-constructor still accepts iterables of names.
+```python
+from pypaimon.management.list_permissions_request import ListPermissionsRequest
+from pypaimon.management.resource_type import ResourceType
 
-If you called `to_dict()` or `from_dict()` directly on `PermissionColumns`,
-`RowFilter`, or `ColumnMask`, switch to the enclosing `PermissionAssignment`
-or `DataPolicy`. For example,
-write a row filter with `policy.to_dict()["rowFilter"]` and read it from a
-complete policy response with `DataPolicy.from_dict(payload).get_row_filter()`.
+permissions = catalog.permission_management()
+request = ListPermissionsRequest(ResourceType.TABLE, "sales", table="orders", access="SELECT")
+page = permissions.list_permissions(request)
+for grant in page.elements:
+    print(grant.get_principal(), grant.get_access())
+```
+
+If `page.next_page_token` is present, pass
+`request.with_page_token(page.next_page_token)` to `list_permissions` for the next page.
+
+When listing permissions or policies, omit `max_results` or pass an integer
+from 1 to 1000. Booleans and floats raise `ValueError`. Permission listings
+preserve the access string and expiration timestamp returned by the server.
+For new grants, use UTC (`Z`) with at most millisecond precision for the
+optional expiration time.
+
+For a column grant, set exactly one of `columnNames` or `excludedColumnNames`
+in the REST `columns` object to a nonempty array. For example, use
+`{"columns": {"columnNames": ["id", "region"]}}` to limit the grant to those
+two columns.
 
 </TabItem>
 

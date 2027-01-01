@@ -24,11 +24,6 @@ from pypaimon.management.row_filter import RowFilter
 
 
 class DataPolicy:
-    FIELD_RESOURCE = "resource"
-    FIELD_ROW_FILTER = "rowFilter"
-    FIELD_COLUMN_MASK = "columnMask"
-    FIELD_PRINCIPAL = "principal"
-
     def __init__(self,
                  resource: PermissionResource,
                  row_filter: Optional[RowFilter],

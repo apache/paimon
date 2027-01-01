@@ -23,7 +23,8 @@ from pypaimon.common.identifier import Identifier
 from pypaimon.common.java_string import is_blank
 from pypaimon.common.json_util import json_field, optional_json_field
 from pypaimon.execution.python.rest.management import (
-    assignment_fields, policy_fields_from_dict, policy_fields_to_dict)
+    assignment_fields, permission_assignment_to_dict, permission_resource_to_dict,
+    policy_fields_from_dict, policy_fields_to_dict)
 from pypaimon.function.function_change import FunctionChange
 from pypaimon.function.function_definition import FunctionDefinition
 from pypaimon.management.column_mask import ColumnMask
@@ -250,18 +251,14 @@ class GrantPermissionRequest(RESTRequest):
         return self._assignment.get_expire_time()
 
     def to_dict(self) -> dict:
-        return self._assignment.to_dict()
+        return permission_assignment_to_dict(self._assignment)
 
     @classmethod
     def from_dict(cls, data: dict) -> "GrantPermissionRequest":
-        return cls(PermissionAssignment(*assignment_fields(PermissionAssignment, data)))
+        return cls(PermissionAssignment(*assignment_fields(data)))
 
 
 class RevokePermissionRequest(RESTRequest):
-
-    FIELD_RESOURCE = "resource"
-    FIELD_ACCESS = "access"
-    FIELD_PRINCIPAL = "principal"
 
     def __init__(self, resource: PermissionResource, access: str, principal: str):
         self._resource = resource
@@ -279,22 +276,19 @@ class RevokePermissionRequest(RESTRequest):
 
     def to_dict(self) -> dict:
         return {
-            self.FIELD_RESOURCE: self._resource.to_dict(),
-            self.FIELD_ACCESS: self._access,
-            self.FIELD_PRINCIPAL: self._principal,
+            "resource": permission_resource_to_dict(self._resource),
+            "access": self._access,
+            "principal": self._principal,
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> "RevokePermissionRequest":
-        resource = data.get(cls.FIELD_RESOURCE)
+        resource = data.get("resource")
         return cls(None if resource is None else PermissionResource.from_dict(resource),
-                   data.get(cls.FIELD_ACCESS), data.get(cls.FIELD_PRINCIPAL))
+                   data.get("access"), data.get("principal"))
 
 
 class PolicyRequest(RESTRequest):
-    FIELD_ROW_FILTER = "rowFilter"
-    FIELD_COLUMN_MASK = "columnMask"
-    FIELD_PRINCIPAL = "principal"
 
     def __init__(self, row_filter: Optional[RowFilter], column_mask: Optional[ColumnMask],
                  principal: str):
@@ -323,13 +317,10 @@ class PolicyRequest(RESTRequest):
 
     @classmethod
     def from_dict(cls, data: dict) -> "PolicyRequest":
-        return cls(*policy_fields_from_dict(cls, data))
+        return cls(*policy_fields_from_dict(data))
 
 
 class DropPolicyRequest(RESTRequest):
-    FIELD_TYPE = "type"
-    FIELD_PRINCIPAL = "principal"
-    FIELD_COLUMN = "column"
 
     def __init__(self, policy_type: PolicyType, principal: str, column: Optional[str] = None):
         if policy_type is None:
@@ -355,16 +346,16 @@ class DropPolicyRequest(RESTRequest):
         return self._column
 
     def to_dict(self) -> dict:
-        result = {self.FIELD_TYPE: self._type.name, self.FIELD_PRINCIPAL: self._principal}
+        result = {"type": self._type.name, "principal": self._principal}
         if self._column is not None:
-            result[self.FIELD_COLUMN] = self._column
+            result["column"] = self._column
         return result
 
     @classmethod
     def from_dict(cls, data: dict) -> "DropPolicyRequest":
-        policy_type = data.get(cls.FIELD_TYPE)
+        policy_type = data.get("type")
         # Jackson matches enum names exactly.
         if policy_type is not None and policy_type not in PolicyType.__members__:
             raise ValueError("Unknown policy type '{}'.".format(policy_type))
         return cls(None if policy_type is None else PolicyType[policy_type],
-                   data.get(cls.FIELD_PRINCIPAL), data.get(cls.FIELD_COLUMN))
+                   data.get("principal"), data.get("column"))

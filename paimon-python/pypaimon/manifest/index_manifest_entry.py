@@ -17,7 +17,7 @@
 
 from dataclasses import dataclass
 
-from pypaimon.index.index_file_meta import IndexFileMeta
+from pypaimon.manifest.schema.index_file_meta import IndexFileMeta
 from pypaimon.table.row.generic_row import GenericRow
 
 

@@ -353,11 +353,11 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
 
     def list_permissions(self, request):
         from pypaimon_rust import ListPermissionsRequest
-        resource, access = request._resolve_target()
-        query = ListPermissionsRequest(
-            records.native_resource(resource), request.get_principal(),
-            access, request.get_max_results(), request.get_page_token())
-        rows, token = self._native.list_permissions(query)
+        if not isinstance(request, ListPermissionsRequest):
+            request = ListPermissionsRequest(
+                records.native_resource(request._resource), request.get_principal(),
+                request._access, request.get_max_results(), request.get_page_token())
+        rows, token = self._native.list_permissions(request)
         return PagedList([records.assignment(row) for row in rows], token)
 
     def grant_permission(self, assignment):
@@ -368,11 +368,12 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
 
     def list_policies(self, request):
         from pypaimon_rust import ListPoliciesRequest, PolicyType
-        kind = request.get_type()
-        query = ListPoliciesRequest(
-            records.native_resource(request.get_resource()), PolicyType(kind.name) if kind else None,
-            request.get_principal(), request.get_column(), request.get_max_results(), request.get_page_token())
-        rows, token = self._native.list_policies(query)
+        if not isinstance(request, ListPoliciesRequest):
+            kind = request.get_type()
+            request = ListPoliciesRequest(
+                records.native_resource(request.get_resource()), PolicyType(kind.name) if kind else None,
+                request.get_principal(), request.get_column(), request.get_max_results(), request.get_page_token())
+        rows, token = self._native.list_policies(request)
         return PagedList([records.policy(row) for row in rows], token)
 
     def create_policy(self, policy):
@@ -380,7 +381,9 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
 
     def drop_policy(self, resource, policy_type, principal, column, ignore_if_not_exists):
         from pypaimon_rust import PolicyType
-        self._native.drop_policy(records.native_resource(resource), PolicyType(policy_type.name),
+        if not isinstance(policy_type, PolicyType):
+            policy_type = PolicyType(policy_type.name)
+        self._native.drop_policy(records.native_resource(resource), policy_type,
                                  principal, column, ignore_if_not_exists)
 
 

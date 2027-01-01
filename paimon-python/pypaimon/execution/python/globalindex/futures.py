@@ -17,6 +17,7 @@
 
 """Transform asynchronously evaluated index results."""
 
+import threading
 from concurrent.futures import Future
 
 
@@ -31,4 +32,30 @@ def map_future(source, transform):
             result.set_exception(e)
 
     source.add_done_callback(on_done)
+    return result
+
+
+def collect_futures(futures):
+    """Collect futures in input order without blocking the caller."""
+    result = Future()
+    if not futures:
+        result.set_result([])
+        return result
+
+    remaining = len(futures)
+    lock = threading.Lock()
+
+    def on_done(_):
+        nonlocal remaining
+        with lock:
+            remaining -= 1
+            if remaining:
+                return
+        try:
+            result.set_result([future.result() for future in futures])
+        except Exception as e:
+            result.set_exception(e)
+
+    for future in futures:
+        future.add_done_callback(on_done)
     return result

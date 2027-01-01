@@ -26,7 +26,7 @@ from typing import Dict, Iterator, List, Set, Tuple
 
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.execution.python.common.external_path_provider import IndexPathProvider
-from pypaimon.index.index_file_meta import IndexFileMeta
+from pypaimon.manifest.schema.index_file_meta import IndexFileMeta
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.table.row.generic_row import GenericRow
 

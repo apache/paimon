@@ -46,7 +46,8 @@ def drop_global_index(
         partition_filter=partition_filter,
         partitions=partitions,
     )
-    return dropper._run(table._write.build_global_index_drop, execute=True, dry_run=dry_run)
+    from pypaimon.execution.common.global_index import drop_index
+    return drop_index(dropper, execute=True, dry_run=dry_run)
 
 
 class GlobalIndexDropper(_IndexRequest):
@@ -63,4 +64,5 @@ class GlobalIndexDropper(_IndexRequest):
         super().__init__(table, index_column, index_type, partition_filter, partitions)
 
     def build(self) -> List[BatchCommitMessage]:
-        return self._run(self._table._write.build_global_index_drop)
+        from pypaimon.execution.common.global_index import drop_index
+        return drop_index(self)

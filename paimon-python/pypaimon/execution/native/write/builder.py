@@ -309,7 +309,7 @@ def build_global_index(request, partition_filter, **kwargs):
 
 
 def build_global_index_drop(request, partition_filter, **kwargs):
-    from pypaimon.execution.native.write.native_index_drop import build_native_global_index_drop
+    from pypaimon.execution.native.write.native_index_build import build_native_global_index_drop
     return prepare_native(build_native_global_index_drop, request, partition_filter, **kwargs)
 
 
