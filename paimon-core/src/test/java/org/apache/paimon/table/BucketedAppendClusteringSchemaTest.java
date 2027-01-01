@@ -57,6 +57,42 @@ class BucketedAppendClusteringSchemaTest extends TableTestBase {
         checkFullClustering(true, true);
     }
 
+    @Test
+    void testFullClusteringAfterRenameOfClusteringColumn() throws Exception {
+        catalog.createTable(
+                identifier(),
+                Schema.newBuilder()
+                        .column("a", DataTypes.INT())
+                        .column("b", DataTypes.INT())
+                        .option(CoreOptions.BUCKET.key(), "1")
+                        .option(CoreOptions.BUCKET_KEY.key(), "a")
+                        .option(CoreOptions.BUCKET_APPEND_ORDERED.key(), "false")
+                        .option(CoreOptions.CLUSTERING_INCREMENTAL.key(), "true")
+                        .option(CoreOptions.CLUSTERING_COLUMNS.key(), "b")
+                        .build(),
+                false);
+        try (IOManager io = IOManager.create(tempPath.toString())) {
+            writeClustered(io, new int[][] {{1, 6}, {2, 4}, {3, 2}});
+            catalog.alterTable(
+                    identifier(),
+                    Collections.singletonList(SchemaChange.renameColumn("b", "c")),
+                    false);
+            writeClustered(io, new int[][] {{4, 5}, {5, 3}, {6, 1}});
+        }
+
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier());
+        assertThat(table.store().newScan().plan().files()).hasSize(1);
+        assertThat(readB(table)).containsExactly(1, 2, 3, 4, 5, 6);
+    }
+
+    private void writeClustered(IOManager io, int[][] rows) throws Exception {
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier());
+        List<CommitMessage> messages = prepareClustered(table, io, rows);
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.commit(messages);
+        }
+    }
+
     private void checkFullClustering(boolean currentFirst, boolean sameKeys) throws Exception {
         catalog.createTable(
                 identifier(),
