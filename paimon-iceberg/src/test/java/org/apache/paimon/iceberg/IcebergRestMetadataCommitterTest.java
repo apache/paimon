@@ -52,6 +52,7 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.TableUtil;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -1809,6 +1810,80 @@ public class IcebergRestMetadataCommitterTest {
             assertThat(IcebergMetadata.fromPath(table.fileIO(), path).currentSnapshotId())
                     .isEqualTo(3);
         }
+    }
+
+    @Test
+    public void testRegisterFromHadoopCatalogKeepsTableProperties() throws Exception {
+        FileStoreTable table = createV3TableWithCustomProperty();
+        TableIdentifier identifier = TableIdentifier.of("mydb", "t");
+        restCatalog.dropTable(identifier, false);
+        FileStoreTable hadoopTable =
+                table.copy(
+                        Collections.singletonMap(
+                                IcebergOptions.METADATA_ICEBERG_STORAGE.key(), "hadoop-catalog"));
+
+        String commitUser = UUID.randomUUID().toString();
+        writeAndCommit(hadoopTable, commitUser, 1, GenericRow.of(1, 10));
+        // the first REST commit registers the table, its row-id space does not start at 0
+        writeAndCommit(table, commitUser, 2, GenericRow.of(2, 20));
+
+        assertThat(registerFiles(table)).hasSize(1);
+        assertConfiguredProperties(restCatalog.loadTable(identifier));
+    }
+
+    @Test
+    public void testReRegistrationKeepsTableProperties() throws Exception {
+        FileStoreTable table = createV3TableWithCustomProperty();
+        TableIdentifier identifier = TableIdentifier.of("mydb", "t");
+        restCatalog.dropTable(identifier, false);
+        FileStoreTable hadoopTable =
+                table.copy(
+                        Collections.singletonMap(
+                                IcebergOptions.METADATA_ICEBERG_STORAGE.key(), "hadoop-catalog"));
+
+        String commitUser = UUID.randomUUID().toString();
+        writeAndCommit(table, commitUser, 1, GenericRow.of(1, 10));
+        writeAndCommit(table, commitUser, 2, GenericRow.of(2, 20));
+        assertConfiguredProperties(restCatalog.loadTable(identifier));
+
+        // one commit bypasses the REST catalog, so its table is stale and gets registered again
+        writeAndCommit(hadoopTable, commitUser, 3, GenericRow.of(3, 30));
+        writeAndCommit(table, commitUser, 4, GenericRow.of(4, 40));
+
+        assertThat(registerFiles(table)).hasSize(1);
+        assertConfiguredProperties(restCatalog.loadTable(identifier));
+    }
+
+    private FileStoreTable createV3TableWithCustomProperty() throws Exception {
+        Map<String, String> customOptions = new HashMap<>();
+        customOptions.put(IcebergOptions.FORMAT_VERSION.key(), "3");
+        customOptions.put(IcebergOptions.TABLE_PROPERTIES_PREFIX + "dd.table-color", "blue");
+        return createPaimonTable(
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.INT()}, new String[] {"k", "v"}),
+                Collections.emptyList(),
+                Collections.emptyList(),
+                -1,
+                "avro",
+                customOptions);
+    }
+
+    private static void writeAndCommit(
+            FileStoreTable table, String commitUser, long commitIdentifier, GenericRow row)
+            throws Exception {
+        try (TableWriteImpl<?> write = table.newWrite(commitUser);
+                TableCommitImpl commit = table.newCommit(commitUser)) {
+            write.write(row);
+            commit.commit(commitIdentifier, write.prepareCommit(true, commitIdentifier));
+        }
+    }
+
+    private static void assertConfiguredProperties(Table icebergTable) {
+        // the two retention values are the ones createPaimonTable sets
+        assertThat(icebergTable.properties())
+                .containsEntry("dd.table-color", "blue")
+                .containsEntry(TableProperties.METADATA_PREVIOUS_VERSIONS_MAX, "1")
+                .containsEntry(TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED, "true");
     }
 
     @Test
