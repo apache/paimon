@@ -250,17 +250,14 @@ class RustTable(SchemaTable):
             return self._read_snapshot
         return self._native_table().resolve_snapshot()
 
-    def copy_with_latest_schema(self, latest=None):
+    def copy_with_latest_schema(self):
         self._require_file_store("schema refresh")
-        if latest is not None and (self.is_snapshot_pinned() or latest.is_snapshot_pinned()):
-            raise ValueError("Cannot reload a pinned read view from the catalog")
-        target = latest._native_table() if latest is not None else None
-        native = self._native_table().copy_with_latest_schema(target)
+        native = self._native_table().copy_with_latest_schema()
         schema = native.schema()
         # REST clients can independently assign a creation time to the same schema.
-        if latest is None and schema.id == self._schema.id and schema.options == self._schema.options:
+        if schema.id == self._schema.id and schema.options == self._schema.options:
             return self
-        view = copy(self if latest is None else latest)
+        view = copy(self)
         view._native = native
         view._set_schema(schema)
         view._native_schema = (schema, schema.options.copy())

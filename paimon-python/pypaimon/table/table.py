@@ -127,12 +127,8 @@ class Table(ABC):
         """Apply overrides while keeping an already resolved schema."""
         return self.copy(options)
 
-    def copy_with_latest_schema(self, latest: Optional["Table"] = None) -> "Table":
-        """Refresh the schema while preserving the current options and read snapshot.
-
-        Pass a fresh catalog table after DDL to replay only explicit overrides,
-        including removals. Both tables must be current views of the same branch.
-        """
+    def copy_with_latest_schema(self) -> "Table":
+        """Refresh the branch schema, overlaying current options and keeping the read snapshot."""
         raise self._unsupported("schema refresh")
 
     def path_factory(self):

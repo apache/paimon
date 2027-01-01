@@ -189,18 +189,20 @@ def test_add_columns_schema_only_updates_the_existing_facade(frames):
     assert _rows(frames, ["id", "caption"])[0] == {"id": 0, "caption": "hello"}
 
 
-def test_add_columns_preserves_overrides_and_removals_on_a_branch(frames):
+def test_add_columns_refreshes_branch_defaults_and_preserves_overrides(frames):
     frames.catalog.create_tag(frames.identifier, "base", _snapshot(frames))
     frames.catalog.create_branch(frames.identifier, "features", tag_name="base")
     view = frames.copy({"read.batch-size": None}).copy({"branch": "features", "read.parallelism": "3"})
-    view.add_columns(pa.schema([("caption", pa.string())]))
+    assert "read.batch-size" not in view.raw_table.options()
+    with patch.object(view, "catalog", wraps=view.catalog) as catalog:
+        view.add_columns(pa.schema([("caption", pa.string())]))
+        catalog.get_table.assert_not_called()
 
     assert view.raw_table.current_branch() == "features"
     assert "caption" in view.raw_table.field_names
     assert "caption" not in frames.raw_table.field_names
     assert view.raw_table.options()["read.parallelism"] == "3"
-    assert "read.batch-size" not in view.raw_table.options()
-    assert frames.raw_table.options()["read.batch-size"] == "2"
+    assert view.raw_table.options()["read.batch-size"] == "2"
 
 
 def test_add_columns_preserves_deleted_rows_and_crosses_file_groups(frames):
