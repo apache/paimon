@@ -132,14 +132,15 @@ class MultimodalTable:
             first_frame=0,
             metadata=None,
             source_fps=None,
-            validate_frames=False):
+            validate_frames=True):
         """Append frame rows sharing one encoded video.
 
         ``frames`` supplies non-video columns; descriptor ordinals start at
         ``first_frame``. Omit it to generate ``frame_index`` (int64) and
         ``timestamp`` (float64 seconds relative to the first frame).
         ``metadata`` supplies constant fields. Automatic import requires PyAV
-        and one video stream. Set ``validate_frames=True`` to decode every frame.
+        and one video stream. It decodes every frame by default. For trusted
+        raw HEVC, set ``validate_frames=False`` to infer frame order from packets.
 
         Raw H.264/H.265 is remuxed to MP4 without re-encoding. For automatic
         import, specify its frame rate with ``source_fps``.
@@ -198,8 +199,8 @@ class MultimodalTable:
                             self.raw_table.file_io, payload, pa.table(values), column, start, schema)
 
                 return self.add_batches(batches())
-        elif metadata is not None or source_fps is not None or validate_frames:
-            raise ValueError("metadata, source_fps and validate_frames are only supported when frames is omitted.")
+        elif metadata is not None or source_fps is not None or not validate_frames:
+            raise ValueError("Use metadata, source_fps or validate_frames=False only when frames is omitted.")
         return self.add_videos(
             [(video, frames, first_frame)], video_column=video_column
         )

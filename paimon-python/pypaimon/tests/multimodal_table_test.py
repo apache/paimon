@@ -719,7 +719,7 @@ class MultimodalTableTest(unittest.TestCase):
                     table.add_video(descriptor, source_fps=24)
                 self.assertEqual(24, len(table.scan().to_list()))
 
-    def test_default_hevc_packet_order_matches_decoded_frames(self):
+    def test_opt_in_hevc_packet_order_matches_decoded_frames(self):
         av = pytest.importorskip("av")
         from fractions import Fraction
 
@@ -733,7 +733,7 @@ class MultimodalTableTest(unittest.TestCase):
             table = self._auto_video_table("trusted_%d" % b_frames)
             fps = Fraction(30000, 1001)
             with patch("pypaimon.multimodal.video._hevc_packets", side_effect=AssertionError("unexpected decode")):
-                table.add_video(path, source_fps=fps)
+                table.add_video(path, source_fps=fps, validate_frames=False)
             rows = sorted(table.scan().to_list(), key=lambda row: row["frame_index"])
             self.assertEqual([float(i / fps) for i in range(24)], [r["timestamp"] for r in rows])
             _, blobs = table.scan().read_blobs("video")
@@ -742,6 +742,22 @@ class MultimodalTableTest(unittest.TestCase):
                 self.assertEqual([i / fps for i in range(24)], [f.pts * f.time_base for f in frames])
                 self.assertEqual([f.to_ndarray().tobytes() for f in source.decode(video=0)],
                                  [f.to_ndarray().tobytes() for f in frames])
+
+    def test_raw_hevc_rejects_damaged_frames_by_default(self):
+        import re
+        from pathlib import Path
+
+        path = Path(self._raw_hevc_file(0))
+        data = bytearray(path.read_bytes())
+        # Damage a slice header while keeping the packet boundary intact.
+        slices = [m.end() for m in re.finditer(b"\x00\x00\x01", data) if data[m.end()] & 0x40 == 0]
+        data[slices[10] + 3] ^= 0x02
+        path.write_bytes(data)
+
+        table = self._auto_video_table()
+        with self.assertRaises(ValueError):
+            table.add_video(path, source_fps=24)
+        self.assertIsNone(table.raw_table.snapshot_manager().get_latest_snapshot())
 
     def test_raw_hevc_explicit_validation_decodes_frames(self):
         from pypaimon.multimodal.video import _hevc_packets
@@ -905,9 +921,9 @@ class MultimodalTableTest(unittest.TestCase):
         path = self._auto_video_file()
         rows = [dict(frame_index=i, timestamp=i / 10, episode_id=1) for i in range(5)]
         with self.assertRaisesRegex(ValueError, "validate_frames"):
-            table.add_video(path, rows, validate_frames=True)
+            table.add_video(path, rows, validate_frames=False)
         self.assertIsNone(table.raw_table.snapshot_manager().get_latest_snapshot())
-        table.add_video(path, rows, validate_frames=False)
+        table.add_video(path, rows)
         self.assertEqual(5, len(table.scan().to_list()))
 
     def test_auto_video_raw_hevc_frame_count_mismatch(self):
