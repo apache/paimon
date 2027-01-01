@@ -502,6 +502,73 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
             self._write_rows(unbounded_table, pa_schema, batch_rows[:64])
 
     @pytest.mark.usefixtures("python_catalog")
+    def test_remove_record_on_delete_stream_writer_sees_concurrent_delete(self):
+        pa_schema = pa.schema([
+            pa.field('id', pa.int64(), nullable=False),
+            ('q', pa.int64()),
+            ('s', pa.int64()),
+            ('op', pa.string()),
+        ])
+        table = self._create_rowkind_table('agg_rrod_stream_concurrent_del', pa_schema, {
+            'sequence.field': 'q',
+            'fields.s.aggregate-function': 'sum',
+            'aggregation.remove-record-on-delete': 'true',
+        })
+        stream_builder = table.new_stream_write_builder()
+        stream_write = stream_builder.new_write()
+        stream_commit = stream_builder.new_commit()
+        try:
+            stream_write.write_arrow(pa.Table.from_pylist(
+                [{'id': 1, 'q': 1, 's': 100, 'op': '+I'}], schema=pa_schema
+            ))
+            stream_commit.commit(stream_write.prepare_commit(1), 1)
+
+            # A second writer commits a DELETE after the stream writer already opened.
+            self._write_rows(table, pa_schema, [
+                {'id': 1, 'q': 20, 's': 0, 'op': '-D'},
+            ])
+
+            stream_write.write_arrow(pa.Table.from_pylist([
+                {'id': 1, 'q': 15, 's': 5, 'op': '+I'},
+                {'id': 1, 'q': 30, 's': 7, 'op': '+I'},
+            ], schema=pa_schema))
+            stream_commit.commit(stream_write.prepare_commit(2), 2)
+        finally:
+            stream_write.close()
+            stream_commit.close()
+
+        self.assertEqual(
+            self._read_without_op(table, ['id', 'q', 's']),
+            [{'id': 1, 'q': 30, 's': 7}],
+        )
+
+    @pytest.mark.usefixtures("python_catalog")
+    def test_remove_record_on_delete_multicolumn_sequence_with_nulls(self):
+        pa_schema = pa.schema([
+            pa.field('id', pa.int64(), nullable=False),
+            ('q', pa.int64()),
+            ('r', pa.int64()),
+            ('s', pa.int64()),
+            ('op', pa.string()),
+        ])
+        table = self._create_rowkind_table('agg_rrod_multi_seq_nulls', pa_schema, {
+            'sequence.field': 'q,r',
+            'fields.s.aggregate-function': 'sum',
+            'aggregation.remove-record-on-delete': 'true',
+        })
+        self._write_rows(table, pa_schema, [
+            {'id': 1, 'q': 5, 'r': 9, 's': 0, 'op': '-D'},
+        ])
+        self._write_rows(table, pa_schema, [
+            {'id': 1, 'q': 5, 'r': None, 's': 5, 'op': '+I'},
+            {'id': 1, 'q': 6, 'r': None, 's': 7, 'op': '+I'},
+        ])
+        self.assertEqual(
+            self._read_without_op(table, ['id', 'q', 'r', 's']),
+            [{'id': 1, 'q': 6, 'r': None, 's': 7}],
+        )
+
+    @pytest.mark.usefixtures("python_catalog")
     def test_remove_record_on_delete_rejects_ignore_retract(self):
         pa_schema = pa.schema([
             pa.field('id', pa.int64(), nullable=False),

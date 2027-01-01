@@ -71,6 +71,7 @@ class FileStoreWrite:
         self._prepared_writer_lifecycle = None
         self.max_seq_numbers: dict = {}
         self._bucket_delete_seq_ranges: dict = {}
+        self._delete_range_snapshot_ids: dict = {}
         self._previous_total_buckets: dict = {}
         self.restore_snapshot_id = None
         self.write_cols = None
@@ -298,12 +299,22 @@ class FileStoreWrite:
             )
             if writer_type is KeyValueDataWriter:
                 delete_seq_ranges = []
+                delete_seq_snapshot_id = 0
+                delete_range_refresher = None
                 if self._tracks_delete_sequence_ranges():
                     self._seq_number_stats(partition)
                     delete_seq_ranges = (
                         self._bucket_delete_seq_ranges.get(partition, {}).get(bucket, [])
                     )
+                    delete_seq_snapshot_id = self._delete_range_snapshot_ids.get(partition, 0)
+                    if self.restore_snapshot_id != 0:
+                        delete_range_refresher = (
+                            lambda since_id, p=partition, b=bucket:
+                                self._refresh_bucket_delete_seq_ranges(p, b, since_id)
+                        )
                 writer_kwargs['external_delete_seq_ranges'] = delete_seq_ranges
+                writer_kwargs['delete_seq_snapshot_id'] = delete_seq_snapshot_id
+                writer_kwargs['delete_range_refresher'] = delete_range_refresher
             return writer_type(**writer_kwargs)
         else:
             seq_number = 0 if self.table.bucket_mode() == BucketMode.BUCKET_UNAWARE else max_seq_number()
@@ -536,6 +547,7 @@ class FileStoreWrite:
         # snapshot rather than reuse another bucket's earlier partition scan.
         self.max_seq_numbers.clear()
         self._bucket_delete_seq_ranges.clear()
+        self._delete_range_snapshot_ids.clear()
         self._previous_total_buckets.clear()
 
     def close(self):
@@ -633,10 +645,69 @@ class FileStoreWrite:
             hi_vals.append(hi)
         return True, (tuple(lo_vals), tuple(hi_vals))
 
+    def _refresh_bucket_delete_seq_ranges(
+        self, partition: Tuple, bucket: int, since_snapshot_id: int
+    ):
+        if self.restore_snapshot_id == 0 or not self._tracks_delete_sequence_ranges():
+            return since_snapshot_id, []
+        snapshot_manager = self.table.snapshot_manager()
+        latest = snapshot_manager.get_latest_snapshot()
+        if latest is None or latest.id <= since_snapshot_id:
+            return since_snapshot_id, []
+        seq_fields = py_options.sequence_field(self.options)
+        manifest_list_manager = self.table.manifest_list_reader()
+        manifest_file_manager = self.table.manifest_file_reader()
+        new_intervals = []
+        expired_or_missing = False
+        for sid in range(since_snapshot_id + 1, latest.id + 1):
+            snap = latest if sid == latest.id else snapshot_manager.get_snapshot_by_id(sid)
+            if snap is None:
+                expired_or_missing = True
+                break
+            for manifest in manifest_list_manager.read_delta(snap):
+                if manifest.num_added_files is not None and manifest.num_added_files == 0:
+                    continue
+                for entry in manifest_file_manager.read(
+                    manifest.file_name, drop_stats=False, file_size=manifest.file_size
+                ):
+                    if (entry.kind == 0
+                            and entry.bucket == bucket
+                            and tuple(entry.partition.values) == partition):
+                        has_delete, seq_range = self._extract_delete_seq_range(
+                            entry.file, seq_fields
+                        )
+                        if has_delete:
+                            if seq_range is None:
+                                return latest.id, None
+                            new_intervals.append(seq_range)
+        if expired_or_missing:
+            latest_table = self.table._copy_with_snapshot(latest)
+            read_builder = latest_table.new_read_builder()
+            pb = read_builder.new_predicate_builder()
+            preds = [
+                pb.is_null(k) if v is None else pb.equal(k, v)
+                for k, v in zip(self.table.partition_keys, partition)
+            ]
+            scanner = read_builder.with_filter(
+                pb.and_predicates(preds)
+            ).new_scan()._execution._file_scanner()
+            scanner.skip_level0 = False
+            for entry in scanner.plan_files(keep_stats=True):
+                if entry.bucket == bucket:
+                    has_delete, seq_range = self._extract_delete_seq_range(
+                        entry.file, seq_fields
+                    )
+                    if has_delete:
+                        if seq_range is None:
+                            return latest.id, None
+                        new_intervals.append(seq_range)
+        return latest.id, merge_seq_intervals(new_intervals)
+
     def _load_seq_number_stats(self, partition: Tuple) -> dict:
         # Overwrite ignores previous files, like Java's ignorePreviousFiles.
         if self.restore_snapshot_id == 0:
             self._bucket_delete_seq_ranges[partition] = {}
+            self._delete_range_snapshot_ids[partition] = 0
             return {}
         read_builder = self._sequence_read_table().new_read_builder()
         predicate_builder = read_builder.new_predicate_builder()
@@ -685,6 +756,7 @@ class FileStoreWrite:
         for b, ivals in delete_intervals_by_bucket.items():
             delete_ranges[b] = merge_seq_intervals(ivals)
         self._bucket_delete_seq_ranges[partition] = delete_ranges
+        self._delete_range_snapshot_ids[partition] = scanner._scanned_snapshot_id or 0
         self._previous_total_buckets[partition] = previous
         return max_seq_numbers
 

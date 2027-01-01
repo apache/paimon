@@ -56,6 +56,11 @@ def merge_seq_intervals(
     return merged
 
 
+def _comparable_seq_key(row_seq: tuple) -> tuple:
+    """Tag each element with non-nullness so mixed None/value tuples compare."""
+    return tuple((v is not None, v) for v in row_seq)
+
+
 def _delete_zone_key(
     row_seq: tuple,
     delete_intervals: Optional[List[Tuple[tuple, tuple]]],
@@ -63,15 +68,15 @@ def _delete_zone_key(
     """Partition sequence positions relative to external delete intervals.
 
     Positions strictly between delete intervals cannot cross an external
-    delete and can fold together, while positions inside a delete interval stay
-    separated by sequence value.
+    delete and can fold together, while positions inside a delete interval or
+    containing NULLs stay separated by sequence value.
     """
     if delete_intervals is None:
-        return (1, row_seq)
+        return (1, _comparable_seq_key(row_seq))
     if not delete_intervals:
         return (0, None)
     if any(v is None for v in row_seq):
-        return (-1, None)
+        return (3, _comparable_seq_key(row_seq))
 
     lo_idx = 0
     hi_idx = len(delete_intervals)
@@ -102,11 +107,15 @@ class KeyValueDataWriter(DataWriter):
     # anywhere; FileStoreWrite supplies per-bucket intervals from manifest stats.
     _restored_delete_seq_ranges = None
     _external_delete_seq_ranges = None
+    _delete_seq_snapshot_id = 0
+    _delete_range_refresher = None
 
     def __init__(self, table, partition, bucket, max_seq_number,
                  options=None, write_cols=None, merge_function=None,
                  changelog_producer=ChangelogProducer.NONE,
-                 external_delete_seq_ranges=None):
+                 external_delete_seq_ranges=None,
+                 delete_seq_snapshot_id=0,
+                 delete_range_refresher=None):
         super().__init__(table, partition, bucket, max_seq_number,
                          options, write_cols, changelog_producer)
         # Defaults to deduplicate so direct callers (tests / future code
@@ -121,6 +130,8 @@ class KeyValueDataWriter(DataWriter):
             None if self._restored_delete_seq_ranges is None
             else list(self._restored_delete_seq_ranges)
         )
+        self._delete_seq_snapshot_id = delete_seq_snapshot_id
+        self._delete_range_refresher = delete_range_refresher
         self._sparse_value_schema = (
             PyarrowFieldParser.from_paimon_schema(table.fields)
             if self.options.get(py_options.MERGE_ENGINE) == MergeEngine.SPARSE_UPDATE else None)
@@ -201,6 +212,7 @@ class KeyValueDataWriter(DataWriter):
         if pending is None or pending.num_rows == 0:
             self._buffer.reset()
             return
+        self._refresh_external_delete_ranges()
         sorted_data = self._sort_by_primary_key(pending)
         stages = self._fold_pending_by_pk(sorted_data)
         if not stages:
@@ -265,6 +277,27 @@ class KeyValueDataWriter(DataWriter):
             self._buffer.reset(parts[0])
         else:
             self._buffer.reset(pa.concat_tables(parts))
+
+    def _refresh_external_delete_ranges(self) -> None:
+        refresher = getattr(self, '_delete_range_refresher', None)
+        if refresher is None or self._external_delete_seq_ranges is None:
+            return
+        if (not self._preserves_delete_reset()
+                or not py_options.sequence_field(self.options)):
+            return
+        new_snap_id, added_ranges = refresher(self._delete_seq_snapshot_id)
+        self._delete_seq_snapshot_id = new_snap_id
+        if added_ranges is None:
+            self._restored_delete_seq_ranges = None
+            self._external_delete_seq_ranges = None
+        elif added_ranges:
+            if self._restored_delete_seq_ranges is not None:
+                self._restored_delete_seq_ranges = merge_seq_intervals(
+                    self._restored_delete_seq_ranges + added_ranges
+                )
+            self._external_delete_seq_ranges = merge_seq_intervals(
+                self._external_delete_seq_ranges + added_ranges
+            )
 
     def _record_flushed_deletes(self, chunk: pa.Table) -> None:
         ranges = getattr(self, '_external_delete_seq_ranges', None)

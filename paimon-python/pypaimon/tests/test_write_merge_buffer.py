@@ -637,6 +637,85 @@ class WriteMergeBufferTest(unittest.TestCase):
         with self.assertRaisesRegex(NotImplementedError, 'L0 stage limit'):
             writer_unbounded._flush_all()
 
+    def test_aggregation_multicolumn_null_sequence_and_refresher(self):
+        schema_qr = pa.schema([
+            pa.field('_KEY_id', pa.int64(), nullable=False),
+            pa.field('_SEQUENCE_NUMBER', pa.int64(), nullable=False),
+            pa.field('_VALUE_KIND', pa.int8(), nullable=False),
+            pa.field('id', pa.int64(), nullable=False),
+            pa.field('q', pa.int64()),
+            pa.field('r', pa.int64()),
+            pa.field('s', pa.int64()),
+        ])
+        options_qr = CoreOptions(Options({
+            'merge-engine': 'aggregation',
+            'sequence.field': 'q,r',
+            'fields.s.aggregate-function': 'sum',
+            'aggregation.remove-record-on-delete': 'true',
+        }))
+        mf_qr = ReducerMergeFunctionWrapper(AggregateMergeFunction(
+            key_arity=1,
+            value_arity=4,
+            field_aggregators=[
+                create_field_aggregator(AtomicType('BIGINT'), 'id', 'primary_key', options=options_qr),
+                create_field_aggregator(AtomicType('BIGINT'), 'q', 'last_value', options=options_qr),
+                create_field_aggregator(AtomicType('BIGINT'), 'r', 'last_value', options=options_qr),
+                create_field_aggregator(AtomicType('BIGINT'), 's', 'sum', options=options_qr),
+            ],
+            remove_record_on_delete=True,
+        ))
+        writer_qr = _Harness(mf_qr)
+        writer_qr.options = options_qr
+        writer_qr._external_delete_seq_ranges = [((5, 9), (5, 9))]
+        writer_qr._buffer.append(pa.Table.from_pylist([
+            {'_KEY_id': 1, '_SEQUENCE_NUMBER': 1, '_VALUE_KIND': RowKind.INSERT.value,
+             'id': 1, 'q': 5, 'r': None, 's': 5},
+            {'_KEY_id': 1, '_SEQUENCE_NUMBER': 2, '_VALUE_KIND': RowKind.INSERT.value,
+             'id': 1, 'q': 6, 'r': None, 's': 7},
+        ], schema=schema_qr))
+        writer_qr._flush_all()
+        self.assertEqual(len(writer_qr.written_chunks), 2)
+
+        schema_q = pa.schema([
+            pa.field('_KEY_id', pa.int64(), nullable=False),
+            pa.field('_SEQUENCE_NUMBER', pa.int64(), nullable=False),
+            pa.field('_VALUE_KIND', pa.int8(), nullable=False),
+            pa.field('id', pa.int64(), nullable=False),
+            pa.field('q', pa.int64()),
+            pa.field('s', pa.int64()),
+        ])
+        options_q = CoreOptions(Options({
+            'merge-engine': 'aggregation',
+            'sequence.field': 'q',
+            'fields.s.aggregate-function': 'sum',
+            'aggregation.remove-record-on-delete': 'true',
+        }))
+        mf_q = ReducerMergeFunctionWrapper(AggregateMergeFunction(
+            key_arity=1,
+            value_arity=3,
+            field_aggregators=[
+                create_field_aggregator(AtomicType('BIGINT'), 'id', 'primary_key', options=options_q),
+                create_field_aggregator(AtomicType('BIGINT'), 'q', 'last_value', options=options_q),
+                create_field_aggregator(AtomicType('BIGINT'), 's', 'sum', options=options_q),
+            ],
+            remove_record_on_delete=True,
+        ))
+        writer_ref = _Harness(mf_q)
+        writer_ref.options = options_q
+        writer_ref._external_delete_seq_ranges = []
+        writer_ref._restored_delete_seq_ranges = []
+        writer_ref._delete_seq_snapshot_id = 1
+        writer_ref._delete_range_refresher = lambda since: (2, [((20,), (20,))])
+        writer_ref._buffer.append(pa.Table.from_pylist([
+            {'_KEY_id': 1, '_SEQUENCE_NUMBER': 1, '_VALUE_KIND': RowKind.INSERT.value,
+             'id': 1, 'q': 15, 's': 5},
+            {'_KEY_id': 1, '_SEQUENCE_NUMBER': 2, '_VALUE_KIND': RowKind.INSERT.value,
+             'id': 1, 'q': 30, 's': 7},
+        ], schema=schema_q))
+        writer_ref._flush_all()
+        self.assertEqual(len(writer_ref.written_chunks), 2)
+        self.assertEqual(writer_ref._delete_seq_snapshot_id, 2)
+
 
 class KeyValueWriteBufferTest(unittest.TestCase):
     """The write path must not fold the buffer on every write.
