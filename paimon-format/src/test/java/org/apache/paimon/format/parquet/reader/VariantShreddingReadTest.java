@@ -660,7 +660,7 @@ public class VariantShreddingReadTest {
             throws IOException {
         List<InternalRow> result = new ArrayList<>();
         try (RecordReader<InternalRow> reader =
-                format.createReaderFactory(rowType, rowType, new ArrayList<>())
+                format.createReaderFactory(() -> rowType, rowType, new ArrayList<>())
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, file, fileIO.getFileSize(file), null, null))) {

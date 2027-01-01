@@ -83,6 +83,7 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import static org.apache.paimon.TestKeyValueGenerator.DEFAULT_ROW_TYPE;
 import static org.apache.paimon.TestKeyValueGenerator.KEY_TYPE;
@@ -122,7 +123,7 @@ public class KeyValueFileReadWriteTest {
                 new FlushingFileFormat("avro") {
                     @Override
                     public FormatReaderFactory createReaderFactory(
-                            RowType dataSchemaRowType,
+                            Supplier<RowType> dataSchemaSupplier,
                             RowType projectedRowType,
                             List<Predicate> filters) {
                         readerFactoryCreations.incrementAndGet();
@@ -134,7 +135,7 @@ public class KeyValueFileReadWriteTest {
                             throw new RuntimeException(e);
                         }
                         return super.createReaderFactory(
-                                dataSchemaRowType, projectedRowType, filters);
+                                dataSchemaSupplier, projectedRowType, filters);
                     }
                 };
         KeyValueFileReaderFactory readerFactory =

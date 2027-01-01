@@ -30,7 +30,7 @@ from pypaimon.execution.python.write.format_file_writer import write_blob_file
 from pypaimon.execution.python.common.blob_index_cache import BlobIndexCache
 from pypaimon.common.memory_size import MemorySize
 from pypaimon.common.options import Options
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.execution.python.read.reader import format_blob_reader
 from pypaimon.schema.data_types import AtomicType, DataField
 

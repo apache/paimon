@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pyarrow as pa
 
-from pypaimon.execution.python.common import cached_property
+from pypaimon.common import cached_property
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import (
     CoreOptions,
@@ -31,15 +31,30 @@ from pypaimon.common.options.core_options import (
 from pypaimon.execution.python.globalindex.index_freshness import key_indexes_are_fresh
 from pypaimon.execution.python.globalindex.key_serializer import create_serializer
 from pypaimon.read.table_read import TableRead
-from pypaimon.schema.data_types import AtomicType
+from pypaimon.schema.data_types import AtomicType, is_blob_file_field
 from pypaimon.table.row.blob import Blob
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.table.row.internal_row import InternalRow
-from pypaimon.execution.common.row_input import require_columns
-from pypaimon.execution.python.write.builder import create_row_id_update, create_python_writer
+from pypaimon.execution.python.write.row_utils import require_columns
+from pypaimon.execution.python.write.builder import create_row_id_update
+from pypaimon.execution.python.write.table_write import PythonTableWrite
 
 # Composite key is represented as a tuple of values
 _KeyTuple = Tuple[Any, ...]
+
+
+def _snapshot_blob(value):
+    # A MAP can be a dict or a sequence of pairs. Keep streams and one-shot
+    # iterators opaque until last-write-wins has selected their row.
+    if isinstance(value, (bytearray, memoryview)):
+        return bytes(value)
+    if isinstance(value, dict):
+        return {key: _snapshot_blob(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_snapshot_blob(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_snapshot_blob(item) for item in value)
+    return value
 
 
 def _key_predicate(builder, field, values):
@@ -73,24 +88,22 @@ def _key_predicate(builder, field, values):
 class PythonTableUpsert:
     """Python partition matching, deduplication and file rewriting."""
 
-    def __init__(self, context, data=None, upsert_keys=None, update_cols=None, *, commit_identifier=None):
-        self.table = context.table
-        self._user = context.commit_user
-        self._identifier = context.commit_identifier if commit_identifier is None else commit_identifier
-        self._data = data
-        self._keys = upsert_keys
-        self._columns = self.table.field_names if update_cols is None else list(dict.fromkeys(update_cols))
+    def __init__(self, table, commit_user, commit_identifier):
+        self.table = table
+        self._user = commit_user
+        self._identifier = commit_identifier
 
-    def upsert(self):
+    def upsert(self, data, upsert_keys, update_cols):
         from pypaimon.execution.python.read.auth_support import _authorize_update
         from pypaimon.execution.python.write.update_validation import validate_upsert
 
+        self._keys = upsert_keys
+        self._columns = self.table.field_names if update_cols is None else list(dict.fromkeys(update_cols))
         validate_upsert(self.table, self._keys, self._columns)
         _authorize_update(self.table)
         # One view for all partitions, index freshness checks and row-ID writes.
         # Keep the caller's builder reusable for later operations.
         self.table = self.table._copy_with_snapshot(self.table.resolve_snapshot())
-        data = self._data
         if isinstance(data, (InternalRow, dict, pa.RecordBatch, pa.Table)):
             data = (data,)
         items = iter(data)
@@ -154,7 +167,7 @@ class PythonTableUpsert:
                     # Reuse one writer for validation only. Staging later owns
                     # at most one open partition writer at a time.
                     if validator is None:
-                        validator = resources.enter_context(closing(create_python_writer(self.table, self._user)))
+                        validator = resources.enter_context(closing(PythonTableWrite(self.table, self._user)))
                     validator.with_write_type(columns)
                     new = validator._prepare_arrow_data(self._take(new, columns))
                 else:
@@ -184,9 +197,10 @@ class PythonTableUpsert:
                 yield tuple(c[i] for c in partitions), tuple(c[i] for c in columns), (batch, i)
 
     def _row_entries(self, rows, keys):
-        from pypaimon.execution.common.row_input import row_to_named_values
+        from pypaimon.execution.python.write.row_utils import row_to_named_values
         from pypaimon.table.row.generic_row import GenericRow
 
+        blobs = {field.name for field in self.table.fields if is_blob_file_field(field)}
         for row in rows:
             values = row.copy() if isinstance(row, dict) else row_to_named_values(row, self.table.fields)
             unknown = values.keys() - self.table.field_dict.keys()
@@ -197,8 +211,14 @@ class PythonTableUpsert:
             key = tuple(values[name] for name in keys)
             if any(isinstance(value, Blob) for value in key):
                 raise ValueError("Blob values are not supported as upsert keys.")
-            if isinstance(row, dict):
-                row = GenericRow(list(values.values()), [self.table.field_dict[name] for name in values])
+            for name in blobs.intersection(values):
+                values[name] = _snapshot_blob(values[name])
+            if isinstance(row, dict) or blobs:
+                fields = [self.table.field_dict[name] for name in values]
+                if isinstance(row, dict):
+                    row = GenericRow(list(values.values()), fields)
+                else:
+                    row = GenericRow(list(values.values()), fields, row.get_row_kind())
             yield tuple(values[name] for name in self.table.partition_keys), key, (row, values)
 
     @staticmethod
@@ -246,7 +266,7 @@ class PythonTableUpsert:
         return RowIdFileIndex.from_table(self.table)
 
     def _append(self, data, columns):
-        with closing(create_python_writer(self.table, self._user)) as writer:
+        with closing(PythonTableWrite(self.table, self._user)) as writer:
             writer.with_write_type(columns)
             if isinstance(data, pa.Table):
                 for batch in data.to_batches():
@@ -254,7 +274,7 @@ class PythonTableUpsert:
             else:
                 for row, values in data:
                     writer.write_named_row(row, values)
-            return writer.prepare_commit(self._identifier)
+            return writer._prepare_commit(self._identifier)
 
     def _build_key_to_row_ids_map(
             self,
@@ -309,7 +329,7 @@ class PythonTableUpsert:
         read_builder.with_filter(predicate_builder.and_predicates(sub_predicates))
 
         scan = read_builder.new_scan()
-        splits = scan.plan_all().splits()
+        splits = scan.plan(all_files=True).splits()
         if not splits:
             return {}
 

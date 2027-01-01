@@ -40,7 +40,7 @@ from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.execution.python.common.delta_varint_compressor import DeltaVarintCompressor
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.options import Options
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.execution.python.read.reader.concat_batch_reader import (BlobFallbackBatchReader)
 from pypaimon.execution.python.read.reader.format_blob_reader import (BlobRecordIterator, FormatBlobReader)
@@ -155,7 +155,7 @@ def _fake_blob_values(reader, positions):
 class RowUtilsTest(unittest.TestCase):
 
     def test_blob_validation_only_scans_blob_fields(self):
-        from pypaimon.execution.common.row_input import value_for_arrow
+        from pypaimon.execution.python.write.row_utils import value_for_arrow
 
         class TrackingList(list):
             def __init__(self, values):
@@ -2154,6 +2154,14 @@ class BlobTest(unittest.TestCase):
             blob = row.get_blob(0)
             self.assertIsInstance(blob, BlobRef)
             self.assertEqual(blob.to_data(), data)
+
+    def test_offset_row_custom_decoder_receives_descriptor_flag(self):
+        from pypaimon.table.row.offset_row import OffsetRow
+
+        row = OffsetRow((b"ref", b"raw"), 0, 2, blob_field_indices=[0, 1],
+                        descriptor_field_indices=[0], blob_decoder=lambda raw, descriptor: (raw, descriptor))
+        self.assertEqual((b"ref", True), row.get_blob(0))
+        self.assertEqual((b"raw", False), row.get_blob(1))
 
     def test_offset_row_get_blob_materialized_descriptor_payload(self):
         from pypaimon.table.row.blob import BlobData
@@ -6094,7 +6102,7 @@ class CoalesceRangesTest(unittest.TestCase):
     (JingsongLi's IO-merging suggestion) while returning identical bytes."""
 
     def test_single_lane_runs_without_executor(self):
-        from pypaimon.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
         from unittest.mock import patch
 
         with tempfile.TemporaryDirectory() as directory:

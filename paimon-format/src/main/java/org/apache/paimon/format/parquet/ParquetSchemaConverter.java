@@ -48,6 +48,7 @@ import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Type;
 import org.apache.parquet.schema.Types;
 
+import java.util.ArrayList;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -342,14 +343,12 @@ public class ParquetSchemaConverter {
                                 Types.primitive(
                                                 PrimitiveType.PrimitiveTypeName.BINARY,
                                                 Type.Repetition.REQUIRED)
-                                        .named(Variant.VALUE)
-                                        .withId(0))
+                                        .named(Variant.VALUE))
                         .addField(
                                 Types.primitive(
                                                 PrimitiveType.PrimitiveTypeName.BINARY,
                                                 Type.Repetition.REQUIRED)
-                                        .named(Variant.METADATA)
-                                        .withId(1))
+                                        .named(Variant.METADATA))
                         .named(name)
                         .withId(fieldId);
             default:
@@ -608,10 +607,56 @@ public class ParquetSchemaConverter {
         }
 
         private DataType convertRow(GroupType groupType) {
+            if (isUnshreddedVariantGroup(groupType)) {
+                List<DataField> fields = new ArrayList<>(2);
+                for (int i = 0; i < groupType.getFieldCount(); i++) {
+                    Type child = groupType.getType(i);
+                    DataType childType =
+                            child.getRepetition() == Type.Repetition.REQUIRED
+                                    ? DataTypes.BYTES().notNull()
+                                    : DataTypes.BYTES();
+                    fields.add(new DataField(i, child.getName(), childType));
+                }
+                return new RowType(fields);
+            }
             return new RowType(
                     groupType.getFields().stream()
                             .map(this::convertChild)
                             .collect(Collectors.toList()));
+        }
+
+        private static boolean isUnshreddedVariantGroup(GroupType groupType) {
+            LogicalTypeAnnotation logicalType = groupType.getLogicalTypeAnnotation();
+            if (logicalType != null
+                    && !(logicalType
+                            instanceof LogicalTypeAnnotation.VariantLogicalTypeAnnotation)) {
+                return false;
+            }
+            if (groupType.getFieldCount() != 2) {
+                return false;
+            }
+            Type first = groupType.getType(0);
+            Type second = groupType.getType(1);
+            if (!isUnshreddedVariantChild(first) || !isUnshreddedVariantChild(second)) {
+                return false;
+            }
+            String firstName = first.getName();
+            String secondName = second.getName();
+            return (Variant.VALUE.equals(firstName)
+                            && Variant.METADATA.equals(secondName)
+                            && second.getRepetition() == Type.Repetition.REQUIRED)
+                    || (Variant.METADATA.equals(firstName)
+                            && Variant.VALUE.equals(secondName)
+                            && first.getRepetition() == Type.Repetition.REQUIRED);
+        }
+
+        private static boolean isUnshreddedVariantChild(Type child) {
+            return child.isPrimitive()
+                    && child.getId() == null
+                    && child.getRepetition() != Type.Repetition.REPEATED
+                    && child.asPrimitiveType().getPrimitiveTypeName()
+                            == PrimitiveType.PrimitiveTypeName.BINARY
+                    && child.getLogicalTypeAnnotation() == null;
         }
 
         private DataType convertMap(GroupType groupType) {

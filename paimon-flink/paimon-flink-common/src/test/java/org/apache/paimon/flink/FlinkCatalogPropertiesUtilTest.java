@@ -139,7 +139,7 @@ public class FlinkCatalogPropertiesUtilTest {
     }
 
     @Test
-    public void testNonPhysicalColumnsCount() {
+    public void testNonPhysicalColumnPositions() {
         Map<String, String> oldStyleOptions = new HashMap<>();
         // physical
         oldStyleOptions.put(compoundKey(SCHEMA, 0, NAME), "phy1");
@@ -166,9 +166,13 @@ public class FlinkCatalogPropertiesUtilTest {
         oldStyleOptions.put("schema.unknown.name", "test");
 
         assertThat(
-                        FlinkCatalogPropertiesUtil.nonPhysicalColumnsCount(
+                        FlinkCatalogPropertiesUtil.nonPhysicalColumnPositions(
                                 oldStyleOptions, Arrays.asList("phy1", "phy2")))
-                .isEqualTo(3);
+                .containsExactly(2, 3, 4);
+        assertThat(
+                        FlinkCatalogPropertiesUtil.nonPhysicalColumnPositions(
+                                oldStyleOptions, Collections.singletonList("phy1")))
+                .containsExactly(2, 3, 4);
     }
 
     private static class TestResolvedExpression implements ResolvedExpression {

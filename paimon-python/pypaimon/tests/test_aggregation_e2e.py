@@ -225,9 +225,7 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
 
     # -- unsupported-option guards --------------------------------------
     #
-    # Tables that opt into behaviour AggregateMergeFunction doesn't
-    # implement must surface a NotImplementedError at TableRead
-    # construction, not silently produce wrong results.
+    # Lazy readers must reject unsupported options even with no input splits.
 
     def _create_and_expect_unsupported(self, table_name, extra_options,
                                        expected_substring,
@@ -247,7 +245,7 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
             os.path.join(table.table_path, '**', '*.parquet'), recursive=True), [])
         rb = table.new_read_builder()
         with self.assertRaises(error_type) as cm:
-            rb.new_read()
+            rb.new_read().to_arrow([])
         msg = str(cm.exception)
         if error_type is NotImplementedError:
             self.assertIn('aggregation', msg)
@@ -275,8 +273,6 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
 
     @pytest.mark.usefixtures("python_catalog")
     def test_dynamic_bucket_rejected_before_index_creation(self):
-        from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite
-
         for streaming in (False, True):
             table = self._create_pk_table(
                 'agg_dynamic_reject_{}'.format(streaming), extra_options={
@@ -285,15 +281,11 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
                 })
             builder = (table.new_stream_write_builder() if streaming
                        else table.new_batch_write_builder())
-            writer_class = StreamTableWrite if streaming else BatchTableWrite
-            # A rejected writer must never create the bucket index maintainer,
-            # including callers that construct TableWrite directly.
             with patch('pypaimon.execution.python.write.row_key_extractor.create_row_key_extractor') as extractor:
-                for create in (builder.new_write, lambda: writer_class(table, 'test')):
-                    with self.subTest(streaming=streaming, create=create):
-                        with self.assertRaisesRegex(
-                                NotImplementedError, 'aggregation.remove-record-on-delete'):
-                            create()
+                with self.subTest(streaming=streaming):
+                    with self.assertRaisesRegex(
+                            NotImplementedError, 'aggregation.remove-record-on-delete'):
+                        builder.new_write()
                 extractor.assert_not_called()
             self.assertIsNone(table.snapshot_manager().get_latest_snapshot())
             self.assertEqual(glob.glob(os.path.join(table.table_path, 'index', '*')), [])
@@ -378,9 +370,7 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
             field_aggs={'total': 'sum'},
         )
         self._write(table, [{'id': 1, 'total': 1, 'max_score': 1, 'label': 'a'}])
-        # If the guard wrongly flagged 'sum', new_read() would raise.
-        # Touch it explicitly so the test fails loudly otherwise.
-        table.new_read_builder().new_read()
+        table.new_read_builder().new_read().to_arrow([])
 
     # -- partition column that is also part of the primary key ----------
 

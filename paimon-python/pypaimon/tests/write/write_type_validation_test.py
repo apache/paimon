@@ -100,13 +100,13 @@ def test_duplicate_primary_key_request_does_not_switch_the_native_writer_to_pyth
         primary_keys=['id'], options={'bucket': '1'}), False)
     writer = catalog.get_table('default.pk').new_batch_write_builder().new_write()
     try:
-        with patch('pypaimon.execution.python.write.builder.create_write_execution',
+        with patch('pypaimon.execution.python.write.builder.new_writer',
                    side_effect=AssertionError('selected Python')):
             with pytest.raises(ValueError, match='Duplicate write column'):
                 writer.with_write_type(['id', 'id'])
             with pytest.raises(ValueError, match='sparse-update'):
                 writer.with_write_type(['id'])
             writer.with_write_type(['value', 'id'])
-            assert writer._execution.input_schema().names == ['id', 'value']
+            assert writer._input_schema.names == ['id', 'value']
     finally:
         writer.close()

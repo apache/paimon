@@ -35,7 +35,7 @@ from pypaimon.common.predicate import Predicate
 
 if TYPE_CHECKING:
     import ray.data
-    from pypaimon.write.ray_datasink import PaimonWriteResult
+    from pypaimon.ray.datasink import PaimonWriteResult
 
 
 def _require_ray_data():
@@ -500,7 +500,7 @@ def write_paimon(
     _require_ray_data()
 
     from pypaimon.catalog.catalog_factory import CatalogFactory
-    from pypaimon.write.ray_datasink import write_paimon_dataset
+    from pypaimon.ray.write import write_paimon_dataset
 
     catalog = CatalogFactory.create(catalog_options)
     table = catalog.get_table(table_identifier)

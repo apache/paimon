@@ -18,6 +18,7 @@
 
 package org.apache.paimon.flink.sink.cdc;
 
+import org.apache.paimon.casting.CastExecutors;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogLoader;
 import org.apache.paimon.catalog.Identifier;
@@ -29,12 +30,15 @@ import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeCasts;
 import org.apache.paimon.types.DataTypeChecks;
+import org.apache.paimon.types.DataTypeFamily;
 import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.FieldIdentifier;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.MultisetType;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.types.VarCharType;
 import org.apache.paimon.utils.StringUtils;
 
 import org.apache.flink.api.common.functions.OpenContext;
@@ -140,7 +144,16 @@ public abstract class UpdatedDataFieldsProcessFunctionBase<I, O> extends Process
             // ARRAY<BIGINT> instead of just BIGINT)
             switch (canConvert(oldTopLevelFieldType, newTopLevelFieldType, typeMapping)) {
                 case CONVERT:
-                    catalog.alterTable(identifier, schemaChange, false);
+                    SchemaChange effectiveChange =
+                            updateColumnType.fieldNames().length == 1
+                                            && oldTopLevelFieldType.isNullable()
+                                            && !updateColumnType.newDataType().isNullable()
+                                    ? SchemaChange.updateColumnType(
+                                            updateColumnType.fieldNames(),
+                                            updateColumnType.newDataType(),
+                                            true)
+                                    : schemaChange;
+                    catalog.alterTable(identifier, effectiveChange, false);
                     break;
                 case EXCEPTION:
                     throw new UnsupportedOperationException(
@@ -150,6 +163,19 @@ public abstract class UpdatedDataFieldsProcessFunctionBase<I, O> extends Process
                                     oldTopLevelFieldType,
                                     newTopLevelFieldType,
                                     identifier.getFullName()));
+            }
+        } else if (schemaChange instanceof SchemaChange.UpdateColumnNullability) {
+            SchemaChange.UpdateColumnNullability updateNullability =
+                    (SchemaChange.UpdateColumnNullability) schemaChange;
+            String topLevelFieldName = updateNullability.fieldNames()[0];
+            TableSchema oldSchema =
+                    schemaManager.latestOrThrow("Table does not exist. This is unexpected.");
+            DataType oldTopLevelFieldType = findTopLevelType(oldSchema.fields(), topLevelFieldName);
+            if (updateNullability.newNullability()
+                    && updateNullability.fieldNames().length == 1
+                    && !oldTopLevelFieldType.isNullable()
+                    && !oldSchema.primaryKeys().contains(topLevelFieldName)) {
+                catalog.alterTable(identifier, schemaChange, false);
             }
         } else if (schemaChange instanceof SchemaChange.UpdateColumnComment) {
             catalog.alterTable(identifier, schemaChange, false);
@@ -221,11 +247,21 @@ public abstract class UpdatedDataFieldsProcessFunctionBase<I, O> extends Process
                     : ConvertAction.IGNORE;
         }
 
-        // object can always be converted to string
-        if ((oldIdx < 0 && newIdx >= 0)
+        if (typeMapping != null
                 && typeMapping.containsMode(
                         TypeMapping.TypeMappingMode.ALLOW_NON_STRING_TO_STRING)) {
-            return ConvertAction.CONVERT;
+            if (oldIdx < 0 && newIdx >= 0) {
+                return canCastNonStringToString(oldType, newType)
+                                && hasCompatibleStringWidth(oldType, newType)
+                        ? ConvertAction.CONVERT
+                        : ConvertAction.EXCEPTION;
+            }
+            if (oldIdx >= 0 && newIdx < 0) {
+                return canCastNonStringToString(newType, oldType)
+                                && hasCompatibleStringWidth(newType, oldType)
+                        ? ConvertAction.IGNORE
+                        : ConvertAction.EXCEPTION;
+            }
         }
 
         oldIdx = BINARY_TYPES.indexOf(oldType.getTypeRoot());
@@ -277,6 +313,56 @@ public abstract class UpdatedDataFieldsProcessFunctionBase<I, O> extends Process
         }
 
         return ConvertAction.EXCEPTION;
+    }
+
+    private static boolean canCastNonStringToString(DataType nonStringType, DataType stringType) {
+        if (nonStringType.is(DataTypeFamily.CONSTRUCTED) || nonStringType.is(DataTypeRoot.BLOB)) {
+            return false;
+        }
+        return DataTypeCasts.supportsCast(nonStringType, stringType, true)
+                && CastExecutors.resolve(nonStringType, stringType) != null;
+    }
+
+    private static boolean hasCompatibleStringWidth(DataType nonStringType, DataType stringType) {
+        int targetLength = DataTypeChecks.getLength(stringType);
+        if (stringType.getTypeRoot() == DataTypeRoot.VARCHAR
+                && targetLength == VarCharType.MAX_LENGTH) {
+            return true;
+        }
+        int minRequiredLength = minRequiredStringLength(nonStringType);
+        return minRequiredLength > 0 && targetLength >= minRequiredLength;
+    }
+
+    private static int minRequiredStringLength(DataType nonStringType) {
+        switch (nonStringType.getTypeRoot()) {
+            case BOOLEAN:
+                // "false"
+                return 5;
+            case TINYINT:
+                // "-128"
+                return 4;
+            case SMALLINT:
+                // "-32768"
+                return 6;
+            case INTEGER:
+                // "-2147483648"
+                return 11;
+            case BIGINT:
+                // "-9223372036854775808"
+                return 20;
+            case DECIMAL:
+                int precision = DataTypeChecks.getPrecision(nonStringType);
+                int scale = DataTypeChecks.getScale(nonStringType);
+                if (scale == 0) {
+                    return precision + 1;
+                } else if (scale == precision) {
+                    return precision + 3;
+                } else {
+                    return precision + 2;
+                }
+            default:
+                return -1;
+        }
     }
 
     private static ConvertAction canConvertArray(
@@ -457,8 +543,9 @@ public abstract class UpdatedDataFieldsProcessFunctionBase<I, O> extends Process
         CONVERT,
 
         /**
-         * {@code oldType} and {@code newType} belongs to the same type family, but old type has
-         * higher precision than new type. Ignore this convert request.
+         * {@code oldType} can already accommodate values of {@code newType} (for example, higher
+         * precision in the same type family or a string column under {@code
+         * ALLOW_NON_STRING_TO_STRING}). Ignore this convert request.
          */
         IGNORE,
 

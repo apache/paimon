@@ -23,6 +23,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon import Schema
 from pypaimon.tests.commit_utils import is_native_writer, message_files, python_messages
 from pypaimon.execution.native.rust_table import RustTable
@@ -65,7 +66,7 @@ def _rows(table):
 def _hash_counts(table):
     snapshot = table.snapshot_manager().get_latest_snapshot()
     counts = {}
-    for entry in table.metadata_reader().index_entries(snapshot):
+    for entry in IndexManifestFile(table).read_snapshot(snapshot):
         if entry.index_file.index_type == 'HASH':
             counts.setdefault(tuple(entry.partition.values), []).append(entry.index_file.row_count)
     return {partition: sorted(values) for partition, values in counts.items()}

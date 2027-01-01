@@ -27,6 +27,7 @@ import org.apache.paimon.catalog.CatalogFactory;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.DataFormatTestUtil;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
@@ -37,6 +38,7 @@ import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.PrimaryKeyFileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.BatchTableCommit;
@@ -50,6 +52,8 @@ import org.apache.paimon.table.source.RawFile;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.StreamTableScan;
+import org.apache.paimon.table.source.TableRead;
+import org.apache.paimon.table.system.AuditLogTable;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.utils.CloseableIterator;
@@ -60,11 +64,15 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
@@ -75,12 +83,18 @@ import static org.apache.paimon.CoreOptions.CLUSTERING_COLUMNS;
 import static org.apache.paimon.CoreOptions.DELETION_VECTORS_ENABLED;
 import static org.apache.paimon.CoreOptions.DELETION_VECTORS_MERGE_ON_READ;
 import static org.apache.paimon.CoreOptions.FILE_FORMAT;
+import static org.apache.paimon.CoreOptions.INCREMENTAL_BETWEEN;
+import static org.apache.paimon.CoreOptions.INCREMENTAL_BETWEEN_SCAN_MODE;
+import static org.apache.paimon.CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP;
 import static org.apache.paimon.CoreOptions.LOCAL_KV_DB_BLOCK_SIZE;
 import static org.apache.paimon.CoreOptions.MERGE_ENGINE;
 import static org.apache.paimon.CoreOptions.MergeEngine.DEDUPLICATE;
+import static org.apache.paimon.CoreOptions.PAGE_SIZE;
 import static org.apache.paimon.CoreOptions.PK_CLUSTERING_OVERRIDE;
 import static org.apache.paimon.CoreOptions.PRIMARY_KEY_NULLABLE;
+import static org.apache.paimon.CoreOptions.SORT_SPILL_BUFFER_SIZE;
 import static org.apache.paimon.CoreOptions.SORT_SPILL_THRESHOLD;
+import static org.apache.paimon.CoreOptions.WRITE_BUFFER_SPILLABLE;
 import static org.apache.paimon.CoreOptions.WRITE_ONLY;
 import static org.apache.paimon.table.BucketMode.POSTPONE_BUCKET;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -114,6 +128,13 @@ class ClusteringTableTest {
         catalog.createTable(identifier, schema, false);
         this.table = catalog.getTable(identifier);
         this.ioManager = IOManager.create(tempPath.toString());
+    }
+
+    @Test
+    public void testLocalTableQueryNotSupported() {
+        assertThatThrownBy(() -> ((PrimaryKeyFileStoreTable) table).newLocalTableQuery())
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("pk-clustering-override");
     }
 
     @Test
@@ -248,6 +269,126 @@ class ClusteringTableTest {
                 .createReader(singleSplitWithFileLevels(readBuilder, 0, 1))
                 .forEachRemaining(row -> values.add(row.getInt(2)));
         assertThat(values).containsExactly(456);
+    }
+
+    @Test
+    public void testIncrementalDiff() throws Exception {
+        // the clustering order is the reverse of the primary-key order
+        writeRows(
+                Arrays.asList(
+                        GenericRow.of(1, 60),
+                        GenericRow.of(2, 50),
+                        GenericRow.of(3, 40),
+                        GenericRow.of(4, 30),
+                        GenericRow.of(5, 20),
+                        GenericRow.of(6, 10)));
+        long before = table.latestSnapshot().get().id();
+
+        writeRows(
+                Arrays.asList(
+                        GenericRow.of(2, 5),
+                        GenericRow.ofKind(RowKind.DELETE, 5, 20),
+                        GenericRow.of(7, 70)));
+        compact(table);
+
+        assertThat(incrementalDiff(table, before, false))
+                .containsExactlyInAnyOrder("+I[2, 5]", "+I[7, 70]");
+        assertThat(incrementalDiff(new AuditLogTable((FileStoreTable) table), before))
+                .containsExactlyInAnyOrder("+I[+I, 2, 5]", "+I[-D, 5, 20]", "+I[+I, 7, 70]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(names = {"DEDUPLICATE", "FIRST_ROW"})
+    public void testIncrementalDiffWithLevelZeroFiles(MergeEngine mergeEngine) throws Exception {
+        Table target = createMergeOnReadTable(mergeEngine);
+        writeRows(
+                target,
+                Arrays.asList(GenericRow.of(1, 30), GenericRow.of(2, 20), GenericRow.of(3, 10)));
+        long before = target.latestSnapshot().get().id();
+
+        writeRows(
+                target.copy(singletonMap(WRITE_ONLY.key(), "true")),
+                Arrays.asList(GenericRow.of(2, 40), GenericRow.of(3, 10), GenericRow.of(4, 5)));
+
+        if (mergeEngine == DEDUPLICATE) {
+            assertThat(incrementalDiff(target, before))
+                    .containsExactlyInAnyOrder("+I[2, 40]", "+I[4, 5]");
+        } else {
+            assertThat(incrementalDiff(target, before)).containsExactly("+I[4, 5]");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testFirstRowDiffSkipsPendingFiles(boolean deletionVectors) throws Exception {
+        Table target = deletionVectors ? createFirstRowTable() : createFirstRowTableWithoutDv();
+        writeRows(target, singletonList(GenericRow.of(2, 20)));
+        long before = target.latestSnapshot().get().id();
+
+        writeRows(
+                target.copy(singletonMap(WRITE_ONLY.key(), "true")),
+                Arrays.asList(GenericRow.of(2, 40), GenericRow.of(4, 5)));
+
+        // Batch snapshots hide both pending rows until compaction.
+        assertThat(readRows(target)).containsExactly(GenericRow.of(2, 20));
+        assertThat(incrementalDiff(target, before)).isEmpty();
+
+        long pending = target.latestSnapshot().get().id();
+        compact(target);
+        assertThat(incrementalDiff(target, pending)).containsExactly("+I[4, 5]");
+    }
+
+    @Test
+    public void testFirstRowDiffFromBeforeFirstSnapshot() throws Exception {
+        Table target = createFirstRowTableWithoutDv();
+        writeRows(
+                target.copy(singletonMap(WRITE_ONLY.key(), "true")),
+                singletonList(GenericRow.of(1, 10)));
+
+        Map<String, String> options = new HashMap<>();
+        long end = target.latestSnapshot().get().timeMillis();
+        options.put(INCREMENTAL_BETWEEN_TIMESTAMP.key(), "0," + end);
+        options.put(INCREMENTAL_BETWEEN_SCAN_MODE.key(), "diff");
+        assertThat(readRows(target.copy(options))).isEmpty();
+    }
+
+    @Test
+    public void testIncrementalDiffWithEmptyBeforeAndSmallBuffer() throws Exception {
+        Table target = createMergeOnReadTable(DEDUPLICATE);
+        writeRows(target, singletonList(GenericRow.of(1, 10)));
+        Table writeOnly = target.copy(singletonMap(WRITE_ONLY.key(), "true"));
+        writeRows(writeOnly, singletonList(GenericRow.ofKind(RowKind.DELETE, 1, 10)));
+        long before = target.latestSnapshot().get().id();
+        writeRows(writeOnly, singletonList(GenericRow.of(1, 20)));
+
+        Map<String, String> options = new HashMap<>();
+        options.put(SORT_SPILL_BUFFER_SIZE.key(), "128 kb");
+        options.put(PAGE_SIZE.key(), "32 kb");
+        assertThat(incrementalDiff(target.copy(options), before)).containsExactly("+I[1, 20]");
+    }
+
+    @Test
+    public void testIncrementalDiffWithSpill() throws Exception {
+        int numRows = 20_000;
+        List<GenericRow> rows = new ArrayList<>();
+        for (int i = 0; i < numRows; i++) {
+            rows.add(GenericRow.of(i, numRows - i));
+        }
+        writeRows(rows);
+        long before = table.latestSnapshot().get().id();
+        writeRows(singletonList(GenericRow.of(100, -1)));
+        compact(table);
+
+        Map<String, String> options = new HashMap<>();
+        options.put(SORT_SPILL_BUFFER_SIZE.key(), "256 kb");
+        options.put(PAGE_SIZE.key(), "32 kb");
+        assertThat(incrementalDiff(table.copy(options), before)).containsExactly("+I[100, -1]");
+        assertThatThrownBy(() -> incrementalDiff(table.copy(options), before, false))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("withIOManager");
+
+        options.put(WRITE_BUFFER_SPILLABLE.key(), "false");
+        assertThat(incrementalDiff(table.copy(options), before)).containsExactly("+I[100, -1]");
     }
 
     @Test
@@ -1687,6 +1828,44 @@ class ClusteringTableTest {
             }
             commit.commit(write.prepareCommit());
         }
+    }
+
+    private void compact(Table targetTable) throws Exception {
+        int buckets = ((FileStoreTable) targetTable).coreOptions().bucket();
+        BatchWriteBuilder writeBuilder = targetTable.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite().withIOManager(ioManager);
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            for (int bucket = 0; bucket < buckets; bucket++) {
+                write.compact(BinaryRow.EMPTY_ROW, bucket, true);
+            }
+            commit.commit(write.prepareCommit());
+        }
+    }
+
+    private List<String> incrementalDiff(Table targetTable, long startSnapshot) throws Exception {
+        return incrementalDiff(targetTable, startSnapshot, true);
+    }
+
+    private List<String> incrementalDiff(
+            Table targetTable, long startSnapshot, boolean withIOManager) throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put(
+                INCREMENTAL_BETWEEN.key(),
+                startSnapshot + "," + targetTable.latestSnapshot().get().id());
+        options.put(INCREMENTAL_BETWEEN_SCAN_MODE.key(), "diff");
+        ReadBuilder readBuilder = targetTable.copy(options).newReadBuilder();
+        List<String> rows = new ArrayList<>();
+        TableRead read = readBuilder.newRead();
+        if (withIOManager) {
+            read.withIOManager(ioManager);
+        }
+        read.createReader(readBuilder.newScan().plan())
+                .forEachRemaining(
+                        row ->
+                                rows.add(
+                                        DataFormatTestUtil.internalRowToString(
+                                                row, targetTable.rowType())));
+        return rows;
     }
 
     private List<GenericRow> readRows() throws Exception {

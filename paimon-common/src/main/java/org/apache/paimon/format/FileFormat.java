@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 import static org.apache.paimon.CoreOptions.normalizeFileFormat;
 
@@ -56,12 +57,15 @@ public abstract class FileFormat {
     /**
      * Create a {@link FormatReaderFactory} from the type, with projection pushed down.
      *
-     * @param dataSchemaRowType The full table schema type.
+     * @param dataSchemaSupplier Supplies the full table schema. Only call {@link Supplier#get()} if
+     *     the format needs the full schema to resolve the projection.
      * @param projectedRowType Type with projection.
      * @param filters A list of filters in conjunctive form for filtering on a best-effort basis.
      */
     public abstract FormatReaderFactory createReaderFactory(
-            RowType dataSchemaRowType, RowType projectedRowType, @Nullable List<Predicate> filters);
+            Supplier<RowType> dataSchemaSupplier,
+            RowType projectedRowType,
+            @Nullable List<Predicate> filters);
 
     /** Create a {@link FormatWriterFactory} from the type. */
     public abstract FormatWriterFactory createWriterFactory(RowType type);

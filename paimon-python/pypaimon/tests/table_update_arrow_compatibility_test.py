@@ -22,7 +22,7 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.schema.arrow_schema import normalize_arrow_strings
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.utils.arrow_utils import cast_arrow
-from pypaimon.write.merge_types import WhenNotMatched, source_col
+from pypaimon.table.data_evolution_merge_into import WhenNotMatched, source_col
 
 
 WRAPPERS = [

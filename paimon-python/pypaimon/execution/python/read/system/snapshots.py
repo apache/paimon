@@ -26,7 +26,7 @@ _TIMESTAMP_TYPE = pyarrow.timestamp("ms")
 
 
 def build_rows(table, predicate) -> pyarrow.Table:
-    snapshots = table.metadata_reader().list_snapshots()
+    snapshots = table.snapshot_manager().list_snapshots()
 
     snapshot_ids: List[int] = []
     schema_ids: List[int] = []

@@ -49,7 +49,12 @@ from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.execution.native.rust_table import RustTable
-from pypaimon.table.source.search_types import PrimaryKeyFullTextScanPlan, PrimaryKeyVectorScanPlan
+
+for module, record in [('index_file_meta', IndexFileMeta), ('deletion_vector_meta', DeletionVectorMeta)]:
+    reference = ('cpypaimon.index.%s\n%s\n.' % (module, record.__name__)).encode('ascii')
+    assert pickle.loads(reference) is record
+    # Older workers can only resolve the original module names.
+    assert record.__module__ == 'pypaimon.index.' + module
 
 metadata = IndexFileMeta('btree', 'index', 17, 3,
                          {'data.parquet': DeletionVectorMeta('data.parquet', 4, 9, 1)},
@@ -80,15 +85,14 @@ with TemporaryDirectory() as directory, ExitStack() as stack:
     core_builder.with_filter.return_value = core_builder
     core_builder.with_projection.return_value = core_builder
     core_builder.new_scan.return_value = core_scan
-    stack.enter_context(patch('pypaimon.execution.native.read.builder._native_read_builder',
-                              return_value=core_builder))
+    stack.enter_context(patch('pypaimon.execution.native.rust_table.RustTable._native_table',
+                              return_value=Mock(new_read_builder=Mock(return_value=core_builder))))
     scan = table.new_read_builder().with_filter(predicate).new_scan()
     plan = scan.plan()
     assert plan is native_plan and plan.snapshot_id() == 7 and plan.splits() == []
     assert not hasattr(scan, 'file_scanner')
-    core_builder.with_filter.assert_called_once_with(
-        {'method': 'greaterThan', 'field': 'id', 'literals': [0]})
-    core_scan.plan.assert_called_once_with()
+    core_builder.with_filter.assert_called_once_with(predicate)
+    core_scan.plan.assert_called_once_with(all_files=False)
 
     # Use the same Core Scan/Plan/Read protocol as the Native search adapters.
     search_plan = SimpleNamespace(snapshot=lambda: None, splits=lambda: [], scalar_prefilter_ranges=lambda: [])
@@ -107,26 +111,20 @@ with TemporaryDirectory() as directory, ExitStack() as stack:
     for module in ('native_vector_search', 'native_full_text_search'):
         prefix = 'pypaimon.execution.native.read.' + module
         stack.enter_context(patch(prefix + '._native_table', return_value=native_table))
-    wire_plan = object()
-    convert = stack.enter_context(patch(
-        'pypaimon.execution.native.read.native_search_plan._plan_to_native', return_value=wire_plan))
+    search_builder.with_query_vector.return_value = search_builder
     for family in ('vector', 'text'):
         if family == 'vector':
             builder = table.new_vector_search_builder().with_vector_column('embedding').with_limit(2)
             builder.with_query_vector([1., 0.])
             scan, read = builder.new_vector_search_scan(), builder.new_vector_search_read()
-            expected_plan = PrimaryKeyVectorScanPlan
         else:
             builder = table.new_full_text_search_builder().with_query('body', 'needle').with_limit(2)
             scan, read = builder.new_full_text_scan(), builder.new_full_text_read()
-            expected_plan = PrimaryKeyFullTextScanPlan
         plan = scan.scan()
-        assert type(plan) is expected_plan and plan.splits() == []
-        answer = read.read_plan(plan)
-        assert answer.snapshot_id == 0 and answer.splits == ()
-        assert convert.call_args[0][0] is plan
-        reader.read_plan.assert_called_with(wire_plan)
-    assert search_builder.is_primary_key_search.call_count == 4
+        assert plan is search_plan
+        assert read is reader
+        assert read.read_plan(plan) is result
+        reader.read_plan.assert_called_with(plan)
     search_builder.with_vector_column.assert_called_with('embedding')
     search_builder.with_query.assert_called_with('body', 'needle')
     failure = OSError('Core query failed')

@@ -21,6 +21,8 @@ from typing import Optional
 
 import pyarrow
 
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.table_paths import manifest_data_file_path
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.python.index.file_index_format import read_file_index_metadata
@@ -75,16 +77,16 @@ def build_rows(table, predicate) -> pyarrow.Table:
     columns = {name: [] for name in schema.names}
     snapshot = table.resolve_snapshot()
     if snapshot is not None:
-        entries = table.manifest_file_reader().read_snapshot(snapshot)
-        metadata = table.metadata_reader()
+        entries = ManifestFileManager(table).read_snapshot(snapshot)
+        paths = table.path_factory()
         for entry in entries:
-            for row in _index_rows(table, metadata, entry, file_filter):
+            for row in _index_rows(table, paths, entry, file_filter):
                 for column, value in zip(columns.values(), row):
                     column.append(value)
     return pyarrow.Table.from_pydict(columns, schema=schema)
 
 
-def _index_rows(table, metadata, entry, file_filter):
+def _index_rows(table, paths, entry, file_filter):
     file = entry.file
     index_files = [] if file.embedded_index is not None else [
         name for name in file.extra_files or [] if name.endswith('.index')]
@@ -92,7 +94,7 @@ def _index_rows(table, metadata, entry, file_filter):
         return
 
     partition = _render_partition(entry.partition)
-    file_path = metadata.data_file_path(entry)
+    file_path = manifest_data_file_path(paths, entry)
     if file_filter is not None:
         row = GenericRow([partition, entry.bucket, file_path], _FILE_FIELDS)
         if not evaluate(file_filter, row):
@@ -114,7 +116,7 @@ def _index_rows(table, metadata, entry, file_filter):
             if file.external_path is not None:
                 io_path = to_file_io_path(index_path)
             else:
-                io_path = metadata.path_factory().physical_data_file_path(
+                io_path = paths.physical_data_file_path(
                     entry.partition.values, entry.bucket, index_name)
             container_size = table.file_io.get_file_size(io_path)
             stream = table.file_io.new_input_stream(io_path)

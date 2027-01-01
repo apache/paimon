@@ -21,12 +21,50 @@ from copy import copy
 from typing import NamedTuple
 
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.common.predicate_builder import PredicateBuilder
+from pypaimon.common.predicate_utils import _split_and, bind_predicate_indices, predicate_field_names
 from pypaimon.execution.python.common.index_options import IndexOptions
 from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
 from pypaimon.execution.python.index.pk.primary_key_index_definitions import (
     PrimaryKeyIndexDefinitions, PrimaryKeyIndexFamily,
 )
-from pypaimon.globalindex.vindex_options import is_multi_vector_type
+from pypaimon.execution.python.globalindex.vindex_options import is_multi_vector_type
+
+
+def _append(previous, parts):
+    if not parts:
+        return previous
+    predicate = PredicateBuilder.and_predicates(parts)
+    return predicate if previous is None else PredicateBuilder.and_predicates([previous, predicate])
+
+
+def with_filter(request, predicate):
+    keys = request._table.partition_keys or []
+    if not keys:
+        request._filter = _append(request._filter, [predicate])
+        return
+    positions = {name: i for i, name in enumerate(keys)}
+    partitions, data = [], []
+    for part in _split_and(predicate):
+        if predicate_field_names(part).issubset(positions):
+            partitions.append(bind_predicate_indices(part, positions))
+        else:
+            data.append(part)
+    request._partition_filter = _append(request._partition_filter, partitions)
+    request._filter = _append(request._filter, data)
+
+
+def with_partition_filter(request, partition_filter):
+    keys = list(request._table.partition_keys or [])
+    if not keys:
+        raise ValueError("with_partition_filter called on a non-partitioned table")
+    extras = predicate_field_names(partition_filter) - set(keys)
+    if extras:
+        raise ValueError(
+            "Partition filter must reference only partition keys "
+            "(%s); got non-partition field(s): %s" % (keys, sorted(extras)))
+    bound = bind_predicate_indices(partition_filter, {name: i for i, name in enumerate(keys)})
+    request._partition_filter = _append(request._partition_filter, [bound])
 
 
 def _is_primary_key_vector_search(request):
@@ -62,12 +100,11 @@ class _VectorSearchTypes(NamedTuple):
 
 
 def _vector_search_types(request):
-    if getattr(request, '_multi_vector', None) is not None and (
-            not request._table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
-            or not is_multi_vector_type(getattr(request._vector_column, 'type', None))):
+    matrix = getattr(request, '_multi_vector', None) is not None
+    multi_vector = is_multi_vector_type(getattr(request._vector_column, 'type', None))
+    if matrix and (not multi_vector or not request._table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)):
         raise ValueError("A query matrix requires a MultiVector column on a Data Evolution table.")
-    if (getattr(request, '_multi_vector', None) is not None
-            or is_multi_vector_type(getattr(request._vector_column, 'type', None))):
+    if multi_vector:
         raise NotImplementedError(
             'MultiVector search requires native.enabled and a supported pypaimon-rust runtime and table.')
     if _is_primary_key_vector_search(request):
@@ -148,12 +185,11 @@ def new_full_text_scan(request):
 
 def new_full_text_read(request):
     request = copy(request)
-    definition = _primary_key_full_text_definition(request)
-    if definition is not None:
+    if _primary_key_full_text_definition(request) is not None:
         from pypaimon.execution.python.read.search.primary_key_full_text_read import PrimaryKeyFullTextRead
         return PrimaryKeyFullTextRead(
             request._table, request._limit, request._text_columns(), request._query,
-            definition=definition, partition_filter=request._partition_filter)
+            partition_filter=request._partition_filter)
     if request._filter is not None and not request._table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
         raise NotImplementedError("Full-text row filters require a data-evolution table")
     from pypaimon.execution.python.read.search.full_text_read import DataEvolutionFullTextRead

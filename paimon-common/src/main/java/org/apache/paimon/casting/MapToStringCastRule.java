@@ -26,6 +26,7 @@ import org.apache.paimon.types.DataTypeFamily;
 import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.VarCharType;
+import org.apache.paimon.utils.BinaryStringUtils;
 
 /** {@link DataTypeRoot#MAP} to {@link DataTypeFamily#CHARACTER_STRING} cast rule. */
 public class MapToStringCastRule extends AbstractCastRule<InternalMap, BinaryString> {
@@ -42,6 +43,7 @@ public class MapToStringCastRule extends AbstractCastRule<InternalMap, BinaryStr
 
     @Override
     public CastExecutor<InternalMap, BinaryString> create(DataType inputType, DataType targetType) {
+        boolean padOrTrim = !targetType.equalsIgnoreNullable(VarCharType.STRING_TYPE);
         MapType mapType = (MapType) inputType;
         InternalArray.ElementGetter keyGetter =
                 InternalArray.createElementGetter(mapType.getKeyType());
@@ -77,7 +79,8 @@ public class MapToStringCastRule extends AbstractCastRule<InternalMap, BinaryStr
                 }
             }
             sb.append("}");
-            return BinaryString.fromString(sb.toString());
+            BinaryString result = BinaryString.fromString(sb.toString());
+            return padOrTrim ? BinaryStringUtils.toCharacterString(result, targetType) : result;
         };
     }
 }

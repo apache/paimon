@@ -429,8 +429,14 @@ public class SnapshotReaderImpl implements SnapshotReader {
         FileStoreScan.Plan plan = scan.plan();
         @Nullable Snapshot snapshot = plan.snapshot();
 
+        // A timestamp diff starting before the first snapshot reads only the end snapshot.
+        boolean diffFromBeginning =
+                scanMode == ScanMode.ALL
+                        && options.startupMode() == CoreOptions.StartupMode.INCREMENTAL;
         Map<BinaryRow, Map<Integer, List<ManifestEntry>>> grouped =
-                groupByPartFiles(plan.files(FileKind.ADD));
+                diffFromBeginning
+                        ? groupDiffFiles(plan)
+                        : groupByPartFiles(plan.files(FileKind.ADD));
         if (options.scanPlanSortPartition()) {
             Map<BinaryRow, Map<Integer, List<ManifestEntry>>> sorted = new LinkedHashMap<>();
             grouped.entrySet().stream()
@@ -755,11 +761,10 @@ public class SnapshotReaderImpl implements SnapshotReader {
     public Plan readIncrementalDiff(Snapshot before) {
         withMode(ScanMode.ALL);
         FileStoreScan.Plan plan = planForIncrementalDiff(true);
-        Map<BinaryRow, Map<Integer, List<ManifestEntry>>> afterFiles =
-                groupByPartFiles(plan.files(FileKind.ADD));
+        Map<BinaryRow, Map<Integer, List<ManifestEntry>>> afterFiles = groupDiffFiles(plan);
         scan.withSnapshot(before);
         Map<BinaryRow, Map<Integer, List<ManifestEntry>>> beforeFiles =
-                groupByPartFiles(planForIncrementalDiff(false).files(FileKind.ADD));
+                groupDiffFiles(planForIncrementalDiff(false));
         // A shard or physical bucket filter may exclude the matching files on one side.
         boolean allowRescale =
                 !tableSchema.primaryKeys().isEmpty()
@@ -784,6 +789,18 @@ public class SnapshotReaderImpl implements SnapshotReader {
                 plan.watermark(),
                 afterFiles,
                 rescaled);
+    }
+
+    private Map<BinaryRow, Map<Integer, List<ManifestEntry>>> groupDiffFiles(
+            FileStoreScan.Plan plan) {
+        List<ManifestEntry> files = plan.files(FileKind.ADD);
+        // A diff compares two batch snapshots. Delta and changelog scans still need level 0.
+        if (!tableSchema.primaryKeys().isEmpty()
+                && options.pkClusteringOverride()
+                && options.batchScanSkipLevel0()) {
+            files.removeIf(entry -> entry.file().level() == 0);
+        }
+        return groupByPartFiles(files);
     }
 
     private FileStoreScan.Plan planForIncrementalDiff(boolean reportMetrics) {
@@ -1258,22 +1275,19 @@ public class SnapshotReaderImpl implements SnapshotReader {
         return dvIndex.readDeletionVector(before).equals(dvIndex.readDeletionVector(after));
     }
 
-    /**
-     * Whether the value of a key in a diff also depends on the records in files which are unchanged
-     * between the two snapshots. A deletion vector table without merge-on-read only reads the
-     * changed files as before. Otherwise only a deduplicate table without sequence field can take
-     * the newest record as the value.
-     */
+    /** Whether a diff needs records from files shared by both snapshots. */
     private boolean diffMergesUnchangedFiles() {
         if (tableSchema.primaryKeys().isEmpty()
                 || (deletionVectors && !options.deletionVectorsMergeOnRead())) {
             return false;
         }
-        MergeEngine mergeEngine = options.mergeEngine();
-        if (mergeEngine == MergeEngine.FIRST_ROW) {
-            return false;
+        if (options.pkClusteringOverride()) {
+            // A pending row can repeat the clustered value or lose to the first row.
+            return options.pkClusteringMergeOnRead();
         }
-        return mergeEngine != MergeEngine.DEDUPLICATE || !options.sequenceField().isEmpty();
+        MergeEngine mergeEngine = options.mergeEngine();
+        return mergeEngine != MergeEngine.FIRST_ROW
+                && (mergeEngine != MergeEngine.DEDUPLICATE || !options.sequenceField().isEmpty());
     }
 
     /**
@@ -1285,7 +1299,13 @@ public class SnapshotReaderImpl implements SnapshotReader {
             Set<ManifestEntry> unchangedEntries,
             List<ManifestEntry> beforeEntries,
             List<ManifestEntry> dataEntries) {
-        if (unchangedEntries.isEmpty()) {
+        if (unchangedEntries.isEmpty() || (beforeEntries.isEmpty() && dataEntries.isEmpty())) {
+            return;
+        }
+        if (options.pkClusteringOverride()) {
+            // the min and max keys of a clustered file are not primary keys
+            beforeEntries.addAll(unchangedEntries);
+            dataEntries.addAll(unchangedEntries);
             return;
         }
         RecordComparator comparator = keyComparator();

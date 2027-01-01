@@ -26,17 +26,16 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.execution.python.snapshot_manager import SnapshotManager
-from pypaimon.table.source.search_types import VectorSearchScanPlan
-from pypaimon.table.source.vector_search_split import RawVectorSearchSplit
 from pypaimon.tests.index import sorted_index_build_test as indexes
 from pypaimon.tests.integrations.ray_index_build_test import _Ray
 from pypaimon.tests.index.vector_search_test import _rows, _scores, _single
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 
 pytestmark = pytest.mark.execution_defaults
 
@@ -125,6 +124,10 @@ def test_centroid_shards_and_bitmap_filter(catalog):
     assert table.create_global_index('embedding', 'ivf-flat', options=CENTROID,
                                      extra_fields={'status': 'bitmap', 'tenant': 'bitmap'}) == 5
     files = indexes._files(table)
+    for view in (table, python_table(table)):
+        with pytest.raises(ValueError, match='column'):
+            view.drop_global_index(['embedding', 'status', 'tenant'], 'ivf-flat')
+        assert view.drop_global_index('embedding', 'ivf-flat', dry_run=True) == len(files)
     roles = Counter(file.global_index_meta.index_meta[:10] for file in files)
     assert roles == {b'PAIMCENT\x01R': 1, b'PAIMCENT\x01S': 2, b'PAIMCENT\x01B': 2}
     assert sum(file.global_index_meta.is_centroid_router() for file in files) == 1
@@ -193,11 +196,12 @@ def test_bitmap_plan_does_not_raw_score_rows_outside_probed_shards(filesystem_ca
     reader = pickle.loads(pickle.dumps(builder.new_vector_search_read()))
     assert reader.read_plan(plan).is_empty()
     assert reader.read(plan.splits()).is_empty()
-    assert reader.read_plan(VectorSearchScanPlan(plan.splits(), plan.snapshot())).is_empty()
+    assert reader.read_plan(type(plan)(plan.splits(), plan.snapshot())).is_empty()
     # A caller-created raw split explicitly requests scoring its ranges.
-    splits = [RawVectorSearchSplit(s.row_ranges, s.scalar_index_files, s.index_type)
+    from pypaimon_rust import RawVectorSearchSplit
+    splits = [RawVectorSearchSplit(s.row_ranges(), s.scalar_index_files(), s.index_type())
               if isinstance(s, RawVectorSearchSplit) else s for s in plan.splits()]
-    assert _ids(table, reader.read_plan(VectorSearchScanPlan(splits, plan.snapshot()))) == [2]
+    assert _ids(table, reader.read_plan(type(plan)(splits, plan.snapshot()))) == [2]
 
 
 def test_filesystem_range_search_keeps_scalar_filter_semantics(filesystem_catalog):
@@ -215,7 +219,7 @@ def test_filesystem_range_search_keeps_scalar_filter_semantics(filesystem_catalo
     plan = builder.new_vector_search_scan().scan()
     assert builder.execute_local().is_empty()
     assert reader.read(iter(plan.splits())).is_empty()
-    assert reader.read_plan(VectorSearchScanPlan(iter(plan.splits()), plan.snapshot())).is_empty()
+    assert reader.read_plan(type(plan)(iter(plan.splits()), plan.snapshot())).is_empty()
 
     # A centroid build in another partition cannot change the selected range's reader.
     table.create_global_index('embedding', 'ivf-flat', partitions={'pt': 1}, options=CENTROID)
@@ -246,7 +250,7 @@ def test_filesystem_hybrid_search_after_centroid_rebuild(filesystem_catalog):
     builder.with_filter(predicate)
     assert _ids(table, builder.execute_local()) == [1]
     route, = builder.route_builders()
-    assert _ids(table, route.execute_local()) == [1]
+    assert _ids(table, route.execute()) == [1]
 
 
 def test_captured_hybrid_routes_keep_native_range_semantics(filesystem_catalog):
@@ -265,8 +269,8 @@ def test_captured_hybrid_routes_keep_native_range_semantics(filesystem_catalog):
     expected = builder.execute_local()
     assert expected.is_empty()
     routes = pickle.loads(pickle.dumps(builder.route_builders()))
-    assert builder.rank([builder.to_route_result(route, route.execute_local()) for route in routes]).is_empty()
-    captured = routes[0].search_builder.new_vector_search_scan().scan()
+    assert builder.rank([builder.to_route_result(route, route.execute()) for route in routes]).is_empty()
+    captured = routes[0].search_builder().new_vector_search_scan().scan()
     standalone = (_single(table, [0, 0], 3).with_filter(predicate).with_option('ivf.nprobe', 1))
     assert standalone.new_vector_search_read().read_plan(captured).is_empty()
 
@@ -284,7 +288,7 @@ def test_captured_hybrid_text_route_uses_native_index(filesystem_catalog):
     with patch.dict(sys.modules, {'paimon_ftindex': None}):
         expected = builder.execute_local()
         routes = pickle.loads(pickle.dumps(builder.route_builders()))
-        actual = builder.rank([builder.to_route_result(route, route.execute_local()) for route in routes])
+        actual = builder.rank([builder.to_route_result(route, route.execute()) for route in routes])
     assert len(expected.results().to_list()) == 2
     assert _scores(actual) == pytest.approx(_scores(expected))
 
@@ -416,12 +420,13 @@ def test_bitmap_column_update_drops_only_its_partition_index(catalog):
     assert table.create_global_index('embedding', 'ivf-flat', options=CENTROID,
                                      extra_fields={'status': 'bitmap'}) == 8
 
-    metadata = table.metadata_reader()
-    retained = {entry.index_file.file_name for entry in metadata.index_entries() if entry.partition.values == [1]}
+    manifest = IndexManifestFile(table)
+    retained = {entry.index_file.file_name for entry in manifest.read_snapshot(table.latest_snapshot())
+                if entry.partition.values == [1]}
     updater = table.new_batch_write_builder().new_update()
     indexes._commit(table, updater.update_by_arrow_with_row_id(pa.table({'_ROW_ID': [0], 'status': ['keep']})))
     assert len(retained) == 4
-    assert {entry.index_file.file_name for entry in metadata.index_entries()} == retained
+    assert {entry.index_file.file_name for entry in manifest.read_snapshot(table.latest_snapshot())} == retained
 
 
 @pytest.mark.parametrize('extra_fields', [None, {'status': 'bitmap'}], ids=['vector', 'bitmap'])
@@ -538,6 +543,14 @@ def test_invalid_multi_vector_queries_and_index_layout(tmp_path):
         table.create_global_index('embedding', 'ivf-flat', options=CENTROID)
     with pytest.raises(Exception, match='cosine'):
         table.create_global_index('embedding', 'ivf-flat', options=RANGE)
+
+
+def test_python_multi_vector_column_requires_native_for_single_and_matrix_queries(filesystem_catalog):
+    schema = pa.schema([('embedding', pa.list_(pa.list_(pa.float32())))])
+    table = python_table(_table(filesystem_catalog, schema))
+    for builder in (_single(table), _single(table).with_multi_vector([[1, 0], [0, 1]])):
+        with pytest.raises(NotImplementedError, match='MultiVector search requires native.enabled'):
+            builder.new_vector_search_read()
 
 
 def test_matrix_search_requires_an_embedding_list_column(filesystem_catalog):

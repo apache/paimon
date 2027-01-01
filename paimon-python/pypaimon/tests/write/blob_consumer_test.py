@@ -290,7 +290,7 @@ def test_blob_consumer_reentrant_native_read_and_write_type_projection(tmp_path)
 
     try:
         writer.with_blob_consumer(consumer).with_write_type(['id', 'small'])
-        with patch('pypaimon.execution.python.write.builder.create_write_execution',
+        with patch('pypaimon.execution.python.write.builder.new_writer',
                    side_effect=AssertionError('Python writer fallback')):
             writer.write_arrow(_data(2))
             commit.commit(writer.prepare_commit())

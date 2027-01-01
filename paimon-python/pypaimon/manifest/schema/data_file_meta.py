@@ -21,8 +21,7 @@ from typing import List, Optional
 
 from pypaimon.utils.range import Range
 from pypaimon.data.timestamp import Timestamp
-from pypaimon.manifest.schema.simple_stats import (KEY_STATS_SCHEMA, VALUE_STATS_SCHEMA,
-                                                   SimpleStats)
+from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.table.row.generic_row import GenericRow
 
 
@@ -182,42 +181,3 @@ class DataFileMeta:
     def assign_sequence_number(self, min_sequence_number: int, max_sequence_number: int) -> 'DataFileMeta':
         """Create a new DataFileMeta with the assigned sequence numbers."""
         return replace(self, min_sequence_number=min_sequence_number, max_sequence_number=max_sequence_number)
-
-
-DATA_FILE_META_SCHEMA = {
-    "type": "record",
-    "name": "DataFileMeta",
-    "fields": [
-        {"name": "_FILE_NAME", "type": "string"},
-        {"name": "_FILE_SIZE", "type": "long"},
-        {"name": "_ROW_COUNT", "type": "long"},
-        {"name": "_MIN_KEY", "type": "bytes"},
-        {"name": "_MAX_KEY", "type": "bytes"},
-        {"name": "_KEY_STATS", "type": KEY_STATS_SCHEMA},
-        {"name": "_VALUE_STATS", "type": VALUE_STATS_SCHEMA},
-        {"name": "_MIN_SEQUENCE_NUMBER", "type": "long"},
-        {"name": "_MAX_SEQUENCE_NUMBER", "type": "long"},
-        {"name": "_SCHEMA_ID", "type": "long"},
-        {"name": "_LEVEL", "type": "int"},
-        {"name": "_EXTRA_FILES", "type": {"type": "array", "items": "string"}},
-        {"name": "_CREATION_TIME",
-         "type": [
-             "null",
-             {"type": "long", "logicalType": "timestamp-millis"}],
-         "default": None},
-        {"name": "_DELETE_ROW_COUNT", "type": ["null", "long"], "default": None},
-        {"name": "_EMBEDDED_FILE_INDEX", "type": ["null", "bytes"], "default": None},
-        {"name": "_FILE_SOURCE", "type": ["null", "int"], "default": None},
-        {"name": "_VALUE_STATS_COLS",
-         "type": ["null", {"type": "array", "items": "string"}],
-         "default": None},
-        {"name": "_EXTERNAL_PATH", "type": ["null", "string"], "default": None},
-        {"name": "_FIRST_ROW_ID", "type": ["null", "long"], "default": None},
-        {"name": "_WRITE_COLS",
-         "type": ["null", {"type": "array", "items": "string"}],
-         "default": None},
-        {"name": "_WRITE_COLS_SEQUENCES",
-         "type": ["null", {"type": "array", "items": "long"}],
-         "default": None},
-    ]
-}

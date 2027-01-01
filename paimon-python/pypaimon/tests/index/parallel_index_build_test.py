@@ -30,7 +30,7 @@ from pypaimon.execution.python.rest.api_response import GetTableSnapshotResponse
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
 from pypaimon.execution.native.table import (_native_table)
-from pypaimon.snapshot.table_snapshot import TableSnapshot
+from pypaimon.catalog.metadata import TableSnapshot
 from pypaimon.tests.index import generic_index_build_test as generic
 from pypaimon.tests.index import sorted_index_build_test as indexes
 from pypaimon.tests.index import vector_index_build_test as vectors

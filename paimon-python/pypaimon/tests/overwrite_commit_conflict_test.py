@@ -32,7 +32,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 
 
 class OverwriteCommitConflictTest(unittest.TestCase):
@@ -82,7 +82,7 @@ class OverwriteCommitConflictTest(unittest.TestCase):
         w = wb.new_write()
         tc = wb.new_commit()
         w.write_pandas(pd.DataFrame({'f0': [1], 'f1': [f1_val]}))
-        cfsc = python_commit(tc).file_store_commit
+        cfsc = python_commit(tc)
         orig_try = cfsc._try_commit
         cfsc._try_commit = lambda commit_kind, *a, **k: orig_try("COMPACT", *a, **k)
         tc.commit(w.prepare_commit())
@@ -131,7 +131,7 @@ class OverwriteCommitConflictTest(unittest.TestCase):
         w.write_pandas(pd.DataFrame({'f0': [1], 'f1': ['new']}))
         messages = w.prepare_commit()
 
-        fsc = python_commit(c).file_store_commit
+        fsc = python_commit(c)
         counts = {'full_scan': 0, 'incremental': 0}
         orig_full = fsc.commit_scanner.read_all_entries_from_changed_partitions
         orig_incr = fsc.commit_scanner.read_incremental_changes
@@ -186,7 +186,7 @@ class OverwriteCommitConflictTest(unittest.TestCase):
         w.write_pandas(pd.DataFrame({'f0': [1], 'f1': ['new']}))
         messages = w.prepare_commit()
 
-        fsc = python_commit(c).file_store_commit
+        fsc = python_commit(c)
         full_scans = {'n': 0}
         incr_lengths = []
         captured = []
@@ -257,7 +257,7 @@ class OverwriteCommitConflictTest(unittest.TestCase):
         w.write_pandas(pd.DataFrame({'f0': [1], 'f1': ['new']}))
         messages = w.prepare_commit()
 
-        fsc = python_commit(c).file_store_commit
+        fsc = python_commit(c)
         full_scans = {'n': 0}
         incr_results = []
         orig_full = fsc.commit_scanner.read_all_entries_from_changed_partitions
@@ -331,7 +331,7 @@ class OverwriteCommitConflictTest(unittest.TestCase):
         w.write_pandas(pd.DataFrame({'f0': [1], 'f1': ['new']}))
         messages = w.prepare_commit()
 
-        fsc = python_commit(c).file_store_commit
+        fsc = python_commit(c)
         captured = []
         orig_check = fsc.conflict_detection.check_conflicts
         orig_full = fsc.commit_scanner.read_all_entries_from_changed_partitions

@@ -40,7 +40,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 from pypaimon.table.source.split import split_files, split_partition
-from pypaimon.write import commit_options
+from pypaimon.execution.common import commit_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.ray import process_row_id_ranges, update_by_row_id
 from pypaimon.tests.commit_utils import message_files, python_commit, python_messages
@@ -107,7 +107,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         table = python_compaction_table(table)
         read = table.new_read_builder().with_projection(list(table.field_names) + ['_ROW_ID'])
         read.with_partition_filter(partition_filter)
-        plan = read.new_scan().plan_all()
+        plan = read.new_scan().plan(all_files=True)
         old_files = [file for split in plan.splits() for file in split.files]
         current = read.new_read().to_arrow(plan.splits()).sort_by('_ROW_ID')
         first_row_id = current['_ROW_ID'][0].as_py()
@@ -122,8 +122,8 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
             self.assertEqual(len(messages[0].new_files), 1)
             messages[0].new_files = [messages[0].new_files[0].assign_first_row_id(first_row_id)]
             messages[0].deleted_files.extend(old_files)
-            original_try_commit = python_commit(commit).file_store_commit._try_commit
-            python_commit(commit).file_store_commit._try_commit = (
+            original_try_commit = python_commit(commit)._try_commit
+            python_commit(commit)._try_commit = (
                 lambda commit_kind, *args, **kwargs: original_try_commit('COMPACT', *args, **kwargs)
             )
             commit.commit(messages)
@@ -326,15 +326,16 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         self._write(target, pa.Table.from_pydict({
             'id': [4], 'name': ['b'], 'age': [40],
         }, schema=self.pa_schema))
-        original = TableScan.plan_all
+        original = TableScan.plan
         planned = []
 
-        def track(scan):
-            plan = original(scan)
-            planned.append({tuple(split.partition.values) for split in plan.splits()})
+        def track(scan, *, all_files=False):
+            plan = original(scan, all_files=all_files)
+            if all_files:
+                planned.append({tuple(split.partition.values) for split in plan.splits()})
             return plan
 
-        with patch.object(TableScan, 'plan_all', new=track), patch(
+        with patch.object(TableScan, 'plan', new=track), patch(
             'pypaimon.ray.row_id_conflict_rewriter._rewrite_group',
         ) as rewrite:
             _commit_update_messages(table, messages)
@@ -374,7 +375,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
             commit.commit(concurrent)
         finally:
             commit.close()
-        plan = table.new_read_builder().new_scan().plan_all()
+        plan = table.new_read_builder().new_scan().plan(all_files=True)
         if is_native_plan(plan):
             from pypaimon_rust import RowIdPlan
         else:
@@ -422,7 +423,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
     def _check_recovery_deadline(self, expire):
         from pypaimon.ray import row_id_conflict_rewriter as rewriter
         from pypaimon.ray.update_by_row_id import _commit_update_messages
-        from pypaimon.write.write_builder import BatchWriteBuilder
+        from pypaimon.execution.python.write.builder import PythonBatchWriteBuilder
 
         target = self._create_table()
         self._write(target, self._source(ids=(1, 2)))
@@ -442,7 +443,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         clock = Mock()
         clock.monotonic.return_value = 0.0
         clock.time.side_effect = clock.monotonic
-        original, original_commit = rewriter._rewrite_group, BatchWriteBuilder.new_commit
+        original, original_commit = rewriter._rewrite_group, PythonBatchWriteBuilder.new_commit
         rewritten = []
         timeouts = []
 
@@ -455,13 +456,13 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         def open_publisher(write_builder):
             self.assertEqual(write_builder.table.table_schema.id, current_schema_id)
             publisher = original_commit(write_builder)
-            timeouts.append(python_commit(publisher).file_store_commit.commit_timeout)
+            timeouts.append(python_commit(publisher).commit_timeout)
             return publisher
 
         with patch.object(rewriter, 'time', clock), patch.object(
             rewriter, '_rewrite_group', side_effect=slow_rewrite,
         ) as rewrite, patch.object(
-            BatchWriteBuilder, 'new_commit', autospec=True, side_effect=open_publisher,
+            PythonBatchWriteBuilder, 'new_commit', autospec=True, side_effect=open_publisher,
         ) as publisher:
             if expire:
                 with self.assertRaisesRegex(TimeoutError, 'before snapshot publication'):
@@ -511,7 +512,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                 for path, contents in pending.items():
                     path.write_bytes(contents)
                 current = catalog.get_table('default.nested')
-                history = current.copy({'scan.snapshot-id': '3'}).new_read_builder().new_scan().plan_all()
+                history = current.copy({'scan.snapshot-id': '3'}).new_read_builder().new_scan().plan(all_files=True)
                 self.assertTrue(any(
                     file.write_cols == ['nest.a'] for split in history.splits() for file in split_files(split)))
                 with patch('pypaimon.ray.row_id_conflict_rewriter._rewrite_group', wraps=_rewrite_group) as rewrite:
@@ -558,7 +559,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                 for name, contents in pending.items():
                     (directory / name).write_bytes(contents)
                 current = catalog.get_table('default.nested')
-                history = current.copy({'scan.snapshot-id': '3'}).new_read_builder().new_scan().plan_all()
+                history = current.copy({'scan.snapshot-id': '3'}).new_read_builder().new_scan().plan(all_files=True)
                 self.assertTrue(any(
                     file.write_cols == ['nest.b'] for split in history.splits() for file in split_files(split)))
                 with patch('pypaimon.ray.row_id_conflict_rewriter._rewrite_group', wraps=_rewrite_group) as rewrite:
@@ -790,7 +791,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
 
     def test_row_id_update_rebases_again_after_second_compaction(self):
         from pypaimon.ray import row_id_conflict_rewriter as rewriter_module
-        from pypaimon.write.write_builder import BatchWriteBuilder
+        from pypaimon.execution.python.write.builder import PythonBatchWriteBuilder
 
         update_module = importlib.import_module('pypaimon.ray.update_by_row_id')
         target = self._create_table({
@@ -801,7 +802,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         table = self.catalog.get_table(target)
         real_apply = update_module.distributed_update_apply
         real_rewrite = rewriter_module._rewrite_updates
-        real_new_commit = BatchWriteBuilder.new_commit
+        real_new_commit = PythonBatchWriteBuilder.new_commit
         commit_users = []
         rewrites = []
 
@@ -830,7 +831,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
             rewriter_module, '_rewrite_updates', side_effect=miss_precommit_race,
         ), patch.object(
             rewriter_module, '_retry_wait', side_effect=compact_before_first_retry,
-        ), patch.object(BatchWriteBuilder, 'new_commit', new=track_commit_user):
+        ), patch.object(PythonBatchWriteBuilder, 'new_commit', new=track_commit_user):
             result = update_by_row_id(
                 target, pa.table({'_ROW_ID': [1], 'age': [99]}), self.catalog_options,
                 update_cols=['age'], num_partitions=2,

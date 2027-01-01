@@ -20,11 +20,11 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.tests.commit_utils import is_native_commit, python_commit
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.common.options.options import Options
+from pypaimon.tests.commit_utils import python_commit
 
 
 @pytest.fixture
@@ -79,7 +79,7 @@ def test_retry_discards_only_files_published_by_concurrent_append(tmp_path):
     shared = _prepare(table, 1)
     fresh = _prepare(table, 2)
     commit = table.new_batch_write_builder().new_commit()
-    publisher = python_commit(commit).file_store_commit.snapshot_commit
+    publisher = python_commit(commit).snapshot_commit
     original = publisher.commit
 
     attempts = []
@@ -116,6 +116,7 @@ def test_enabled_option_keeps_selected_commit_backend(table):
     commit = table.new_batch_write_builder().new_commit()
     try:
         commit.commit(messages)
+        from pypaimon.tests.commit_utils import is_native_commit
         assert is_native_commit(commit._execution) == is_rust_table(table)
     finally:
         commit.close()

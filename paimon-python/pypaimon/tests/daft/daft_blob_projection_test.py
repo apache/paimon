@@ -44,8 +44,8 @@ from pypaimon.daft import explain_paimon_scan, read_paimon
 from pypaimon.daft.daft_compat import has_file_range_reads
 from pypaimon.daft.daft_datasource import (
     READER_MODE_NATIVE_PARQUET,
-    _blob_native_covering_files,
 )
+from pypaimon.execution.python.read.raw_files import _blob_native_covering_files
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
 
@@ -147,6 +147,14 @@ class BlobCoveringFilesTest(unittest.TestCase):
         got = self.call(files, ["name"])
         self.assertIsNotNone(got)
         self.assertEqual([f.file_name for f in got], ["data-a.parquet", "data-b.parquet"])
+
+    def test_nested_update_prevents_returning_an_old_parent_row(self):
+        files = self._files(
+            ("base.parquet", ["id", "profile"], 0, 4),
+            ("update.parquet", ["profile.age"], 0, 4),
+        )
+        self.assertIsNone(self.call(files, ["profile"]))
+        self.assertEqual(self.call(files, ["id"]), files[:1])
 
     def test_partition_column_projection_ignored_for_coverage(self):
         files = self._files(

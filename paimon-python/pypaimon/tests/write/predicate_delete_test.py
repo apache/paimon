@@ -23,7 +23,7 @@ import pytest
 
 from pypaimon import Schema
 from pypaimon.tests.commit_utils import python_messages
-from pypaimon.write.row_id_conflict import message_snapshot
+from pypaimon.execution.common.row_id import message_snapshot
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
@@ -203,8 +203,8 @@ def test_prepared_delete_rejects_concurrent_dv_changes_and_keeps_files(rest_clie
 def test_unavailable_native_operation_does_not_replay_in_python(rest_client):
     table = _table(rest_client)
     predicate = table.new_read_builder().new_predicate_builder().equal('id', 0)
-    with patch('pypaimon.execution.native.write.native_update.create_native_predicate_update',
-               side_effect=NotImplementedError):
+    from pypaimon_rust import BatchTableUpdate
+    with patch.object(BatchTableUpdate, 'delete_by_predicate', side_effect=NotImplementedError):
         builder = table.new_batch_write_builder()
         with pytest.raises(NotImplementedError, match='native.enabled=false'):
             builder.new_update().delete_by_predicate(predicate)
@@ -224,7 +224,7 @@ def test_partition_delete_rejects_empty_and_inside_or(rest_client):
     table = _table(rest_client, mode='append')
     pb = table.new_read_builder().new_predicate_builder()
     predicate = Predicate('or', None, None, [pb.equal('p', 'a'), Predicate('and', None, None, [])])
-    with pytest.raises(ValueError, match='Empty AND cannot be used inside OR|compound predicate requires children'):
+    with pytest.raises(ValueError, match='Empty AND cannot be used inside OR|requires non-empty'):
         table.new_batch_write_builder().new_update().delete_by_predicate(predicate)
 
 
@@ -264,7 +264,7 @@ def test_prepared_predicate_delete_preserves_later_appends(rest_client, partitio
 
 def test_match_reader_and_dv_writer_share_one_catalog_snapshot(rest_catalog):
     from pypaimon.execution.python.rest.api_response import GetTableSnapshotResponse
-    from pypaimon.snapshot.table_snapshot import TableSnapshot
+    from pypaimon.catalog.metadata import TableSnapshot
 
     catalog, server = rest_catalog
     table = _table(catalog)

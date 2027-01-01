@@ -222,7 +222,6 @@ public class FormatReadBuilder implements ReadBuilder {
         List<Predicate> readFilters =
                 excludePredicateWithFields(
                         PredicateBuilder.splitAnd(filter), new HashSet<>(table.partitionKeys()));
-        RowType dataRowType = getRowTypeWithoutPartition(table.rowType(), table.partitionKeys());
         RowType readRowType = getRowTypeWithoutPartition(readType, table.partitionKeys());
         Options fileOptions = new Options(options.toConfiguration().toMap());
         fileOptions.set(
@@ -236,7 +235,12 @@ public class FormatReadBuilder implements ReadBuilder {
         FormatReaderFactory readerFactory =
                 FileFormatDiscover.of(new CoreOptions(fileOptions))
                         .discover(fileOptions.get(CoreOptions.FILE_FORMAT))
-                        .createReaderFactory(dataRowType, readRowType, readFilters);
+                        .createReaderFactory(
+                                () ->
+                                        getRowTypeWithoutPartition(
+                                                table.rowType(), table.partitionKeys()),
+                                readRowType,
+                                readFilters);
 
         Pair<int[], RowType> partitionMapping =
                 PartitionUtils.getPartitionMapping(

@@ -21,12 +21,10 @@ import math
 
 import numpy as np
 
-from pypaimon.globalindex.global_index_reader import _BatchVectorReader
+from pypaimon.execution.python.globalindex.batch_vector_reader import _BatchVectorReader
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
-from pypaimon.globalindex.vindex_input import VindexReaderResources, _filter_bytes
-
-NPROBE_PARAMETER = "ivf.nprobe"
-L_SEARCH_PARAMETER = "diskann.l_search"
+from pypaimon.execution.python.globalindex.vindex.vindex_input import VindexReaderResources, _filter_bytes
+from pypaimon.execution.python.globalindex.vindex_options import L_SEARCH_PARAMETER, NPROBE_PARAMETER
 
 
 class PythonVindexVectorGlobalIndexReader(VindexReaderResources, _BatchVectorReader):

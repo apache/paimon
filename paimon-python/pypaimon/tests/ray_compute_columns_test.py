@@ -29,7 +29,7 @@ from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.ray import compute_columns as ray_compute
 from pypaimon.read.table_scan import TableScan
 from pypaimon.tests.multimodal_columns_test import _blobs, _files, _rows, _snapshot
-from pypaimon.write.table_commit import BatchTableCommit
+from pypaimon.execution.common.commit import BatchCommit as BatchTableCommit
 
 ray = pytest.importorskip("ray")
 
@@ -76,11 +76,11 @@ def _prepare_without_replanning(context, plan):
 
     other = ("pypaimon.execution.python.write.table_update.ShardTableUpdator"
              if is_rust_table(context[0])
-             else "pypaimon.execution.native.write.native_update.create_native_shard_updator")
+             else "pypaimon.execution.native.write.native_update.shard_updator")
     if is_rust_table(context[0]):
         from pypaimon_rust.datafusion import RowIdPlan
         assert isinstance(plan, RowIdPlan)
-    with patch.object(TableScan, "plan_all", side_effect=AssertionError("worker replanned the table")), \
+    with patch.object(TableScan, "plan", side_effect=AssertionError("worker replanned the table")), \
             patch("pypaimon.ray.compute_columns.capture_row_id_plan",
                   side_effect=AssertionError("worker recaptured a plan")), \
             patch(other, side_effect=AssertionError("worker switched backends")):
@@ -447,7 +447,7 @@ def test_invalid_ray_options_are_rejected_before_mutation(frames, options, match
     source = _snapshot(frames)
     schema_id = frames.raw_table.table_schema.id
     field_names = frames.raw_table.field_names
-    with patch.object(TableScan, "plan_all", side_effect=AssertionError("must not plan the table")):
+    with patch.object(TableScan, "plan", side_effect=AssertionError("must not plan the table")):
         with pytest.raises(ValueError, match=match):
             if add:
                 frames.add_columns(pa.schema([("feature", pa.int64())]),

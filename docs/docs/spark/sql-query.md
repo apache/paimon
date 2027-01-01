@@ -201,6 +201,26 @@ To inspect row kinds, including deletes, query the [`audit_log` system table](..
 
 ## Query Optimization
 
+### Share a scan across global aggregates
+
+Spark can read the same append table once for several aggregates with different
+filters. Both options are disabled by default and can be enabled independently.
+
+* `spark.paimon.aggregate.merge-ranges.enabled` combines repeated scalar subqueries
+  such as `COUNT(*)` and `AVG(price)` over the same ranges of an integer column.
+* `spark.paimon.aggregate.merge-filtered.enabled` combines cross joins of single-row
+  aggregates. Common predicates stay below the aggregate. Each aggregate applies
+  its own filter to the remaining rows.
+
+Each aggregate must read a single table. Both rules require a batch query, subquery
+reuse and non-ANSI mode. Use them on ordinary append tables containing only Parquet
+or ORC files. Changing `file.format` does not convert existing files.
+
+The rules preserve partition and bucket pruning and skip partitioned tables when
+full scans are forbidden. With file-index reads enabled, widening a scan also
+requires the original schema and no configured file indexes. Dropping an index
+option does not remove indexes from existing files.
+
 ### Repartition Oversized Scan Output
 
 This optimization is disabled by default. Enable it for the Spark session with:

@@ -87,6 +87,9 @@ class TestSchemaManagerBranch(unittest.TestCase):
         feature_branch = "feature-branch"
         feature_manager = main_manager.copy_with_branch(feature_branch)
         self.assertEqual(feature_manager.branch, feature_branch)
+        self.assertEqual(feature_manager.get_schema_path(3),
+                         f"{self.table_path}/branch/branch-{feature_branch}/schema/schema-3")
+        self.assertEqual(main_manager.get_schema_path(3), f"{self.table_path}/schema/schema-3")
         # Original manager should still be on main branch
         self.assertEqual(main_manager.branch, DEFAULT_MAIN_BRANCH)
 
@@ -631,7 +634,7 @@ class TestOptionValidation(unittest.TestCase):
         key = py_options.SEQUENCE_FIELD.key()
         manager = SchemaManager(self.file_io, self.table_path)
         legacy = TableSchema.from_schema(0, self._group_schema({key: ""}))
-        self.assertTrue(self.file_io.try_to_write_atomic(manager._to_schema_path(0), JSON.to_json(legacy)))
+        self.assertTrue(self.file_io.try_to_write_atomic(manager.get_schema_path(0), JSON.to_json(legacy)))
         self.assertEqual(manager.latest().options[key], "")
 
         manager.commit_changes([SetOption("write-only", "true")])

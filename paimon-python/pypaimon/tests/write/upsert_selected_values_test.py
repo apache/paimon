@@ -18,6 +18,7 @@
 """Upsert converts only values selected by matching and last-write-wins."""
 
 import datetime
+from collections import OrderedDict
 from contextlib import ExitStack
 from decimal import Decimal
 from unittest.mock import patch
@@ -41,6 +42,22 @@ def _table(tmp_path, value_type=pa.int32()):
     }), False)
     table = catalog.get_table('default.t')
     return table, PyarrowFieldParser.from_paimon_schema(table.fields)
+
+
+@pytest.mark.parametrize('pairs', [False, True])
+def test_upsert_snapshots_nested_mutable_blob_values(tmp_path, pairs):
+    table, _ = _table(tmp_path, pa.map_(pa.string(), pa.large_binary()))
+
+    def rows():
+        buf = bytearray(b'a')
+        payload = [('k', memoryview(buf))] if pairs else OrderedDict(k=buf)
+        yield dict(key=1, pt='p', value=payload, keep=1)
+        buf[:] = b'b'
+        yield dict(key=2, pt='p', value=payload, keep=2)
+
+    _upsert(table, rows(), stream=False)
+    result = next(_rows(table))
+    assert [row['value'] for row in result] == [[('k', b'a')], [('k', b'b')]]
 
 
 def _seed(table, schema, value):

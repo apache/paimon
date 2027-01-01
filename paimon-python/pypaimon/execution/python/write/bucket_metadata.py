@@ -25,7 +25,7 @@ def resolve_bucket_snapshot(table, base_snapshot_id=None):
         return None
     if base_snapshot_id is None:
         return table.latest_snapshot()
-    snapshot = table.metadata_reader().snapshot(base_snapshot_id)
+    snapshot = table.snapshot_manager().get_snapshot_by_id(base_snapshot_id)
     if snapshot is None:
         raise ValueError("Snapshot id '{}' doesn't exist".format(base_snapshot_id))
     return snapshot

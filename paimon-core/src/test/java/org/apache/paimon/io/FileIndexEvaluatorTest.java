@@ -48,6 +48,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -217,6 +218,114 @@ public class FileIndexEvaluatorTest {
         BitmapDeletionVector neighbour = new BitmapDeletionVector();
         neighbour.delete(11);
         assertThat(evaluateEmbeddedIndex(neighbour, 10L).remain()).isTrue();
+    }
+
+    @Test
+    public void testHasFileIndex() throws Exception {
+        assertThat(FileIndexEvaluator.hasFileIndex(null)).isFalse();
+
+        DataFileMeta noExtra = fileWithExtraAndEmbedded(Collections.emptyList(), null);
+        assertThat(FileIndexEvaluator.hasFileIndex(noExtra)).isFalse();
+
+        DataFileMeta nonIndexExtra =
+                fileWithExtraAndEmbedded(
+                        Arrays.asList(
+                                "data.row", "data.dv", "data.vortex", "data.INDEX", "data.meta"),
+                        null);
+        assertThat(FileIndexEvaluator.hasFileIndex(nonIndexExtra)).isFalse();
+
+        DataFileMeta indexExtra =
+                fileWithExtraAndEmbedded(Collections.singletonList("data.index"), null);
+        assertThat(FileIndexEvaluator.hasFileIndex(indexExtra)).isTrue();
+
+        DataFileMeta mixedExtra =
+                fileWithExtraAndEmbedded(Arrays.asList("data.row", "data.index"), null);
+        assertThat(FileIndexEvaluator.hasFileIndex(mixedExtra)).isTrue();
+
+        DataFileMeta embeddedOnly =
+                fileWithExtraAndEmbedded(Collections.emptyList(), embeddedBitmapIndex());
+        assertThat(FileIndexEvaluator.hasFileIndex(embeddedOnly)).isTrue();
+
+        // Empty non-null embeddedIndex is still treated as present (and fails evaluation rather
+        // than being silently ignored).
+        DataFileMeta emptyEmbedded = fileWithExtraAndEmbedded(Collections.emptyList(), new byte[0]);
+        assertThat(FileIndexEvaluator.hasFileIndex(emptyEmbedded)).isTrue();
+        List<Predicate> filters =
+                Collections.singletonList(
+                        new PredicateBuilder(tableSchema().logicalRowType()).equal(0, 1));
+        assertThatThrownBy(
+                        () ->
+                                FileIndexEvaluator.evaluate(
+                                        LocalFileIO.create(),
+                                        tableSchema(),
+                                        filters,
+                                        null,
+                                        null,
+                                        null,
+                                        emptyEmbedded,
+                                        null))
+                .isInstanceOf(Exception.class);
+
+        // Embedded index takes precedence over extraFiles (even duplicate .index entries).
+        DataFileMeta embeddedPrecedence =
+                fileWithExtraAndEmbedded(
+                        Arrays.asList("a.index", "b.index"), embeddedBitmapIndex());
+        assertThat(FileIndexEvaluator.hasFileIndex(embeddedPrecedence)).isTrue();
+        FileIndexResult result =
+                FileIndexEvaluator.evaluate(
+                        LocalFileIO.create(),
+                        tableSchema(),
+                        filters,
+                        null,
+                        null,
+                        null,
+                        embeddedPrecedence,
+                        null);
+        assertThat(result).isInstanceOf(BitmapIndexResult.class);
+        assertThat(((BitmapIndexResult) result).get()).isEqualTo(RoaringBitmap32.bitmapOf(0));
+    }
+
+    @Test
+    public void testMultipleIndexFilesThrows() {
+        DataFileMeta duplicateIndexFiles =
+                fileWithExtraAndEmbedded(Arrays.asList("a.index", "b.index"), null);
+        List<Predicate> filters =
+                Collections.singletonList(
+                        new PredicateBuilder(tableSchema().logicalRowType()).equal(0, 1));
+
+        assertThatThrownBy(
+                        () ->
+                                FileIndexEvaluator.evaluate(
+                                        LocalFileIO.create(),
+                                        tableSchema(),
+                                        filters,
+                                        null,
+                                        null,
+                                        null,
+                                        duplicateIndexFiles,
+                                        null))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessage(
+                        "Found more than one index file for one data file: a.index and b.index");
+    }
+
+    private static DataFileMeta fileWithExtraAndEmbedded(
+            List<String> extraFiles, byte[] embeddedIndex) {
+        return DataFileMeta.forAppend(
+                "data.parquet",
+                0,
+                2,
+                SimpleStats.EMPTY_STATS,
+                0,
+                0,
+                0,
+                extraFiles,
+                embeddedIndex,
+                null,
+                null,
+                null,
+                null,
+                null);
     }
 
     private static FileIndexResult evaluateEmbeddedIndex(

@@ -159,7 +159,7 @@ class WhereParserCastLiteralTest(unittest.TestCase):
                 _cast_literal(literal, 'BOOLEAN')
 
     def test_cast_binary(self):
-        for type_name in ('BLOB', 'BINARY(3)', 'VARBINARY(32)'):
+        for type_name in ('BLOB', 'BINARY(3)', 'VARBINARY(32)', 'BYTES'):
             self.assertEqual('汉'.encode('utf-8'), _cast_literal('汉', type_name))
             self.assertEqual(b'', _cast_literal('', type_name))
             self.assertIsNone(_cast_literal(None, type_name))
@@ -520,6 +520,18 @@ class WhereParserParseTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_where_clause("id IN 1, 2, 3", self.fields)
 
+    def test_invalid_in_list_separators(self):
+        for operator in ("IN", "NOT IN"):
+            clauses = [f"id {operator} {items}" for items in ("(1,)", "(,1)", "(1,,2)", "(,)", "(1 2)")]
+            clauses.append(f"name {operator} ('a' 'b')")
+            for clause in clauses:
+                with self.subTest(clause=clause), self.assertRaisesRegex(ValueError, "IN list"):
+                    parse_where_clause(clause, self.fields)
+
+    def test_in_list_quoted_separators(self):
+        predicate = parse_where_clause("name IN ('a,b', ',', ')', 'it''s', NULL)", self.fields)
+        self.assertEqual(predicate.literals, ['a,b', ',', ')', "it's", None])
+
     def test_error_between_missing_and(self):
         with self.assertRaises(ValueError):
             parse_where_clause("age BETWEEN 20 30", self.fields)
@@ -563,6 +575,7 @@ class WhereParserScanTest(unittest.TestCase):
             ('big', pa.decimal128(38, 2)),
             ('d', pa.date32()),
             ('t', pa.time32('ms')),
+            ('payload', pa.binary()),
         ])
         cls.catalog.create_table(
             'default.where_literal_types', Schema.from_pyarrow_schema(pa_schema), False)
@@ -578,6 +591,7 @@ class WhereParserScanTest(unittest.TestCase):
                 [datetime.date(2024, 1, 1), datetime.date(2020, 1, 1)], pa.date32()),
             't': pa.array(
                 [datetime.time(12, 30, 0), datetime.time(1, 0, 0)], pa.time32('ms')),
+            'payload': pa.array([b'abc', '汉'.encode('utf-8')], pa.binary()),
         })
         wb = cls.table.new_batch_write_builder()
         writer = wb.new_write()
@@ -630,6 +644,10 @@ class WhereParserScanTest(unittest.TestCase):
     def test_date_equality_returns_matching_row(self):
         # DATE literal left as str raised in the arrow comparison kernel.
         self.assertEqual(self._scan_ids("d = '2024-01-01'"), [1])
+
+    def test_bytes_filter(self):
+        self.assertEqual(self._scan_ids("payload = '汉'"), [2])
+        self.assertEqual(self._scan_ids("payload IN ('abc', 'missing')"), [1])
 
     def test_time_equality_returns_matching_row(self):
         self.assertEqual(self._scan_ids("t = '12:30:00'"), [1])

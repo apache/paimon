@@ -15,29 +15,25 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from concurrent.futures import wait
 from dataclasses import dataclass
-from heapq import nsmallest
 from itertools import islice
 
 from pypaimon.execution.python.read.split_adapter import primary_key_plan
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
 from pypaimon.common.options.core_options import GlobalIndexSearchMode
-from pypaimon.execution.python.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
-from pypaimon.table.source.primary_key_scored_result import (
-    PrimaryKeyScoredResult, PrimaryKeySearchPosition, _partition_bytes, _position_key)
+from pypaimon.execution.python.read.search.primary_key_index_read import (
+    _position_allowed, _top_k, search_indexed_candidates)
+from pypaimon.execution.python.read.search.primary_key_splits import _partition_bytes, _position_key
+from pypaimon.table.source.primary_key_scored_result import PrimaryKeyScoredResult, PrimaryKeySearchPosition
 from pypaimon.execution.python.read.search.vector_search_read import DataEvolutionVectorRead
 from pypaimon.execution.python.read.search.vector_search_read import (
     _iter_arrow_scores)
 from pypaimon.table.source.split import DataSplit
 from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
-from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan, PrimaryKeyVectorSearchSplit
-from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit
-from pypaimon.utils.roaring_bitmap import RoaringBitmap64
-
-_UNSET = object()
+from pypaimon.execution.python.read.search.search_types import PrimaryKeyVectorScanPlan, PrimaryKeyVectorSearchSplit
+from pypaimon.execution.python.read.search.vector_search_split import IndexVectorSearchSplit
 
 
 class PrimaryKeyVectorRead(DataEvolutionVectorRead):
@@ -52,6 +48,9 @@ class PrimaryKeyVectorRead(DataEvolutionVectorRead):
         )
         validate_query_vectors([self._query_vector])
         return DistributedPrimaryKeyVectorRead(self, executor)
+
+    def _read(self, splits, snapshot):
+        return self.read_plan(PrimaryKeyVectorScanPlan._from_splits(splits, snapshot))
 
     def read_plan(self, plan, executor=None):
         if executor is not None:
@@ -89,23 +88,10 @@ class PrimaryKeyVectorRead(DataEvolutionVectorRead):
         return PrimaryKeyScoredResult(plan.snapshot_id, source_splits, candidates)
 
     def _search_indexed_candidates(self, plan, indexed_limit):
-        futures = []
-        contexts = []
-        for split in plan.splits():
-            for payload, source_meta, include_row_ids in _indexed_payloads(self._table, split):
-                row_count = sum(source.row_count for source in source_meta.source_files)
-                future = self._eval(
-                    0, row_count - 1, [payload], self._query_vector,
-                    indexed_limit, include_row_ids)
-                futures.append(future)
-                contexts.append((split, source_meta, include_row_ids))
-        wait(futures)
+        def evaluate(row_count, payload, include):
+            return self._eval(0, row_count - 1, [payload], self._query_vector, indexed_limit, include)
 
-        def indexed_candidate_iter():
-            for future, context in zip(futures, contexts):
-                yield from _localized_candidates(future.result(), *context)
-
-        return _top_k(indexed_candidate_iter(), indexed_limit)
+        return search_indexed_candidates(self._table, plan, indexed_limit, evaluate)
 
     def _prepare_exact_search(self, plan):
         if py_options.vector_index_search_mode(self._table.options) == GlobalIndexSearchMode.FAST:
@@ -242,78 +228,6 @@ class PrimaryKeyVectorRead(DataEvolutionVectorRead):
                     pass
 
 
-def _localized_candidates(result, split, source_meta, include_row_ids):
-    if result is None:
-        return
-    score_getter = result.score_getter()
-    for local_row_id in result.results():
-        source, position = _localize(source_meta.source_files, local_row_id)
-        # Enforce the same payload-local filter even if the index returns extra hits.
-        if include_row_ids is not None and local_row_id not in include_row_ids:
-            continue
-        yield PrimaryKeySearchPosition(
-            _partition_bytes(split.data_split.partition), split.data_split.bucket,
-            source.file_name, position, score_getter(local_row_id))
-
-
-def _rank_key(position):
-    return (
-        -position.score, position.partition_bytes, position.bucket,
-        position.data_file_name, position.row_position)
-
-
-def _top_k(candidates, limit):
-    # nsmallest uses a size-K heap and preserves the previous total ordering.
-    return nsmallest(limit, candidates, key=_rank_key)
-
-
-def _localize(source_files, local_row_id):
-    offset = 0
-    for source in source_files:
-        end = offset + source.row_count
-        if offset <= local_row_id < end:
-            return source, local_row_id - offset
-        offset = end
-    raise ValueError("Vector index returned out-of-range local row id %s." % local_row_id)
-
-
-def _indexed_payloads(table, split):
-    """Yield each searchable index file, its source metadata and its row ID filter.
-
-    Check row ranges and deletion counts before loading any deletion vectors.
-    Skipped sources still contribute to the row ID offsets of later files.
-    """
-    if not split.payloads:
-        return
-    deletions = split.data_split.data_deletion_files or ()
-    # Map eligible file names to their deletion metadata, or None for files without a DV.
-    active = {}
-    for i, file in enumerate(split.data_split.files):
-        ranges = split.row_ranges_by_file.get(file.file_name)
-        if not file.row_count or (ranges is not None and not ranges):
-            continue
-        deletion = deletions[i] if i < len(deletions) else None
-        if deletion is not None and deletion.cardinality == file.row_count:
-            continue
-        active[file.file_name] = deletion
-
-    # Cache each file's deleted physical positions across payloads in this split.
-    deleted = {}
-    for payload in split.payloads:
-        meta = PrimaryKeyIndexSourceMeta.from_index_file(payload)
-        if deletions:
-            for source in meta.source_files:
-                name = source.file_name
-                deletion = active.get(name)
-                if deletion is not None and deletion.cardinality != 0 and name not in deleted:
-                    deleted[name] = DeletionVector.read(table.file_io, deletion).bit_map()
-        # Express the filter in this payload's row ID space. None allows all rows.
-        # An empty bitmap lets us skip the payload.
-        include = _include_row_ids(split, meta.source_files, deleted, active_files=active)
-        if include is None or not include.is_empty():
-            yield payload, meta, include
-
-
 @dataclass(frozen=True)
 class _ExactSearchSplit(PrimaryKeyVectorSearchSplit):
     # Only the first live file can have a DV loaded during metric validation.
@@ -369,77 +283,3 @@ def _has_live_rows(file, ranges, vector):
     if ranges is None:
         return len(deleted) < file.row_count
     return any(deleted.range_cardinality(r.from_, r.to) < r.count() for r in ranges)
-
-
-def _live_positions(table, row_count, deletion_file):
-    deleted = set()
-    if deletion_file is not None:
-        deleted = set(DeletionVector.read(table.file_io, deletion_file).bit_map())
-    return [position for position in range(row_count) if position not in deleted]
-
-
-def _deleted_positions(table, plan):
-    result = {}
-    for split in plan.splits():
-        deletions = split.data_split.data_deletion_files or []
-        for index, data_file in enumerate(split.data_split.files):
-            deletion = deletions[index] if index < len(deletions) else None
-            if deletion is not None:
-                result[(id(split), data_file.file_name)] = set(
-                    DeletionVector.read(table.file_io, deletion).bit_map())
-    return result
-
-
-def _active_file_names(split):
-    data_split = getattr(split, "data_split", None)
-    if data_split is None:
-        return None
-    return {data_file.file_name for data_file in data_split.files}
-
-
-def _position_allowed(split, file_name, position):
-    ranges = split.row_ranges_by_file.get(file_name)
-    return ranges is None or any(row_range.contains(position) for row_range in ranges)
-
-
-def _allowed(split, file_name, position, active_files=_UNSET):
-    if active_files is _UNSET:
-        active_files = _active_file_names(split)
-    if active_files is not None and file_name not in active_files:
-        return False
-    return _position_allowed(split, file_name, position)
-
-
-def _include_row_ids(split, source_files, deleted_positions, active_files=_UNSET):
-    """Map live, pre-filtered physical positions to payload-local row ids."""
-    if active_files is _UNSET:
-        active_files = _active_file_names(split)
-    include = RoaringBitmap64()
-    deleted_ids = RoaringBitmap64()
-    offset = 0
-    filtered = False
-    for source in source_files:
-        if active_files is not None and source.file_name not in active_files:
-            filtered = True
-            offset += source.row_count
-            continue
-        deleted = deleted_positions.get(source.file_name, ())
-        ranges = split.row_ranges_by_file.get(source.file_name)
-        if deleted or ranges is not None:
-            filtered = True
-        if ranges is None:
-            if source.row_count > 0:
-                include.add_range(offset, offset + source.row_count - 1)
-        else:
-            for row_range in ranges:
-                start = max(0, row_range.from_)
-                end = min(source.row_count - 1, row_range.to)
-                if start <= end:
-                    include.add_range(offset + start, offset + end)
-        for position in deleted:
-            if 0 <= position < source.row_count:
-                deleted_ids.add(offset + position)
-        offset += source.row_count
-    if not filtered:
-        return None
-    return RoaringBitmap64.remove_all(include, deleted_ids)

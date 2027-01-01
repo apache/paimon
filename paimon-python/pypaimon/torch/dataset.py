@@ -20,9 +20,7 @@ Module to read a Paimon table into PyTorch Dataset.
 """
 import operator
 import os
-import queue
 import sys
-import threading
 import warnings
 from collections import deque
 from typing import Any, Callable, Iterator, List, Optional
@@ -34,35 +32,12 @@ import torch
 from torch.utils.data import Dataset, IterableDataset
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.table.source.indexed_split import IndexedSplit
-from pypaimon.table.source.plan import is_native_plan
-from pypaimon.table.source.query_auth_split import QueryAuthSplit, column_masking, split_auth
 from pypaimon.common.read_support import close_read_source
 from pypaimon.utils.sharding import shard_range
-from pypaimon.common.read_projection import OutputProjection
-from pypaimon.table.source.split import DataSplit, PlannedSplit, is_native_split
+from pypaimon.table.source.split import PlannedSplit
 from pypaimon.read.table_read import TableRead
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.arrow_utils import as_array
-
-
-def _with_row_id(read):
-    """Read the physical row ID last, independently of the user's visible columns."""
-    fields = list(read.read_type)
-    names = [field.name for field in fields]
-    row_id = SpecialFields.ROW_ID
-    if row_id.name not in names:
-        fields.append(row_id)
-    columns = ([(name, [name]) for name in names] if read.output_projection is None
-               else list(read.output_projection.columns))
-    # Keep the physical ID separate even if a projection aliases another field to _ROW_ID.
-    hidden = row_id.name
-    aliases = {name for name, _ in columns}
-    while hidden in aliases:
-        hidden = '_' + hidden
-    columns.append((hidden, [row_id.name]))
-    return TableRead(**read._read_options(
-        read_type=fields, limit=None, output_projection=OutputProjection(columns, named=True)))
 
 
 def _row_id(value):
@@ -152,6 +127,21 @@ def _balanced_slice(values: List[Any], shard_id: int, shard_count: int):
     return values[start:end]
 
 
+def _open_shared_metadata(storage):
+    with pa.ipc.open_stream(pa.py_buffer(storage.numpy())) as reader:
+        return reader.read_all()
+
+
+class _ReopenSharedMetadata:
+    """Rebuild the Arrow view from the Tensor already present in the pickle."""
+
+    def __init__(self, storage):
+        self.storage = storage
+
+    def __reduce__(self):
+        return _open_shared_metadata, (self.storage,)
+
+
 class TorchDataset(Dataset):
     """
     Map-style PyTorch Dataset for Paimon table data.
@@ -190,21 +180,27 @@ class TorchDataset(Dataset):
         self._io_session = None
         self._scalar_cache = None
         self.table_read = table_read
-        self.splits = splits
         self._data = None
         self._row_ids = None
         self._row_id_index = None
-        lazy = self._supports_lazy_row_id_read()
-        if cache_blob_descriptors and not lazy:
+        table = table_read.table
+        if (table.options.get(CoreOptions.ROW_TRACKING_ENABLED)
+                and table._read.torch.supports_row_id_projection(table_read)):
+            index = table._row_id_index(splits)
+            if index.supports_lookup():
+                self._row_id_index = index
+        if cache_blob_descriptors and self._row_id_index is None:
             raise ValueError("cache_blob_descriptors requires a lazy Data Evolution read")
-        if lazy:
-            self._row_id_index = table_read.table._row_id_index(splits)
-            self._row_ids = self._compact_row_id_index()
+        if self._row_id_index is not None:
+            # An empty plan stays empty under any predicate. No system column read is needed.
+            count = self._row_id_index.position_count()
+            if count == 0 or (count is not None and table_read.predicate is None):
+                self._row_ids = self._row_id_index
             if cache_blob_descriptors:
                 if self._row_ids is None:
                     raise ValueError("cache_blob_descriptors requires disjoint ranges without deletions")
                 self._data, self._blob_name, self.descriptor_cache_bytes = (
-                    table_read._execution.preload_torch_descriptors(
+                    table_read.table._read.torch.preload_torch_descriptors(
                         self, descriptor_cache_max_bytes or 64 * 1024 * 1024))
             elif self._row_ids is None:
                 row_id_read = TableRead(**table_read._read_options(
@@ -213,15 +209,39 @@ class TorchDataset(Dataset):
                 self._row_ids = as_array(row_id_table.column(SpecialFields.ROW_ID.name))
                 if pc.count_distinct(self._row_ids).as_py() != len(
                         self._row_ids):
-                    self._materialize()
+                    self._materialize(splits)
         else:
-            self._materialize()
+            self._materialize(splits)
+
+    def share_memory_(self):
+        """Share preloaded Arrow metadata with PyTorch workers before spawning them."""
+        if not hasattr(self, '_blob_name'):
+            raise ValueError("share_memory_ requires cache_blob_descriptors=True")
+        storage = getattr(self, '_shared_metadata', None)
+        if storage is not None and storage.is_shared():
+            return self
+
+        def write(sink):
+            with pa.ipc.new_stream(sink, self._data.schema) as writer:
+                writer.write_table(self._data)
+
+        # Size the IPC stream without buffering it, then write directly to shared CPU memory.
+        counter = pa.MockOutputStream()
+        write(counter)
+        storage = torch.empty(counter.size(), dtype=torch.uint8, device='cpu').share_memory_()
+        with pa.FixedSizeBufferWriter(pa.py_buffer(storage.numpy())) as sink:
+            write(sink)
+        self._data = _open_shared_metadata(storage)
+        self._shared_metadata = storage
+        return self
 
     def __getstate__(self):
         # Keep pickle's (dict, slots) layout for subclasses, including inherited
         # and name-mangled slots. object.__getstate__ requires Python 3.11.
         from copyreg import _slotnames
         state = dict(self.__dict__, _io_session=None, _scalar_cache=None)
+        if state.get('_shared_metadata') is not None:
+            state['_data'] = _ReopenSharedMetadata(state['_shared_metadata'])
         slots = {name: getattr(self, name) for name in _slotnames(type(self))
                  if name not in ('_io_session', '_scalar_cache') and hasattr(self, name)}
         return (state, slots) if slots else state
@@ -237,54 +257,15 @@ class TorchDataset(Dataset):
     def __del__(self):
         self.close()
 
-    def _supports_lazy_row_id_read(self) -> bool:
-        if not self.table_read.table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
-            return False
-        if not self.table_read.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
-            return False
-        execution = getattr(self.table_read, "_execution", None)
-        if execution is None or not execution.supports_row_id_projection(self.table_read):
-            return False
-        return is_native_plan(self.splits) or all(
-            self._supports_indexed_split(split) for split in self.splits)
-
-    @staticmethod
-    def _supports_indexed_split(split) -> bool:
-        if SpecialFields.ROW_ID.name in column_masking(split):
-            return False
-        if isinstance(split, QueryAuthSplit):
-            split = split.split
-        if is_native_split(split) or isinstance(split, IndexedSplit):
-            return split.scores() is None
-        return isinstance(split, DataSplit)
-
-    def _compact_row_id_index(self):
-        if self.table_read.predicate is not None or self._row_id_index.position_count() is None:
-            return None
-        self._has_auth_splits = False
-        if is_native_plan(self.splits):
-            return self._row_id_index
-        for split in self.splits:
-            auth = split_auth(split)
-            if auth is not None:
-                self._has_auth_splits = True
-                if auth.filter:
-                    return None
-            deletion_files = (split.deletion_files() if is_native_split(split) else split.data_deletion_files) or []
-            if any(deletion is not None for deletion in deletion_files):
-                return None
-        return self._row_id_index
-
     def _read_batch(self, read, splits):
         if self._blob_parallelism is None:
             return read.to_arrow(splits)
         return read.to_arrow(splits, blob_parallelism=self._blob_parallelism)
 
-    def _materialize(self):
+    def _materialize(self, splits):
         self._row_ids = None
-        self._data = self._read_batch(self.table_read, self.splits)
+        self._data = self._read_batch(self.table_read, splits)
         self.table_read = None
-        self.splits = None
         self._row_id_index = None
 
     def __len__(self) -> int:
@@ -340,7 +321,7 @@ class TorchDataset(Dataset):
         data = self._data.take(positions)
         names = data.column_names
         columns = [
-            self.table_read._execution.read_cached_blobs(self, column.chunk(0))
+            self.table_read.table._read.torch.read_cached_blobs(self, column.chunk(0))
             if name == self._blob_name else column.to_pylist()
             for name, column in zip(names, data.columns)
         ]
@@ -356,8 +337,7 @@ class TorchDataset(Dataset):
         """
         if (self._row_ids is None or isinstance(self._row_ids, pa.Array)
                 or self.table_read.limit is not None
-                or self.table_read.table.options.query_auth_enabled
-                or getattr(self, '_has_auth_splits', True)):
+                or self.table_read.table.options.query_auth_enabled):
             raise ValueError("Row ID lookup requires an unrestricted range-indexed Dataset")
         if isinstance(row_ids, (str, bytes, bytearray)):
             raise TypeError("Expected an iterable of integer row IDs")
@@ -373,12 +353,8 @@ class TorchDataset(Dataset):
             requested = pa.array((_row_id(value) for value in row_ids), type=pa.int64())
         return self._read_row_ids(requested) if len(requested) else []
 
-    _row_id_read = None
-
     def _read_row_ids(self, row_ids):
-        if self._row_id_read is None:
-            self._row_id_read = _with_row_id(self.table_read)
-        return self.table_read._execution.read_torch_rows(self, row_ids)
+        return self.table_read.table._read.torch.read_torch_rows(self, row_ids)
 
     def _normalize_index(self, index) -> int:
         index = operator.index(index)
@@ -518,14 +494,6 @@ class TorchIterDataset(_BaseTorchIterDataset):
     rather than loading everything into memory upfront.
     """
 
-    _SENTINEL = 0
-    _ROW = 1
-    _ERR = 2
-    _PREFETCH_QUEUE_MAXSIZE = 512
-    _PREFETCH_PUT_TIMEOUT_SEC = 30.0
-    _PREFETCH_GET_TIMEOUT_SEC = 300.0
-    _PREFETCH_JOIN_TIMEOUT_SEC = 5.0
-
     def __init__(
         self,
         table_read: TableRead,
@@ -567,83 +535,17 @@ class TorchIterDataset(_BaseTorchIterDataset):
         worker_info = torch.utils.data.get_worker_info()
         splits_to_process = self._worker_splits(worker_info)
 
-        execution = getattr(self.table_read, '_execution', None)
-        if self.prefetch_concurrency > 1 and hasattr(execution, 'prefetch_rows'):
-            # A single ordered reader shares the row quota across all splits.
-            worker_iterator = execution.prefetch_rows(
-                splits_to_process, self.prefetch_concurrency)
-        elif self.prefetch_concurrency > 1 and self._limit_covers_all_splits():
-            yield from self._iter_rows(splits_to_process)
-            return
+        if self.prefetch_concurrency > 1:
+            yield from self.table_read.table._read.torch.prefetch_rows(self, splits_to_process)
         else:
-            worker_iterator = self.table_read.to_iterator(splits_to_process)
+            yield from self._row_dicts(self.table_read.to_iterator(splits_to_process))
+
+    def _row_dicts(self, worker_iterator):
         try:
             for offset_row in worker_iterator:
                 yield self._row_to_dict(offset_row)
         finally:
             close_read_source(worker_iterator, sys.exc_info()[1])
-
-    def _iter_rows(self, splits: List[PlannedSplit]):
-        n = min(self.prefetch_concurrency, len(splits))
-        if n == 0:
-            return
-        split_groups = [splits[i::n] for i in range(n)]
-
-        q = queue.Queue(maxsize=self._PREFETCH_QUEUE_MAXSIZE)
-        stop = threading.Event()
-
-        def put_item(tag: int, payload):
-            while not stop.is_set():
-                try:
-                    # A full queue must not hold a cancelled producer longer than
-                    # the join budget. Poll cancellation even when the configured
-                    # queue timeout is much longer than that budget.
-                    q.put((tag, payload), timeout=min(self._PREFETCH_PUT_TIMEOUT_SEC, 0.1))
-                    return True
-                except queue.Full:
-                    continue
-            return False
-
-        def producer(split_group: List):
-            try:
-                source = self.table_read.to_iterator(split_group)
-                try:
-                    for offset_row in source:
-                        if stop.is_set():
-                            break
-                        row_dict = self._row_to_dict(offset_row)
-                        if not put_item(self._ROW, row_dict):
-                            break
-                finally:
-                    close_read_source(source, sys.exc_info()[1])
-                put_item(self._SENTINEL, None)
-            except Exception as e:
-                put_item(self._ERR, e)
-
-        threads = [threading.Thread(target=producer, args=(split_groups[i],), daemon=True)
-                   for i in range(n)]
-        for t in threads:
-            t.start()
-
-        try:
-            done = 0
-            while done < n:
-                try:
-                    tag, payload = q.get(timeout=self._PREFETCH_GET_TIMEOUT_SEC)
-                except queue.Empty:
-                    if stop.is_set():
-                        break
-                    continue
-                if tag == self._SENTINEL:
-                    done += 1
-                elif tag == self._ERR:
-                    raise payload
-                else:
-                    yield payload
-        finally:
-            stop.set()
-            for t in threads:
-                t.join(timeout=self._PREFETCH_JOIN_TIMEOUT_SEC)
 
 
 def _default_to_tensor(batch: pa.RecordBatch) -> dict:
@@ -790,7 +692,7 @@ class TorchBatchIterDataset(_BaseTorchIterDataset):
     def _prepare_batches(self, raw_batches, worker_id):
         if self.batch_size is None:
             return raw_batches
-        return self.table_read._execution.rebatch(raw_batches, self.batch_size)
+        return self.table_read.table._data.rebatch(raw_batches, self.batch_size)
 
     def _arrow_batches_for_splits(
         self, splits: List[PlannedSplit]
@@ -815,7 +717,7 @@ class TorchShuffledBatchIterDataset(_TorchShuffleMixin, TorchBatchIterDataset):
         self._init_shuffle(seed, buffer_size, max_buffer_input_splits)
 
     def _prepare_batches(self, raw_batches, worker_id):
-        return self.table_read._execution.shuffle_batches(
+        return self.table_read.table._data.shuffle_batches(
             raw_batches, self.buffer_size, self._shuffle_seed(worker_id),
             batch_size=self.batch_size)
 
@@ -949,7 +851,7 @@ class TorchShuffledIterDataset(_TorchShuffleMixin, _BaseTorchIterDataset):
         worker_id: int,
     ) -> Iterator[dict]:
         try:
-            yield from self.table_read._execution.shuffle_rows(
+            yield from self.table_read.table._data.shuffle_rows(
                 rows, self.buffer_size, self._shuffle_seed(worker_id))
         finally:
             close_read_source(rows, sys.exc_info()[1])

@@ -27,10 +27,11 @@ daft = pytest.importorskip("daft")
 
 from pypaimon.daft.daft_datasource import (
     PaimonDataSource,
-    _native_read_fields_compatible,
-    _native_read_types_compatible,
     _promote_time32_batch_for_daft,
     _promote_time32_schema_for_daft,
+)
+from pypaimon.execution.python.read.raw_files import (
+    _has_incompatible_file_schema, _native_read_fields_compatible, _native_read_types_compatible,
 )
 from pypaimon.schema.data_types import (
     ArrayType,
@@ -58,7 +59,7 @@ class _SchemaManager:
     def __init__(self, schemas: list[_TableSchema]):
         self._schemas = {schema.id: schema for schema in schemas}
 
-    def schema(self, schema_id: int) -> _TableSchema:
+    def get_schema(self, schema_id: int) -> _TableSchema:
         return self._schemas[schema_id]
 
 
@@ -69,9 +70,6 @@ class _TableWithSchemas:
 
     def schema(self):
         return self.table_schema
-
-    def metadata_reader(self):
-        return self.schema_manager
 
 
 def _build_uri(warehouse_scheme: str, file_path: str) -> str:
@@ -432,13 +430,13 @@ def test_schema_compatibility_uses_task_columns_for_mixed_schema_split():
         _SchemaManager([old_schema, current_schema]),
     )
 
-    assert not PaimonDataSource._has_incompatible_file_schema(
+    assert not _has_incompatible_file_schema(
         table,
         [current_schema.id, old_schema.id],
         ["id"],
         {},
     )
-    assert PaimonDataSource._has_incompatible_file_schema(
+    assert _has_incompatible_file_schema(
         table,
         [current_schema.id, old_schema.id],
         ["renamed"],

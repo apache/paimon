@@ -19,11 +19,11 @@ from dataclasses import dataclass
 from typing import List, Optional
 
 from pypaimon.execution.python.read.predicate import evaluate
-from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+from pypaimon.execution.python.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
-from pypaimon.manifest.schema.file_entry import FileEntry
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
+from pypaimon.execution.python.write.commit.commit_scanner import merge_entries
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
 from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.table.row.generic_row import GenericRow
@@ -107,7 +107,7 @@ class OverwriteChangesProvider:
                     applied_count += 1
             if pending_entries:
                 self._cached_entries = list(
-                    FileEntry.merge_entries(self._cached_entries + pending_entries))
+                    merge_entries(self._cached_entries + pending_entries))
             self.delta_apply_count += applied_count
         except Exception:
             # e.g. the snapshot is being expired; a full scan is always safe.
@@ -150,12 +150,11 @@ class OverwriteChangesProvider:
         # Resolve every index type from this attempt's snapshot. A concurrent
         # writer can replace or add indexes while the data-entry cache remains
         # reusable; deleting only the first attempt's HASH files would miss it.
-        if latest_snapshot is not None and latest_snapshot.index_manifest:
-            for entry in IndexManifestFile(self.table).read(latest_snapshot.index_manifest):
-                if self.partition_filter is None or evaluate(self.partition_filter, entry.partition):
-                    index_deletes.append(IndexManifestEntry(
-                        kind=1, partition=entry.partition, bucket=entry.bucket,
-                        index_file=entry.index_file))
+        for entry in IndexManifestFile(self.table).read_snapshot(latest_snapshot):
+            if self.partition_filter is None or evaluate(self.partition_filter, entry.partition):
+                index_deletes.append(IndexManifestEntry(
+                    kind=1, partition=entry.partition, bucket=entry.bucket,
+                    index_file=entry.index_file))
         # New files being written by this overwrite.
         for msg in self.commit_messages:
             index_adds.extend(msg.index_adds)

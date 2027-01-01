@@ -47,7 +47,7 @@ def _rows(table, all_files=False, chunk_shuffle=False):
     scan = builder.new_scan()
     if chunk_shuffle:
         scan.with_chunk_shuffle(seed=7, chunk_size=1)
-    splits = (scan.plan_all() if all_files else scan.plan()).splits()
+    splits = scan.plan(all_files=all_files).splits()
     read = builder.new_read()
     if isinstance(table, RustTable):
         with patch(

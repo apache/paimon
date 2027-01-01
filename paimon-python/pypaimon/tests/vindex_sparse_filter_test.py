@@ -23,7 +23,7 @@ import numpy as np
 import pytest
 
 from pypaimon.execution.python.read.search.vector_search_read import _create_vector_reader
-from pypaimon.globalindex.batch_vector_search import BatchVectorSearch
+from pypaimon.execution.python.read.search.batch_vector_search import BatchVectorSearch
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
 from pypaimon.globalindex.vector_search import VectorSearch
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
