@@ -39,8 +39,10 @@ import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
 import javax.annotation.Nullable;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.apache.paimon.CoreOptions.createCommitUser;
 import static org.apache.paimon.flink.action.MultiTablesSinkMode.COMBINED;
@@ -83,6 +85,7 @@ public class FlinkCdcSyncDatabaseSinkBuilder<T> {
     //     initialize different writers to multiple tables.
     private CatalogLoader catalogLoader;
     private TypeMapping typeMapping;
+    private Set<String> computedColumns = Collections.emptySet();
 
     // database to sync, currently only support single database
     private String database;
@@ -157,6 +160,12 @@ public class FlinkCdcSyncDatabaseSinkBuilder<T> {
         return this;
     }
 
+    /** Declares the computed columns, whose type is decided by the destination table. */
+    public FlinkCdcSyncDatabaseSinkBuilder<T> withComputedColumns(Set<String> computedColumns) {
+        this.computedColumns = computedColumns == null ? Collections.emptySet() : computedColumns;
+        return this;
+    }
+
     public void build() {
         Preconditions.checkNotNull(input);
         Preconditions.checkNotNull(parserFactory);
@@ -185,11 +194,14 @@ public class FlinkCdcSyncDatabaseSinkBuilder<T> {
                 SingleOutputStreamOperatorUtils.getSideOutput(
                         parsed, CdcDynamicTableParsingProcessFunction.DYNAMIC_OUTPUT_TAG);
         // handles schema change for newly added tables
+        MultiTableUpdatedDataFieldsProcessFunction schemaEvolution =
+                new MultiTableUpdatedDataFieldsProcessFunction(catalogLoader, typeMapping);
+        schemaEvolution.withComputedColumns(computedColumns);
         SingleOutputStreamOperatorUtils.getSideOutput(
                         parsed,
                         CdcDynamicTableParsingProcessFunction.DYNAMIC_SCHEMA_CHANGE_OUTPUT_TAG)
                 .keyBy(t -> t.f0)
-                .process(new MultiTableUpdatedDataFieldsProcessFunction(catalogLoader, typeMapping))
+                .process(schemaEvolution)
                 .name("Schema Evolution");
 
         DataStream<CdcMultiplexRecord> converted =
@@ -242,18 +254,19 @@ public class FlinkCdcSyncDatabaseSinkBuilder<T> {
         forwardParallelism(parsed, input);
 
         for (FileStoreTable table : tables) {
+            UpdatedDataFieldsProcessFunction schemaEvolution =
+                    new UpdatedDataFieldsProcessFunction(
+                            new FileSystemSchemaManager(table.fileIO(), table.location()),
+                            Identifier.create(database, table.name()),
+                            catalogLoader,
+                            typeMapping);
+            schemaEvolution.withComputedColumns(computedColumns);
             DataStream<Void> schemaChangeProcessFunction =
                     SingleOutputStreamOperatorUtils.getSideOutput(
                                     parsed,
                                     CdcMultiTableParsingProcessFunction.createSchameChangeOutputTag(
                                             table.name()))
-                            .process(
-                                    new UpdatedDataFieldsProcessFunction(
-                                            new FileSystemSchemaManager(
-                                                    table.fileIO(), table.location()),
-                                            Identifier.create(database, table.name()),
-                                            catalogLoader,
-                                            typeMapping))
+                            .process(schemaEvolution)
                             .name("Schema Evolution");
             schemaChangeProcessFunction.getTransformation().setParallelism(1);
             schemaChangeProcessFunction.getTransformation().setMaxParallelism(1);

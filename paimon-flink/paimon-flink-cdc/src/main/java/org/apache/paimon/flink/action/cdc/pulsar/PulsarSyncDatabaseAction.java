@@ -42,4 +42,11 @@ public class PulsarSyncDatabaseAction extends SyncDatabaseActionBase {
     protected boolean requirePrimaryKeys() {
         return false;
     }
+
+    @Override
+    protected boolean supportsDeferredComputedColumns() {
+        // The records of a Pulsar topic carry the fields of their table, so a computed column can
+        // reference a source field once the first record of the table arrives.
+        return true;
+    }
 }

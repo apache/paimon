@@ -21,12 +21,16 @@ package org.apache.paimon.flink.action.cdc.format;
 import org.apache.paimon.flink.action.cdc.CdcMetadataConverter;
 import org.apache.paimon.flink.action.cdc.CdcSourceRecord;
 import org.apache.paimon.flink.action.cdc.ComputedColumn;
+import org.apache.paimon.flink.action.cdc.ComputedColumnResolver;
 import org.apache.paimon.flink.action.cdc.TypeMapping;
 import org.apache.paimon.flink.sink.cdc.CdcRecord;
 import org.apache.paimon.flink.sink.cdc.CdcSchema;
 import org.apache.paimon.flink.sink.cdc.RichCdcMultiplexRecord;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.RowKind;
+import org.apache.paimon.utils.TypeUtils;
 
 import org.apache.flink.api.common.functions.FlatMapFunction;
 import org.apache.flink.util.Collector;
@@ -59,9 +63,10 @@ public abstract class AbstractRecordParser
     protected static final String FIELD_TABLE = "table";
     protected static final String FIELD_DATABASE = "database";
     protected final TypeMapping typeMapping;
-    protected final List<ComputedColumn> computedColumns;
+    protected List<ComputedColumn> computedColumns;
     protected CdcMetadataConverter[] metadataConverters;
     protected CdcSourceRecord currentRecord; // Store current record for metadata access
+    @Nullable private ComputedColumnResolver computedColumnResolver;
 
     public AbstractRecordParser(TypeMapping typeMapping, List<ComputedColumn> computedColumns) {
         this.typeMapping = typeMapping;
@@ -73,6 +78,17 @@ public abstract class AbstractRecordParser
     public AbstractRecordParser withMetadataConverters(CdcMetadataConverter[] metadataConverters) {
         this.metadataConverters =
                 metadataConverters != null ? metadataConverters : new CdcMetadataConverter[0];
+        return this;
+    }
+
+    /**
+     * Resolves the computed columns against the fields of each table's record, so that a computed
+     * column of a database synchronization can reference a field of the source table. The fields of
+     * a table are only known once its first record arrives.
+     */
+    public AbstractRecordParser withComputedColumnResolver(
+            ComputedColumnResolver computedColumnResolver) {
+        this.computedColumnResolver = computedColumnResolver;
         return this;
     }
 
@@ -137,20 +153,100 @@ public abstract class AbstractRecordParser
             Map<String, String> rowData,
             CdcSchema.Builder schemaBuilder,
             Map<String, String> metadataValues) {
+        if (computedColumnResolver != null) {
+            computedColumns =
+                    computedColumnResolver.resolve(
+                            getDatabaseName(), getTableName(), schemaBuilder.dataFields());
+        }
         Set<String> base64EncodedFields =
                 computedColumns.isEmpty()
                         ? Collections.emptySet()
                         : new HashSet<>(extractBase64EncodedFields());
+        Set<String> aliases = new HashSet<>();
         computedColumns.forEach(
                 computedColumn -> {
                     String result =
                             computedColumn.evalFromRecord(
                                     rowData, base64EncodedFields, metadataValues);
 
+                    DataField sourceField =
+                            computedColumnResolver == null
+                                    ? null
+                                    : findSourceField(
+                                            schemaBuilder.dataFields(),
+                                            computedColumn.columnName(),
+                                            computedColumnResolver.isCaseSensitive());
+                    if (sourceField == null && computedColumnResolver != null) {
+                        // A sparse record may omit the field a computed column recomputes. The type
+                        // resolved from the record which provided it still applies, also after a
+                        // restore, so the value is converted and checked against it.
+                        DataField knownField =
+                                computedColumnResolver.knownField(
+                                        getDatabaseName(),
+                                        getTableName(),
+                                        computedColumn.columnName());
+                        if (knownField != null) {
+                            schemaBuilder.column(knownField.name(), knownField.type());
+                            sourceField = knownField;
+                        }
+                    }
+                    if (sourceField != null) {
+                        // A computed column may recompute a field of the synchronized table, for
+                        // example deriving a BIGINT date from a STRING timestamp. The field keeps
+                        // its name and type, and the computed value must be convertible to it.
+                        rowData.put(sourceField.name(), result);
+                        base64EncodedFields.remove(sourceField.name());
+                        if (!sourceField.name().equals(computedColumn.columnName())) {
+                            // Later computed columns reference the column by the configured name.
+                            // The alias is dropped once all columns are evaluated.
+                            rowData.put(computedColumn.columnName(), result);
+                            base64EncodedFields.remove(computedColumn.columnName());
+                            aliases.add(computedColumn.columnName());
+                        }
+                        checkConvertibleToSourceFieldType(
+                                sourceField.type(), computedColumn, result);
+                        return;
+                    }
+
                     rowData.put(computedColumn.columnName(), result);
                     base64EncodedFields.remove(computedColumn.columnName());
                     schemaBuilder.column(computedColumn.columnName(), computedColumn.columnType());
                 });
+        aliases.forEach(rowData::remove);
+    }
+
+    /**
+     * Finds the field a computed column replaces, with the case policy of the action: a catalog
+     * which is case insensitive treats {@code DT} and {@code dt} as the same field.
+     */
+    @Nullable
+    private static DataField findSourceField(
+            List<DataField> fields, String name, boolean caseSensitive) {
+        for (DataField field : fields) {
+            if (field.name().equals(name)
+                    || (!caseSensitive && field.name().equalsIgnoreCase(name))) {
+                return field;
+            }
+        }
+        return null;
+    }
+
+    private void checkConvertibleToSourceFieldType(
+            DataType sourceFieldType, ComputedColumn computedColumn, @Nullable String value) {
+        if (value == null) {
+            return;
+        }
+        try {
+            TypeUtils.castFromCdcValueString(value, sourceFieldType);
+        } catch (Exception e) {
+            throw new IllegalArgumentException(
+                    String.format(
+                            "Computed column '%s' evaluates to '%s' for table '%s', which cannot be "
+                                    + "converted to %s, the type of the source field with the same "
+                                    + "name.",
+                            computedColumn.columnName(), value, getTableName(), sourceFieldType),
+                    e);
+        }
     }
 
     /** Append metadata outputs for parsers using the original helper API. */
@@ -198,7 +294,19 @@ public abstract class AbstractRecordParser
             RowKind rowKind, Map<String, String> data, CdcSchema.Builder schemaBuilder) {
         schemaBuilder.primaryKey(extractPrimaryKeys());
         Set<String> base64EncodedFields = new HashSet<>(extractBase64EncodedFields());
-        computedColumns.forEach(column -> base64EncodedFields.remove(column.columnName()));
+        for (ComputedColumn column : computedColumns) {
+            base64EncodedFields.remove(column.columnName());
+            DataField sourceField =
+                    computedColumnResolver == null
+                            ? null
+                            : findSourceField(
+                                    schemaBuilder.dataFields(),
+                                    column.columnName(),
+                                    computedColumnResolver.isCaseSensitive());
+            if (sourceField != null) {
+                base64EncodedFields.remove(sourceField.name());
+            }
+        }
         for (CdcMetadataConverter converter : metadataConverters) {
             base64EncodedFields.remove(converter.columnName());
         }

@@ -104,6 +104,14 @@ computed columns, are rejected for primary-key targets. Metadata columns can sti
 primary-key tables when computed columns do not depend on them.
 See the [Kafka metadata example](./kafka-cdc#compute-columns-from-kafka-metadata).
 
+For database synchronization of record-driven sources, namely `kafka_sync_database` and
+`pulsar_sync_database`, expressions can also reference a field of the synchronized table. The
+fields of a table are known when its first record arrives, so the expression is resolved per
+table. One definition applies to every synchronized table, and a table whose discovering record
+lacks the referenced field fails the job. Other database actions resolve their expressions while
+the job is built, so they accept only metadata columns and computed columns defined earlier.
+See the [Kafka source field example](./kafka-cdc#compute-columns-from-source-fields).
+
 For a source with `id` and `create_time`, derive a daily partition as follows:
 
 ```bash
