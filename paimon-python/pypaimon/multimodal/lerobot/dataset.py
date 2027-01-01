@@ -1673,6 +1673,10 @@ def _merged_source_stats(sources, frames_table, vocabulary_maps):
         offsets[name] = [_vocabulary_offset(mapping) for mapping in maps]
 
     scan = {}
+    # Raw subtask IDs are comparable only within one source.
+    if (len(sources) == 1 and "subtask_index" not in vocabulary_maps
+            and "subtask_index" in _missing_control_stats(ranges[0][0], merged)):
+        scan["subtask_index"] = None
     for name, shifts in offsets.items():
         if shifts == [0] and name in merged:
             continue
@@ -1724,7 +1728,9 @@ def _frame_control_stats(sources, frames_table, mappings, expected_counts):
             for item in pc.value_counts(ordinals).to_pylist():
                 counts[item["values"]] += item["counts"]
             for name, mapping in mappings.items():
-                logical = _translate_ids(name, batch.column(name), ordinals, mapping)
+                logical = batch.column(name)
+                if mapping is not None:
+                    logical = _translate_ids(name, logical, ordinals, mapping)
                 logical = pc.drop_null(logical)
                 if len(logical):
                     stats = _batch_stats(logical.to_numpy(zero_copy_only=False))

@@ -914,8 +914,8 @@ def test_episode_stats_require_full_coverage(setup, complete, combined):
 
 
 @pytest.mark.parametrize("second_id", [10, 17])
-@pytest.mark.parametrize("missing_index", [False, True])
-def test_combined_single_source_sparse_task_stats(setup, second_id, missing_index):
+@pytest.mark.parametrize("missing", [None, "index", "subtask_index"])
+def test_combined_single_source_sparse_task_stats(setup, second_id, missing):
     from pypaimon.multimodal.lerobot import dataset as dataset_module
 
     pytest.importorskip("datasets")
@@ -929,8 +929,10 @@ def test_combined_single_source_sparse_task_stats(setup, second_id, missing_inde
     pq.write_table(frames.set_column(frames.schema.get_field_index("task_index"), "task_index", pa.array(ids)), path)
     path = root / "meta/stats.json"
     stats = json.loads(path.read_text())
-    if missing_index:
-        del stats["index"]
+    if missing:
+        del stats[missing]
+    if missing == "subtask_index":
+        (root / "meta/subtasks.parquet").unlink()
     stats["task_index"] = _batch_stats(ids)
     path.write_text(json.dumps(stats))
     conn.load_from_lerobot("robot", sources[0])
@@ -939,8 +941,12 @@ def test_combined_single_source_sparse_task_stats(setup, second_id, missing_inde
         assert actual == [0, 0, 1, 1, 1]
         with patch.object(dataset_module, "_frame_control_stats", wraps=dataset_module._frame_control_stats) as scan:
             summary = reader.meta.stats["task_index"]
-            assert scan.call_count == int(missing_index or second_id != 10)
+            assert scan.call_count == int(missing is not None or second_id != 10)
             np.testing.assert_allclose(reader.meta.stats["index"]["mean"], [2.0])
+            if missing == "subtask_index":
+                subtask = reader.meta.stats["subtask_index"]
+                np.testing.assert_array_equal(subtask["count"], [5])
+                np.testing.assert_allclose(subtask["mean"], [0.4])
         for key, value in _batch_stats(actual).items():
             np.testing.assert_allclose(summary[key], value)
 
