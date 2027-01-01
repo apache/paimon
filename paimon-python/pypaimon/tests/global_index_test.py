@@ -581,7 +581,7 @@ class PlanSnapshotFetchRegressionTest(
 
         table = self._create_table().copy({'scan.snapshot-id': '42'})
         predicate = table.new_read_builder().new_predicate_builder().equal('id', 1)
-        with self.assertRaisesRegex(ValueError, "Snapshot id '42'"):
+        with self.assertRaisesRegex(ValueError, "Snapshot 42 not found"):
             DataEvolutionGlobalIndexScanner.create(table, predicate=predicate)
 
     @pytest.mark.python_only

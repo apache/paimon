@@ -126,9 +126,11 @@ class RayRangeJoinTest(unittest.TestCase):
         left = self._table("default.rj_empty", pa.schema([("k", pa.int64())]), [])
         right = self._table("default.rj_nonempty", pa.schema([("k", pa.int64()), ("v", pa.int64())]),
                             [pa.table({"k": [1], "v": [2]})])
-        ds = range_join(left, right, self.catalog_options, on="k")
+        # Ray 2.44 reports no schema for empty datasets. Check the Arrow table it receives.
+        with mock.patch.object(ray.data, "from_arrow", wraps=ray.data.from_arrow) as from_arrow:
+            ds = range_join(left, right, self.catalog_options, on="k")
         self.assertEqual(ds.count(), 0)
-        self.assertIn("v", ds.schema().names)
+        self.assertEqual(from_arrow.call_args[0][0].schema, pa.schema([("k", pa.int64()), ("v", pa.int64())]))
 
     def test_range_join_matches_global_join(self):
         loc = pa.schema([("k", pa.int64()), ("row_id", pa.int64())])
