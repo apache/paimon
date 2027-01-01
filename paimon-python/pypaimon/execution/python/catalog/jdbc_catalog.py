@@ -16,6 +16,8 @@
 # limitations under the License.
 #################################################################################
 
+import logging
+import os
 import sqlite3
 from contextlib import closing, contextmanager
 from typing import Dict, List, Optional, Tuple, Union
@@ -51,6 +53,8 @@ from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.catalog.metadata import PartitionStatistics, TableSnapshot
 from pypaimon.table.table import Table
+
+logger = logging.getLogger(__name__)
 
 
 def _convert_qmark_placeholders(sql: str, placeholder: str) -> str:
@@ -493,12 +497,51 @@ class JdbcCatalog(PythonCatalog):
         source_path = self.get_table_path(source_identifier)
         target_path = self.get_table_path(target_identifier)
         renamed_path = False
-        if self.file_io.exists(source_path):
-            self.file_io.rename(source_path, target_path)
-            renamed_path = True
+        # Rename metadata only while we still own the source directory. A missing source means a
+        # concurrent rename won the race or the directory is corrupt; updating the catalog alone
+        # would point the new name at nothing.
+        if not self.file_io.exists(source_path):
+            raise RuntimeError(
+                f"Failed to rename table '{source_identifier.get_full_name()}': "
+                f"source path '{source_path}' does not exist")
+        source_schema_ids = [
+            schema.id for schema in SchemaManager(self.file_io, source_path).list_all()
+        ]
+        if not source_schema_ids:
+            raise RuntimeError(
+                f"Failed to rename table '{source_identifier.get_full_name()}': "
+                f"source path '{source_path}' does not contain any schema files")
+        # FileIO.rename may merge the source into an existing destination directory, so
+        # reject an unregistered destination before moving anything.
+        if self.file_io.exists(target_path):
+            raise RuntimeError(
+                f"Failed to rename table '{source_identifier.get_full_name()}' "
+                f"to '{target_identifier.get_full_name()}': target path already exists")
+        if not self.file_io.rename(source_path, target_path):
+            raise RuntimeError(
+                f"Failed to rename table '{source_identifier.get_full_name()}' "
+                f"to '{target_identifier.get_full_name()}'")
+        try:
+            self._verify_moved_directory(
+                source_path,
+                target_path,
+                source_schema_ids,
+                source_identifier,
+                target_identifier
+            )
+        except Exception:
+            self._recover_moved_directory(
+                source_identifier,
+                target_identifier,
+                source_path,
+                target_path,
+                source_schema_ids
+            )
+            raise
+        renamed_path = True
         try:
             with self.connection.transaction():
-                self.connection.execute(
+                updated = self.connection.execute(
                     "UPDATE paimon_tables SET database_name = ?, table_name = ? "
                     "WHERE catalog_key = ? AND database_name = ? AND table_name = ?",
                     (
@@ -509,6 +552,9 @@ class JdbcCatalog(PythonCatalog):
                         source_identifier.get_table_name()
                     )
                 )
+                if updated != 1:
+                    raise RuntimeError(
+                        f"Table does not exist: {source_identifier.get_full_name()}")
                 self.connection.execute(
                     "UPDATE paimon_table_properties SET database_name = ?, table_name = ? "
                     "WHERE catalog_key = ? AND database_name = ? AND table_name = ?",
@@ -521,9 +567,220 @@ class JdbcCatalog(PythonCatalog):
                     )
                 )
         except Exception:
-            if renamed_path and self.file_io.exists(target_path):
-                self.file_io.rename(target_path, source_path)
+            commit_state = self._rename_commit_state(source_identifier, target_identifier)
+            if commit_state == "committed":
+                # The metadata change is durable (possibly despite a lost acknowledgement).
+                logger.warning(
+                    "Rename of table %s committed despite an error; keeping the directory at %s",
+                    source_identifier.get_full_name(),
+                    target_path
+                )
+                return
+            if commit_state == "not_committed" and renamed_path:
+                if self.file_io.exists(source_path):
+                    logger.warning(
+                        "Not restoring table directory from %s to %s: source path already exists",
+                        target_path,
+                        source_path
+                    )
+                elif self.file_io.exists(target_path):
+                    self.file_io.rename(target_path, source_path)
+            elif commit_state == "neither" and renamed_path:
+                self._remove_moved_directory_after_drop(
+                    source_identifier, target_path, source_schema_ids)
             raise
+
+    def _verify_moved_directory(self, source_path, target_path, source_schema_ids,
+                                source_identifier, target_identifier):
+        if self.file_io.exists(source_path):
+            raise RuntimeError(
+                f"Failed to rename table '{source_identifier.get_full_name()}' "
+                f"to '{target_identifier.get_full_name()}': "
+                f"source path still exists after move")
+        target_ids = [
+            schema.id for schema in SchemaManager(self.file_io, target_path).list_all()
+        ]
+        nested_path = os.path.join(target_path, os.path.basename(source_path.rstrip("/")))
+        nested_ids = []
+        if self.file_io.exists(nested_path):
+            nested_ids = [
+                schema.id for schema in SchemaManager(self.file_io, nested_path).list_all()
+            ]
+        root_owns_source = all(
+            schema_id in target_ids for schema_id in source_schema_ids
+        )
+        nested_owns_source = bool(nested_ids) and all(
+            schema_id in nested_ids for schema_id in source_schema_ids
+        )
+        if root_owns_source and not nested_owns_source:
+            return
+        if nested_owns_source:
+            if not self.file_io.rename(nested_path, source_path):
+                raise RuntimeError(
+                    f"Failed to rename table '{source_identifier.get_full_name()}' "
+                    f"to '{target_identifier.get_full_name()}': destination already exists "
+                    f"and the nested source could not be restored")
+            raise RuntimeError(
+                f"Failed to rename table '{source_identifier.get_full_name()}' "
+                f"to '{target_identifier.get_full_name()}': destination already exists")
+        raise RuntimeError(
+            f"Failed to rename table '{source_identifier.get_full_name()}' "
+            f"to '{target_identifier.get_full_name()}': "
+            f"moved directory does not contain the source schema files")
+
+    def _remove_moved_directory_after_drop(self, source_identifier, target_path,
+                                           source_schema_ids):
+        try:
+            if not source_schema_ids or not self.file_io.exists(target_path):
+                logger.warning(
+                    "Not removing moved table directory at %s: directory is not available",
+                    target_path
+                )
+                return
+            target_ids = [
+                schema.id for schema in SchemaManager(self.file_io, target_path).list_all()
+            ]
+            if not all(schema_id in target_ids for schema_id in source_schema_ids):
+                logger.warning(
+                    "Not removing moved table directory at %s: directory does not contain the "
+                    "moved source schema files",
+                    target_path
+                )
+                return
+            self.file_io.delete_directory_quietly(target_path)
+        except Exception:
+            logger.warning(
+                "Removal of moved table directory %s for dropped table %s failed",
+                target_path,
+                source_identifier.get_full_name(),
+                exc_info=True
+            )
+
+    def _recover_moved_directory(self, source_identifier, target_identifier,
+                                 source_path, target_path, source_schema_ids):
+        try:
+            commit_state = self._query_rename_state(
+                self.connection, source_identifier, target_identifier
+            )
+        except Exception:
+            logger.warning(
+                "Not restoring table directory from %s to %s: failed to resolve the committed "
+                "catalog state",
+                target_path,
+                source_path,
+                exc_info=True
+            )
+            return
+        if commit_state != "not_committed":
+            logger.warning(
+                "Not restoring table directory from %s to %s: committed catalog state is %s",
+                target_path,
+                source_path,
+                commit_state
+            )
+            return
+        nested_path = os.path.join(target_path, os.path.basename(source_path.rstrip("/")))
+        try:
+            if self.file_io.exists(source_path):
+                source_ids = [
+                    schema.id for schema in SchemaManager(self.file_io, source_path).list_all()
+                ]
+                if all(schema_id in source_ids for schema_id in source_schema_ids):
+                    return
+                logger.warning(
+                    "Not restoring table directory to %s: source path exists without the "
+                    "expected schema files",
+                    source_path
+                )
+                return
+
+            owned_path = None
+            if self.file_io.exists(nested_path):
+                nested_ids = [
+                    schema.id for schema in
+                    SchemaManager(self.file_io, nested_path).list_all()
+                ]
+                if all(schema_id in nested_ids for schema_id in source_schema_ids):
+                    owned_path = nested_path
+            if owned_path is None:
+                target_ids = [
+                    schema.id for schema in SchemaManager(self.file_io, target_path).list_all()
+                ]
+                if all(schema_id in target_ids for schema_id in source_schema_ids):
+                    owned_path = target_path
+
+            if owned_path is None:
+                logger.warning(
+                    "Not restoring table directory from %s to %s: ownership could not be verified",
+                    target_path,
+                    source_path
+                )
+                return
+
+            if self.file_io.exists(source_path):
+                logger.warning(
+                    "Not restoring table directory from %s to %s: source path was recreated",
+                    owned_path,
+                    source_path
+                )
+                return
+
+            if not self.file_io.rename(owned_path, source_path):
+                logger.warning(
+                    "Failed to restore table directory from %s to %s", owned_path, source_path
+                )
+        except Exception:
+            logger.warning(
+                "Recovery of table directory from %s to %s failed",
+                target_path,
+                source_path,
+                exc_info=True
+            )
+
+    def _query_rename_state(self, connection, source_identifier, target_identifier) -> str:
+        rows = connection.fetch_all(
+            "SELECT database_name, table_name FROM paimon_tables "
+            "WHERE catalog_key = ? AND ("
+            "(database_name = ? AND table_name = ?) OR "
+            "(database_name = ? AND table_name = ?))",
+            (
+                self.catalog_key,
+                source_identifier.get_database_name(),
+                source_identifier.get_table_name(),
+                target_identifier.get_database_name(),
+                target_identifier.get_table_name()
+            )
+        )
+        names = {(row[0], row[1]) for row in rows}
+        source_exists = (
+            source_identifier.get_database_name(),
+            source_identifier.get_table_name()
+        ) in names
+        target_exists = (
+            target_identifier.get_database_name(),
+            target_identifier.get_table_name()
+        ) in names
+        if target_exists and not source_exists:
+            return "committed"
+        if source_exists and not target_exists:
+            return "not_committed"
+        if not source_exists and not target_exists:
+            return "neither"
+        return "unknown"
+
+    def _rename_commit_state(self, source_identifier, target_identifier) -> str:
+        probe = None
+        try:
+            probe = _DbApiConnection(self.options)
+            return self._query_rename_state(probe, source_identifier, target_identifier)
+        except Exception:
+            return "unknown"
+        finally:
+            if probe is not None:
+                try:
+                    probe.close()
+                except Exception:
+                    pass
 
     def alter_table(
         self,

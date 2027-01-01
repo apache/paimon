@@ -62,6 +62,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -76,6 +77,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.PATH;
@@ -503,6 +505,33 @@ public class JdbcCatalog extends AbstractCatalog {
     }
 
     @Override
+    public void dropTable(Identifier identifier, boolean ignoreIfNotExists)
+            throws TableNotExistException {
+        // Serialize drops with renames, which hold the same identifier locks from the directory
+        // move through the metadata update. Holding the lock across the whole drop keeps the
+        // existence check, external path collection and directory deletion consistent with that
+        // move.
+        try {
+            runWithLock(
+                    identifier,
+                    () -> {
+                        super.dropTable(identifier, ignoreIfNotExists);
+                        return null;
+                    });
+        } catch (TableNotExistException e) {
+            throw e;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException(
+                    "Interrupted while dropping table " + identifier.getFullName(), e);
+        } catch (RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to drop table " + identifier.getFullName(), e);
+        }
+    }
+
+    @Override
     protected void dropTableImpl(Identifier identifier, List<Path> externalPaths) {
         try {
             int deletedRecords =
@@ -676,41 +705,422 @@ public class JdbcCatalog extends AbstractCatalog {
 
     @Override
     protected void renameTableImpl(Identifier fromTable, Identifier toTable) {
+        Path fromPath = getTableLocation(fromTable);
+        Path toPath = getTableLocation(toTable);
+        List<Long> sourceSchemaIds = Collections.emptyList();
+        boolean renamedPath = false;
+        AtomicBoolean commitAttempted = new AtomicBoolean(false);
+        AtomicBoolean committed = new AtomicBoolean(false);
         try {
-            // update table metadata info
-            updateTable(connections, catalogKey, fromTable, toTable);
-            if (syncTableProperties()) {
-                execute(
-                        connections,
-                        JdbcUtils.RENAME_TABLE_PROPERTIES_SQL,
-                        toTable.getDatabaseName(),
-                        toTable.getObjectName(),
-                        catalogKey,
-                        fromTable.getDatabaseName(),
-                        fromTable.getObjectName());
+            // Invariant: rename metadata only while we still own the source directory. An empty
+            // schema list means the source disappeared (for example a concurrent rename) or the
+            // directory is corrupt; updating the catalog alone would point at nothing.
+            sourceSchemaIds = new FileSystemSchemaManager(fileIO, fromPath).listAllIds();
+            if (sourceSchemaIds.isEmpty()) {
+                throw new RuntimeException(
+                        "Failed to rename table "
+                                + fromTable.getFullName()
+                                + ": source directory "
+                                + fromPath
+                                + " does not exist or contains no schema files.");
             }
 
-            Path fromPath = getTableLocation(fromTable);
-            if (!new FileSystemSchemaManager(fileIO, fromPath).listAllIds().isEmpty()) {
-                // Rename the file system's table directory. Maintain consistency between tables in
-                // the file system and tables in the Hive Metastore.
-                Path toPath = getTableLocation(toTable);
-                try {
-                    fileIO.rename(fromPath, toPath);
-                } catch (IOException e) {
+            // FileIO.rename merges the source into an existing destination directory, so reject
+            // an unregistered destination before moving anything.
+            if (fileIO.exists(toPath)) {
+                throw new RuntimeException(
+                        "Failed to rename changes of table "
+                                + toTable.getFullName()
+                                + " to underlying files: destination already exists.");
+            }
+            // Rename the file system's table directory before updating catalog metadata, so a
+            // failed move leaves the catalog unchanged. Only a successful rename establishes
+            // ownership of the moved directory; a false return or an exception is treated as
+            // "not moved by us" and must not trigger any recovery that could undo another
+            // client's rename.
+            try {
+                if (!fileIO.rename(fromPath, toPath)) {
                     throw new RuntimeException(
                             "Failed to rename changes of table "
                                     + toTable.getFullName()
-                                    + " to underlying files.",
-                            e);
+                                    + " to underlying files.");
                 }
+            } catch (IOException e) {
+                throw new RuntimeException(
+                        "Failed to rename changes of table "
+                                + toTable.getFullName()
+                                + " to underlying files.",
+                        e);
+            }
+            try {
+                verifyMovedDirectory(fromPath, toPath, sourceSchemaIds, toTable);
+            } catch (IOException e) {
+                RuntimeException failure =
+                        new RuntimeException(
+                                "Failed to rename changes of table "
+                                        + toTable.getFullName()
+                                        + " to underlying files: post-move verification failed.",
+                                e);
+                recoverMovedDirectory(
+                        fromPath, toPath, sourceSchemaIds, fromTable, toTable, failure);
+                throw failure;
+            } catch (RuntimeException e) {
+                recoverMovedDirectory(fromPath, toPath, sourceSchemaIds, fromTable, toTable, e);
+                throw e;
+            }
+            renamedPath = true;
+
+            // Update paimon_tables and paimon_table_properties on one connection so that both
+            // changes commit or roll back together.
+            try {
+                connections.run(
+                        conn -> {
+                            boolean autoCommit = conn.getAutoCommit();
+                            boolean autoCommitSet = false;
+                            boolean connectionClosed = false;
+                            try {
+                                conn.setAutoCommit(false);
+                                autoCommitSet = true;
+                                updateTable(conn, catalogKey, fromTable, toTable);
+                                if (syncTableProperties()) {
+                                    execute(
+                                            conn,
+                                            JdbcUtils.RENAME_TABLE_PROPERTIES_SQL,
+                                            toTable.getDatabaseName(),
+                                            toTable.getObjectName(),
+                                            catalogKey,
+                                            fromTable.getDatabaseName(),
+                                            fromTable.getObjectName());
+                                }
+                                commitAttempted.set(true);
+                                conn.commit();
+                                committed.set(true);
+                            } catch (SQLException e) {
+                                boolean rollbackOk = rollback(conn, e);
+                                if (!rollbackOk
+                                        || !autoCommitSet
+                                        || (commitAttempted.get() && !committed.get())) {
+                                    closeConnection(conn, e);
+                                    connectionClosed = true;
+                                }
+                                throw e;
+                            } catch (RuntimeException e) {
+                                boolean rollbackOk = rollback(conn, e);
+                                if (!rollbackOk
+                                        || !autoCommitSet
+                                        || (commitAttempted.get() && !committed.get())) {
+                                    closeConnection(conn, e);
+                                    connectionClosed = true;
+                                }
+                                throw e;
+                            } finally {
+                                if (!connectionClosed) {
+                                    // A committed rename is durable; a failure to restore
+                                    // auto-commit must not trigger directory compensation.
+                                    try {
+                                        conn.setAutoCommit(autoCommit);
+                                    } catch (SQLException restoreError) {
+                                        closeConnection(conn, restoreError);
+                                        LOG.warn(
+                                                "Failed to restore auto-commit after renaming table {}",
+                                                toTable.getFullName(),
+                                                restoreError);
+                                    }
+                                }
+                            }
+                            return null;
+                        });
+            } catch (SQLException e) {
+                throw new RuntimeException(
+                        "Failed to update table metadata for " + toTable.getFullName(), e);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RuntimeException("Interrupted in table rename", e);
             }
         } catch (Exception e) {
+            if (renamedPath) {
+                JdbcUtils.RenameCommitState state;
+                if (committed.get()) {
+                    state = JdbcUtils.RenameCommitState.COMMITTED;
+                } else {
+                    // Resolve the committed catalog state on a fresh connection. Rollback success
+                    // proves nothing after a commit attempt, and a missing source row may mean
+                    // another client dropped the table while its directory was being moved.
+                    try {
+                        state =
+                                JdbcUtils.queryRenameState(
+                                        connections, catalogKey, fromTable, toTable);
+                    } catch (Exception reconcileError) {
+                        e.addSuppressed(reconcileError);
+                        state = JdbcUtils.RenameCommitState.UNKNOWN;
+                    }
+                }
+
+                if (state == JdbcUtils.RenameCommitState.COMMITTED) {
+                    // The metadata change is durable (possibly despite a lost acknowledgement).
+                    // Keep the directory at its new location.
+                    LOG.warn(
+                            "Rename of table {} committed despite an error; skipping directory compensation.",
+                            fromTable.getFullName(),
+                            e);
+                    return;
+                }
+
+                if (shouldCompensateDirectory(renamedPath, committed.get(), state)) {
+                    compensateDirectory(e, fromPath, toPath);
+                } else if (state == JdbcUtils.RenameCommitState.NEITHER) {
+                    cleanupMovedDirectoryAfterDrop(e, toPath, sourceSchemaIds);
+                }
+            }
             throw new RuntimeException("Failed to rename table " + fromTable.getFullName(), e);
         }
     }
 
-    @Override
+    /**
+     * Best-effort recovery after a rename attempt failed or could not be verified. Re-checks the
+     * actual filesystem state from scratch and restores the moved directory to {@code fromPath}
+     * only when its ownership is clear. Recovery errors are attached to {@code cause} so the
+     * original failure is never masked.
+     */
+    private void recoverMovedDirectory(
+            Path fromPath,
+            Path toPath,
+            List<Long> sourceSchemaIds,
+            Identifier fromTable,
+            Identifier toTable,
+            Exception cause) {
+        JdbcUtils.RenameCommitState commitState;
+        try {
+            commitState = JdbcUtils.queryRenameState(connections, catalogKey, fromTable, toTable);
+        } catch (Exception stateError) {
+            cause.addSuppressed(stateError);
+            return;
+        }
+        if (commitState != JdbcUtils.RenameCommitState.NOT_COMMITTED) {
+            cause.addSuppressed(
+                    new IOException(
+                            "Not restoring table directory from "
+                                    + toPath
+                                    + " to "
+                                    + fromPath
+                                    + ": committed catalog state is "
+                                    + commitState
+                                    + "."));
+            return;
+        }
+
+        Path nested = new Path(toPath, fromPath.getName());
+        try {
+            if (fileIO.exists(fromPath)) {
+                if (new FileSystemSchemaManager(fileIO, fromPath)
+                        .listAllIds()
+                        .containsAll(sourceSchemaIds)) {
+                    return;
+                }
+                cause.addSuppressed(
+                        new IOException(
+                                "Not restoring table directory to "
+                                        + fromPath
+                                        + ": source path exists without the expected schema"
+                                        + " files."));
+                return;
+            }
+
+            Path ownedDirectory = null;
+            if (fileIO.exists(nested)
+                    && new FileSystemSchemaManager(fileIO, nested)
+                            .listAllIds()
+                            .containsAll(sourceSchemaIds)) {
+                ownedDirectory = nested;
+            } else if (new FileSystemSchemaManager(fileIO, toPath)
+                    .listAllIds()
+                    .containsAll(sourceSchemaIds)) {
+                ownedDirectory = toPath;
+            }
+
+            if (ownedDirectory == null) {
+                cause.addSuppressed(
+                        new IOException(
+                                "Not restoring table directory from "
+                                        + toPath
+                                        + " to "
+                                        + fromPath
+                                        + ": ownership could not be verified."));
+                return;
+            }
+
+            if (fileIO.exists(fromPath)) {
+                cause.addSuppressed(
+                        new IOException(
+                                "Not restoring table directory from "
+                                        + ownedDirectory
+                                        + " to "
+                                        + fromPath
+                                        + ": source path was recreated."));
+                return;
+            }
+
+            if (!fileIO.rename(ownedDirectory, fromPath)) {
+                cause.addSuppressed(
+                        new IOException(
+                                "Failed to restore table directory from "
+                                        + ownedDirectory
+                                        + " to "
+                                        + fromPath));
+            }
+        } catch (Exception recoveryError) {
+            cause.addSuppressed(recoveryError);
+        }
+    }
+
+    /**
+     * Verify that {@code fileIO.rename(fromPath, toPath)} put the source table directly at {@code
+     * toPath}. If the destination appeared concurrently, FileIO may have nested the source under
+     * {@code toPath/<sourceName>}; in that case restore only the nested source directory and never
+     * move the pre-existing destination contents.
+     */
+    private void verifyMovedDirectory(
+            Path fromPath, Path toPath, List<Long> sourceSchemaIds, Identifier toTable)
+            throws IOException {
+        if (fileIO.exists(fromPath)) {
+            throw new RuntimeException(
+                    "Failed to rename changes of table "
+                            + toTable.getFullName()
+                            + " to underlying files: source directory still exists after move.");
+        }
+
+        FileSystemSchemaManager targetManager = new FileSystemSchemaManager(fileIO, toPath);
+        Path nested = new Path(toPath, fromPath.getName());
+        boolean rootOwnsSource = targetManager.listAllIds().containsAll(sourceSchemaIds);
+        boolean nestedOwnsSource =
+                fileIO.exists(nested)
+                        && new FileSystemSchemaManager(fileIO, nested)
+                                .listAllIds()
+                                .containsAll(sourceSchemaIds);
+
+        if (rootOwnsSource && !nestedOwnsSource) {
+            return;
+        }
+
+        if (nestedOwnsSource) {
+            // A concurrent destination directory appeared between the pre-check and the move.
+            // Move back only the nested source directory, leaving the destination untouched.
+            try {
+                if (!fileIO.rename(nested, fromPath)) {
+                    throw new RuntimeException(
+                            "Failed to rename changes of table "
+                                    + toTable.getFullName()
+                                    + " to underlying files: destination already exists and the"
+                                    + " nested source could not be restored.");
+                }
+            } catch (IOException e) {
+                throw new RuntimeException(
+                        "Failed to rename changes of table "
+                                + toTable.getFullName()
+                                + " to underlying files: destination already exists and the"
+                                + " nested source could not be restored.",
+                        e);
+            }
+            throw new RuntimeException(
+                    "Failed to rename changes of table "
+                            + toTable.getFullName()
+                            + " to underlying files: destination already exists.");
+        }
+
+        throw new RuntimeException(
+                "Failed to rename changes of table "
+                        + toTable.getFullName()
+                        + " to underlying files: moved directory does not contain the source"
+                        + " schema files.");
+    }
+
+    private void compensateDirectory(Exception cause, Path fromPath, Path toPath) {
+        try {
+            if (fileIO.exists(fromPath)) {
+                // Another actor recreated the source path; moving toPath back would nest it.
+                cause.addSuppressed(
+                        new IOException(
+                                "Not restoring table directory from "
+                                        + toPath
+                                        + " to "
+                                        + fromPath
+                                        + ": source path already exists."));
+                return;
+            }
+        } catch (IOException checkError) {
+            cause.addSuppressed(checkError);
+            return;
+        }
+        try {
+            if (!fileIO.rename(toPath, fromPath)) {
+                cause.addSuppressed(
+                        new IOException(
+                                "Failed to restore table directory from "
+                                        + toPath
+                                        + " to "
+                                        + fromPath));
+            }
+        } catch (IOException renameBack) {
+            cause.addSuppressed(renameBack);
+        }
+    }
+
+    /**
+     * Best-effort cleanup of the moved directory after the source table was dropped while it was
+     * being renamed. Only the directory that passed move verification is deleted, and only while it
+     * still contains the source schema files.
+     */
+    private void cleanupMovedDirectoryAfterDrop(
+            Exception cause, Path toPath, List<Long> sourceSchemaIds) {
+        try {
+            if (!sourceSchemaIds.isEmpty()
+                    && fileIO.exists(toPath)
+                    && new FileSystemSchemaManager(fileIO, toPath)
+                            .listAllIds()
+                            .containsAll(sourceSchemaIds)) {
+                fileIO.deleteDirectoryQuietly(toPath);
+            } else {
+                cause.addSuppressed(
+                        new IOException(
+                                "Not removing moved table directory at "
+                                        + toPath
+                                        + ": directory does not contain the moved source schema"
+                                        + " files."));
+            }
+        } catch (Exception cleanupError) {
+            cause.addSuppressed(cleanupError);
+        }
+    }
+
+    /**
+     * Decide whether a failed rename should move the directory back. Compensation is only safe when
+     * the committed catalog state was resolved as not renamed. A dropped source ({@code NEITHER})
+     * or an unknown state must not be compensated.
+     */
+    @VisibleForTesting
+    static boolean shouldCompensateDirectory(
+            boolean renamedPath, boolean committed, JdbcUtils.RenameCommitState state) {
+        return renamedPath && !committed && state == JdbcUtils.RenameCommitState.NOT_COMMITTED;
+    }
+
+    private static boolean rollback(Connection conn, Exception cause) {
+        try {
+            conn.rollback();
+            return true;
+        } catch (SQLException rollbackError) {
+            cause.addSuppressed(rollbackError);
+            return false;
+        }
+    }
+
+    private static void closeConnection(Connection conn, Exception cause) {
+        try {
+            conn.close();
+        } catch (SQLException closeError) {
+            cause.addSuppressed(closeError);
+        }
+    }
+
     protected void alterTableImpl(Identifier identifier, List<SchemaChange> changes)
             throws ColumnAlreadyExistException, TableNotExistException, ColumnNotExistException {
         assertMainBranch(identifier);

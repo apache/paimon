@@ -27,6 +27,7 @@ import org.apache.paimon.shade.guava30.com.google.common.collect.Maps;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -127,6 +128,24 @@ public class JdbcUtils {
                     + " = ? AND "
                     + TABLE_NAME
                     + " = ? ";
+    static final String RENAME_STATE_SQL =
+            "SELECT "
+                    + TABLE_DATABASE
+                    + ", "
+                    + TABLE_NAME
+                    + " FROM "
+                    + CATALOG_TABLE_NAME
+                    + " WHERE "
+                    + CATALOG_KEY
+                    + " = ? AND (("
+                    + TABLE_DATABASE
+                    + " = ? AND "
+                    + TABLE_NAME
+                    + " = ?) OR ("
+                    + TABLE_DATABASE
+                    + " = ? AND "
+                    + TABLE_NAME
+                    + " = ?))";
     static final String DROP_TABLE_SQL =
             "DELETE FROM "
                     + CATALOG_TABLE_NAME
@@ -554,30 +573,50 @@ public class JdbcUtils {
 
     public static void updateTable(
             JdbcClientPool connections, String storeKey, Identifier fromTable, Identifier toTable) {
-        int updatedRecords =
-                execute(
-                        err -> {
-                            if (isUniqueConstraintViolation(err)) {
-                                throw new RuntimeException(
-                                        String.format("Table already exists: %s", toTable));
-                            }
-                        },
-                        connections,
-                        JdbcUtils.RENAME_TABLE_SQL,
-                        toTable.getDatabaseName(),
-                        toTable.getObjectName(),
-                        storeKey,
-                        fromTable.getDatabaseName(),
-                        fromTable.getObjectName());
+        try {
+            connections.run(
+                    conn -> {
+                        updateTable(conn, storeKey, fromTable, toTable);
+                        return null;
+                    });
+        } catch (SQLException e) {
+            throw new RuntimeException(String.format("Failed to execute: %s", RENAME_TABLE_SQL), e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("Interrupted in SQL command", e);
+        }
+    }
+
+    public static void updateTable(
+            Connection connection, String storeKey, Identifier fromTable, Identifier toTable)
+            throws SQLException {
+        int updatedRecords;
+        try {
+            updatedRecords =
+                    execute(
+                            connection,
+                            RENAME_TABLE_SQL,
+                            toTable.getDatabaseName(),
+                            toTable.getObjectName(),
+                            storeKey,
+                            fromTable.getDatabaseName(),
+                            fromTable.getObjectName());
+        } catch (SQLException e) {
+            if (isUniqueConstraintViolation(e)) {
+                throw new RuntimeException(String.format("Table already exists: %s", toTable));
+            }
+            throw e;
+        }
 
         if (updatedRecords == 1) {
             LOG.info("Renamed table from {}, to {}", fromTable, toTable);
         } else if (updatedRecords == 0) {
             throw new RuntimeException(String.format("Table does not exist: %s", fromTable));
         } else {
-            LOG.warn(
-                    "Rename operation affected {} rows: the catalog table's primary key assumption has been violated",
-                    updatedRecords);
+            throw new RuntimeException(
+                    String.format(
+                            "Rename of table %s affected %d rows instead of exactly one",
+                            fromTable, updatedRecords));
         }
     }
 
@@ -595,6 +634,72 @@ public class JdbcUtils {
             return true;
         }
         return false;
+    }
+
+    /** Outcome of resolving a rename against the committed catalog state. */
+    public enum RenameCommitState {
+        /** Only the target table exists: the rename transaction is committed. */
+        COMMITTED,
+        /** Only the source table exists: the rename transaction is not committed. */
+        NOT_COMMITTED,
+        /** Neither table exists: the source table was dropped. */
+        NEITHER,
+        /** Both tables exist, or the state could not be determined. */
+        UNKNOWN
+    }
+
+    /**
+     * Resolve whether a rename from {@code fromTable} to {@code toTable} is visible in the
+     * committed catalog state. Both names are read in one query so a concurrent rename cannot
+     * produce a torn read between two lookups.
+     */
+    public static RenameCommitState queryRenameState(
+            JdbcClientPool connections, String storeKey, Identifier fromTable, Identifier toTable) {
+        try {
+            return connections.run(
+                    conn -> {
+                        boolean sourceExists = false;
+                        boolean targetExists = false;
+                        try (PreparedStatement statement =
+                                conn.prepareStatement(RENAME_STATE_SQL)) {
+                            statement.setString(1, storeKey);
+                            statement.setString(2, fromTable.getDatabaseName());
+                            statement.setString(3, fromTable.getObjectName());
+                            statement.setString(4, toTable.getDatabaseName());
+                            statement.setString(5, toTable.getObjectName());
+                            try (ResultSet rs = statement.executeQuery()) {
+                                while (rs.next()) {
+                                    String db = rs.getString(1);
+                                    String table = rs.getString(2);
+                                    if (db.equals(fromTable.getDatabaseName())
+                                            && table.equals(fromTable.getObjectName())) {
+                                        sourceExists = true;
+                                    }
+                                    if (db.equals(toTable.getDatabaseName())
+                                            && table.equals(toTable.getObjectName())) {
+                                        targetExists = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (targetExists && !sourceExists) {
+                            return RenameCommitState.COMMITTED;
+                        }
+                        if (sourceExists && !targetExists) {
+                            return RenameCommitState.NOT_COMMITTED;
+                        }
+                        if (!sourceExists && !targetExists) {
+                            return RenameCommitState.NEITHER;
+                        }
+                        return RenameCommitState.UNKNOWN;
+                    });
+        } catch (SQLException e) {
+            throw new RuntimeException(
+                    String.format("Failed to query rename state: %s", RENAME_STATE_SQL), e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("Interrupted in rename state query", e);
+        }
     }
 
     public static boolean tableExists(
@@ -655,6 +760,16 @@ public class JdbcUtils {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new RuntimeException("Interrupted in SQL command", e);
+        }
+    }
+
+    public static int execute(Connection connection, String sql, String... args)
+            throws SQLException {
+        try (PreparedStatement preparedStatement = connection.prepareStatement(sql)) {
+            for (int pos = 0; pos < args.length; pos++) {
+                preparedStatement.setString(pos + 1, args[pos]);
+            }
+            return preparedStatement.executeUpdate();
         }
     }
 
