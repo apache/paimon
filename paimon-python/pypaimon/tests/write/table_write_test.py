@@ -28,6 +28,7 @@ from contextlib import contextmanager
 from unittest.mock import Mock, patch
 
 from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner
+from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon import CatalogFactory, Schema
 from pypaimon.schema.arrow_schema import read_arrow_schema
@@ -1092,7 +1093,7 @@ class TableWriteTest(unittest.TestCase):
         }, schema=pa_schema)
 
         planner = PythonPostponeBucketPlanner(
-            table, known_num_buckets={})
+            python_table(table), known_num_buckets={})
         stats = planner.input_partition_stats(data)
         self.assertEqual((1000, 32000), stats[()])
         self.assertEqual(2, planner.plan(stats)[()])
@@ -1110,7 +1111,7 @@ class TableWriteTest(unittest.TestCase):
             'value': ['x', 'y'],
         }, schema=self.postpone_pa_schema)
         planner = PythonPostponeBucketPlanner(
-            table,
+            python_table(table),
             known_num_buckets={('known',): 2}
         )
 
@@ -1152,7 +1153,7 @@ class TableWriteTest(unittest.TestCase):
         }, schema=pa_schema)
 
         planner = PythonPostponeBucketPlanner(
-            table, known_num_buckets={})
+            python_table(table), known_num_buckets={})
         self.assertEqual((1, 176), planner.input_partition_stats(data)[()])
 
     def test_postpone_size_inference_supports_nested_vector(self):
@@ -1171,7 +1172,7 @@ class TableWriteTest(unittest.TestCase):
         }, schema=pa_schema)
 
         planner = PythonPostponeBucketPlanner(
-            table, known_num_buckets={})
+            python_table(table), known_num_buckets={})
         self.assertEqual((1, 80), planner.input_partition_stats(data)[()])
 
     def test_postpone_default_bucket_function_matches_java(self):
@@ -2161,7 +2162,6 @@ class TableWriteTest(unittest.TestCase):
         pa_schema = pa.schema([('name', pa.string())])
         schema = Schema.from_pyarrow_schema(pa_schema, partition_keys=[])
         self.catalog.create_table('default.test_rolling_recursion', schema, True)
-        from pypaimon.tests.table_utils import python_table
         table = python_table(self.catalog.get_table('default.test_rolling_recursion'))
 
         row_value = 'x' * 100

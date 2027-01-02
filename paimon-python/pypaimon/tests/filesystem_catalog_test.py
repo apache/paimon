@@ -32,7 +32,7 @@ from pypaimon.catalog.catalog_exception import (DatabaseAlreadyExistException,
                                                 TableAlreadyExistException,
                                                 TableNotExistException)
 from pypaimon.execution.python.common.table_options import MergeEngine
-from pypaimon.schema.data_types import AtomicType, DataField
+from pypaimon.schema.data_types import AtomicType, DataField, field_data_type
 from pypaimon.common.identifier import Identifier
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.execution.python.file_store_table import FileStoreTable
@@ -132,8 +132,8 @@ class FileSystemCatalogTest(unittest.TestCase):
         self.assertTrue(table is not None)
         self.assertTrue(isinstance(table, RustTable if isinstance(catalog, RustCatalog) else FileStoreTable))
         self.assertEqual(table.fields[2].name, "f2")
-        self.assertTrue(isinstance(table.fields[2].type, AtomicType))
-        self.assertEqual(table.fields[2].type.type, "STRING")
+        self.assertTrue(isinstance(field_data_type(table.fields[2]), AtomicType))
+        self.assertEqual(field_data_type(table.fields[2]).type, "STRING")
 
     def test_rename_table_reports_failed_move(self):
         catalog = CatalogFactory.create({"warehouse": self.warehouse, "native.enabled": False})
@@ -228,7 +228,7 @@ class FileSystemCatalogTest(unittest.TestCase):
         table = catalog.get_table(identifier)
         self.assertEqual(len(table.fields), 3)
         self.assertEqual(table.fields[2].name, "col3")
-        self.assertEqual(table.fields[2].type.type, "DATE")
+        self.assertEqual(field_data_type(table.fields[2]).type, "DATE")
 
         catalog.alter_table(
             identifier,
@@ -252,7 +252,7 @@ class FileSystemCatalogTest(unittest.TestCase):
             False
         )
         table = catalog.get_table(identifier)
-        self.assertEqual(table.fields[1].type.type, "BIGINT")
+        self.assertEqual(field_data_type(table.fields[1]).type, "BIGINT")
 
         catalog.alter_table(
             identifier,
@@ -301,7 +301,7 @@ class FileSystemCatalogTest(unittest.TestCase):
         self.assertEqual(stored.fields, schema.fields)
 
         catalog.alter_table("db.t", [SchemaChange.update_column_type(["m", "value"], AtomicType("BIGINT"))])
-        updated = catalog.get_table("db.t").field_dict["m"].type
+        updated = field_data_type(catalog.get_table("db.t").field_dict["m"])
         self.assertEqual(updated.key, AtomicType("INT", nullable=False))
         self.assertEqual(updated.value, AtomicType("BIGINT"))
 
@@ -323,7 +323,7 @@ class FileSystemCatalogTest(unittest.TestCase):
 
         catalog.alter_table("db.t", [
             SchemaChange.update_column_type(["a", "element", "placeholder", "key"], AtomicType("BIGINT"))])
-        updated = catalog.get_table("db.t").field_dict["a"].type.element
+        updated = field_data_type(catalog.get_table("db.t").field_dict["a"]).element
         self.assertEqual(updated.value.fields[0].type, AtomicType("BIGINT"))
 
     def test_create_table_validates_merge_engine(self):
@@ -566,7 +566,7 @@ class FileSystemCatalogTest(unittest.TestCase):
                 "v", AtomicType("BIGINT", nullable=False))],
             False)
         table = catalog.get_table(allowed_id)
-        self.assertFalse(table.fields[1].type.nullable)
+        self.assertFalse(table.fields[1].is_nullable())
 
     def test_update_column_type_rejects_non_executable_cast(self):
         catalog = CatalogFactory.create({"warehouse": self.warehouse})
@@ -588,7 +588,7 @@ class FileSystemCatalogTest(unittest.TestCase):
                 identifier,
                 [SchemaChange.update_column_type("t", AtomicType("TIME(1)"))],
                 False)
-        self.assertEqual(catalog.get_table(identifier).fields[1].type.type, "TIME(3)")
+        self.assertEqual(field_data_type(catalog.get_table(identifier).fields[1]).type, "TIME(3)")
 
         # INT -> DECIMAL(12, 2) is executable in both reader backends.
         catalog.alter_table(
@@ -596,7 +596,7 @@ class FileSystemCatalogTest(unittest.TestCase):
             [SchemaChange.update_column_type("k", AtomicType("DECIMAL(12, 2)"))],
             False)
         table = catalog.get_table(identifier)
-        self.assertEqual(table.fields[0].type.type, "DECIMAL(12, 2)")
+        self.assertEqual(field_data_type(table.fields[0]).type, "DECIMAL(12, 2)")
 
     def test_update_column_type_parameterized_not_null_target(self):
         catalog = CatalogFactory.create({"warehouse": self.warehouse})
@@ -621,8 +621,8 @@ class FileSystemCatalogTest(unittest.TestCase):
                 "v", AtomicType("DECIMAL(12, 2)", nullable=False))],
             False)
         table = catalog.get_table(identifier)
-        self.assertEqual(table.fields[0].type.type, "DECIMAL(12, 2)")
-        self.assertFalse(table.fields[0].type.nullable)
+        self.assertEqual(field_data_type(table.fields[0]).type, "DECIMAL(12, 2)")
+        self.assertFalse(table.fields[0].is_nullable())
 
     def test_add_column_before_partition(self):
         catalog = CatalogFactory.create({

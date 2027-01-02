@@ -18,19 +18,20 @@
 """Shared Arrow read schemas, STRING compatibility and canonical writer input."""
 
 from copy import copy
-from dataclasses import replace
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pypaimon.schema.data_types import ArrayType, MapType, PyarrowFieldParser, RowType
+from pypaimon.schema.data_types import ArrayType, DataField, MapType, PyarrowFieldParser, RowType, field_data_type
 from pypaimon.utils.arrow_utils import cast_arrow
 
 
 def runtime_read_type(data_type, nullable=True):
     """Request a result that can contain NULLs from missing fields and Java casts."""
     if isinstance(data_type, RowType):
-        return RowType(nullable, [replace(field, type=runtime_read_type(field.type)) for field in data_type.fields])
+        return RowType(nullable, [
+            DataField(field.id, field.name, runtime_read_type(field_data_type(field)),
+                      field.description, field.default_value) for field in data_type.fields])
     if isinstance(data_type, ArrayType):
         return ArrayType(nullable, runtime_read_type(data_type.element))
     if isinstance(data_type, MapType):
@@ -53,7 +54,7 @@ def read_arrow_schema(fields):
     """
     return pa.schema([
         pa.field(field.name, PyarrowFieldParser.from_paimon_type(
-            runtime_read_type(field.type), array_element_name='element'))
+            runtime_read_type(field_data_type(field)), array_element_name='element'))
         for field in fields
     ])
 

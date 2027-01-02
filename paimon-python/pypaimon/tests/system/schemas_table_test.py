@@ -71,7 +71,7 @@ class SchemasTableTest(unittest.TestCase):
         )
         expected_nullability = [False, False, False, False, False, True, False]
         for field, expected in zip(row_type.fields, expected_nullability):
-            self.assertEqual(expected, field.type.nullable,
+            self.assertEqual(expected, field.is_nullable(),
                              "field {} nullability".format(field.name))
         self.assertEqual(["schema_id"], table.primary_keys())
 

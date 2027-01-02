@@ -25,7 +25,7 @@ import pyarrow
 from pypaimon.common.read_projection import (
     ROW_KIND_COLUMN, OutputProjection, project_columns, project_read_type, table_read_fields)
 from pypaimon.schema.variant_read_type import with_variant_extractions
-from pypaimon.schema.data_types import AtomicType, DataField, MapType
+from pypaimon.schema.data_types import AtomicType, DataField, MapType, field_data_type
 from pypaimon.utils.projection import MapKey, Projection, is_row_type
 
 ProjectionPath = Sequence[Union[int, MapKey]]
@@ -139,8 +139,8 @@ def parse_expression_projection(table_fields, expressions: Dict[str, str]):
             source = _source_expression(call.args[0])
             reader_path = source_path(source) if source else None
             field = _field_at_path(table_fields, reader_path) if reader_path else None
-            if (field is None or not isinstance(field.type, AtomicType)
-                    or field.type.type.upper() != 'VARIANT'):
+            data_type = field_data_type(field) if field is not None else None
+            if not isinstance(data_type, AtomicType) or data_type.type.upper() != 'VARIANT':
                 raise ValueError("Variant extraction requires a VARIANT column: %r" % source)
             path, target_type = (_string_literal(arg) for arg in call.args[1:])
             if target_type.lower() != 'float':
@@ -166,7 +166,7 @@ def parse_expression_projection(table_fields, expressions: Dict[str, str]):
 
 def map_key_output_names(fields, projection):
     return {alias for alias, path in projection.columns
-            if len(path) > 1 and isinstance(_field_at_path(fields, path[:-1]).type, MapType)}
+            if len(path) > 1 and isinstance(field_data_type(_field_at_path(fields, path[:-1])), MapType)}
 
 
 def _path_resolver(table_fields):
@@ -193,7 +193,7 @@ def _path_resolver(table_fields):
         # After an ordinary ROW path, try the longest dotted column prefix.
         for i in range(len(parts) - 1, 1, -1):
             index = top_index.get(".".join(parts[:i]))
-            if index is not None and is_row_type(table_fields[index].type):
+            if index is not None and is_row_type(field_data_type(table_fields[index])):
                 return _resolve_row_path(table_fields, index, parts[i:])
         return None
 
@@ -207,9 +207,10 @@ def _resolve_row_path(
     path = [top_index]
     current_field = table_fields[top_index]
     for part in parts:
-        if not is_row_type(current_field.type):
+        data_type = field_data_type(current_field)
+        if not is_row_type(data_type):
             return None
-        child_fields = current_field.type.fields
+        child_fields = data_type.fields
         child_idx = next((i for i, f in enumerate(child_fields) if f.name == part), -1)
         if child_idx < 0:
             return None
@@ -219,13 +220,12 @@ def _resolve_row_path(
 
 
 def _field_at_path(fields, path):
-    field = None
-    for name in path:
-        field = next((field for field in fields if field.name == name), None)
+    for name in path[:-1]:
+        field = next((f for f in fields if f.name == name), None)
         if field is None:
             return None
-        fields = field.type.fields if is_row_type(field.type) else []
-    return field
+        fields = getattr(field_data_type(field), 'fields', [])
+    return next((f for f in fields if f.name == path[-1]), None)
 
 
 def _source_expression(node):
@@ -245,11 +245,14 @@ def _map_key_selector(name, table_fields):
     def visit(fields, prefix, indexes):
         for index, field in enumerate(fields):
             full = prefix + field.name
+            if not name.startswith((full + "[", full + ".")):
+                continue
             path = indexes + [index]
-            if _is_string_key_map(field.type) and name.startswith(full + "["):
+            data_type = field_data_type(field)
+            if _is_string_key_map(data_type) and name.startswith(full + "["):
                 candidates.append((full, path))
-            elif is_row_type(field.type):
-                visit(field.type.fields, full + '.', path)
+            elif is_row_type(data_type):
+                visit(data_type.fields, full + '.', path)
     visit(table_fields, '', [])
     for full, path in sorted(candidates, key=lambda pair: len(pair[0]), reverse=True):
         try:

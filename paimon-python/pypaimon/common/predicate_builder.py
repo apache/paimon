@@ -18,7 +18,7 @@
 from typing import Any, List, Optional
 
 from pypaimon.common.predicate import ARRAY_METHODS, ArrayLiterals, Predicate
-from pypaimon.schema.data_types import AtomicType, DataField
+from pypaimon.schema.data_types import AtomicType, DataField, field_data_type
 
 
 def try_optimize_like(literal):
@@ -45,16 +45,15 @@ class PredicateBuilder:
 
     def __init__(self, row_field: List[DataField]):
         self.field_names = []
-        self._field_types = []
+        self._fields = tuple(row_field)
         self._indices = {}
-        for index, field in enumerate(row_field):
+        for index, field in enumerate(self._fields):
             self.field_names.append(field.name)
-            self._field_types.append(field.type)
             # Preserve the first match when projections contain duplicate names.
             self._indices.setdefault(field.name, index)
 
     def field_type(self, field: str):
-        return self._field_types[self._get_field_index(field)]
+        return field_data_type(self._fields[self._get_field_index(field)])
 
     def _get_field_index(self, field: str) -> int:
         """Get the index of a field in the schema."""
@@ -67,7 +66,7 @@ class PredicateBuilder:
         """Build a predicate with the given method, field, and literals."""
         index = self._get_field_index(field)
         if method in ARRAY_METHODS:
-            literals = ArrayLiterals(field, self._field_types[index], literals)
+            literals = ArrayLiterals(field, field_data_type(self._fields[index]), literals)
         return Predicate(method, index, field, literals)
 
     def equal(self, field: str, literal: Any) -> Predicate:
@@ -149,7 +148,7 @@ class PredicateBuilder:
     def like(self, field: str, pattern_literal: Any) -> Predicate:
         """Create a SQL LIKE predicate. Supports '%' (any sequence) and '_' (any single char)."""
         predicate = self._build_predicate('like', field, [pattern_literal])
-        field_type = self._field_types[predicate.index]
+        field_type = field_data_type(self._fields[predicate.index])
         if not isinstance(pattern_literal, str) or not isinstance(field_type, AtomicType):
             return predicate
         if field_type.type.upper().partition('(')[0].strip() in ('STRING', 'CHAR', 'VARCHAR'):

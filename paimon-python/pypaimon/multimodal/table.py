@@ -33,7 +33,7 @@ from pypaimon.multimodal.query import (
     TextQuery,
     VectorQuery,
 )
-from pypaimon.schema.data_types import is_array_blob_type, is_blob_file_type, is_map_blob_type
+from pypaimon.schema.data_types import blob_column_names
 from pypaimon.table.data_evolution_merge_into import (
     WhenMatched,
     WhenNotMatched,
@@ -640,17 +640,16 @@ class MultimodalTable:
     def map_with_blobs(self, dataset, columns, fn, **kwargs):
         from pypaimon.ray import map_with_blobs
 
+        blobs, maps, arrays = blob_column_names(self.raw_table.fields)
         return map_with_blobs(
             dataset,
             columns,
             fn,
             file_io=self.raw_table.file_io,
-            all_blob_columns=_blob_columns(self.raw_table),
+            all_blob_columns=tuple(blobs),
             descriptor_columns=self.raw_table.options.blob_descriptor_fields(),
-            map_blob_columns=[field.name for field in self.raw_table.fields
-                              if is_map_blob_type(field.type)],
-            array_blob_columns=[field.name for field in self.raw_table.fields
-                                if is_array_blob_type(field.type)],
+            map_blob_columns=maps,
+            array_blob_columns=arrays,
             **kwargs,
         )
 
@@ -927,13 +926,6 @@ class _MergeBuilder:
             when_not_matched=self._when_not_matched,
             operation="merge",
         )
-
-
-def _blob_columns(table):
-    return tuple(
-        field.name for field in table.fields
-        if is_blob_file_type(field.type)
-    )
 
 
 def _to_arrow_table(data, target_schema=None):

@@ -19,7 +19,7 @@
 
 import pyarrow
 
-from pypaimon.execution.native.schema import arrow_schema, data_fields
+from pypaimon.execution.native.schema import arrow_schema
 from pypaimon.schema.data_types import RowType
 from pypaimon.table.system.system_table import SystemTable
 
@@ -46,7 +46,7 @@ def system_table_type(table):
     else:
         # Describing fixed fields needs no grant. Reading always goes through SystemRead.
         fields = SystemRead.declared_fields(name)
-    return RowType(False, data_fields(fields))
+    return RowType(False, fields)
 
 
 def read_system_table(read, splits):

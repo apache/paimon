@@ -38,6 +38,7 @@ import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 import pytest
 
+from pypaimon.schema.data_types import field_data_type
 from pypaimon.table.source.split import split_files
 from pypaimon.multimodal import video_options
 from pypaimon.table.table_factory import is_rust_table
@@ -4356,7 +4357,7 @@ class LeRobotImportTest(unittest.TestCase):
                 "legacy_vectors", self.image_source, batch_size=2)
         table = self.connection.get_table("legacy_vectors_frames")
         self.assertEqual("VECTOR<FLOAT, 3> NOT NULL", str(next(
-            field.type for field in table.raw_table.fields
+            field_data_type(field) for field in table.raw_table.fields
             if field.name == "observation.state")))
         dataset = pmm.PaimonLeRobotDataset(table)
         try:

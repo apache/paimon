@@ -110,9 +110,13 @@ class FunctionImpl(Function):
     def __eq__(self, other):
         if not isinstance(other, FunctionImpl):
             return False
+
+        def parameters(fields):
+            return None if fields is None else [field.to_dict() for field in fields]
+
         return (self._identifier == other._identifier
-                and self._input_params == other._input_params
-                and self._return_params == other._return_params
+                and parameters(self._input_params) == parameters(other._input_params)
+                and parameters(self._return_params) == parameters(other._return_params)
                 and self._deterministic == other._deterministic
                 and self._definitions == other._definitions
                 and self._comment == other._comment

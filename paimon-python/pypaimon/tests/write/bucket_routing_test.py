@@ -24,6 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.schema.data_types import field_data_type
 from pypaimon.tests.table_utils import python_schema, python_table
 from pypaimon import Schema
 from pypaimon_rust.datafusion import BucketRouter
@@ -86,7 +87,7 @@ def test_postpone_statistics_inference_and_routing_skip_python(rest_client):
                  nested={'label': 'nested-value', 'count': i}, amount=Decimal('12345678901234567890.123'))
             for i in range(6)]
     batch = pa.RecordBatch.from_pylist(rows, schema=schema)
-    reference = PythonPostponeBucketPlanner(table, {('known',): 3})
+    reference = PythonPostponeBucketPlanner(python_table(table), {('known',): 3})
     expected_stats = reference.input_partition_stats(batch)
     expected = reference.plan(expected_stats)
     with patch.object(PythonPostponeBucketPlanner, 'input_partition_stats',
@@ -157,7 +158,7 @@ def test_postpone_fixed_binary_partition_slices_match_python(rest_client):
         'bucket': '-2', 'partition.legacy-name': 'false', 'primary-key.nullable': 'true',
         'postpone.target-row-num-per-bucket': None, 'postpone.target-size-per-bucket': '128',
     })
-    assert table.field_dict['p'].type.type == 'BINARY(4)'
+    assert field_data_type(table.field_dict['p']).type == 'BINARY(4)'
     payloads = ['payload-' * 4] * 9
     payloads[3] = None
     source = pa.RecordBatch.from_arrays([
@@ -168,7 +169,7 @@ def test_postpone_fixed_binary_partition_slices_match_python(rest_client):
     batch = source.slice(1, 7)
     assert batch.column(1).offset == 1
     chunked = pa.Table.from_batches([batch.slice(0, 2), batch.slice(2)])
-    reference = PythonPostponeBucketPlanner(table, {})
+    reference = PythonPostponeBucketPlanner(python_table(table), {})
     expected_stats = reference.input_partition_stats(batch)
     assert expected_stats == {(b'abcd',): (3, 160), (None,): (2, 128), (b'efgh',): (2, 128)}
     expected_plan = reference.plan(expected_stats)

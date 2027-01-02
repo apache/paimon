@@ -17,13 +17,6 @@
 
 """Translate logical fields for Rust readers and writers."""
 
-from pypaimon.schema.data_types import DataField, DataTypeParser
-
-
-def data_fields(fields):
-    return [DataField(f.id, f.name, DataTypeParser.parse_data_type(f.data_type()),
-                      f.description, f.default_value) for f in fields]
-
 
 def arrow_schema(fields, *, runtime=False):
     """Use Core's Arrow layout for the declared fields or the nullable read view."""

@@ -26,7 +26,7 @@ import pytest
 from pypaimon.tests.commit_utils import is_native_writer
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.schema.data_types import (ArrayType, AtomicType, DataField, DataTypeParser,
-                                        MapType, PyarrowFieldParser, RowType)
+                                        MapType, PyarrowFieldParser, RowType, field_data_type)
 from pypaimon.tests.read import schema_evolution_cast_test
 
 pytestmark = schema_evolution_cast_test.pytestmark
@@ -183,7 +183,7 @@ def test_not_null_decimal_evolution_uses_native_rest_reader(rest_catalog, mode, 
         result = schema_evolution_cast_test._read(table, native)
         assert result.column('v').to_pylist() == expected
     # Read metadata permits cast-produced NULLs; persisted constraints are intact.
-    logical = catalog.get_table('default.t').fields[1].type
+    logical = field_data_type(catalog.get_table('default.t').fields[1])
     if kind == 'array':
         logical = logical.element
     elif kind == 'row':

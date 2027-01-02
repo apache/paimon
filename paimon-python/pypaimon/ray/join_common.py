@@ -29,7 +29,8 @@ def norm_on(on: OnSpec) -> List[str]:
 
 def key_type(table, col):
     # Logical type without nullability -- a present key compares the same either way.
-    return str(table.field_dict[col].type).replace(" NOT NULL", "")
+    from pypaimon.schema.data_types import field_data_type
+    return str(field_data_type(table.field_dict[col])).replace(" NOT NULL", "")
 
 
 # Per-worker table cache, keyed by schema id (so a schema change invalidates it) and

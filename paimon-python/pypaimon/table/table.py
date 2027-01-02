@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from pypaimon.common.identifier import Identifier
     from pypaimon.read.stream_read_builder import StreamReadBuilder
     from pypaimon.schema.data_types import DataField, RowType
+    from pypaimon_rust import DataField as RustDataField
     from pypaimon.schema.table_schema import TableSchema
     from pypaimon.snapshot.snapshot import Snapshot
     from pypaimon.table.source.batch_vector_search_builder import BatchVectorSearchBuilder
@@ -59,13 +60,14 @@ class TableOptions(CoreOptions):
 class Table(ABC):
     """Public table API. Use the table's factories to obtain matching readers and writers.
 
-    Metadata such as fields and keys is exposed as Python attributes. Operations
-    unavailable for a particular table type raise NotImplementedError.
+    Native tables expose SDK DataField objects. Use field_data_type(field)
+    for a Python logical type across backends. Unsupported operations raise
+    NotImplementedError.
     """
 
     identifier: "Identifier"
     file_io: "FileIO"
-    fields: List["DataField"]
+    fields: List[Union["DataField", "RustDataField"]]
     field_names: List[str]
     partition_keys: List[str]
     primary_keys: List[str]

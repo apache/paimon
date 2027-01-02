@@ -41,7 +41,7 @@ from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
 from pypaimon.execution.python.manifest.manifest_file_meta import ManifestFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
-from pypaimon.schema.data_types import DataField
+from pypaimon.schema.data_types import DataField, field_data_type
 from pypaimon.execution.python.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot import Snapshot
@@ -2417,7 +2417,7 @@ class CliTableTest(unittest.TestCase):
 
         table = self.catalog.get_table('test_db.alter_col_type')
         score_field = table.field_dict['score']
-        self.assertEqual(score_field.type.type, 'BIGINT')
+        self.assertEqual(field_data_type(score_field).type, 'BIGINT')
 
     def test_cli_table_alter_column_comment(self):
         """Test table alter alter-column to change column comment via CLI."""

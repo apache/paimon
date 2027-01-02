@@ -316,8 +316,30 @@ def is_blob_file_type(data_type: DataType) -> bool:
     )
 
 
+def field_data_type(field) -> DataType:
+    """Resolve a field's logical type only when Python needs to inspect it."""
+    if hasattr(field, 'type'):
+        return field.type
+    return DataTypeParser.parse_data_type(field.data_type())
+
+
 def is_blob_file_field(field: 'DataField') -> bool:
-    return is_blob_file_type(field.type)
+    return is_blob_file_type(field_data_type(field))
+
+
+def blob_column_names(fields):
+    """Return all BLOB columns and the MAP and ARRAY subsets in schema order."""
+    names, maps, arrays = [], [], []
+    for field in fields:
+        data_type = field_data_type(field)
+        if is_map_blob_type(data_type):
+            maps.append(field.name)
+        elif is_array_blob_type(data_type):
+            arrays.append(field.name)
+        elif not is_blob_type(data_type):
+            continue
+        names.append(field.name)
+    return names, maps, arrays
 
 
 @dataclass
@@ -337,6 +359,9 @@ class DataField:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "DataField":
         return DataTypeParser.parse_data_field(data)
+
+    def is_nullable(self) -> bool:
+        return self.type.nullable
 
     def __eq__(self, other):
         if self is other:
@@ -402,7 +427,7 @@ class RowType(DataType):
         field_strs = []
         for field in self.fields:
             description = " COMMENT {}".format(field.description) if field.description else ""
-            field_strs.append("{}: {}{}".format(field.name, field.type, description))
+            field_strs.append("{}: {}{}".format(field.name, field_data_type(field), description))
         null_suffix = "" if self.nullable else " NOT NULL"
         return "ROW<{}>{}".format(', '.join(field_strs), null_suffix)
 
@@ -426,7 +451,7 @@ def reassign_field_id(data_type: DataType, field_id: "AtomicInteger") -> DataTyp
         for field in data_type.fields:
             # Visit the nested type first, then allocate this field's id, so the
             # ordering matches the rest of the engine ecosystem.
-            new_type = reassign_field_id(field.type, field_id)
+            new_type = reassign_field_id(field_data_type(field), field_id)
             new_id = field_id.increment_and_get()
             new_fields.append(DataField(
                 new_id, field.name, new_type, field.description, field.default_value))
@@ -454,7 +479,7 @@ def collect_field_ids(data_type: DataType, field_ids: set):
                 raise ValueError(
                     "Broken schema, field id {} is duplicated.".format(field.id))
             field_ids.add(field.id)
-            collect_field_ids(field.type, field_ids)
+            collect_field_ids(field_data_type(field), field_ids)
     elif isinstance(data_type, (ArrayType, VectorType, MultisetType)):
         collect_field_ids(data_type.element, field_ids)
     elif isinstance(data_type, MapType):
@@ -747,11 +772,12 @@ class PyarrowFieldParser:
 
     @staticmethod
     def from_paimon_field(data_field: DataField, array_element_name: str = "item") -> pyarrow.Field:
-        pa_field_type = PyarrowFieldParser.from_paimon_type(data_field.type, array_element_name)
+        data_type = field_data_type(data_field)
+        pa_field_type = PyarrowFieldParser.from_paimon_type(data_type, array_element_name)
         metadata = {}
         if data_field.description:
             metadata[b'description'] = data_field.description.encode('utf-8')
-        return pyarrow.field(data_field.name, pa_field_type, nullable=data_field.type.nullable, metadata=metadata)
+        return pyarrow.field(data_field.name, pa_field_type, nullable=data_type.nullable, metadata=metadata)
 
     @staticmethod
     def from_paimon_schema(data_fields: List[DataField]):

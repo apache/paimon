@@ -36,7 +36,6 @@ from pypaimon.management.permission_columns import PermissionColumns
 from pypaimon.management.permission_resource import PermissionResource
 from pypaimon.management.policy_type import PolicyType
 from pypaimon.management.row_filter import RowFilter
-from pypaimon.execution.native.schema import data_fields
 
 if TYPE_CHECKING:
     import pypaimon_rust as rust
@@ -81,22 +80,15 @@ def _definition(value: 'rust.FunctionDefinition') -> FunctionDefinition:
 def native_function(database: str, value: Function) -> 'rust.Function':
     import pypaimon_rust as rust
 
-    def fields(params):
-        return None if params is None else [
-            rust.DataField(f.id, f.name, f.type.to_dict(), f.description, f.default_value) for f in params]
-
     return rust.Function(
-        rust.Identifier(database, value.name()), fields(value.input_params()), fields(value.return_params()),
+        rust.Identifier(database, value.name()), value.input_params(), value.return_params(),
         value.is_deterministic(), {k: _native_definition(v) for k, v in value.definitions().items()},
         value.comment(), value.options())
 
 
 def function(value: 'rust.Function') -> FunctionImpl:
-    def fields(params):
-        return None if params is None else data_fields(params)
-
     return FunctionImpl(
-        identifier(value.identifier), fields(value.input_params), fields(value.return_params),
+        identifier(value.identifier), value.input_params, value.return_params,
         value.deterministic, {k: _definition(v) for k, v in value.definitions.items()}, value.comment, value.options)
 
 

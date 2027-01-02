@@ -121,7 +121,7 @@ class ManifestsTableTest(unittest.TestCase):
         self.assertEqual([n for n, _ in expected],
                          [f.name for f in row_type.fields])
         for field, (_, expected_nullable) in zip(row_type.fields, expected):
-            self.assertEqual(expected_nullable, field.type.nullable,
+            self.assertEqual(expected_nullable, field.is_nullable(),
                              "field {} nullability".format(field.name))
         self.assertEqual(["file_name"], table.primary_keys())
 

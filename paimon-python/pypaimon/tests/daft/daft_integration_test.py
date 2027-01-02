@@ -37,7 +37,7 @@ from pypaimon.table.source.split import split_files
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.daft import explain_paimon_scan, read_paimon, write_paimon
 from pypaimon.daft.daft_paimon import _timestamp_scan_option
-from pypaimon.schema.data_types import AtomicType
+from pypaimon.schema.data_types import AtomicType, field_data_type
 from pypaimon.schema.schema_change import Move, SchemaChange
 
 
@@ -299,7 +299,7 @@ def test_read_paimon_drop_readd_same_column_isolates_field_ids(
     new_value_field = table.fields[1]
 
     assert new_value_field.name == old_value_field.name
-    assert new_value_field.type == old_value_field.type
+    assert field_data_type(new_value_field) == field_data_type(old_value_field)
     assert new_value_field.id != old_value_field.id
 
     explain = explain_paimon_scan(identifier, catalog_options, verbose=True)

@@ -28,6 +28,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.schema.data_types import field_data_type
 from pypaimon.cli.cli_table import table_at_snapshot
 from pypaimon.table.source.split import is_native_split
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalog, RustCatalogLoader
@@ -202,8 +203,8 @@ def test_rest_alter_nested_fields_and_nullable_metadata_stays_native(rest_catalo
         assert changed.schema().id == original.schema().id + 1
         assert changed.fields[0].default_value == '42'
         assert changed.fields[0].description == 'identifier'
-        nested = changed.fields[1].type.fields[0]
-        assert nested.id == original.fields[1].type.fields[0].id
+        nested = field_data_type(changed.fields[1]).fields[0]
+        assert nested.id == field_data_type(original.fields[1]).fields[0].id
         assert (nested.name, nested.type.type, nested.description) == ('value', 'BIGINT', 'nested')
         catalog.alter_table('default.t', [
             SchemaChange.update_column_default_value(['id'], None),
@@ -214,7 +215,7 @@ def test_rest_alter_nested_fields_and_nullable_metadata_stays_native(rest_catalo
         assert cleared.schema().id == changed.schema().id + 1
         assert cleared.fields[0].default_value is None
         assert cleared.fields[0].description is None
-        assert cleared.fields[1].type.fields[0].description is None
+        assert field_data_type(cleared.fields[1]).fields[0].description is None
 
 
 def test_rest_commit_without_table_uuid_stays_native(request):

@@ -67,7 +67,7 @@ from pypaimon.execution.python.globalindex.vindex.vindex_vector_index_writer imp
 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import DataEvolutionGlobalIndexScanner
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.execution.python.manifest.index_manifest_entry import IndexManifestEntry
-from pypaimon.schema.data_types import ArrayType, AtomicType, RowType
+from pypaimon.schema.data_types import ArrayType, AtomicType, RowType, field_data_type
 from pypaimon.tests.data_evolution_test_helpers import (
     BatchModeMixin,
     DataEvolutionTestBase,
@@ -766,7 +766,7 @@ class GlobalIndexBuildTest(
         self.assertEqual([4], range_table.column('record_count').to_pylist())
         self.assertEqual([0], range_table.column('first_row_id').to_pylist())
 
-        dv_ranges_type = table_indexes.row_type().fields[6].type
+        dv_ranges_type = field_data_type(table_indexes.row_type().fields[6])
         self.assertIsInstance(dv_ranges_type, ArrayType)
         self.assertIsInstance(dv_ranges_type.element, RowType)
         self.assertEqual(

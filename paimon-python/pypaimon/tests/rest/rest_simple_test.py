@@ -24,7 +24,7 @@ from pypaimon import Schema
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.catalog.catalog_exception import DatabaseAlreadyExistException, TableAlreadyExistException, \
     DatabaseNotExistException, TableNotExistException
-from pypaimon.schema.data_types import AtomicType, DataField
+from pypaimon.schema.data_types import AtomicType, DataField, field_data_type
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.tests.catalog_errors import raises_catalog_error
@@ -761,7 +761,7 @@ class RESTSimpleTest(RESTBaseTest):
         table = catalog.get_table(identifier)
         self.assertEqual(len(table.fields), 3)
         self.assertEqual(table.fields[2].name, "col3")
-        self.assertEqual(table.fields[2].type.type, "DATE")
+        self.assertEqual(field_data_type(table.fields[2]).type, "DATE")
 
         catalog.alter_table(
             identifier,
@@ -785,7 +785,7 @@ class RESTSimpleTest(RESTBaseTest):
             False
         )
         table = catalog.get_table(identifier)
-        self.assertEqual(table.fields[1].type.type, "BIGINT")
+        self.assertEqual(field_data_type(table.fields[1]).type, "BIGINT")
 
         catalog.alter_table(
             identifier,

@@ -61,7 +61,7 @@ class ConsumersTableTest(unittest.TestCase):
         self.assertEqual(["consumer_id", "next_snapshot_id"],
                          [f.name for f in row_type.fields])
         for field in row_type.fields:
-            self.assertFalse(field.type.nullable,
+            self.assertFalse(field.is_nullable(),
                              "{} should be NOT NULL".format(field.name))
         self.assertEqual(["consumer_id"], table.primary_keys())
 

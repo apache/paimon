@@ -35,10 +35,10 @@ from pypaimon.schema.data_types import (
     MultisetType,
     RowType,
     VectorType,
-    is_array_blob_type,
+    blob_column_names,
+    field_data_type,
+    is_blob_file_field,
     is_blob_file_type,
-    is_blob_type,
-    is_map_blob_type,
 )
 from pypaimon.table.row.blob import VideoFrameDescriptor
 
@@ -88,20 +88,21 @@ def export_lance(query, uri, *, mode, blob_mode, storage_options, blob_paralleli
                 "export_lance does not support '.' in top-level column %r; project it out." % field.name)
         if field.id in video_field_ids:
             raise ValueError("export_lance does not support video-frame column %r; project it out." % field.name)
-        if _contains_type(field.type, "VARIANT"):
+        data_type = field_data_type(field)
+        if _contains_type(data_type, "VARIANT"):
             raise ValueError("export_lance does not support VARIANT column %r; project it out." % field.name)
-        if _contains_type(field.type, "BLOB") and not is_blob_file_type(field.type):
+        if _contains_type(data_type, "BLOB") and not is_blob_file_type(data_type):
             raise ValueError(
                 "export_lance only supports BLOB, ARRAY<BLOB> and MAP<K, BLOB> output columns; "
                 "project nested BLOB column %r separately." % field.name)
 
-    map_blobs = [field.name for field in fields if is_map_blob_type(field.type)]
-    array_blobs = [field.name for field in fields if is_array_blob_type(field.type)]
+    blobs, map_blobs, array_blobs = blob_column_names(fields)
+    scalar_blobs = set(blobs).difference(map_blobs, array_blobs)
     from pypaimon.table.source.plan import policy_splits
     read_payloads = not query._table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR)
     plan = builder.new_scan().plan()
     blob_columns, descriptor_columns, unresolved_views = [], [], []
-    if any(is_blob_file_type(field.type) for field in fields):
+    if blobs:
         policies = policy_splits(plan, query._table)
         blob_columns, descriptor_columns, unresolved_views = _blob_reference_columns(
             query._table, fields, policies, read_payloads)
@@ -119,7 +120,7 @@ def export_lance(query, uri, *, mode, blob_mode, storage_options, blob_paralleli
             output_field = output_field.with_type(_lance_arrow_type(output_field.type))
             # Native storage is limited to scalar output fields. Container
             # values retain their ordinary nested Arrow binary layout.
-            if is_blob_type(field.type):
+            if field.name in scalar_blobs:
                 output_field = output_field.with_metadata({
                     **(output_field.metadata or {}), b"lance-encoding:blob": b"true",
                 })
@@ -163,7 +164,7 @@ def _blob_reference_columns(table, fields, splits, materialized):
         masks = parse_column_masking(policy.column_masking) if policy is not None else {}
         blobs, descriptors, views = [], [], []
         for field in fields:
-            if not is_blob_file_type(field.type):
+            if not is_blob_file_field(field):
                 continue
             source = by_id[field.id]
             transform = masks.get(source.name)
@@ -175,12 +176,12 @@ def _blob_reference_columns(table, fields, splits, materialized):
                     if unresolved_views.intersection(inputs):
                         raise ValueError("export_lance does not support masks with unresolved blob-view inputs.")
                     if not materialized and any(
-                            is_blob_file_type(by_name[name].type)
+                            is_blob_file_field(by_name[name])
                             for name in inputs):
                         raise ValueError("export_lance only supports direct FIELD_REF masks with BLOB inputs.")
                     continue
                 source = by_name[transform["fieldRef"]["name"]]
-                if not is_blob_file_type(source.type):
+                if not is_blob_file_field(source):
                     continue
             if source.name in video_fields:
                 raise ValueError("export_lance does not support video-frame column %r; project it out." % source.name)

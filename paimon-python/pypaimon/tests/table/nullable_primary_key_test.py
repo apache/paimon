@@ -54,7 +54,7 @@ def _table(catalog, name, bucket, engine='deduplicate', primary_key=True, extra=
         schema, primary_keys=['pt', 'id'] if primary_key else [],
         partition_keys=['pt'] if primary_key else [], options=options), False)
     table = catalog.get_table('default.' + name)
-    assert all(field.type.nullable for field in table.fields)
+    assert all(field.is_nullable() for field in table.fields)
     return table
 
 

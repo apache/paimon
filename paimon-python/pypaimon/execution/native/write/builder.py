@@ -115,7 +115,7 @@ class NativePostponeFixedBucketWriteBuilder(NativeBatchWriteBuilder):
         from pypaimon.common.read_projection import table_arrow_schema
 
         validate_bucket_plan(self.table, bucket_plan)
-        fields = [self.table.field_dict[name] for name in self.table.partition_keys]
+        fields = self.table.partition_keys_fields
         schema = table_arrow_schema(self.table, fields)
         # The count is positional because a partition may also be named total_buckets.
         columns = [pa.array([key[i] for key in bucket_plan], type=field.type) for i, field in enumerate(schema)]

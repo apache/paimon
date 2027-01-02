@@ -83,8 +83,7 @@ def read_row_ids(read, plan, row_ids, *, blob_parallelism=None):
 
 def schema_for_read(read):
     from pypaimon_rust import TableType
-    fields = read.table.schema().fields if read.read_type is None else read.read_type
-    return arrow_schema(fields, runtime=read.table.table_type is not TableType.OBJECT_TABLE)
+    return arrow_schema(read.fields, runtime=read.table.table_type is not TableType.OBJECT_TABLE)
 
 
 def read_rows(read, splits, parallelism=1):

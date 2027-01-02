@@ -31,7 +31,7 @@ from abc import ABC, abstractmethod
 from copy import copy
 from typing import List, NamedTuple, Optional, Sequence
 
-from pypaimon.schema.data_types import DataField, MapType, RowType
+from pypaimon.schema.data_types import DataField, MapType, RowType, field_data_type
 
 
 class MapKey(NamedTuple):
@@ -176,24 +176,26 @@ class NestedProjection(Projection):
         for path in self.paths:
             field = fields[path[0]]
             names = [field.name]
-            nullable = field.type.nullable
+            data_type = field_data_type(field)
+            nullable = data_type.nullable
             for index in path[1:]:
                 if isinstance(index, MapKey):
-                    if not isinstance(field.type, MapType):
+                    if not isinstance(data_type, MapType):
                         raise ValueError(
                             "Map-key projection expected a MAP type but got %s "
-                            "for field '%s'" % (field.type, field.name))
+                            "for field '%s'" % (data_type, field.name))
                     names.append(index.value)
                     # A missing key yields NULL even for a required value type.
                     yield _ResolvedPath(field, names, nullable=True, is_map_key=True)
                     break
-                if not is_row_type(field.type):
+                if not is_row_type(data_type):
                     raise ValueError(
                         "Nested projection step expected a ROW type but got %s "
-                        "for field '%s'" % (field.type, field.name))
-                field = _row_fields(field.type)[index]
+                        "for field '%s'" % (data_type, field.name))
+                field = _row_fields(data_type)[index]
                 names.append(field.name)
-                nullable = nullable or field.type.nullable
+                data_type = field_data_type(field)
+                nullable = nullable or data_type.nullable
             else:
                 yield _ResolvedPath(field, names, nullable)
 
@@ -225,7 +227,9 @@ class NestedProjection(Projection):
         out = []
         for name, path in self._outputs(row_type):
             field, is_map_key = path.field, path.is_map_key
-            field_type = field.type.value if is_map_key else field.type
+            field_type = field_data_type(field)
+            if is_map_key:
+                field_type = field_type.value
             if is_map_key or (path.nullable and not field_type.nullable):
                 field_type = copy(field_type)
                 field_type.nullable = True

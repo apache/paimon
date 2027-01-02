@@ -122,7 +122,14 @@ class FileStoreTable(SchemaTable):
 
     def _set_schema(self, schema):
         self.table_schema = schema
+        self._field_dict = None
         super()._set_schema(schema)
+
+    @property
+    def field_dict(self):
+        if self._field_dict is None:
+            self._field_dict = super().field_dict
+        return self._field_dict
 
     @classmethod
     def from_path(cls, table_path: str, file_io_options: Optional[dict] = None) -> 'FileStoreTable':

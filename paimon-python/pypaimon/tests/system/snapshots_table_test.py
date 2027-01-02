@@ -125,7 +125,7 @@ class SnapshotsTableTest(unittest.TestCase):
                          [f.name for f in row_type.fields])
         self.assertEqual(list(range(len(expected))), [f.id for f in row_type.fields])
         for field, (_, expected_nullable) in zip(row_type.fields, expected):
-            self.assertEqual(expected_nullable, field.type.nullable,
+            self.assertEqual(expected_nullable, field.is_nullable(),
                              "field {} nullability".format(field.name))
         self.assertEqual(["snapshot_id"], table.primary_keys())
 

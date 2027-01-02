@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any, List, Union
 
 from pypaimon.data.decimal import Decimal as PaimonDecimal
 from pypaimon.data.generic_variant import GenericVariant
-from pypaimon.schema.data_types import MAX_DECIMAL128_PRECISION, AtomicType, DataField, DataType
+from pypaimon.schema.data_types import MAX_DECIMAL128_PRECISION, AtomicType, DataField, DataType, field_data_type
 from pypaimon.table.row.binary_row import BinaryRow
 from pypaimon.table.row.blob import BlobData
 from pypaimon.table.row.row_kind import RowKind
@@ -151,7 +151,7 @@ class GenericRowDeserializer:
         for i, data_field in enumerate(data_fields):
             value = None
             if not cls.is_null_at(actual_data, 0, i):
-                value = cls.parse_field_value(actual_data, 0, null_bits_size_in_bytes, i, data_field.type)
+                value = cls.parse_field_value(actual_data, 0, null_bits_size_in_bytes, i, field_data_type(data_field))
             fields.append(value)
 
         return GenericRow(fields, data_fields, RowKind(actual_data[0]))
@@ -408,20 +408,21 @@ class GenericRowSerializer:
         current_variable_offset = 0
 
         for i, (value, field) in enumerate(zip(row.values, row.fields)):
+            data_type = field_data_type(field)
             field_fixed_offset = null_bits_size_in_bytes + i * 8
 
             if value is None:
                 null_data = cls._serialize_null_field(
-                    fixed_part, field_fixed_offset, i, field.type,
+                    fixed_part, field_fixed_offset, i, data_type,
                     fixed_part_size + current_variable_offset)
                 variable_part_data.append(null_data)
                 current_variable_offset += len(null_data)
                 continue
 
-            if not isinstance(field.type, AtomicType):
-                raise ValueError(f"BinaryRow only support AtomicType yet, meet {field.type.__class__}")
+            if not isinstance(data_type, AtomicType):
+                raise ValueError(f"BinaryRow only support AtomicType yet, meet {data_type.__class__}")
 
-            type_name = field.type.type.upper()
+            type_name = data_type.type.upper()
             is_var_len_type = any(type_name.startswith(p) for p in [
                 'CHAR', 'VARCHAR', 'STRING', 'BINARY', 'VARBINARY', 'BYTES', 'BLOB'])
             is_decimal_type = type_name.startswith('DECIMAL') or type_name.startswith('NUMERIC')
@@ -429,7 +430,7 @@ class GenericRowSerializer:
             is_ltz_type = _is_ltz_type(type_name)
             is_variant_type = type_name == 'VARIANT'
             if is_decimal_type or is_timestamp_type:
-                precision, scale = _parse_type_precision_scale(field.type)
+                precision, scale = _parse_type_precision_scale(data_type)
             else:
                 precision, scale = 0, 0
             is_high_precision_decimal = is_decimal_type and precision > 18
@@ -446,7 +447,7 @@ class GenericRowSerializer:
                 unscaled_value, overflow = _decimal_to_unscaled_with_check(d, precision, scale)
                 if overflow:
                     null_data = cls._serialize_null_field(
-                        fixed_part, field_fixed_offset, i, field.type,
+                        fixed_part, field_fixed_offset, i, data_type,
                         fixed_part_size + current_variable_offset)
                     variable_part_data.append(null_data)
                     current_variable_offset += len(null_data)
@@ -520,7 +521,7 @@ class GenericRowSerializer:
                     offset_and_len = (absolute_offset << 32) | length
                     struct.pack_into('<q', fixed_part, field_fixed_offset, offset_and_len)
             else:
-                field_bytes = cls._serialize_field_value(value, field.type)
+                field_bytes = cls._serialize_field_value(value, data_type)
                 fixed_part[field_fixed_offset: field_fixed_offset + len(field_bytes)] = field_bytes
 
         row_data = bytes(fixed_part) + b''.join(variable_part_data)

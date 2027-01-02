@@ -28,7 +28,7 @@ import pyarrow as pa
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.data.map_shared_shredding import map_selected_keys_field
-from pypaimon.schema.data_types import DataField, MapType, RowType, VectorType
+from pypaimon.schema.data_types import DataField, MapType, RowType, VectorType, field_data_type, is_blob_type
 
 ROW_KIND_COLUMN = "_row_kind"
 
@@ -88,15 +88,17 @@ def project_read_type(fields, paths):
         field = by_name[name]
         if any(not tail for tail in tails):
             result.append(field)
-        elif isinstance(field.type, RowType):
-            children = project_read_type(field.type.fields, tails)
+            continue
+        data_type = field_data_type(field)
+        if isinstance(data_type, RowType):
+            children = project_read_type(data_type.fields, tails)
             result.append(DataField(field.id, field.name,
-                                    RowType(field.type.nullable, children),
+                                    RowType(data_type.nullable, children),
                                     field.description, field.default_value))
-        elif isinstance(field.type, MapType) and all(len(tail) == 1 for tail in tails):
+        elif isinstance(data_type, MapType) and all(len(tail) == 1 for tail in tails):
             keys = list(dict.fromkeys(tail[0] for tail in tails))
             try:
-                result.append(map_selected_keys_field(field, keys))
+                result.append(map_selected_keys_field(field, keys, data_type.value))
             except ValueError:
                 # The Java metadata cannot encode every literal key. A whole
                 # MAP read still supplies the result projection's lookup.
@@ -130,32 +132,29 @@ def output_schema(schema, projection):
 
 
 def output_fields(read_type, projection):
-    if projection is None:
+    if projection is None or projection.columns == [(f.name, [f.name]) for f in read_type]:
         return read_type
     result = []
     for alias, path in projection.columns:
         fields = read_type
         nullable = False
-        field = None
         for name in path:
             field = next(field for field in fields if field.name == name)
-            nullable = nullable or field.type.nullable
-            if isinstance(field.type, RowType):
-                fields = field.type.fields
-            elif isinstance(field.type, MapType):
-                fields = [DataField(field.id, path[-1], field.type.value)]
+            data_type = field_data_type(field)
+            nullable = nullable or data_type.nullable
+            if isinstance(data_type, RowType):
+                fields = data_type.fields
+            elif isinstance(data_type, MapType):
+                fields = [DataField(field.id, path[-1], data_type.value)]
                 nullable = True
-        data_type = copy(field.type)
+        data_type = copy(data_type)
         data_type.nullable = nullable
         result.append(DataField(field.id, alias, data_type, field.description, field.default_value))
     return result
 
 
 def blob_field_indices(fields: List[DataField]) -> Set[int]:
-    return {
-        i for i, f in enumerate(fields)
-        if hasattr(f.type, 'type') and f.type.type == 'BLOB'
-    }
+    return {i for i, field in enumerate(fields) if is_blob_type(field_data_type(field))}
 
 
 def descriptor_field_indices(
@@ -199,4 +198,4 @@ def descriptor_field_indices_for_table(table, fields: List[DataField]) -> Set[in
 
 
 def vector_field_indices(fields: List[DataField]) -> Set[int]:
-    return {i for i, f in enumerate(fields) if isinstance(f.type, VectorType)}
+    return {i for i, f in enumerate(fields) if isinstance(field_data_type(f), VectorType)}
