@@ -37,12 +37,12 @@ Compact files.
 
 - `table` (`STRING`, required): the target table identifier.
 - `partitions` (`STRING`, optional): partition filter. a comma (",") represents AND; a semicolon (";") represents OR. If you want to compact one partition with date=01 and day=01, you need to write 'date=01,day=01'. Omit for all partitions. (Can't be used together with "where")
-- `where` (`STRING`, optional): partition predicate. Omit for all partitions. (Can't be used together with "partitions")
+- `compact_strategy` (`STRING`, optional): `full` selects all candidate files in the chosen scope; `minor` selects files according to the compaction policy. Defaults to `minor` when incremental clustering is enabled, otherwise `full`.
 - `order_strategy` (`STRING`, optional): 'order' or 'zorder' or 'hilbert' or 'none'. Omit for 'none'.
 - `order_by` (`STRING`, optional): the columns to sort. Omit if 'order_strategy' is 'none'.
+- `where` (`STRING`, optional): partition predicate. Omit for all partitions. (Can't be used together with "partitions")
 - `options` (`STRING`, optional): additional dynamic options of the table. These override stored table properties and are overridden by explicit procedure arguments.
 - `partition_idle_time` (`STRING`, optional): this is used to do a full compaction for partition which had not received any new data for 'partition_idle_time'. And only these partitions will be compacted. This argument can not be used with order compact.
-- `compact_strategy` (`STRING`, optional): `full` selects all candidate files in the chosen scope; `minor` selects files according to the compaction policy. Defaults to `minor` when incremental clustering is enabled, otherwise `full`.
 - `buckets` (`STRING`, optional): fixed-bucket IDs, comma-separated IDs, or inclusive ranges, for example `'0-3,7'`. Omit to include all buckets. Valid only for fixed-bucket tables without sort compaction.
 - `options_map` (`MAP<STRING, STRING>`, optional): additional dynamic table options, including values containing commas. Options are applied in the order `options`, then `options_map`, so map entries override matching keys in `options`. Both apply only to this invocation and do not modify stored table properties. This argument is appended after `buckets` for positional calls.
 
@@ -266,11 +266,15 @@ Compact manifest files.
 
 - `table` (`STRING`, required): the target table identifier.
 - `options` (`STRING`, optional): the additional dynamic options of the table. These override stored table properties and are overridden by explicit procedure arguments.
-- `distributed` (`BOOLEAN`, optional): defaults to false. Set to true to read and merge manifests on Spark executors with a spillable shuffle. Set `parallelism` in `options` to a positive integer to control shuffle tasks (default: Spark default parallelism). Partitioned tables shuffle by partition to keep each partition together. Non-partitioned tables shuffle by bucket, allowing multiple buckets to use multiple merge tasks. A single-bucket non-partitioned table still uses one merge task. Within each partition and bucket, the merge preserves the relative order of surviving ADD entries. Each task holds the DELETE identifiers for one bucket at a time in memory. Distributed compaction does not support manifest sort or postpone-bucket tables (`bucket=-2`), whose read precedence depends on manifest scan order. If there are no DELETE entries, Spark skips compaction when there is only one manifest or every manifest is at least `manifest.target-file-size` in size.
 - `dry_run` (`BOOLEAN`, optional): when true, logs manifest metadata statistics without actually compacting. When manifest sort is enabled, the log also contains the number of manifest files in each level built by manifest sort. The result is printed to the application log; the SQL return value is still `true`.
 - `manifest_sort_enabled` (`BOOLEAN`, optional): whether to use manifest sort rewrite for this invocation.
 - `manifest_sort_partition_field` (`STRING`, optional): partition field used to sort manifest entries. Defaults to the first partition field.
 - `manifest_sort_max_rewrite_size` (`STRING`, optional): maximum manifest size rewritten by one sort pass.
+- `distributed` (`BOOLEAN`, optional): defaults to false. Set to true to read and merge manifests on Spark executors with a spillable shuffle. Set `parallelism` in `options` to a positive integer to control shuffle tasks (default: Spark default parallelism). Partitioned tables shuffle by partition to keep each partition together. Non-partitioned tables shuffle by bucket, allowing multiple buckets to use multiple merge tasks. A single-bucket non-partitioned table still uses one merge task. Within each partition and bucket, the merge preserves the relative order of surviving ADD entries. Each task holds the DELETE identifiers for one bucket at a time in memory. Distributed compaction does not support manifest sort or postpone-bucket tables (`bucket=-2`), whose read precedence depends on manifest scan order. If there are no DELETE entries, Spark skips compaction when there is only one manifest or every manifest is at least `manifest.target-file-size` in size.
+
+The third positional argument sets `dry_run`. To request distributed compaction, pass
+`distributed` by name or as the seventh argument.
+
 When manifest sort is enabled, `compact_manifest` performs a full sort using the layout selected
 from the table options. The existing `manifest_sort_max_rewrite_size` limit still controls the
 amount of manifest data rewritten in one invocation.
