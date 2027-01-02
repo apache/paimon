@@ -345,12 +345,7 @@ public class DataEvolutionBatchScan implements DataTableScan {
 
         if (rowRangeIndex == null) {
             Plan plan = batchScan.plan();
-            if (parallelism > 1
-                    && readsBlob
-                    && table.coreOptions().blobAsDescriptor()
-                    && !queryAuthEnabled()
-                    && pushDownLimit == null
-                    && topN == null) {
+            if (canSplitBlobDescriptors()) {
                 List<Split> splits = BlobDescriptorSplitPlanner.plan(plan.splits(), parallelism);
                 return () -> splits;
             }
@@ -588,6 +583,15 @@ public class DataEvolutionBatchScan implements DataTableScan {
         } catch (IOException e) {
             throw new RuntimeException(e);
         }
+    }
+
+    private boolean canSplitBlobDescriptors() {
+        return parallelism > 1
+                && readsBlob
+                && table.coreOptions().blobAsDescriptor()
+                && !queryAuthEnabled()
+                && pushDownLimit == null
+                && topN == null;
     }
 
     private boolean canPushDownGlobalIndexTopN() {
