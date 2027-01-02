@@ -21,6 +21,7 @@ from typing import List, Tuple
 import pyarrow as pa
 
 from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.execution.python.schema.data_file import data_file_fields
 from pypaimon.execution.python.write.format_file_writer import (
     parquet_write_data, write_vortex_file
 )
@@ -93,11 +94,19 @@ class VectorWriter(AppendOnlyDataWriter):
         external_path_str = file_path if is_external_path else None
 
         if self.vector_file_format == py_options.FILE_FORMAT_PARQUET:
+            # Count null vectors on the logical Arrow columns before converting to
+            # Parquet lists. Null elements do not make the vector itself null.
+            stats_fields = data_file_fields(self.table.table_schema, self.write_cols)
+            collector = self._value_stats_collector(stats_fields)
+            value_stats = collector.collect(data)
+            value_stats_cols = collector.columns
             self.file_io.write_parquet(file_path, parquet_write_data(data),
                                        compression=self.compression,
                                        zstd_level=self.zstd_level,
                                        **self.parquet_writer_options)
         elif self.vector_file_format == py_options.FILE_FORMAT_VORTEX:
+            value_stats = SimpleStats.empty_stats()
+            value_stats_cols = None
             write_vortex_file(self.file_io, file_path, data,
                               compact=self.options.get(py_options.VORTEX_COMPACT_ENCODINGS),
                               edition=self.options.get(py_options.VORTEX_WRITE_EDITION))
@@ -115,7 +124,7 @@ class VectorWriter(AppendOnlyDataWriter):
             min_key=GenericRow([], []),
             max_key=GenericRow([], []),
             key_stats=SimpleStats.empty_stats(),
-            value_stats=SimpleStats.empty_stats(),
+            value_stats=value_stats,
             min_sequence_number=min_seq,
             max_sequence_number=max_seq,
             schema_id=self.table.table_schema.id,
@@ -124,7 +133,7 @@ class VectorWriter(AppendOnlyDataWriter):
             creation_time=Timestamp.now().to_millis_timestamp(),
             delete_row_count=0,
             file_source=0,
-            value_stats_cols=None,
+            value_stats_cols=value_stats_cols,
             external_path=external_path_str,
             first_row_id=None,
             write_cols=self.write_cols,

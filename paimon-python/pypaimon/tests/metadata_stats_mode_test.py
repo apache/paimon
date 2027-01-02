@@ -291,6 +291,44 @@ def test_composite_file_stats_follow_write_column_order(tmp_path):
     assert _bounds(file.value_stats) == (['a'], ['b'])
 
 
+@pytest.mark.parametrize('dedicated', [False, True])
+def test_parquet_vector_null_filter(tmp_path, dedicated):
+    vector = pa.list_(pa.float32(), 2)
+    data = pa.table({
+        'id': [1, 2],
+        'untracked': pa.array([None, None], type=vector),
+        'present': pa.array([[None, None], [1., None]], type=vector),
+        'missing': pa.array([None, None], type=vector),
+        'mixed': pa.array([None, [2., 3.]], type=vector),
+    })
+    options = {
+        'bucket': '-1', 'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
+        'metadata.stats-mode': 'none', 'fields.present.stats-mode': 'counts',
+        'fields.missing.stats-mode': 'full', 'fields.mixed.stats-mode': 'counts',
+    }
+    if dedicated:
+        options['vector.file.format'] = 'parquet'
+    table = _write(tmp_path, data, options)
+    file, = [f for f in _files(table) if f.file_name.endswith('.vector.parquet') == dedicated]
+    assert file.value_stats_cols == ['present', 'missing', 'mixed']
+    assert file.value_stats.null_counts == [0, 2, 1]
+    assert _bounds(file.value_stats) == ([None] * 3, [None] * 3)
+
+    predicates = table.new_read_builder().new_predicate_builder()
+    for predicate, expected in [
+        (predicates.is_null('present'), []),
+        (predicates.is_not_null('missing'), []),
+        (predicates.is_null('mixed'), [1]),
+        (predicates.is_not_null('mixed'), [2]),
+        (predicates.is_null('untracked'), [1, 2]),
+    ]:
+        read = table.new_read_builder().with_filter(predicate).with_projection(['id'])
+        splits = read.new_scan().plan().splits()
+        assert bool(splits) == bool(expected)
+        if splits:
+            assert read.new_read().to_arrow(splits).column('id').to_pylist() == expected
+
+
 @pytest.mark.parametrize('data_type, value', [
     (pa.date32(), -719200),
     (pa.timestamp('ms'), 253402300800000),
