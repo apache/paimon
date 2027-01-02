@@ -892,6 +892,9 @@ class ReadBuilderTimestampFilterTest(unittest.TestCase):
             pa.field('id', pa.int32(), nullable=False), ('name', pa.string()), ('ts', pa.timestamp('us', tz='UTC'))])
         name = 'default.where_ltz_{}_{}'.format(file_format, primary_key)
         options = {'file.format': file_format}
+        if file_format == 'orc':
+            # The native engine only supports the non-legacy ORC type.
+            options['orc.timestamp-ltz.legacy.type'] = 'false'
         if primary_key:
             options['bucket'] = '1'
         catalog = CatalogFactory.create({'warehouse': self.tempdir})
