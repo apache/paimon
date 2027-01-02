@@ -38,6 +38,8 @@ import scala.collection.JavaConverters._
 
 class PostponeBucketTableTest extends PaimonSparkTestBase {
 
+  private val mergeScanName = "PaimonPostponeMergeScan paimon.test.t"
+
   test("Postpone bucket table: staged fixed write respects non-ignored empty commit") {
     withTable("t") {
       sql("""
@@ -989,7 +991,7 @@ class PostponeBucketTableTest extends PaimonSparkTestBase {
       withSparkSQLConf("spark.paimon.postpone.merge-on-read" -> "true") {
         checkAnswer(sql("SELECT * FROM t ORDER BY k"), Seq(Row(1, "base-1"), Row(2, "base-2")))
         val plan = sql("SELECT * FROM t").queryExecution.executedPlan.toString()
-        assert(plan.contains("PaimonPostponeMergeScan test.t"), plan)
+        assert(plan.contains(mergeScanName), plan)
 
         val aggregate = sql("SELECT count(*) FROM t")
         checkAnswer(aggregate, Seq(Row(2L)))
@@ -1065,7 +1067,7 @@ class PostponeBucketTableTest extends PaimonSparkTestBase {
         assert(realSplits.size() > 1, realSplits)
 
         val plan = query.queryExecution.executedPlan.toString()
-        assert(plan.contains("PaimonPostponeMergeScan test.t"), plan)
+        assert(plan.contains(mergeScanName), plan)
         assert(plan.contains("Paimon Postpone Scan"), plan)
         assert(plan.contains("Exchange hashpartitioning"), plan)
         assert(!plan.contains("PostponeArrivalOrder"), plan)
@@ -1106,9 +1108,7 @@ class PostponeBucketTableTest extends PaimonSparkTestBase {
         "spark.paimon.scan.mode" -> "compacted-full") {
         val compactedFull = sql("SELECT * FROM t ORDER BY k")
         checkAnswer(compactedFull, Seq(Row(1, "base-1"), Row(2, "base-2")))
-        assert(
-          !compactedFull.queryExecution.executedPlan.toString
-            .contains("PaimonPostponeMergeScan test.t"))
+        assert(!compactedFull.queryExecution.executedPlan.toString.contains(mergeScanName))
       }
     }
   }
@@ -1173,8 +1173,8 @@ class PostponeBucketTableTest extends PaimonSparkTestBase {
         assert(
           inputScan.scan.description() ==
             "Paimon Postpone Scan: read postpone files and route records by target bucket")
-        assert(merge.nodeName == "PaimonPostponeMergeScan test.t")
-        assert(merge.simpleString(100).contains("PaimonScan"))
+        assert(merge.nodeName == mergeScanName)
+        assert(merge.simpleString(100).contains("PaimonScan: [paimon.test.t]"))
         assert(merge.simpleString(100).contains("DataFilters"))
 
         val inputMetrics = inputScan.metrics
@@ -1249,8 +1249,7 @@ class PostponeBucketTableTest extends PaimonSparkTestBase {
             Row(5, "real-5"),
             Row(6, "postpone-6")))
         checkAnswer(sql("SELECT count(*) FROM t"), Seq(Row(5L)))
-        assert(
-          query.queryExecution.executedPlan.toString.contains("PaimonPostponeMergeScan test.t"))
+        assert(query.queryExecution.executedPlan.toString.contains(mergeScanName))
       }
     }
   }
@@ -1388,8 +1387,8 @@ class PostponeBucketTableTest extends PaimonSparkTestBase {
         val mergePlan = sql("SELECT * FROM t WHERE pt = 'a'").queryExecution.executedPlan.toString
         val ordinaryPlan =
           sql("SELECT * FROM t WHERE pt = 'b'").queryExecution.executedPlan.toString
-        assert(mergePlan.contains("PaimonPostponeMergeScan test.t"), mergePlan)
-        assert(ordinaryPlan.contains("PaimonPostponeMergeScan test.t"), ordinaryPlan)
+        assert(mergePlan.contains(mergeScanName), mergePlan)
+        assert(ordinaryPlan.contains(mergeScanName), ordinaryPlan)
       }
     }
   }

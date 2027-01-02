@@ -31,8 +31,11 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.operation.Lock;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.rest.RESTApi;
+import org.apache.paimon.rest.RESTCatalog;
 import org.apache.paimon.rest.RESTCatalogFactory;
+import org.apache.paimon.rest.RESTCatalogInternalOptions;
 import org.apache.paimon.rest.RESTCatalogLoader;
+import org.apache.paimon.rest.RESTCatalogOptions;
 import org.apache.paimon.rest.RESTUtil;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.types.DataField;
@@ -170,16 +173,30 @@ class CatalogEnvironmentTest {
     }
 
     @Test
+    void testRestCatalogLoaderPreservesName() throws Exception {
+        Options options = new Options();
+        options.set(RESTCatalogOptions.URI, "https://example.invalid");
+        options.set(RESTCatalogOptions.TOKEN_PROVIDER, "bear");
+        options.set(RESTCatalogOptions.TOKEN, "token");
+        options.set(RESTCatalogInternalOptions.PREFIX, "warehouse");
+        CatalogContext context = CatalogContext.create(options).withName("prod");
+        try (RESTCatalog catalog = new RESTCatalogLoader(context).load()) {
+            assertThat(catalog.catalogLoader().context().name()).isEqualTo("prod");
+        }
+    }
+
+    @Test
     void testDependencyReadContextForRestCatalog() {
         Identifier root = Identifier.create("db", "root$branch_dev");
         Options options = new Options();
         options.set("other-option", "value");
-        CatalogContext context = CatalogContext.create(options);
+        CatalogContext context = CatalogContext.create(options).withName("prod");
         CatalogEnvironment environment = restEnvironment(root, context);
 
         CatalogContext dependencyContext = environment.dependencyReadContext();
 
         assertThat(dependencyContext).isNotSameAs(context);
+        assertThat(dependencyContext.name()).isEqualTo("prod");
         assertThat(context.options().containsKey(READ_VIA_OPTION)).isFalse();
         assertThat(dependencyContext.options().get(METASTORE))
                 .isEqualTo(RESTCatalogFactory.IDENTIFIER);

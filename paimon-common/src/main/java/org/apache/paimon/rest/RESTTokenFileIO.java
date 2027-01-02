@@ -271,16 +271,11 @@ public class RESTTokenFileIO implements FileIO {
                 return new FileIOWithToken(fileIO, currentToken);
             }
 
-            Options options = catalogContext.options();
-            options = new Options(RESTUtil.merge(options.toMap(), currentToken.token()));
+            Options options =
+                    new Options(
+                            RESTUtil.merge(catalogContext.options().toMap(), currentToken.token()));
             options.set(FILE_IO_ALLOW_CACHE, false);
-            CatalogContext context =
-                    CatalogContext.create(
-                            options,
-                            catalogContext.hadoopConf(),
-                            catalogContext.preferIO(),
-                            catalogContext.fallbackIO());
-            fileIO = FileIO.get(path, context);
+            fileIO = FileIO.get(path, catalogContext.copyWithOptions(options));
             FILE_IO_CACHE.put(currentToken, fileIO);
             return new FileIOWithToken(fileIO, currentToken);
         }

@@ -284,11 +284,7 @@ public class CatalogEnvironment implements Serializable {
         }
         dependencyOptions.set(
                 READ_VIA_OPTION, RESTUtil.encodeString(JsonSerdeUtil.toFlatJson(identifier)));
-        return CatalogContext.create(
-                dependencyOptions,
-                catalogContext.hadoopConf(),
-                catalogContext.preferIO(),
-                catalogContext.fallbackIO());
+        return catalogContext.copyWithOptions(dependencyOptions);
     }
 
     public CatalogEnvironment copy(Identifier identifier) {

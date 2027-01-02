@@ -76,7 +76,7 @@ final private[spark] class PostponeMergeOnRead(scan: PaimonBaseScan) {
             corePlan.postponeSplits().asScala.iterator.map(_.dataFiles().size().toLong).sum
           scan.ensureNoFullScan(postponeFiles)
           val realScanInfo = RealScanInfo(
-            scan.table.fullName,
+            BaseTable.qualifiedTableName(scan.table),
             scan.description(),
             scan
               .reportDriverMetrics()
