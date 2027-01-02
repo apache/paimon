@@ -19,16 +19,21 @@
 package org.apache.paimon.flink.lookup;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.flink.FlinkConnectorOptions;
+import org.apache.paimon.flink.FlinkConnectorOptions.LookupCacheMode;
 import org.apache.paimon.flink.lookup.PrimaryKeyPartialLookupTable.LocalQueryExecutor;
 import org.apache.paimon.flink.lookup.PrimaryKeyPartialLookupTable.QueryExecutor;
 import org.apache.paimon.flink.lookup.PrimaryKeyPartialLookupTable.RemoteQueryExecutor;
 import org.apache.paimon.flink.lookup.partitioner.BucketIdExtractor;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaManager;
@@ -36,14 +41,24 @@ import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.service.ServiceManager;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
+import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.BatchTableWrite;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.StreamTableWrite;
 import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.IncrementalSplit;
+import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.HintFileUtils;
+import org.apache.paimon.utils.JsonSerdeUtil;
+import org.apache.paimon.utils.ProcedureUtils;
 import org.apache.paimon.utils.TraceableFileIO;
+
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.node.ObjectNode;
 
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
@@ -58,13 +73,16 @@ import org.apache.logging.log4j.core.config.Configuration;
 import org.apache.logging.log4j.core.config.LoggerConfig;
 import org.apache.logging.log4j.core.config.Property;
 import org.apache.logging.log4j.core.layout.PatternLayout;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.math.BigDecimal;
 import java.net.InetSocketAddress;
@@ -86,9 +104,11 @@ import static org.apache.paimon.flink.FlinkConnectorOptions.LOOKUP_CACHE_MODE;
 import static org.apache.paimon.flink.FlinkConnectorOptions.LOOKUP_REFRESH_TIME_PERIODS_BLACKLIST;
 import static org.apache.paimon.flink.FlinkConnectorOptions.LookupCacheMode.FULL;
 import static org.apache.paimon.flink.lookup.LookupFileStoreTable.LookupStreamScanMode.CHANGELOG;
+import static org.apache.paimon.operation.FileStoreCommit.LOOKUP_COMPACT_FROM_OVERWRITE;
 import static org.apache.paimon.service.ServiceManager.PRIMARY_KEY_LOOKUP;
 import static org.apache.paimon.testutils.assertj.PaimonAssertions.anyCauseMatches;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.AssertionsForClassTypes.assertThatThrownBy;
 
 /** Tests for {@link FileStoreLookupFunction}. */
@@ -405,6 +425,359 @@ public class FileStoreLookupFunctionTest {
         resultRow = result.get(0);
         assertThat(resultRow.getInt(0)).isEqualTo(expectedRow.getInt(0));
         assertThat(resultRow.getInt(1)).isEqualTo(expectedRow.getInt(1));
+    }
+
+    @ParameterizedTest(name = "refreshBeforeCompact = {0}")
+    @ValueSource(booleans = {false, true})
+    public void testFullLookupDuringPartitionOverwrite(boolean refreshBeforeCompact)
+            throws Exception {
+        table = createLookupChangelogTable(FULL);
+        GenericRow unchanged = GenericRow.of(2, 1, 20L);
+        writeBatch(table.newBatchWriteBuilder(), GenericRow.of(1, 1, 10L), unchanged);
+        openLookup();
+        assertLookupValue(1, 1, 10L);
+
+        GenericRow replacement = GenericRow.of(1, 2, 30L);
+        overwritePartition(
+                replacement,
+                () -> {
+                    if (refreshBeforeCompact) {
+                        // Refresh without assuming what the overwritten partition returns yet.
+                        assertLookupValue(2, 1, 20L);
+                    }
+                });
+
+        List<GenericRow> actual = new ArrayList<>();
+        table.newRead()
+                .createReader(table.newScan().plan())
+                .transform(row -> GenericRow.of(row.getInt(0), row.getInt(1), row.getLong(2)))
+                .forEachRemaining(actual::add);
+        assertThat(actual).containsExactlyInAnyOrder(replacement, unchanged);
+
+        // Each lookup can refresh the cache. Check the new key on the first lookup after COMPACT.
+        assertLookupValue(1, 2, 30L);
+        assertThat(lookupFunction.lookup(GenericRowData.of(1, 1))).isEmpty();
+        assertLookupValue(2, 1, 20L);
+
+        writeBatch(table.newBatchWriteBuilder(), GenericRow.of(1, 2, 40L));
+        assertLookupValue(1, 2, 40L);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"FULL,false", "MEMORY,false", "FULL,true"})
+    public void testLookupBootstrapDuringOverwrite(LookupCacheMode cacheMode, boolean legacy)
+            throws Exception {
+        table = createLookupChangelogTable(cacheMode);
+        writeBatch(table.newBatchWriteBuilder(), GenericRow.of(1, 1, 10L));
+        FileStoreTable writeOnly =
+                table.copy(Collections.singletonMap(CoreOptions.WRITE_ONLY.key(), "true"));
+
+        overwritePartition(
+                GenericRow.of(1, 2, 30L),
+                () -> {
+                    // Another writer can commit before the overwrite's compaction. Its level-0
+                    // data must stay invisible until its own changelog arrives.
+                    writeBatch(writeOnly.newBatchWriteBuilder(), GenericRow.of(1, 3, 20L));
+                    assertThat(table.snapshotManager().latestSnapshot().commitKind())
+                            .isEqualTo(Snapshot.CommitKind.APPEND);
+                    openLookup();
+                    assertThat(lookupFunction.lookup(GenericRowData.of(1, 3))).isEmpty();
+                });
+
+        if (legacy) {
+            removeCompactionMetadata(table.snapshotManager().latestSnapshot());
+        }
+        LookupTable cache = lookupFunction.lookupTable();
+        assertLookupValue(1, 2, 30L);
+        assertThat(lookupFunction.lookupTable()).isSameAs(cache);
+        assertThat(lookupFunction.lookup(GenericRowData.of(1, 3))).isEmpty();
+        writeBatch(table.newBatchWriteBuilder(), GenericRow.of(1, 3, 21L));
+        assertLookupValue(1, 3, 21L);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testLegacyOverwriteAcrossBuckets(boolean manifestFilter) throws Exception {
+        table = createLookupChangelogTable(FULL);
+        writeBatch(
+                table.newBatchWriteBuilder(),
+                GenericRow.of(2, 1, 10L),
+                GenericRow.of(2, 2, 20L),
+                GenericRow.of(2, 3, 30L),
+                GenericRow.of(2, 4, 40L));
+        List<LookupDataTableScan> scans = new ArrayList<>();
+        for (int bucket : Arrays.asList(0, 1)) {
+            LookupDataTableScan scan =
+                    new LookupDataTableScan(table, table.newSnapshotReader(), CHANGELOG);
+            if (manifestFilter) {
+                scan.snapshotReader().withManifestEntryFilter(entry -> entry.bucket() == bucket);
+            } else {
+                scan.withBucketFilter(id -> id == bucket);
+            }
+            scans.add(scan);
+        }
+        List<TableScan.Plan> bootstrap = new ArrayList<>();
+        overwritePartition(
+                () -> scans.forEach(scan -> bootstrap.add(scan.plan())),
+                null,
+                GenericRow.of(1, 1, 10L),
+                GenericRow.of(1, 2, 20L),
+                GenericRow.of(1, 3, 30L),
+                GenericRow.of(1, 4, 40L));
+        removeCompactionMetadata(table.snapshotManager().latestSnapshot());
+        assertThat(bootstrap).hasSize(2);
+        for (int bucket : Arrays.asList(0, 1)) {
+            assertThat(bootstrap.get(bucket).splits())
+                    .extracting(split -> ((DataSplit) split).bucket())
+                    .containsExactly(bucket);
+            assertThat(scans.get(bucket).plan().splits())
+                    .extracting(split -> ((IncrementalSplit) split).bucket())
+                    .containsExactly(bucket);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testLookupBootstrapWithPendingCompaction(boolean filter) throws Exception {
+        table = createLookupChangelogTable(FULL);
+        writeBatch(table.newBatchWriteBuilder(), GenericRow.of(1, 1, 10L));
+        FileStoreTable writeOnly =
+                table.copy(Collections.singletonMap(CoreOptions.WRITE_ONLY.key(), "true"));
+        writeBatch(writeOnly.newBatchWriteBuilder(), GenericRow.of(1, 1, 11L));
+
+        LookupDataTableScan scan =
+                new LookupDataTableScan(table, table.newSnapshotReader(), CHANGELOG);
+        if (filter) {
+            // Only the pending file matches. It must not disable pruning of the visible file.
+            scan.withFilter(new PredicateBuilder(table.rowType()).equal(2, 11L));
+            assertThat(scan.plan().splits()).isEmpty();
+        } else {
+            // An overlapping level-0 file must not force a merge of the visible files.
+            List<DataSplit> expected =
+                    table.newSnapshotReader()
+                            .dropStats()
+                            .withLevelFilter(level -> level > 0)
+                            .read()
+                            .dataSplits();
+            assertThat(expected).hasSize(1).allMatch(DataSplit::rawConvertible);
+            assertThat(scan.plan().splits()).containsExactlyElementsOf(expected);
+        }
+    }
+
+    @Test
+    public void testLegacyOverwriteAfterRestore() throws Exception {
+        table = createLookupChangelogTable(FULL);
+        writeBatch(table.newBatchWriteBuilder(), GenericRow.of(1, 1, 10L));
+        overwritePartition(GenericRow.of(1, 2, 30L), () -> {});
+        Snapshot compact = table.snapshotManager().latestSnapshot();
+        removeCompactionMetadata(compact);
+
+        // A later bootstrap observed no pending files. Restoring to an earlier snapshot
+        // must discard that observation.
+        LookupDataTableScan restored =
+                new LookupDataTableScan(table, table.newSnapshotReader(), CHANGELOG);
+        restored.plan();
+        restored.restore(compact.id());
+        assertThat(restored.plan().splits()).isNotEmpty();
+    }
+
+    @Test
+    public void testLookupOverwriteWithExplicitWriteOperation() throws Exception {
+        table = createLookupChangelogTable(FULL);
+        writeBatch(table.newBatchWriteBuilder(), GenericRow.of(1, 1, 10L));
+        overwritePartition(this::openLookup, Snapshot.Operation.WRITE, GenericRow.of(1, 2, 30L));
+        assertLookupValue(1, 2, 30L);
+        assertThat(lookupFunction.lookup(GenericRowData.of(1, 1))).isEmpty();
+    }
+
+    @Test
+    public void testLookupSkipsOverwriteOfUnselectedPartition() throws Exception {
+        table = createLookupChangelogTable(FULL);
+        writeBatch(table.newBatchWriteBuilder(), GenericRow.of(2, 1, 20L));
+        LookupDataTableScan scan =
+                new LookupDataTableScan(table, table.newSnapshotReader(), CHANGELOG);
+        scan.setScanPartitions(Collections.singletonList(BinaryRow.singleColumn(2)));
+        scan.plan();
+
+        overwritePartition(
+                GenericRow.of(1, 2, 30L), () -> assertThat(scan.plan().splits()).isEmpty());
+        assertThat(scan.plan().splits()).isEmpty();
+        assertThat(scan.checkpoint()).isEqualTo(table.snapshotManager().latestSnapshotId() + 1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testLookupAfterOverwriteSnapshotExpires(boolean legacy) throws Exception {
+        table = createLookupChangelogTable(FULL);
+        writeBatch(table.newBatchWriteBuilder(), GenericRow.of(1, 1, 10L));
+        overwritePartition(GenericRow.of(1, 2, 30L), this::openLookup);
+        if (legacy) {
+            removeCompactionMetadata(table.snapshotManager().latestSnapshot());
+        }
+        expirePreviousSnapshots();
+        assertLookupValue(1, 2, 30L);
+        assertThat(lookupFunction.lookup(GenericRowData.of(1, 1))).isEmpty();
+    }
+
+    private void expirePreviousSnapshots() {
+        table.newExpireSnapshots()
+                .config(
+                        ProcedureUtils.fillInSnapshotOptions(table.coreOptions(), 1, 1, null, null)
+                                .build())
+                .expire();
+        assertThat(table.snapshotManager().earliestSnapshotId())
+                .isEqualTo(table.snapshotManager().latestSnapshotId());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,,false", "true,,false", "true,OVERWRITE,false", "true,,true"})
+    public void testLookupSkipsDeduplicatedChanges(
+            boolean standaloneCompaction, Snapshot.Operation operation, boolean legacy)
+            throws Exception {
+        Options options = new Options();
+        options.set(CoreOptions.CHANGELOG_PRODUCER_ROW_DEDUPLICATE, true);
+        options.set(CoreOptions.CHANGELOG_PRODUCER_ROW_DEDUPLICATE_IGNORE_FIELDS, "v");
+        table = createLookupChangelogTable(FULL).copy(options.toMap());
+        writeBatch(table.newBatchWriteBuilder(), GenericRow.of(1, 1, 10L));
+        if (legacy) {
+            // Another partition still has pending level-0 data at bootstrap.
+            FileStoreTable other =
+                    table.copy(Collections.singletonMap(CoreOptions.WRITE_ONLY.key(), "true"));
+            writeBatch(other.newBatchWriteBuilder(), GenericRow.of(2, 1, 20L));
+        }
+        openLookup();
+        LookupTable cache = lookupFunction.lookupTable();
+
+        GenericRow row = GenericRow.of(1, 1, 11L);
+        if (standaloneCompaction) {
+            FileStoreTable writeOnly =
+                    table.copy(Collections.singletonMap(CoreOptions.WRITE_ONLY.key(), "true"));
+            writeBatch(writeOnly.newBatchWriteBuilder(), row);
+            // The reader has consumed the APPEND before its snapshot can expire.
+            assertLookupValue(1, 1, 10L);
+            assertThat(cache.nextSnapshotId())
+                    .isEqualTo(table.snapshotManager().latestSnapshotId() + 1);
+            BatchWriteBuilder builder = table.newBatchWriteBuilder();
+            try (IOManager io = IOManager.create(tempDir.toString());
+                    BatchTableWrite write = builder.newWrite().withIOManager(io);
+                    BatchTableCommit commit = builder.newCommit()) {
+                write.compact(write.getPartition(row), write.getBucket(row), true);
+                if (operation != null) {
+                    commit.withOperation(operation);
+                }
+                commit.commit(write.prepareCommit());
+            }
+        } else {
+            writeBatch(table.newBatchWriteBuilder(), row);
+        }
+
+        Snapshot compact = table.snapshotManager().latestSnapshot();
+        assertThat(compact.commitKind()).isEqualTo(Snapshot.CommitKind.COMPACT);
+        assertThat(compact.changelogManifestList()).isNull();
+        if (legacy) {
+            removeCompactionMetadata(compact);
+            expirePreviousSnapshots();
+        }
+        // Replaying the file changes or reopening the cache would expose the ignored update.
+        assertLookupValue(1, 1, 10L);
+        assertThat(lookupFunction.lookupTable()).isSameAs(cache);
+        if (!legacy) {
+            assertThat(compact.properties()).containsEntry(LOOKUP_COMPACT_FROM_OVERWRITE, "false");
+        }
+    }
+
+    private void removeCompactionMetadata(Snapshot snapshot) throws IOException {
+        // Reproduce a compact snapshot written before compaction provenance was recorded.
+        ObjectNode json = JsonSerdeUtil.fromJson(snapshot.toJson(), ObjectNode.class);
+        json.remove("operation");
+        json.remove("properties");
+        fileIO.overwriteFileUtf8(
+                table.snapshotManager().snapshotPath(snapshot.id()), json.toString());
+        table.snapshotManager().invalidateCache();
+    }
+
+    private FileStoreTable createLookupChangelogTable(LookupCacheMode cacheMode) throws Exception {
+        Options options = new Options();
+        options.set(LOOKUP_CACHE_MODE, cacheMode);
+        options.set(CoreOptions.CHANGELOG_PRODUCER, CoreOptions.ChangelogProducer.LOOKUP);
+        options.set(CoreOptions.LOOKUP_CONTINUOUS_DISCOVERY_INTERVAL, Duration.ZERO);
+        return createFileStoreTable(true, false, false, null).copy(options.toMap());
+    }
+
+    private void openLookup() throws Exception {
+        lookupFunction =
+                new FileStoreLookupFunction(
+                        table, new int[] {0, 1, 2}, new int[] {0, 1}, null, null);
+        lookupFunction.open(tempDir.toString());
+    }
+
+    private void assertLookupValue(int pt, int key, long expected) {
+        assertThat(lookupFunction.lookup(GenericRowData.of(pt, key)))
+                .extracting(row -> row.getLong(2))
+                .as("lookup for (pt=%s, k=%s)", pt, key)
+                .containsExactly(expected);
+    }
+
+    private void overwritePartition(GenericRow replacement, ThrowingCallable beforeCompact)
+            throws Exception {
+        overwritePartition(beforeCompact, null, replacement);
+    }
+
+    private void overwritePartition(
+            ThrowingCallable beforeCompact,
+            Snapshot.Operation operation,
+            GenericRow... replacements)
+            throws Exception {
+        List<Snapshot> overwrites = new ArrayList<>();
+        TraceableFileIO writerIO =
+                new TraceableFileIO() {
+                    @Override
+                    public void overwriteHintFile(org.apache.paimon.fs.Path path, String content)
+                            throws IOException {
+                        super.overwriteHintFile(path, content);
+                        if (path.getName().equals(HintFileUtils.LATEST)) {
+                            Snapshot snapshot = table.snapshotManager().latestSnapshot();
+                            if (snapshot.commitKind() == Snapshot.CommitKind.OVERWRITE) {
+                                overwrites.add(snapshot);
+                                assertThatCode(beforeCompact).doesNotThrowAnyException();
+                            }
+                        }
+                    }
+                };
+        FileStoreTable writer = FileStoreTableFactory.create(writerIO, tablePath, table.schema());
+        String partition = String.valueOf(replacements[0].getInt(0));
+        writeBatch(
+                writer.newBatchWriteBuilder()
+                        .withOverwrite(Collections.singletonMap("pt", partition)),
+                operation,
+                replacements);
+
+        Snapshot compact = table.snapshotManager().latestSnapshot();
+        assertThat(compact.commitKind()).isEqualTo(Snapshot.CommitKind.COMPACT);
+        assertThat(compact.changelogManifestList()).isNull();
+        assertThat(overwrites)
+                .extracting(Snapshot::commitUser)
+                .containsExactly(compact.commitUser());
+    }
+
+    private void writeBatch(BatchWriteBuilder builder, GenericRow... rows) throws Exception {
+        writeBatch(builder, null, rows);
+    }
+
+    private void writeBatch(
+            BatchWriteBuilder builder, Snapshot.Operation operation, GenericRow... rows)
+            throws Exception {
+        try (IOManager io = IOManager.create(tempDir.toString());
+                BatchTableWrite write = builder.newWrite().withIOManager(io);
+                BatchTableCommit commit = builder.newCommit()) {
+            if (operation != null) {
+                commit.withOperation(operation);
+            }
+            for (GenericRow row : rows) {
+                write.write(row);
+            }
+            commit.commit(write.prepareCommit());
+        }
     }
 
     @Test

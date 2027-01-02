@@ -79,6 +79,7 @@ import static org.apache.paimon.utils.FileStorePathFactoryTest.createNonPartFact
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.entry;
 
 /** Tests for {@link TableCommit}. */
 public class TableCommitTest {
@@ -1631,6 +1632,57 @@ public class TableCommitTest {
                     .hasMessageContaining(
                             "Cannot recover from this checkpoint because some files in the"
                                     + " snapshot that need to be resubmitted have been deleted");
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,", "true,", "true,MERGE", "true,WRITE", "false,OVERWRITE"})
+    public void testLookupCompactionOperation(boolean overwrite, Snapshot.Operation explicit)
+            throws Exception {
+        Path path = new Path(tempDir.toString());
+        Schema schema =
+                Schema.newBuilder()
+                        .column("k", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("k")
+                        .option(CoreOptions.BUCKET.key(), "1")
+                        .option(CoreOptions.CHANGELOG_PRODUCER.key(), "lookup")
+                        .build();
+        LocalFileIO io = LocalFileIO.create();
+        FileStoreTable table =
+                FileStoreTableFactory.create(
+                        io, path, new FileSystemSchemaManager(io, path).createTable(schema));
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        if (overwrite) {
+            builder.withOverwrite();
+        }
+        try (IOManagerImpl manager = new IOManagerImpl(tempDir.toString());
+                BatchTableWrite write = builder.newWrite().withIOManager(manager);
+                BatchTableCommit commit = builder.newCommit()) {
+            if (explicit != null) {
+                commit.withOperation(explicit);
+            }
+            write.write(GenericRow.of(1, 10));
+            ManifestCommittable committable =
+                    new ManifestCommittable(1L, null, write.prepareCommit());
+            committable.addProperty("source", "test");
+            ((TableCommitImpl) commit).commit(committable);
+            assertThat(committable.properties()).containsOnly(entry("source", "test"));
+        }
+        Snapshot compact = table.snapshotManager().latestSnapshot();
+        assertThat(compact.commitKind()).isEqualTo(Snapshot.CommitKind.COMPACT);
+        assertThat(compact.operation()).isEqualTo(explicit);
+        Snapshot first = table.snapshotManager().snapshot(compact.id() - 1);
+        assertThat(first.operation()).isEqualTo(explicit);
+        assertThat(first.properties()).containsOnly(entry("source", "test"));
+        if (overwrite) {
+            assertThat(compact.properties())
+                    .containsOnly(
+                            entry("source", "test"),
+                            entry(FileStoreCommit.LOOKUP_COMPACT_FROM_OVERWRITE, "true"));
+        } else {
+            assertThat(compact.changelogManifestList()).isNotNull();
+            assertThat(compact.properties()).isEqualTo(first.properties());
         }
     }
 

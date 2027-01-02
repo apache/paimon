@@ -426,7 +426,15 @@ public class SnapshotReaderImpl implements SnapshotReader {
     /** Get splits from {@link FileKind#ADD} files. */
     @Override
     public Plan read() {
-        FileStoreScan.Plan plan = scan.plan();
+        return toPlan(scan.plan());
+    }
+
+    /** Filter live files before bucket pruning and split generation. */
+    public Plan read(Filter<ManifestEntry> fileFilter) {
+        return toPlan(scan.plan(fileFilter));
+    }
+
+    private Plan toPlan(FileStoreScan.Plan plan) {
         @Nullable Snapshot snapshot = plan.snapshot();
 
         // A timestamp diff starting before the first snapshot reads only the end snapshot.

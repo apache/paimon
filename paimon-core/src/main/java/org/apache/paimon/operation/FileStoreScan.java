@@ -111,6 +111,9 @@ public interface FileStoreScan {
     /** Produce a {@link Plan}. */
     Plan plan();
 
+    /** Filter live files after resolving deletes and before bucket pruning. */
+    Plan plan(Filter<ManifestEntry> fileFilter);
+
     /**
      * Read {@link SimpleFileEntry}s, SimpleFileEntry only retains some critical information, so it
      * cannot perform filtering based on statistical information.
