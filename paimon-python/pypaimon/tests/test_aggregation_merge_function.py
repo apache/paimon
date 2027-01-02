@@ -26,6 +26,7 @@ separately in ``test_aggregation_e2e.py``.
 """
 
 import unittest
+from decimal import Decimal, localcontext
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
@@ -153,6 +154,23 @@ class AggregateMergeFunctionTest(unittest.TestCase):
                 result = mf.get_result()
                 self.assertEqual(_result_value(result), (6, None, None))
                 self.assertEqual(result.value_row_kind_byte, RowKind.INSERT.value)
+
+    def test_initial_decimal_sum_retract_preserves_low_digits(self):
+        mf = ReducerMergeFunctionWrapper(AggregateMergeFunction(
+            key_arity=1, value_arity=1,
+            field_aggregators=[_make_agg("sum", "DECIMAL(38,2)")],
+        ))
+        # Both operands fit the field but exceed the default decimal context.
+        before = Decimal("123456789012345678901234567890123456.78")
+        after = Decimal("123456789012345678901234567890123456.79")
+        with localcontext() as ctx:
+            ctx.prec = 28
+            for retract, add in ((RowKind.UPDATE_BEFORE, RowKind.UPDATE_AFTER), (RowKind.DELETE, RowKind.INSERT)):
+                with self.subTest(retract=retract):
+                    mf.reset()
+                    mf.add(_kv((1,), 100, retract, (before,)))
+                    mf.add(_kv((1,), 101, add, (after,)))
+                    self.assertEqual(_result_value(mf.get_result()), (Decimal("0.01"),))
 
     def test_reducer_wrapper_returns_single_retract_row_unchanged(self):
         # Like Java ReducerMergeFunctionWrapper: one record is not merged,
