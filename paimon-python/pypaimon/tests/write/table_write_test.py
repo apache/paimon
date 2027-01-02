@@ -2160,6 +2160,41 @@ class TableWriteTest(unittest.TestCase):
         actual = table_read.to_arrow(splits)
         self.assertEqual(expected, actual)
 
+    @parameterized.expand([('append', False), ('primary', True)])
+    def test_write_fixed_size_binary_to_avro(self, mode, primary_key):
+        arrow_schema = pa.schema([
+            pa.field('id', pa.int32(), nullable=False),
+            ('digest', pa.binary(3)),
+            ('code', pa.binary(2)),
+        ])
+        table_name = 'default.test_write_fixed_size_binary_' + mode
+        options = {'file.format': 'avro'}
+        if primary_key:
+            options['bucket'] = '1'
+        schema = Schema.from_pyarrow_schema(
+            arrow_schema, primary_keys=['id'] if primary_key else None, options=options)
+        self.catalog.create_table(table_name, schema, False)
+        table = self.catalog.get_table(table_name)
+        self.assertEqual([str(field.type) for field in table.fields[1:]], ['BINARY(3)', 'BINARY(2)'])
+
+        rows = [
+            {'id': 1, 'digest': b'abc', 'code': b'\x00\xff'},
+            {'id': 2, 'digest': None, 'code': b'ok'},
+            {'id': 3, 'digest': b'xyz', 'code': None},
+        ]
+        write_builder = table.new_batch_write_builder()
+        table_write = write_builder.new_write()
+        table_commit = write_builder.new_commit()
+        table_write.write_arrow(pa.Table.from_pylist(rows, schema=arrow_schema))
+        table_commit.commit(table_write.prepare_commit())
+        table_write.close()
+        table_commit.close()
+
+        read_builder = table.new_read_builder()
+        splits = read_builder.new_scan().plan().splits()
+        actual = read_builder.new_read().to_arrow(splits).sort_by('id')
+        self.assertEqual(actual.to_pylist(), rows)
+
     def test_rolling(self):
         pa_schema = pa.schema([('name', pa.string())])
         schema = Schema.from_pyarrow_schema(pa_schema, partition_keys=[])

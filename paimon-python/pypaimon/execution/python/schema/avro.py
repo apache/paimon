@@ -32,7 +32,8 @@ def to_avro_type(field_type, field_name, parent_name="record"):
         return "boolean"
     if pa.types.is_string(field_type) or pa.types.is_large_string(field_type):
         return "string"
-    if pa.types.is_binary(field_type) or pa.types.is_large_binary(field_type):
+    if (pa.types.is_binary(field_type) or pa.types.is_large_binary(field_type)
+            or pa.types.is_fixed_size_binary(field_type)):
         return "bytes"
     if pa.types.is_decimal(field_type):
         return {"type": "bytes", "logicalType": "decimal",

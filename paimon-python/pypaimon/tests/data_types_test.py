@@ -420,6 +420,14 @@ class DataTypesTest(unittest.TestCase):
         paimon_type = PyarrowFieldParser.to_paimon_type(pa.time32('ms'), nullable=True)
         self.assertEqual(paimon_type.type, "TIME(0)")
 
+    def test_avro_fixed_size_binary_maps_to_bytes(self):
+        # BINARY(n) is Avro bytes, like in Java's AvroSchemaConverter.
+        self.assertEqual(PyarrowFieldParser.to_avro_type(pa.binary(3), 'digest'), 'bytes')
+        nested = pa.struct([pa.field('digest', pa.binary(3)), pa.field('parts', pa.list_(pa.binary(2)))])
+        fields = PyarrowFieldParser.to_avro_type(nested, 'nested')['fields']
+        self.assertEqual([field['type'] for field in fields],
+                         [['null', 'bytes'], ['null', {'type': 'array', 'items': ['null', 'bytes']}]])
+
     def test_avro_timestamp_seconds_maps_and_roundtrips(self):
         import datetime
         import os
