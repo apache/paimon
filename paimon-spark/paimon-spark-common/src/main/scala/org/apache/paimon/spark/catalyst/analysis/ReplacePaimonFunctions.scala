@@ -22,7 +22,6 @@ import org.apache.paimon.spark.{BaseTable, DataConverter, SparkTable, SparkTypeU
 import org.apache.paimon.spark.catalog.SparkBaseCatalog
 import org.apache.paimon.spark.catalog.functions.PaimonFunctions
 import org.apache.paimon.spark.function.{BlobViewFieldIdSparkFunction, BlobViewSparkFunction, DescriptorToPresignedUrlFunction, ResolvedDescriptorToPresignedUrlFunction}
-import org.apache.paimon.spark.utils.CatalogUtils
 import org.apache.paimon.table.DataTable
 import org.apache.paimon.types.DataTypeRoot
 import org.apache.paimon.utils.{InternalRowUtils, TypeUtils}
@@ -32,12 +31,14 @@ import org.apache.spark.sql.catalyst.expressions.{ApplyFunctionExpression, Cast,
 import org.apache.spark.sql.catalyst.expressions.objects.Invoke
 import org.apache.spark.sql.catalyst.plans.logical.{AnalysisHelper, LogicalPlan}
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.connector.catalog.{CatalogPlugin, Identifier}
+import org.apache.spark.sql.connector.catalog.CatalogPlugin
 import org.apache.spark.sql.connector.catalog.PaimonCatalogImplicits._
 import org.apache.spark.sql.types.{BinaryType, DataType, DayTimeIntervalType, NullType, StringType}
 import org.apache.spark.unsafe.types.UTF8String
 
 import java.util.Locale
+
+import scala.collection.JavaConverters._
 
 object ReplacePaimonFunctions {
 
@@ -53,21 +54,22 @@ object ReplacePaimonFunctions {
     }
 
     val parts = spark.sessionState.sqlParser.parseMultipartIdentifier(sourceTable)
-    val identifier = parts.length match {
-      case 2 => Identifier.of(Array(parts.head), parts(1))
-      case 3 =>
-        if (!parts.head.equalsIgnoreCase(functionCatalog.name())) {
-          throw new UnsupportedOperationException(
-            s"Source table catalog '${parts.head}' must match function catalog " +
-              s"'${functionCatalog.name()}'.")
-        }
-        Identifier.of(Array(parts(1)), parts(2))
-      case _ =>
-        throw new UnsupportedOperationException(
-          "sourceTable must be database.table or catalog.database.table")
+    if (parts.size < 2) {
+      throw new UnsupportedOperationException(
+        "sourceTable must be database.table or catalog.database.table")
     }
-
-    val table = functionCatalog.asTableCatalog.loadTable(identifier)
+    // Preserve the case-insensitive owning catalog prefix accepted by this function.
+    val normalizedParts =
+      if (parts.size >= 3 && parts.head.equalsIgnoreCase(functionCatalog.name())) {
+        functionCatalog.name() +: parts.tail
+      } else parts
+    val resolved = SparkUtils.catalogAndIdentifier(spark, normalizedParts.asJava, functionCatalog)
+    if (resolved.catalog() != functionCatalog) {
+      throw new UnsupportedOperationException(
+        s"Source table catalog '${parts.head}' must match function catalog " +
+          s"'${functionCatalog.name()}'.")
+    }
+    val table = functionCatalog.asTableCatalog.loadTable(resolved.identifier())
     if (!table.isInstanceOf[SparkTable]) {
       throw new UnsupportedOperationException(s"$sourceTable is not a Paimon table")
     }
@@ -103,10 +105,9 @@ object ReplacePaimonFunctions {
         catalogAndIdentifier.catalog.asTableCatalog.loadTable(catalogAndIdentifier.identifier())
       assert(table.isInstanceOf[SparkTable])
       val sparkTable = table.asInstanceOf[SparkTable]
-      val paimonIdentifier =
-        CatalogUtils.toIdentifier(
-          catalogAndIdentifier.identifier(),
-          catalogAndIdentifier.catalog().name())
+      val paimonIdentifier = catalogAndIdentifier.catalog
+        .asInstanceOf[SparkBaseCatalog]
+        .toPaimonIdentifier(catalogAndIdentifier.identifier())
       if (!sparkTable.table.rowType().containsField(fieldName)) {
         throw new IllegalArgumentException(
           s"Cannot find blob field $fieldName in upstream table ${paimonIdentifier.getFullName}.")
@@ -119,8 +120,8 @@ object ReplacePaimonFunctions {
       }
 
       ApplyFunctionExpression(
-        new BlobViewFieldIdSparkFunction,
-        Seq(Literal(paimonIdentifier.getFullName), Literal(field.id()), rowId))
+        new BlobViewFieldIdSparkFunction(paimonIdentifier, field.id()),
+        Seq(rowId))
     }
   }
 }

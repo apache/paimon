@@ -18,12 +18,34 @@
 
 package org.apache.paimon.spark.procedure
 
+import org.apache.paimon.fs.Path
 import org.apache.paimon.operation.ListUnexistingFilesTest
 import org.apache.paimon.spark.PaimonSparkTestBase
 
 import java.util.UUID
 
 class RemoveUnexistingFilesProcedureTest extends PaimonSparkTestBase {
+
+  test("repair only the requested branch") {
+    withTable("orders") {
+      sql("CREATE TABLE orders (id INT, pt INT) USING paimon PARTITIONED BY (pt)")
+      sql("CALL sys.create_branch(table => 'test.orders', branch => 'dev')")
+      sql("INSERT INTO orders VALUES (1, 1)")
+      sql("INSERT INTO `orders$branch_dev` VALUES (2, 2)")
+      val table = loadTable("orders")
+      val files = table.fileIO().listStatus(new Path(table.location(), "pt=2/bucket-0"))
+      assert(files.length == 1)
+      assert(table.fileIO().delete(files.head.getPath, false))
+
+      val target = "test.`orders$branch_dev`"
+      val missing = sql(s"CALL sys.remove_unexisting_files(table => '$target', dry_run => true)")
+      val paths = missing.collect().map(row => new Path(row.getString(0)).toUri.getPath)
+      assert(paths.toList == List(files.head.getPath.toUri.getPath))
+      sql(s"CALL sys.remove_unexisting_files(table => '$target')")
+      assert(sql("SELECT * FROM `orders$branch_dev`").collect().isEmpty)
+      assert(sql("SELECT id FROM orders").collect().map(_.getInt(0)).toList == List(1))
+    }
+  }
 
   test("Paimon procedure: remove unexisting files on empty table") {
     spark.sql("CREATE DATABASE IF NOT EXISTS mydb")

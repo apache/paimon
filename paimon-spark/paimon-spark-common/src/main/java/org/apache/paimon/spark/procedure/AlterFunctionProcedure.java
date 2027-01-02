@@ -22,7 +22,6 @@ import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.function.FunctionChange;
 import org.apache.paimon.spark.catalog.WithPaimonCatalog;
-import org.apache.paimon.spark.utils.CatalogUtils;
 import org.apache.paimon.utils.JsonSerdeUtil;
 
 import org.apache.paimon.shade.guava30.com.google.common.collect.ImmutableList;
@@ -76,11 +75,11 @@ public class AlterFunctionProcedure extends BaseProcedure {
 
     @Override
     public InternalRow[] call(InternalRow args) {
-        Catalog paimonCatalog = ((WithPaimonCatalog) tableCatalog()).paimonCatalog();
-        String paimonCatalogName = ((WithPaimonCatalog) tableCatalog()).paimonCatalogName();
+        WithPaimonCatalog sparkCatalog = (WithPaimonCatalog) tableCatalog();
+        Catalog paimonCatalog = sparkCatalog.paimonCatalog();
         org.apache.spark.sql.connector.catalog.Identifier ident =
                 toIdentifier(args.getString(0), PARAMETERS[0].name());
-        Identifier function = CatalogUtils.toIdentifier(ident, paimonCatalogName);
+        Identifier function = sparkCatalog.toPaimonIdentifier(ident);
         FunctionChange functionChange =
                 JsonSerdeUtil.fromJson(args.getString(1), FunctionChange.class);
         try {

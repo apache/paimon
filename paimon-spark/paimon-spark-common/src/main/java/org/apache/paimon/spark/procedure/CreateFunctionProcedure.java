@@ -22,7 +22,6 @@ import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.function.FunctionImpl;
 import org.apache.paimon.spark.catalog.WithPaimonCatalog;
-import org.apache.paimon.spark.utils.CatalogUtils;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.utils.ParameterUtils;
 
@@ -89,11 +88,11 @@ public class CreateFunctionProcedure extends BaseProcedure {
 
     @Override
     public InternalRow[] call(InternalRow args) {
-        Catalog paimonCatalog = ((WithPaimonCatalog) tableCatalog()).paimonCatalog();
-        String paimonCatalogName = ((WithPaimonCatalog) tableCatalog()).paimonCatalogName();
+        WithPaimonCatalog sparkCatalog = (WithPaimonCatalog) tableCatalog();
+        Catalog paimonCatalog = sparkCatalog.paimonCatalog();
         org.apache.spark.sql.connector.catalog.Identifier ident =
                 toIdentifier(args.getString(0), PARAMETERS[0].name());
-        Identifier function = CatalogUtils.toIdentifier(ident, paimonCatalogName);
+        Identifier function = sparkCatalog.toPaimonIdentifier(ident);
         List<DataField> inputParams = getDataFieldsFromArguments(1, args);
         List<DataField> returnParams = getDataFieldsFromArguments(2, args);
         boolean deterministic = args.isNullAt(3) ? true : args.getBoolean(3);

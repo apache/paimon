@@ -30,7 +30,6 @@ import org.apache.paimon.spark.copy.CopyFilesCommitOperator;
 import org.apache.paimon.spark.copy.CopySchemaOperator;
 import org.apache.paimon.spark.copy.ListDataFilesOperator;
 import org.apache.paimon.spark.copy.ListIndexFilesOperator;
-import org.apache.paimon.spark.utils.CatalogUtils;
 import org.apache.paimon.spark.utils.SparkProcedureUtils;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
@@ -103,8 +102,7 @@ public class CopyFilesProcedure extends BaseProcedure {
         SparkBaseCatalog sourceCatalog = (SparkBaseCatalog) sourceCatalogAndIdentifier.catalog();
         Catalog sourcePaimonCatalog = sourceCatalog.paimonCatalog();
         Identifier sourceTableIdentifier =
-                CatalogUtils.toIdentifier(
-                        sourceCatalogAndIdentifier.identifier(), sourceCatalog.paimonCatalogName());
+                sourceCatalog.toPaimonIdentifier(sourceCatalogAndIdentifier.identifier());
 
         // 2. get target catalog and identifier
         SparkUtils.CatalogAndIdentifier targetCatalogIdentifier =
@@ -116,8 +114,7 @@ public class CopyFilesProcedure extends BaseProcedure {
         SparkBaseCatalog targetCatalog = (SparkBaseCatalog) targetCatalogIdentifier.catalog();
         Catalog targetPaimonCatalog = targetCatalog.paimonCatalog();
         Identifier targetTableIdentifier =
-                CatalogUtils.toIdentifier(
-                        targetCatalogIdentifier.identifier(), targetCatalog.paimonCatalogName());
+                targetCatalog.toPaimonIdentifier(targetCatalogIdentifier.identifier());
 
         // 3. get partition predicate
         String where = args.isNullAt(2) ? null : args.getString(2);

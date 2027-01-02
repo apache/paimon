@@ -23,7 +23,6 @@ import org.apache.paimon.spark.SparkTable
 import org.apache.paimon.spark.catalog.SparkBaseCatalog
 import org.apache.paimon.spark.leafnode.PaimonLeafV2CommandExec
 import org.apache.paimon.spark.util.PartitionStatisticsDisplay
-import org.apache.paimon.spark.utils.CatalogUtils.{checkNamespace, toIdentifier}
 
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.catalog.{CatalogStatistics, CatalogStorageFormat, CatalogTablePartition}
@@ -81,14 +80,14 @@ case class PaimonDescribeTableExec(
   }
 
   private def describeFormattedDetailedPartitionInfo(rows: ArrayBuffer[InternalRow]): Unit = {
-    checkNamespace(identifier.namespace(), catalog.name())
+    val tableId = catalog.toPaimonIdentifier(identifier)
     rows += emptyRow()
     rows += toCatalystRow("# Detailed Partition Information", "", "")
-    rows += toCatalystRow("Database", identifier.namespace().head, "")
+    rows += toCatalystRow("Database", tableId.getDatabaseName, "")
     rows += toCatalystRow("Table", identifier.name(), "")
     val partition = catalog
       .paimonCatalog()
-      .listPartitions(toIdentifier(identifier, catalog.name()))
+      .listPartitions(tableId)
       .asScala
       .filter(_.spec().asScala == partitionSpec)
     if (partition.size != 1) {

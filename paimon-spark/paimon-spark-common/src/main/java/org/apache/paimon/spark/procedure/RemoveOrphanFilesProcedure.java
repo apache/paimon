@@ -105,7 +105,6 @@ public class RemoveOrphanFilesProcedure extends BaseProcedure {
 
     @Override
     public InternalRow[] call(InternalRow args) {
-        org.apache.paimon.catalog.Identifier identifier;
         String tableId = args.getString(0);
         String olderThan = args.isNullAt(1) ? null : args.getString(1);
         boolean dryRun = !args.isNullAt(2) && args.getBoolean(2);
@@ -116,16 +115,13 @@ public class RemoveOrphanFilesProcedure extends BaseProcedure {
                 "Cannot handle an empty tableId for argument %s",
                 PARAMETERS[0].name());
 
-        if (tableId.endsWith(".*")) {
-            identifier = org.apache.paimon.catalog.Identifier.fromString(tableId);
-        } else {
-            identifier =
-                    org.apache.paimon.catalog.Identifier.fromString(
-                            toIdentifier(args.getString(0), PARAMETERS[0].name()).toString());
-        }
+        WithPaimonCatalog sparkCatalog = (WithPaimonCatalog) tableCatalog();
+        org.apache.paimon.catalog.Identifier identifier =
+                sparkCatalog.toPaimonIdentifier(
+                        toIdentifierOrWildcard(tableId, PARAMETERS[0].name()));
         LOG.info("identifier is {}.", identifier);
 
-        Catalog catalog = ((WithPaimonCatalog) tableCatalog()).paimonCatalog();
+        Catalog catalog = sparkCatalog.paimonCatalog();
         String mode = args.isNullAt(4) ? "DISTRIBUTED" : args.getString(4);
         Predicate partitionFilter = null;
         if (!args.isNullAt(5)) {

@@ -19,10 +19,27 @@
 package org.apache.paimon.spark.catalog;
 
 import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.spark.utils.CatalogUtils;
+
+import org.apache.spark.sql.connector.catalog.Identifier;
 
 /** With paimon catalog. */
 public interface WithPaimonCatalog {
     Catalog paimonCatalog();
 
     String paimonCatalogName();
+
+    default String getDatabaseNameFromNamespace(String[] namespace) {
+        CatalogUtils.checkNamespace(namespace, paimonCatalogName());
+        return namespace[0];
+    }
+
+    default org.apache.paimon.catalog.Identifier parseIdentifier(String fullName) {
+        return org.apache.paimon.catalog.Identifier.fromString(fullName);
+    }
+
+    default org.apache.paimon.catalog.Identifier toPaimonIdentifier(Identifier ident) {
+        return org.apache.paimon.catalog.Identifier.create(
+                getDatabaseNameFromNamespace(ident.namespace()), ident.name());
+    }
 }

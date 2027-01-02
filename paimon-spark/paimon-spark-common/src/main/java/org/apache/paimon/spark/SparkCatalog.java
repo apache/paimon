@@ -1144,8 +1144,4 @@ public class SparkCatalog extends SparkBaseCatalog
                     "Change is not supported: " + change.getClass());
         }
     }
-
-    private String getDatabaseNameFromNamespace(String[] namespace) {
-        return namespace[0];
-    }
 }
