@@ -24,6 +24,7 @@ from pyarrow import RecordBatch
 
 from pypaimon.common.file_io import FileIO
 from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.schema.avro import contains_map, from_avro_value
 from pypaimon.schema.data_types import DataField, PyarrowFieldParser
 from pypaimon.execution.python.utils.arrow_utils import zero_column_batch
 
@@ -83,6 +84,10 @@ class FormatAvroReader(RecordBatchReader):
             # No more records in the file: this is the only real end-of-input.
             if records_in_batch == 0:
                 return None
+            for field in self._schema:
+                if contains_map(field.type):
+                    pydict_data[field.name] = [
+                        from_avro_value(value, field.type) for value in pydict_data[field.name]]
             if not self._schema:
                 batch = zero_column_batch(records_in_batch, self._schema.metadata)
                 if self._push_down_predicate is None:

@@ -20,6 +20,10 @@
 import pyarrow as pa
 
 
+def _is_string(field_type):
+    return pa.types.is_string(field_type) or pa.types.is_large_string(field_type)
+
+
 def to_avro_type(field_type, field_name, parent_name="record"):
     if pa.types.is_integer(field_type):
         signed = pa.types.is_signed_integer(field_type)
@@ -30,7 +34,7 @@ def to_avro_type(field_type, field_name, parent_name="record"):
         return "double"
     if pa.types.is_boolean(field_type):
         return "boolean"
-    if pa.types.is_string(field_type) or pa.types.is_large_string(field_type):
+    if _is_string(field_type):
         return "string"
     if pa.types.is_binary(field_type) or pa.types.is_large_binary(field_type):
         return "bytes"
@@ -51,10 +55,23 @@ def to_avro_type(field_type, field_name, parent_name="record"):
     if (pa.types.is_fixed_size_list(field_type) or pa.types.is_list(field_type)
             or pa.types.is_large_list(field_type)):
         element = field_type.value_field
-        items = to_avro_type(element.type, element.name, parent_name)
+        # Only records use the element name. Name maps after the field, like Java, so that
+        # the entry records of sibling arrays differ.
+        element_name = element.name if pa.types.is_struct(element.type) else field_name
+        items = to_avro_type(element.type, element_name, parent_name)
         if element.nullable and not pa.types.is_fixed_size_list(field_type):
             items = ["null", items]
         return {"type": "array", "items": items}
+    if pa.types.is_map(field_type):
+        value = field_type.item_field
+        if _is_string(field_type.key_type):
+            values = to_avro_type(value.type, field_name, parent_name)
+            return {"type": "map", "values": ["null", values] if value.nullable else values}
+        # Avro maps only have string keys. Like Java, store other keys as an array of entries.
+        entry = pa.schema([pa.field("key", field_type.key_type, nullable=False),
+                           pa.field("value", value.type, nullable=value.nullable)])
+        return {"type": "array", "logicalType": "map",
+                "items": to_avro_schema(entry, name=f"{parent_name}_{field_name}")}
     if pa.types.is_struct(field_type):
         return to_avro_schema(field_type, name=f"{parent_name}_{field_name}")
     raise ValueError(f"Unsupported pyarrow type for Avro conversion: {field_type}")
@@ -66,3 +83,47 @@ def to_avro_schema(pyarrow_schema, name="record", namespace="org.apache.paimon.a
         avro_type = to_avro_type(field.type, field.name, name)
         fields.append({"name": field.name, "type": ["null", avro_type] if field.nullable else avro_type})
     return {"type": "record", "name": name, "namespace": namespace, "fields": fields}
+
+
+def contains_map(field_type):
+    if pa.types.is_map(field_type):
+        return True
+    if pa.types.is_struct(field_type):
+        return any(contains_map(field.type) for field in field_type)
+    if (pa.types.is_fixed_size_list(field_type) or pa.types.is_list(field_type)
+            or pa.types.is_large_list(field_type)):
+        return contains_map(field_type.value_type)
+    return False
+
+
+def to_avro_value(value, field_type):
+    """Convert PyArrow's list of key/value tuples for each map to the shape of ``to_avro_type``."""
+    if value is None or not contains_map(field_type):
+        return value
+    if pa.types.is_struct(field_type):
+        return {field.name: to_avro_value(value[field.name], field.type) for field in field_type}
+    if not pa.types.is_map(field_type):
+        return [to_avro_value(element, field_type.value_type) for element in value]
+
+    entries = [(to_avro_value(key, field_type.key_type), to_avro_value(item, field_type.item_type))
+               for key, item in value]
+    if not _is_string(field_type.key_type):
+        return [{"key": key, "value": item} for key, item in entries]
+    result = dict(entries)
+    if len(result) != len(entries):
+        raise ValueError("Cannot write a MAP with duplicate keys to Avro.")
+    return result
+
+
+def from_avro_value(value, field_type):
+    """Turn maps read from Avro back into key/value tuples. Older PyArrow cannot convert a dict to a map."""
+    if value is None or not contains_map(field_type):
+        return value
+    if pa.types.is_struct(field_type):
+        return {field.name: from_avro_value(value.get(field.name), field.type) for field in field_type}
+    if not pa.types.is_map(field_type):
+        return [from_avro_value(element, field_type.value_type) for element in value]
+
+    entries = value.items() if isinstance(value, dict) else ((entry["key"], entry["value"]) for entry in value)
+    return [(from_avro_value(key, field_type.key_type), from_avro_value(item, field_type.item_type))
+            for key, item in entries]

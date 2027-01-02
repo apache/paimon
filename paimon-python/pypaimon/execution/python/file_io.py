@@ -533,8 +533,8 @@ class PythonFileIO(FileIO):
     def write_avro(self, path: str, data: pyarrow.Table, avro_schema=None,
                    compression: str = 'zstd', zstd_level: int = 1, **kwargs):
         import fastavro
+        from pypaimon.execution.python.schema.avro import contains_map, to_avro_schema, to_avro_value
         if avro_schema is None:
-            from pypaimon.execution.python.schema.avro import to_avro_schema
             avro_schema = to_avro_schema(data.schema)
 
         codec = compression.lower()
@@ -548,6 +548,9 @@ class PythonFileIO(FileIO):
             kwargs['codec_compression_level'] = zstd_level
 
         columns = data.to_pydict()
+        for field in data.schema:
+            if contains_map(field.type):
+                columns[field.name] = [to_avro_value(value, field.type) for value in columns[field.name]]
         records = ({name: normalize_naive_datetimes(values[i]) for name, values in columns.items()}
                    for i in range(data.num_rows))
         with self.new_output_stream(path) as stream:
