@@ -19,6 +19,7 @@
 package org.apache.paimon.table.system;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.CoreOptions.MergeEngine;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
@@ -67,6 +68,8 @@ import java.util.Set;
 import java.util.function.Function;
 
 import static org.apache.paimon.catalog.Identifier.SYSTEM_TABLE_SPLITTER;
+import static org.apache.paimon.mergetree.compact.PartialUpdateMergeFunction.isSequenceGroupOption;
+import static org.apache.paimon.mergetree.compact.PartialUpdateMergeFunction.sequenceGroupOrderingFields;
 
 /** A {@link Table} for showing Aggregation of table. */
 public class AggregationFieldsTable implements ReadonlyTable {
@@ -74,6 +77,21 @@ public class AggregationFieldsTable implements ReadonlyTable {
     private static final long serialVersionUID = 1L;
 
     public static final String AGGREGATION_FIELDS = "aggregation_fields";
+
+    private static final List<String> AGGREGATION_OPTION_SUFFIXES =
+            Arrays.asList(
+                    "." + CoreOptions.AGG_FUNCTION,
+                    "." + CoreOptions.IGNORE_RETRACT,
+                    "." + CoreOptions.SUM_FAIL_ON_OVERFLOW,
+                    "." + CoreOptions.PRODUCT_FAIL_ON_OVERFLOW,
+                    "." + CoreOptions.DISTINCT,
+                    "." + CoreOptions.COUNT_LIMIT,
+                    "." + CoreOptions.NESTED_KEY,
+                    "." + CoreOptions.NESTED_SEQUENCE_FIELD,
+                    "." + CoreOptions.NESTED_KEY_NULL_STRATEGY,
+                    "." + CoreOptions.LIST_AGG_DELIMITER,
+                    "." + CoreOptions.MERGE_MAP_TS_FIELD,
+                    "." + CoreOptions.MERGE_MAP_OVERWRITE_ON_EQUAL_TS);
 
     public static final RowType TABLE_TYPE =
             new RowType(
@@ -279,9 +297,12 @@ public class AggregationFieldsTable implements ReadonlyTable {
                 }
             }
 
-            Multimap<String, String> function = extractFieldMultimap(options, Map.Entry::getValue);
+            Set<String> fields = new HashSet<>(schema.fieldNames());
+            Set<String> defaultFields = defaultAggregateFields(schema);
+            Multimap<String, String> function =
+                    extractFieldMultimap(options, fields, defaultFields, Map.Entry::getValue);
             Multimap<String, String> functionOptions =
-                    extractFieldMultimap(options, Map.Entry::getKey);
+                    extractFieldMultimap(options, fields, defaultFields, Map.Entry::getKey);
             List<InternalRow> internalRows = new ArrayList<>();
 
             GenericRow genericRow;
@@ -300,19 +321,93 @@ public class AggregationFieldsTable implements ReadonlyTable {
         }
     }
 
+    private static Set<String> defaultAggregateFields(TableSchema schema) {
+        if (!schema.options().containsKey(CoreOptions.FIELDS_DEFAULT_AGG_FUNC.key())) {
+            return Collections.emptySet();
+        }
+
+        Set<String> fields = new HashSet<>(schema.fieldNames());
+        fields.removeAll(schema.primaryKeys());
+        // Each merge engine handles its ordering fields separately from value aggregation.
+        CoreOptions options = CoreOptions.fromMap(schema.options());
+        if (options.mergeEngine() == MergeEngine.AGGREGATE) {
+            fields.removeAll(options.sequenceField());
+        } else if (options.mergeEngine() == MergeEngine.PARTIAL_UPDATE) {
+            for (String key : schema.options().keySet()) {
+                if (isSequenceGroupOption(key)) {
+                    fields.removeAll(sequenceGroupOrderingFields(key));
+                }
+            }
+        }
+        return fields;
+    }
+
     protected static Multimap<String, String> extractFieldMultimap(
             Map<String, String> inputMap,
+            Function<Map.Entry<String, String>, String> contentSelector) {
+        return extractFieldMultimap(
+                inputMap, Collections.emptySet(), Collections.emptySet(), contentSelector);
+    }
+
+    private static Multimap<String, String> extractFieldMultimap(
+            Map<String, String> inputMap,
+            Set<String> fields,
+            Set<String> defaultFields,
             Function<Map.Entry<String, String>, String> contentSelector) {
         Multimap<String, String> fieldMultimap = ArrayListMultimap.create();
 
         for (Map.Entry<String, String> entry : inputMap.entrySet()) {
             String[] keys = entry.getKey().split("\\.");
-            if (keys.length > 2 && keys[0].equals("fields")) {
-                String fieldKey = keys[1];
+            if (keys.length > 2 && keys[0].equals(CoreOptions.FIELDS_PREFIX)) {
+                String fieldKey =
+                        keys.length == 3
+                                ? keys[1]
+                                : fieldName(
+                                        entry.getKey(), keys[1], fields, defaultFields, inputMap);
                 String content = contentSelector.apply(entry);
                 fieldMultimap.put(fieldKey, content);
             }
         }
         return fieldMultimap;
+    }
+
+    private static String fieldName(
+            String key,
+            String firstSegment,
+            Set<String> fields,
+            Set<String> defaultFields,
+            Map<String, String> options) {
+        // Both the column name and the option (e.g. sum.fail-on-overflow) can contain dots.
+        String path = key.substring(CoreOptions.FIELDS_PREFIX.length() + 1);
+        for (String suffix : AGGREGATION_OPTION_SUFFIXES) {
+            if (path.endsWith(suffix)) {
+                String column = path.substring(0, path.length() - suffix.length());
+                // A dropped column can leave its own function and parameters behind.
+                if (fields.contains(column) || options.containsKey(aggregateFunctionKey(column))) {
+                    return column;
+                }
+
+                // Custom options can be nested, e.g. amount.usd.custom.inputs.distinct.
+                // Prefer the longest field whose function matches the namespace.
+                for (int dot = column.lastIndexOf('.');
+                        dot > firstSegment.length();
+                        dot = column.lastIndexOf('.', dot - 1)) {
+                    String field = column.substring(0, dot);
+                    String function = options.get(aggregateFunctionKey(field));
+                    if (function == null && defaultFields.contains(field)) {
+                        function = options.get(CoreOptions.FIELDS_DEFAULT_AGG_FUNC.key());
+                    }
+                    if (function != null && path.startsWith(function + ".", dot + 1)) {
+                        return field;
+                    }
+                }
+                return firstSegment;
+            }
+        }
+        return firstSegment;
+    }
+
+    private static String aggregateFunctionKey(String field) {
+        return CoreOptions.FIELDS_PREFIX + "." + field + "." + CoreOptions.AGG_FUNCTION;
     }
 }
