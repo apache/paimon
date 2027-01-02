@@ -129,8 +129,10 @@ def _scalar_rows(dataset, read, splits, files, key):
     from pypaimon.execution.python.read.reader.format_pyarrow_reader import (
         _DecodedRowGroupCache, _FileFormatDatasetCache)
 
+    # _batch_field_supported already restricts arrays to integer elements.
     if len(read.read_type) > 8 or any(
-            not isinstance(f.type, AtomicType) or f.type.type not in ('INT', 'BIGINT')
+            not isinstance(f.type, ArrayType)
+            and (not isinstance(f.type, AtomicType) or f.type.type not in ('INT', 'BIGINT'))
             for f in read.read_type):
         return read.to_arrow(splits, blob_parallelism=dataset._blob_parallelism).to_pylist()
 
@@ -140,9 +142,12 @@ def _scalar_rows(dataset, read, splits, files, key):
         from pypaimon.execution.python.common import range_read_session
 
         size = 8 * 1024 * 1024
-        # Never widen a restricted split to read an entire file.
-        whole_files = all(type(s) is DataSplit and all(f.row_count <= 8192 for f in s.files)
-                          for s in dataset._row_id_index.splits)
+        # Row counts cannot bound variable-length arrays. As with restricted
+        # splits, only cache the row groups touched by the request.
+        has_arrays = any(isinstance(f.type, ArrayType) for f in read.read_type)
+        whole_files = not has_arrays and all(
+            type(s) is DataSplit and all(f.row_count <= 8192 for f in s.files)
+            for s in dataset._row_id_index.splits)
         with range_read_session.SESSION_INIT_LOCK:
             if dataset._scalar_cache is None:
                 dataset._scalar_cache = (_FileFormatDatasetCache(size) if whole_files

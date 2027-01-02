@@ -995,6 +995,7 @@ class TorchReadTest(unittest.TestCase):
             self.assertFalse(_batch_field_supported(ArrayType(True, element)))
 
     def test_torch_integer_labels_with_blob(self):
+        from pypaimon.execution.python.read.reader.format_pyarrow_reader import FormatPyArrowReader
         from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, PyarrowFieldParser
 
         catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
@@ -1020,11 +1021,17 @@ class TorchReadTest(unittest.TestCase):
         ds = builder.new_read().to_torch(builder.new_scan().plan().splits())
         self.addCleanup(ds.close)
         ids = [3, 0, 1, 3, 2]
-        with patch.object(ds, '_read_batch', side_effect=AssertionError('unexpected generic read')):
+        decode = FormatPyArrowReader._read_parquet_row_group_batches
+        with patch.object(ds, '_read_batch', side_effect=AssertionError('unexpected generic read')), \
+                patch.object(FormatPyArrowReader, '_read_parquet_row_group_batches',
+                             autospec=True, side_effect=decode) as groups:
             values = ds.__getitems__(ids)
-        self.assertEqual([expected[i] for i in ids], values)
-        values[0]['labels'].append(4)
-        self.assertEqual([7, 17], values[3]['labels'])
+            self.assertEqual([expected[i] for i in ids], values)
+            values[0]['labels'].append(4)
+            self.assertEqual([7, 17], values[3]['labels'])
+            self.assertEqual([expected[3]], ds.__getitems__([3]))
+            self.assertEqual(1, groups.call_count)
+        self.assertIsNone(pickle.loads(pickle.dumps(ds))._scalar_cache)
 
     def test_map_demand_reads_requested_blobs_only(self):
         from pypaimon.common.file_io import pread
