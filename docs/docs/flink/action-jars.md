@@ -411,11 +411,12 @@ Run the following command to submit a 'drop_partition' job for the table.
     --warehouse <warehouse-path> \
     --database <database-name> \
     --table <table-name> \
-    [--partition <partition_spec> [--partition <partition_spec> ...]] \
+    --partition <partition_spec> [--partition <partition_spec> ...] \
     [--catalog_conf <paimon-catalog-conf> [--catalog_conf <paimon-catalog-conf> ...]]
 
 ```
 
+`--partition` is required; repeat `--partition` to drop multiple partitions in the same job.
 Use comma-separated partition fields, for example `dt=2026-09-01,hh=10`.
 
 For more information of 'drop_partition', see
@@ -489,7 +490,7 @@ submitting them as jobs. For example,
     --warehouse <warehouse-path> \
     --database <database-name> \
     --table <table-name> \
-    [--partition <partition_spec> [--partition <partition_spec> ...]] \
+    --partition <partition_spec> [--partition <partition_spec> ...] \
+    --force_start_flink_job true \
     [--catalog_conf <paimon-catalog-conf> [--catalog_conf <paimon-catalog-conf> ...]]
-    --force_start_flink_job true
 ```
