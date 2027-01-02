@@ -673,9 +673,10 @@ that call only. Ordinary reads on the same scan keep their projection.
 Each backend obtains the authorization for its own scan. Both readers expose
 `to_iterator(splits)`, `to_arrow(splits)` and `to_arrow_batch_reader(splits)`.
 Both Arrow methods accept `parallelism` and `blob_parallelism` as keyword arguments.
-Worker factories rebuild the native scan or reader from the captured request.
-The SDK restores scan selectors and binds the framework methods supplied by
-each PyPaimon reader context.
+`NativeScanContext` and `NativeReadContext` implement the SDK's `ScanContext`
+and `ReadContext` protocols. They rebuild a native scan or reader on a worker
+from the captured request. The SDK restores scan selectors and binds the
+framework methods supplied by each reader context.
 Restoring or closing either stream scan invalidates any
 in-flight plan. A closed scan cannot be reopened.
 

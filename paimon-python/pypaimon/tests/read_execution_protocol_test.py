@@ -150,10 +150,17 @@ def test_arrow_concurrency_is_keyword_only(tmp_path, native):
 
 def test_native_read_and_scan_reuse_sdk_handles(tmp_path):
     import pypaimon_rust as sdk
+    from pypaimon.execution.native.read import NativeReadContext, NativeScanContext
+
     builder = _table(tmp_path, native=True).new_read_builder()
     scan, read = builder.new_scan(), builder.new_read()
     assert type(scan) is sdk.TableScan
     assert type(read) is sdk.TableRead
+    scan_context = scan.__reduce__()[0]
+    assert type(scan_context) is NativeScanContext
+    assert isinstance(scan_context, sdk.ScanContext)
+    assert type(read._read_options) is NativeReadContext
+    assert isinstance(read._read_options, sdk.ReadContext)
     assert read.to_arrow(scan.plan())['id'].to_pylist() == [1, 2, 3]
     assert scan.with_shard(0, 2) is scan
     short = copy_reader(read, limit=1)

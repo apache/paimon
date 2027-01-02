@@ -17,6 +17,8 @@
 
 """Attach Python row and framework conversions to the SDK reader."""
 
+from typing import Any, Callable, Mapping
+
 from pypaimon.common.read_projection import output_fields, output_schema
 from pypaimon.common.read_support import ReadOptions
 from pypaimon.execution.native.schema import arrow_schema
@@ -29,10 +31,10 @@ def to_ray(read, splits, **options):
     return to_ray(read, splits, **options)
 
 
-class _ReadContext(ReadOptions):
+class NativeReadContext(ReadOptions):
     """Portable reader inputs and conversions for Python-specific output types."""
 
-    reader_methods = {"to_torch": TorchReadMixin.to_torch, "to_ray": to_ray}
+    reader_methods: Mapping[str, Callable[..., Any]] = {"to_torch": TorchReadMixin.to_torch, "to_ray": to_ray}
 
     @property
     def fields(self):
@@ -61,5 +63,5 @@ class _ReadContext(ReadOptions):
 
 
 def new_reader(*args, **kwargs):
-    context = _ReadContext(*args, **kwargs)
+    context = NativeReadContext(*args, **kwargs)
     return context()

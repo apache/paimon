@@ -27,7 +27,7 @@ from pypaimon.execution.native.read.plan import FrameReader as frame_reader
 from pypaimon.execution.native.read.split_adapter import read_split
 from pypaimon.execution.native.read.system_table import (
     RustSystemTable as load_system_table, read_system_table, system_table_type)
-from pypaimon.execution.native.read.table_read import new_reader
+from pypaimon.execution.native.read.table_read import NativeReadContext, new_reader
 from pypaimon.execution.native.schema import arrow_schema as schema_for_fields
 from pypaimon.execution.native.table import new_read_builder
 
@@ -36,7 +36,8 @@ if TYPE_CHECKING:
     from pypaimon.execution.native.rust_table import RustTable
     from pypaimon.schema.data_types import DataField
 
-__all__ = ['NativeReadBuilder', 'NativeStreamReadBuilder', 'torch', 'frame_reader', 'read_split',
+__all__ = ['NativeReadBuilder', 'NativeStreamReadBuilder', 'NativeScanContext', 'NativeReadContext',
+           'torch', 'frame_reader', 'read_split',
            'load_system_table', 'read_system_table', 'system_table_type', 'schema_for_fields']
 
 reader_type = new_reader
@@ -44,7 +45,7 @@ blob_as_descriptor = False
 
 
 @dataclass(frozen=True)
-class _ScanContext:
+class NativeScanContext:
     """Capture only the planning inputs. The SDK owns the mutable scan selectors."""
 
     table: "RustTable"
@@ -74,8 +75,9 @@ class _ScanContext:
 
 class NativeReadBuilder(ReadBuilder):
     def new_scan(self):
-        context = _ScanContext(self.table, self._validated_filter(), self._read_type, self._partition_filter,
-                               self._limit, self._update_read)
+        context = NativeScanContext(
+            self.table, self._validated_filter(), self._read_type,
+            self._partition_filter, self._limit, self._update_read)
         return context(self._row_ranges)
 
     def with_filter(self, predicate):
