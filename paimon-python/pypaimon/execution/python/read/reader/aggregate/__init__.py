@@ -79,6 +79,15 @@ def create_field_aggregator(
         )
     aggregator = factory(field_type, field_name, options)
     if options is not None and field_option(options, field_name, 'ignore-retract', bool, False):
+        from pypaimon.execution.python.common import table_options as py_options
+        if py_options.aggregation_remove_record_on_delete(options):
+            raise ValueError(
+                "{} and fields.{}.ignore-retract have conflicting behavior so should not be "
+                "enabled at the same time.".format(
+                    py_options.AGGREGATION_REMOVE_RECORD_ON_DELETE.key(),
+                    field_name,
+                )
+            )
         return FieldIgnoreRetractAgg(aggregator)
     return aggregator
 

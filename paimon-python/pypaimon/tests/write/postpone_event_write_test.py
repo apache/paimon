@@ -124,6 +124,23 @@ def test_python_postpone_accepts_aggregation_retract(tmp_path):
 
 
 @pytest.mark.python_only
+def test_python_postpone_aggregation_remove_record_on_delete(tmp_path):
+    table, schema = make_table(tmp_path, {
+        'merge-engine': 'aggregation', 'rowkind.field': 'op',
+        'fields.v.aggregate-function': 'min',
+        'aggregation.remove-record-on-delete': 'true'})
+    writer = table.new_batch_write_builder().new_write()
+    try:
+        writer.write_arrow(pa.table({'id': [1, 1], 'v': [5, 5], 'op': ['+I', '-D']}, schema=schema))
+        rows = stored_rows(table, writer.prepare_commit())
+        assert [(row['id'], row['v'], row['_VALUE_KIND']) for row in rows] == [(1, 5, 0), (1, 5, 3)]
+        with pytest.raises(NotImplementedError, match='retract'):
+            writer.write_arrow(pa.table({'id': [2], 'v': [1], 'op': ['-U']}, schema=schema))
+    finally:
+        writer.close()
+
+
+@pytest.mark.python_only
 def test_python_postpone_checkpoints_do_not_repeat_prepared_files(tmp_path):
     table, schema = make_table(tmp_path, {'target-file-row-num': '2', 'rowkind.field': 'op'})
     writer = table.new_stream_write_builder().new_write()

@@ -34,8 +34,15 @@ import pyarrow as pa
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
+from pypaimon.execution.python.read.reader.aggregate import create_field_aggregator
+from pypaimon.execution.python.read.reader.aggregation_merge_function import AggregateMergeFunction
 from pypaimon.execution.python.read.reader.deduplicate_merge_function import (DeduplicateMergeFunction)
 from pypaimon.execution.python.read.reader.partial_update_merge_function import (PartialUpdateMergeFunction)
+from pypaimon.execution.python.read.reader.reducer_merge_function_wrapper import (
+    ReducerMergeFunctionWrapper,
+)
+from pypaimon.schema.data_types import AtomicType
+from pypaimon.table.row.row_kind import RowKind
 from pypaimon.execution.python.write.writer.key_value_data_writer import KeyValueDataWriter
 from pypaimon.execution.python.write.writer.write_buffer import WriteBuffer
 
@@ -421,6 +428,293 @@ class WriteMergeBufferTest(unittest.TestCase):
         flushed_ids = [r['id'] for c in writer.written_chunks
                        for r in c.to_pylist()]
         self.assertEqual(sorted(flushed_ids), [r['id'] for r in rows])
+
+    def test_aggregation_delete_then_reinsert_splits_reset_stage_and_retries(self):
+        schema = pa.schema([
+            pa.field('_KEY_id', pa.int64(), nullable=False),
+            pa.field('_SEQUENCE_NUMBER', pa.int64(), nullable=False),
+            pa.field('_VALUE_KIND', pa.int8(), nullable=False),
+            pa.field('id', pa.int64(), nullable=False),
+            pa.field('total', pa.int64()),
+        ])
+        options = CoreOptions(Options({'aggregation.remove-record-on-delete': 'true'}))
+        mf = ReducerMergeFunctionWrapper(AggregateMergeFunction(
+            key_arity=1,
+            value_arity=2,
+            field_aggregators=[
+                create_field_aggregator(AtomicType('BIGINT'), 'id', 'primary_key', options=options),
+                create_field_aggregator(AtomicType('BIGINT'), 'total', 'sum', options=options),
+            ],
+            remove_record_on_delete=True,
+        ))
+
+        class _FailOnSecondStage(_Harness):
+            failed = False
+
+            def _write_data_to_file(self, chunk):
+                if not self.failed and len(self.written_chunks) == 1:
+                    self.failed = True
+                    raise IOError('transient storage failure')
+                super()._write_data_to_file(chunk)
+
+        writer = _FailOnSecondStage(mf)
+        data = pa.Table.from_pylist([
+            {'_KEY_id': 1, '_SEQUENCE_NUMBER': 1, '_VALUE_KIND': RowKind.DELETE.value,
+             'id': 1, 'total': 10},
+            {'_KEY_id': 1, '_SEQUENCE_NUMBER': 2, '_VALUE_KIND': RowKind.INSERT.value,
+             'id': 1, 'total': 3},
+            {'_KEY_id': 2, '_SEQUENCE_NUMBER': 3, '_VALUE_KIND': RowKind.INSERT.value,
+             'id': 2, 'total': 20},
+        ], schema=schema)
+        writer._buffer.append(data)
+
+        with self.assertRaises(IOError):
+            writer._flush_all()
+
+        self.assertEqual(len(writer.written_chunks), 1)
+        self.assertEqual(
+            writer.written_chunks[0].to_pylist(),
+            [{'_KEY_id': 1, '_SEQUENCE_NUMBER': 1, '_VALUE_KIND': RowKind.DELETE.value,
+              'id': 1, 'total': 10}],
+        )
+        self.assertEqual(writer._buffer.num_rows, 2)
+
+        writer._flush_all()
+        self.assertTrue(writer._buffer.is_empty)
+        self.assertEqual(len(writer.written_chunks), 2)
+        self.assertEqual(
+            writer.written_chunks[1].to_pylist(),
+            [
+                {'_KEY_id': 1, '_SEQUENCE_NUMBER': 2, '_VALUE_KIND': RowKind.INSERT.value,
+                 'id': 1, 'total': 3},
+                {'_KEY_id': 2, '_SEQUENCE_NUMBER': 3, '_VALUE_KIND': RowKind.INSERT.value,
+                 'id': 2, 'total': 20},
+            ],
+        )
+
+    def test_aggregation_sequence_field_preserves_positions_and_retries(self):
+        schema = pa.schema([
+            pa.field('_KEY_id', pa.int64(), nullable=False),
+            pa.field('_SEQUENCE_NUMBER', pa.int64(), nullable=False),
+            pa.field('_VALUE_KIND', pa.int8(), nullable=False),
+            pa.field('id', pa.int64(), nullable=False),
+            pa.field('seq', pa.int64()),
+            pa.field('total', pa.int64()),
+        ])
+        options = CoreOptions(Options({
+            'aggregation.remove-record-on-delete': 'true',
+            'sequence.field': 'seq',
+        }))
+        mf = ReducerMergeFunctionWrapper(AggregateMergeFunction(
+            key_arity=1,
+            value_arity=3,
+            field_aggregators=[
+                create_field_aggregator(AtomicType('BIGINT'), 'id', 'primary_key', options=options),
+                create_field_aggregator(AtomicType('BIGINT'), 'seq', 'last_value', options=options),
+                create_field_aggregator(AtomicType('BIGINT'), 'total', 'sum', options=options),
+            ],
+            remove_record_on_delete=True,
+        ))
+
+        class _FailOnSecondStage(_Harness):
+            failed = False
+
+            def _write_data_to_file(self, chunk):
+                if not self.failed and len(self.written_chunks) == 1:
+                    self.failed = True
+                    raise IOError('transient storage failure')
+                super()._write_data_to_file(chunk)
+
+        writer = _FailOnSecondStage(mf)
+        writer.options = options
+        data = pa.Table.from_pylist([
+            {'_KEY_id': 1, '_SEQUENCE_NUMBER': 1, '_VALUE_KIND': RowKind.INSERT.value,
+             'id': 1, 'seq': 30, 'total': 7},
+            {'_KEY_id': 1, '_SEQUENCE_NUMBER': 2, '_VALUE_KIND': RowKind.INSERT.value,
+             'id': 1, 'seq': 15, 'total': 5},
+            {'_KEY_id': 2, '_SEQUENCE_NUMBER': 3, '_VALUE_KIND': RowKind.INSERT.value,
+             'id': 2, 'seq': 10, 'total': 20},
+        ], schema=schema)
+        writer._buffer.append(data)
+
+        with self.assertRaises(IOError):
+            writer._flush_all()
+
+        self.assertEqual(len(writer.written_chunks), 1)
+        self.assertEqual(
+            writer.written_chunks[0].to_pylist(),
+            [{'_KEY_id': 1, '_SEQUENCE_NUMBER': 2, '_VALUE_KIND': RowKind.INSERT.value,
+              'id': 1, 'seq': 15, 'total': 5}],
+        )
+        self.assertEqual(writer._buffer.num_rows, 2)
+
+        writer._flush_all()
+        self.assertTrue(writer._buffer.is_empty)
+        self.assertEqual(len(writer.written_chunks), 2)
+        self.assertEqual(
+            writer.written_chunks[1].to_pylist(),
+            [
+                {'_KEY_id': 1, '_SEQUENCE_NUMBER': 1, '_VALUE_KIND': RowKind.INSERT.value,
+                 'id': 1, 'seq': 30, 'total': 7},
+                {'_KEY_id': 2, '_SEQUENCE_NUMBER': 3, '_VALUE_KIND': RowKind.INSERT.value,
+                 'id': 2, 'seq': 10, 'total': 20},
+            ],
+        )
+
+    def test_aggregation_repeated_key_bounds_files_and_avoids_tail_concat(self):
+        schema = pa.schema([
+            pa.field('_KEY_id', pa.int64(), nullable=False),
+            pa.field('_SEQUENCE_NUMBER', pa.int64(), nullable=False),
+            pa.field('_VALUE_KIND', pa.int8(), nullable=False),
+            pa.field('id', pa.int64(), nullable=False),
+            pa.field('seq', pa.int64()),
+            pa.field('total', pa.int64()),
+        ])
+        options = CoreOptions(Options({
+            'merge-engine': 'aggregation',
+            'sequence.field': 'seq',
+            'fields.total.aggregate-function': 'sum',
+            'aggregation.remove-record-on-delete': 'true',
+        }))
+        mf = ReducerMergeFunctionWrapper(AggregateMergeFunction(
+            key_arity=1,
+            value_arity=3,
+            field_aggregators=[
+                create_field_aggregator(AtomicType('BIGINT'), 'id', 'primary_key', options=options),
+                create_field_aggregator(AtomicType('BIGINT'), 'seq', 'last_value', options=options),
+                create_field_aggregator(AtomicType('BIGINT'), 'total', 'sum', options=options),
+            ],
+            remove_record_on_delete=True,
+        ))
+        rows = [
+            {'_KEY_id': 1, '_SEQUENCE_NUMBER': i + 1, '_VALUE_KIND': RowKind.INSERT.value,
+             'id': 1, 'seq': i, 'total': 1}
+            for i in range(512)
+        ]
+
+        # Empty external delete ranges collapse the entire repeated key into 1 chunk.
+        writer_no_del = _Harness(mf)
+        writer_no_del.options = options
+        writer_no_del._external_delete_seq_ranges = []
+        writer_no_del._buffer.append(pa.Table.from_pylist(rows, schema=schema))
+        writer_no_del._flush_all()
+        self.assertEqual(len(writer_no_del.written_chunks), 1)
+        self.assertEqual(
+            writer_no_del.written_chunks[0].to_pylist(),
+            [{'_KEY_id': 1, '_SEQUENCE_NUMBER': 512, '_VALUE_KIND': RowKind.INSERT.value,
+              'id': 1, 'seq': 511, 'total': 512}],
+        )
+
+        # Narrow delete interval [20, 20] collapses 0..19, 20, and 21..511 into 3 chunks
+        # without invoking pa.concat_tables across the happy-path stage loop.
+        writer_point_del = _Harness(mf)
+        writer_point_del.options = options
+        writer_point_del._external_delete_seq_ranges = [((20,), (20,))]
+        writer_point_del._buffer.append(pa.Table.from_pylist(rows, schema=schema))
+
+        concat_calls = []
+        original_concat = pa.concat_tables
+
+        def counting_concat(*args, **kwargs):
+            concat_calls.append(1)
+            return original_concat(*args, **kwargs)
+
+        pa.concat_tables = counting_concat
+        try:
+            writer_point_del._flush_all()
+        finally:
+            pa.concat_tables = original_concat
+
+        self.assertEqual(concat_calls, [])
+        self.assertEqual(len(writer_point_del.written_chunks), 3)
+
+        # Unbounded external deletes with > _MAX_DELETE_RESET_STAGES distinct sequence
+        # positions on a single PK fail explicitly rather than emitting hundreds of files.
+        writer_unbounded = _Harness(mf)
+        writer_unbounded.options = options
+        writer_unbounded._external_delete_seq_ranges = None
+        writer_unbounded._buffer.append(pa.Table.from_pylist(rows[:64], schema=schema))
+        with self.assertRaisesRegex(NotImplementedError, 'L0 stage limit'):
+            writer_unbounded._flush_all()
+
+    def test_aggregation_multicolumn_null_sequence_and_refresher(self):
+        schema_qr = pa.schema([
+            pa.field('_KEY_id', pa.int64(), nullable=False),
+            pa.field('_SEQUENCE_NUMBER', pa.int64(), nullable=False),
+            pa.field('_VALUE_KIND', pa.int8(), nullable=False),
+            pa.field('id', pa.int64(), nullable=False),
+            pa.field('q', pa.int64()),
+            pa.field('r', pa.int64()),
+            pa.field('s', pa.int64()),
+        ])
+        options_qr = CoreOptions(Options({
+            'merge-engine': 'aggregation',
+            'sequence.field': 'q,r',
+            'fields.s.aggregate-function': 'sum',
+            'aggregation.remove-record-on-delete': 'true',
+        }))
+        mf_qr = ReducerMergeFunctionWrapper(AggregateMergeFunction(
+            key_arity=1,
+            value_arity=4,
+            field_aggregators=[
+                create_field_aggregator(AtomicType('BIGINT'), 'id', 'primary_key', options=options_qr),
+                create_field_aggregator(AtomicType('BIGINT'), 'q', 'last_value', options=options_qr),
+                create_field_aggregator(AtomicType('BIGINT'), 'r', 'last_value', options=options_qr),
+                create_field_aggregator(AtomicType('BIGINT'), 's', 'sum', options=options_qr),
+            ],
+            remove_record_on_delete=True,
+        ))
+        writer_qr = _Harness(mf_qr)
+        writer_qr.options = options_qr
+        writer_qr._external_delete_seq_ranges = [((5, 9), (5, 9))]
+        writer_qr._buffer.append(pa.Table.from_pylist([
+            {'_KEY_id': 1, '_SEQUENCE_NUMBER': 1, '_VALUE_KIND': RowKind.INSERT.value,
+             'id': 1, 'q': 5, 'r': None, 's': 5},
+            {'_KEY_id': 1, '_SEQUENCE_NUMBER': 2, '_VALUE_KIND': RowKind.INSERT.value,
+             'id': 1, 'q': 6, 'r': None, 's': 7},
+        ], schema=schema_qr))
+        writer_qr._flush_all()
+        self.assertEqual(len(writer_qr.written_chunks), 2)
+
+        schema_q = pa.schema([
+            pa.field('_KEY_id', pa.int64(), nullable=False),
+            pa.field('_SEQUENCE_NUMBER', pa.int64(), nullable=False),
+            pa.field('_VALUE_KIND', pa.int8(), nullable=False),
+            pa.field('id', pa.int64(), nullable=False),
+            pa.field('q', pa.int64()),
+            pa.field('s', pa.int64()),
+        ])
+        options_q = CoreOptions(Options({
+            'merge-engine': 'aggregation',
+            'sequence.field': 'q',
+            'fields.s.aggregate-function': 'sum',
+            'aggregation.remove-record-on-delete': 'true',
+        }))
+        mf_q = ReducerMergeFunctionWrapper(AggregateMergeFunction(
+            key_arity=1,
+            value_arity=3,
+            field_aggregators=[
+                create_field_aggregator(AtomicType('BIGINT'), 'id', 'primary_key', options=options_q),
+                create_field_aggregator(AtomicType('BIGINT'), 'q', 'last_value', options=options_q),
+                create_field_aggregator(AtomicType('BIGINT'), 's', 'sum', options=options_q),
+            ],
+            remove_record_on_delete=True,
+        ))
+        writer_ref = _Harness(mf_q)
+        writer_ref.options = options_q
+        writer_ref._external_delete_seq_ranges = []
+        writer_ref._restored_delete_seq_ranges = []
+        writer_ref._delete_seq_snapshot_id = 1
+        writer_ref._delete_range_refresher = lambda since: (2, [((20,), (20,))])
+        writer_ref._buffer.append(pa.Table.from_pylist([
+            {'_KEY_id': 1, '_SEQUENCE_NUMBER': 1, '_VALUE_KIND': RowKind.INSERT.value,
+             'id': 1, 'q': 15, 's': 5},
+            {'_KEY_id': 1, '_SEQUENCE_NUMBER': 2, '_VALUE_KIND': RowKind.INSERT.value,
+             'id': 1, 'q': 30, 's': 7},
+        ], schema=schema_q))
+        writer_ref._flush_all()
+        self.assertEqual(len(writer_ref.written_chunks), 2)
+        self.assertEqual(writer_ref._delete_seq_snapshot_id, 2)
 
 
 class KeyValueWriteBufferTest(unittest.TestCase):

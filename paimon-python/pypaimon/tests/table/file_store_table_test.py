@@ -22,10 +22,12 @@ import unittest
 from unittest import mock
 
 import pyarrow as pa
+import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.schema.schema_change import SchemaChange
 
 
 class FileStoreTableTest(unittest.TestCase):
@@ -105,6 +107,60 @@ class FileStoreTableTest(unittest.TestCase):
                 for value in unchanged:
                     with self.subTest(table=table.identifier, value=value, copy=copy.__name__):
                         copy({key: value})
+
+    @pytest.mark.usefixtures("python_catalog")
+    def test_copy_rejects_changing_aggregation_remove_record_on_delete(self):
+        key = "aggregation.remove-record-on-delete"
+        message = f"Option '{key}' cannot be changed by dynamic options, please use ALTER TABLE instead."
+        disabled_schema = Schema.from_pyarrow_schema(
+            self.pa_schema, primary_keys=['user_id', 'dt'], partition_keys=['dt'],
+            options={'bucket': '1', 'merge-engine': 'aggregation'})
+        enabled_schema = Schema.from_pyarrow_schema(
+            self.pa_schema, primary_keys=['user_id', 'dt'], partition_keys=['dt'],
+            options={'bucket': '1', 'merge-engine': 'aggregation', key: 'true'})
+        self.catalog.create_table('default.test_copy_agg_rrod_disabled', disabled_schema, False)
+        self.catalog.create_table('default.test_copy_agg_rrod_enabled', enabled_schema, False)
+        disabled = self.catalog.get_table('default.test_copy_agg_rrod_disabled')
+        enabled = self.catalog.get_table('default.test_copy_agg_rrod_enabled')
+        for table, changed, unchanged in [
+            (disabled, ["true", "TRUE", True], ["false", False, None]),
+            (enabled, ["false", False, None], ["true", "TRUE", True]),
+        ]:
+            for copy in [table.copy, table.copy_without_time_travel]:
+                for value in changed:
+                    with self.subTest(table=table.identifier, value=value, copy=copy.__name__):
+                        with self.assertRaises(ValueError) as context:
+                            copy({key: value})
+                        self.assertEqual(message, str(context.exception))
+                for value in unchanged:
+                    with self.subTest(table=table.identifier, value=value, copy=copy.__name__):
+                        copy({key: value})
+
+        row = pa.table({
+            'user_id': [1],
+            'item_id': [10],
+            'behavior': ['click'],
+            'dt': ['2026-01-01'],
+        }, schema=self.pa_schema)
+        for table in (disabled, enabled):
+            wb = table.new_batch_write_builder()
+            w, c = wb.new_write(), wb.new_commit()
+            try:
+                w.write_arrow(row)
+                c.commit(w.prepare_commit())
+            finally:
+                w.close()
+                c.close()
+
+        expected_alter_msg = f"Change '{key}' is not supported yet."
+        for table, new_values in [(disabled, ["true", "false"]), (enabled, ["false", "TRUE"])]:
+            for new_value in new_values:
+                with self.subTest(table=table.identifier, change="SetOption", value=new_value):
+                    with self.assertRaisesRegex(RuntimeError, expected_alter_msg):
+                        self.catalog.alter_table(table.identifier, [SchemaChange.set_option(key, new_value)])
+            with self.subTest(table=table.identifier, change="RemoveOption"):
+                with self.assertRaisesRegex(RuntimeError, expected_alter_msg):
+                    self.catalog.alter_table(table.identifier, [SchemaChange.remove_option(key)])
 
     def test_copy_without_time_travel_preserves_resolved_schema(self):
         current_schema = self.table.table_schema

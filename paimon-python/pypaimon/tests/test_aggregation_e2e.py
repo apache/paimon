@@ -27,7 +27,7 @@ behaviour when no aggregator is configured is ``last_non_null_value``.
 
 The second half of the file exercises the merge-engine-support guard:
 tables that configure aggregation with options pypaimon does not yet
-implement (remove-record-on-delete, sequence-group, out-of-scope aggregator
+implement (sequence-group, out-of-scope aggregator
 identifiers) must raise ``NotImplementedError`` at TableRead
 construction rather than silently fall back to a wrong answer.
 """
@@ -252,20 +252,341 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
         self.assertIn(expected_substring, msg)
 
     @pytest.mark.usefixtures("python_catalog")
-    def test_remove_record_on_delete_rejected(self):
-        self._create_and_expect_unsupported(
-            'agg_reject_remove_on_delete',
-            {'aggregation.remove-record-on-delete': 'true'},
-            'aggregation.remove-record-on-delete',
+    def test_remove_record_on_delete_e2e(self):
+        pa_schema = pa.schema([
+            pa.field('id', pa.int64(), nullable=False),
+            ('total', pa.int64()),
+            ('max_score', pa.int64()),
+            ('op', pa.string()),
+        ])
+        table = self._create_rowkind_table('agg_remove_on_delete', pa_schema, {
+            'fields.total.aggregate-function': 'sum',
+            'fields.max_score.aggregate-function': 'max',
+            'aggregation.remove-record-on-delete': 'true',
+        })
+        self._write_rows(table, pa_schema, [
+            {'id': 1, 'total': 10, 'max_score': 100, 'op': '+I'},
+            {'id': 2, 'total': 20, 'max_score': 50, 'op': '+I'},
+        ])
+        self._write_rows(table, pa_schema, [
+            {'id': 1, 'total': 10, 'max_score': 100, 'op': '-D'},
+            {'id': 2, 'total': 20, 'max_score': 50, 'op': '-D'},
+            {'id': 3, 'total': 5, 'max_score': 5, 'op': '+I'},
+        ])
+        self.assertEqual(
+            self._read_without_op(table, ['id', 'total', 'max_score']),
+            [{'id': 3, 'total': 5, 'max_score': 5}],
         )
+        # Re-inserting key 1 starts a fresh aggregate instead of keeping old values.
+        self._write_rows(table, pa_schema, [
+            {'id': 1, 'total': 3, 'max_score': 7, 'op': '+I'},
+        ])
+        self.assertEqual(
+            self._read_without_op(table, ['id', 'total', 'max_score']),
+            [
+                {'id': 1, 'total': 3, 'max_score': 7},
+                {'id': 3, 'total': 5, 'max_score': 5},
+            ],
+        )
+
+    @pytest.mark.usefixtures("python_catalog")
+    def test_remove_record_on_delete_reinsert_in_same_write_batch(self):
+        pa_schema = pa.schema([
+            pa.field('id', pa.int64(), nullable=False),
+            ('total', pa.int64()),
+            ('max_score', pa.int64()),
+            ('op', pa.string()),
+        ])
+        for mode in ('single_write_arrow', 'two_write_arrows_single_commit'):
+            with self.subTest(mode=mode):
+                table = self._create_rowkind_table(f'agg_rrod_{mode}', pa_schema, {
+                    'fields.total.aggregate-function': 'sum',
+                    'fields.max_score.aggregate-function': 'max',
+                    'aggregation.remove-record-on-delete': 'true',
+                })
+                self._write_rows(table, pa_schema, [
+                    {'id': 1, 'total': 10, 'max_score': 100, 'op': '+I'},
+                    {'id': 2, 'total': 20, 'max_score': 50, 'op': '+I'},
+                ])
+                wb = table.new_batch_write_builder()
+                w, c = wb.new_write(), wb.new_commit()
+                try:
+                    if mode == 'single_write_arrow':
+                        w.write_arrow(pa.Table.from_pylist([
+                            {'id': 1, 'total': 10, 'max_score': 100, 'op': '-D'},
+                            {'id': 1, 'total': 3, 'max_score': 7, 'op': '+I'},
+                            {'id': 2, 'total': 5, 'max_score': 60, 'op': '+I'},
+                        ], schema=pa_schema))
+                    else:
+                        w.write_arrow(pa.Table.from_pylist([
+                            {'id': 1, 'total': 10, 'max_score': 100, 'op': '-D'},
+                        ], schema=pa_schema))
+                        w.write_arrow(pa.Table.from_pylist([
+                            {'id': 1, 'total': 3, 'max_score': 7, 'op': '+I'},
+                            {'id': 2, 'total': 5, 'max_score': 60, 'op': '+I'},
+                        ], schema=pa_schema))
+                    c.commit(w.prepare_commit())
+                finally:
+                    w.close()
+                    c.close()
+
+                self.assertEqual(
+                    self._read_without_op(table, ['id', 'total', 'max_score']),
+                    [
+                        {'id': 1, 'total': 3, 'max_score': 7},
+                        {'id': 2, 'total': 25, 'max_score': 60},
+                    ],
+                )
+
+                # Separate-commit delete + reinsert against a previously committed key.
+                self._write_rows(table, pa_schema, [
+                    {'id': 1, 'total': 3, 'max_score': 7, 'op': '-D'},
+                ])
+                self._write_rows(table, pa_schema, [
+                    {'id': 1, 'total': 4, 'max_score': 9, 'op': '+I'},
+                ])
+                self.assertEqual(
+                    self._read_without_op(table, ['id', 'total', 'max_score']),
+                    [
+                        {'id': 1, 'total': 4, 'max_score': 9},
+                        {'id': 2, 'total': 25, 'max_score': 60},
+                    ],
+                )
+
+    @pytest.mark.usefixtures("python_catalog")
+    def test_remove_record_on_delete_update_before_still_retracts(self):
+        pa_schema = pa.schema([
+            pa.field('id', pa.int64(), nullable=False),
+            ('total', pa.int64()),
+            ('op', pa.string()),
+        ])
+        table = self._create_rowkind_table('agg_rrod_update_before', pa_schema, {
+            'fields.total.aggregate-function': 'sum',
+            'aggregation.remove-record-on-delete': 'true',
+        })
+        self._write_rows(table, pa_schema, [
+            {'id': 1, 'total': 10, 'op': '+I'},
+        ])
+        self._write_rows(table, pa_schema, [
+            {'id': 1, 'total': 4, 'op': '-U'},
+        ])
+        self.assertEqual(
+            self._read_without_op(table, ['id', 'total']),
+            [{'id': 1, 'total': 6}],
+        )
+
+    @pytest.mark.usefixtures("python_catalog")
+    def test_remove_record_on_delete_raw_single_file_and_projection(self):
+        pa_schema = pa.schema([
+            pa.field('id', pa.int64(), nullable=False),
+            ('total', pa.int64()),
+            ('max_score', pa.int64()),
+            ('op', pa.string()),
+        ])
+        table = self._create_rowkind_table('agg_rrod_single_file', pa_schema, {
+            'fields.total.aggregate-function': 'sum',
+            'fields.max_score.aggregate-function': 'max',
+            'aggregation.remove-record-on-delete': 'true',
+        })
+        self._write_rows(table, pa_schema, [
+            {'id': 1, 'total': 10, 'max_score': 100, 'op': '+I'},
+            {'id': 1, 'total': 10, 'max_score': 100, 'op': '-D'},
+            {'id': 2, 'total': 7, 'max_score': 9, 'op': '+I'},
+        ])
+        self.assertEqual(
+            self._read_without_op(table, ['id', 'total']),
+            [{'id': 2, 'total': 7}],
+        )
+
+    @pytest.mark.usefixtures("python_catalog")
+    def test_remove_record_on_delete_preserves_sequence_positions_across_commits(self):
+        pa_schema = pa.schema([
+            pa.field('id', pa.int64(), nullable=False),
+            ('seq', pa.int64()),
+            ('total', pa.int64()),
+            ('op', pa.string()),
+        ])
+        for mode in ('single_batch', 'separate_commits'):
+            with self.subTest(mode=mode):
+                table = self._create_rowkind_table(f'agg_rrod_seq_pos_{mode}', pa_schema, {
+                    'sequence.field': 'seq',
+                    'fields.total.aggregate-function': 'sum',
+                    'aggregation.remove-record-on-delete': 'true',
+                })
+                self._write_rows(table, pa_schema, [
+                    {'id': 1, 'seq': 20, 'total': 0, 'op': '-D'},
+                    {'id': 2, 'seq': 10, 'total': 100, 'op': '+I'},
+                ])
+                if mode == 'single_batch':
+                    # Out-of-order arrival and straddling seq=20 must still match separate commits.
+                    self._write_rows(table, pa_schema, [
+                        {'id': 1, 'seq': 30, 'total': 7, 'op': '+I'},
+                        {'id': 1, 'seq': 15, 'total': 5, 'op': '+I'},
+                        {'id': 2, 'seq': 20, 'total': 25, 'op': '+I'},
+                    ])
+                else:
+                    self._write_rows(table, pa_schema, [
+                        {'id': 1, 'seq': 15, 'total': 5, 'op': '+I'},
+                    ])
+                    self._write_rows(table, pa_schema, [
+                        {'id': 1, 'seq': 30, 'total': 7, 'op': '+I'},
+                        {'id': 2, 'seq': 20, 'total': 25, 'op': '+I'},
+                    ])
+                self.assertEqual(
+                    self._read_without_op(table, ['id', 'seq', 'total']),
+                    [
+                        {'id': 1, 'seq': 30, 'total': 7},
+                        {'id': 2, 'seq': 20, 'total': 125},
+                    ],
+                )
+
+    @pytest.mark.usefixtures("python_catalog")
+    def test_remove_record_on_delete_bounds_files_for_repeated_key(self):
+        pa_schema = pa.schema([
+            pa.field('id', pa.int64(), nullable=False),
+            ('seq', pa.int64()),
+            ('total', pa.int64()),
+            ('op', pa.string()),
+        ])
+        options = {
+            'sequence.field': 'seq',
+            'fields.total.aggregate-function': 'sum',
+            'aggregation.remove-record-on-delete': 'true',
+        }
+        # Fresh table with no deletes must collapse repeated-key updates into 1 physical file.
+        fresh_table = self._create_rowkind_table(
+            'agg_rrod_repeated_key_fresh', pa_schema, options
+        )
+        batch_rows = [
+            {'id': 1, 'seq': i, 'total': 1, 'op': '+I'} for i in range(512)
+        ]
+        self._write_rows(fresh_table, pa_schema, batch_rows)
+        splits = fresh_table.new_read_builder().new_scan().plan().splits()
+        file_count = sum(len(s.files) for s in splits)
+        self.assertEqual(file_count, 1)
+        self.assertEqual(
+            self._read_without_op(fresh_table, ['id', 'seq', 'total']),
+            [{'id': 1, 'seq': 511, 'total': 512}],
+        )
+
+        # With a committed DELETE at seq=20, rows straddling 20 still stay bounded (<= 4 total files)
+        # while resetting seq < 20 and keeping seq=20..511 (492 rows) cleanly.
+        delete_table = self._create_rowkind_table(
+            'agg_rrod_repeated_key_with_delete', pa_schema, options
+        )
+        self._write_rows(delete_table, pa_schema, [
+            {'id': 1, 'seq': 20, 'total': 0, 'op': '-D'},
+        ])
+        self._write_rows(delete_table, pa_schema, batch_rows)
+        del_splits = delete_table.new_read_builder().new_scan().plan().splits()
+        del_file_count = sum(len(s.files) for s in del_splits)
+        self.assertLessEqual(del_file_count, 4)
+        self.assertEqual(
+            self._read_without_op(delete_table, ['id', 'seq', 'total']),
+            [{'id': 1, 'seq': 511, 'total': 492}],
+        )
+
+        # When stats are unavailable on a delete-bearing file, excessive per-key stages fail
+        # explicitly rather than creating hundreds of one-row L0 files.
+        unbounded_table = self._create_rowkind_table(
+            'agg_rrod_unbounded_delete_guard',
+            pa_schema,
+            dict(options, **{'metadata.stats-mode': 'none'}),
+        )
+        self._write_rows(unbounded_table, pa_schema, [
+            {'id': 1, 'seq': 20, 'total': 0, 'op': '-D'},
+        ])
+        with self.assertRaisesRegex(NotImplementedError, 'L0 stage limit'):
+            self._write_rows(unbounded_table, pa_schema, batch_rows[:64])
+
+    @pytest.mark.usefixtures("python_catalog")
+    def test_remove_record_on_delete_stream_writer_sees_concurrent_delete(self):
+        pa_schema = pa.schema([
+            pa.field('id', pa.int64(), nullable=False),
+            ('q', pa.int64()),
+            ('s', pa.int64()),
+            ('op', pa.string()),
+        ])
+        table = self._create_rowkind_table('agg_rrod_stream_concurrent_del', pa_schema, {
+            'sequence.field': 'q',
+            'fields.s.aggregate-function': 'sum',
+            'aggregation.remove-record-on-delete': 'true',
+        })
+        stream_builder = table.new_stream_write_builder()
+        stream_write = stream_builder.new_write()
+        stream_commit = stream_builder.new_commit()
+        try:
+            stream_write.write_arrow(pa.Table.from_pylist(
+                [{'id': 1, 'q': 1, 's': 100, 'op': '+I'}], schema=pa_schema
+            ))
+            stream_commit.commit(stream_write.prepare_commit(1), 1)
+
+            # A second writer commits a DELETE after the stream writer already opened.
+            self._write_rows(table, pa_schema, [
+                {'id': 1, 'q': 20, 's': 0, 'op': '-D'},
+            ])
+
+            stream_write.write_arrow(pa.Table.from_pylist([
+                {'id': 1, 'q': 15, 's': 5, 'op': '+I'},
+                {'id': 1, 'q': 30, 's': 7, 'op': '+I'},
+            ], schema=pa_schema))
+            stream_commit.commit(stream_write.prepare_commit(2), 2)
+        finally:
+            stream_write.close()
+            stream_commit.close()
+
+        self.assertEqual(
+            self._read_without_op(table, ['id', 'q', 's']),
+            [{'id': 1, 'q': 30, 's': 7}],
+        )
+
+    @pytest.mark.usefixtures("python_catalog")
+    def test_remove_record_on_delete_multicolumn_sequence_with_nulls(self):
+        pa_schema = pa.schema([
+            pa.field('id', pa.int64(), nullable=False),
+            ('q', pa.int64()),
+            ('r', pa.int64()),
+            ('s', pa.int64()),
+            ('op', pa.string()),
+        ])
+        table = self._create_rowkind_table('agg_rrod_multi_seq_nulls', pa_schema, {
+            'sequence.field': 'q,r',
+            'fields.s.aggregate-function': 'sum',
+            'aggregation.remove-record-on-delete': 'true',
+        })
+        self._write_rows(table, pa_schema, [
+            {'id': 1, 'q': 5, 'r': 9, 's': 0, 'op': '-D'},
+        ])
+        self._write_rows(table, pa_schema, [
+            {'id': 1, 'q': 5, 'r': None, 's': 5, 'op': '+I'},
+            {'id': 1, 'q': 6, 'r': None, 's': 7, 'op': '+I'},
+        ])
+        self.assertEqual(
+            self._read_without_op(table, ['id', 'q', 'r', 's']),
+            [{'id': 1, 'q': 6, 'r': None, 's': 7}],
+        )
+
+    @pytest.mark.usefixtures("python_catalog")
+    def test_remove_record_on_delete_rejects_ignore_retract(self):
+        pa_schema = pa.schema([
+            pa.field('id', pa.int64(), nullable=False),
+            ('total', pa.int64()),
+            ('op', pa.string()),
+        ])
+        with self.assertRaisesRegex(ValueError, 'have conflicting behavior'):
+            self._create_rowkind_table('agg_rrod_ignore_retract_conflict', pa_schema, {
+                'fields.total.aggregate-function': 'sum',
+                'fields.total.ignore-retract': 'true',
+                'aggregation.remove-record-on-delete': 'true',
+            })
 
     @pytest.mark.usefixtures("python_catalog")
     def test_unsupported_stream_write_rejected_at_construction(self):
         table = self._create_pk_table(
             'agg_stream_reject', field_aggs={'total': 'sum'},
-            extra_options={'aggregation.remove-record-on-delete': 'true'})
+            extra_options={'fields.total.aggregate-function': 'rbm64'})
         with self.assertRaisesRegex(
-                NotImplementedError, 'aggregation.remove-record-on-delete'):
+                NotImplementedError, 'rbm64'):
             table.new_stream_write_builder().new_write()
         self.assertIsNone(table.snapshot_manager().get_latest_snapshot())
         self.assertEqual(glob.glob(
@@ -277,14 +598,14 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
             table = self._create_pk_table(
                 'agg_dynamic_reject_{}'.format(streaming), extra_options={
                     'bucket': '-1',
-                    'aggregation.remove-record-on-delete': 'true',
+                    'fields.total.aggregate-function': 'rbm64',
                 })
             builder = (table.new_stream_write_builder() if streaming
                        else table.new_batch_write_builder())
             with patch('pypaimon.execution.python.write.row_key_extractor.create_row_key_extractor') as extractor:
                 with self.subTest(streaming=streaming):
                     with self.assertRaisesRegex(
-                            NotImplementedError, 'aggregation.remove-record-on-delete'):
+                            NotImplementedError, 'rbm64'):
                         builder.new_write()
                 extractor.assert_not_called()
             self.assertIsNone(table.snapshot_manager().get_latest_snapshot())

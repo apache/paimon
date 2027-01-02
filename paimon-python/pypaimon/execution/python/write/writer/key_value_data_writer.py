@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import List, Union
+from typing import List, Optional, Tuple, Union
 
 import numpy as np
 import pyarrow as pa
@@ -30,9 +30,65 @@ from pypaimon.execution.python.common.table_options import ChangelogProducer, Me
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.execution.python.schema.default_value import convert_default_value
 from pypaimon.execution.python.table.row.key_value import KeyValue
+from pypaimon.table.row.row_kind import RowKind
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.execution.python.write.writer.data_writer import DataWriter
 from pypaimon.execution.python.write.writer.write_buffer import WriteBuffer
+
+
+_MAX_DELETE_RESET_STAGES = 32
+
+
+def merge_seq_intervals(
+    intervals: List[Tuple[tuple, tuple]]
+) -> List[Tuple[tuple, tuple]]:
+    """Merge overlapping closed sequence-field intervals into disjoint sorted order."""
+    if not intervals:
+        return []
+    ordered = sorted(intervals)
+    merged = [ordered[0]]
+    for lo, hi in ordered[1:]:
+        prev_lo, prev_hi = merged[-1]
+        if lo <= prev_hi:
+            merged[-1] = (prev_lo, hi if hi > prev_hi else prev_hi)
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def _comparable_seq_key(row_seq: tuple) -> tuple:
+    """Tag each element with non-nullness so mixed None/value tuples compare."""
+    return tuple((v is not None, v) for v in row_seq)
+
+
+def _delete_zone_key(
+    row_seq: tuple,
+    delete_intervals: Optional[List[Tuple[tuple, tuple]]],
+) -> tuple:
+    """Partition sequence positions relative to external delete intervals.
+
+    Positions strictly between delete intervals cannot cross an external
+    delete and can fold together, while positions inside a delete interval or
+    containing NULLs stay separated by sequence value.
+    """
+    if delete_intervals is None:
+        return (1, _comparable_seq_key(row_seq))
+    if not delete_intervals:
+        return (0, None)
+    if any(v is None for v in row_seq):
+        return (3, _comparable_seq_key(row_seq))
+
+    lo_idx = 0
+    hi_idx = len(delete_intervals)
+    while lo_idx < hi_idx:
+        mid = (lo_idx + hi_idx) // 2
+        if delete_intervals[mid][1] < row_seq:
+            lo_idx = mid + 1
+        else:
+            hi_idx = mid
+    if lo_idx < len(delete_intervals) and delete_intervals[lo_idx][0] <= row_seq:
+        return (2 * lo_idx + 1, row_seq)
+    return (2 * lo_idx, None)
 
 
 class KeyValueDataWriter(DataWriter):
@@ -47,15 +103,35 @@ class KeyValueDataWriter(DataWriter):
     cost bounded.
     """
 
+    # Conservative default for direct callers: assume external deletes may exist
+    # anywhere; FileStoreWrite supplies per-bucket intervals from manifest stats.
+    _restored_delete_seq_ranges = None
+    _external_delete_seq_ranges = None
+    _delete_seq_snapshot_id = 0
+    _delete_range_refresher = None
+
     def __init__(self, table, partition, bucket, max_seq_number,
                  options=None, write_cols=None, merge_function=None,
-                 changelog_producer=ChangelogProducer.NONE):
+                 changelog_producer=ChangelogProducer.NONE,
+                 external_delete_seq_ranges=None,
+                 delete_seq_snapshot_id=0,
+                 delete_range_refresher=None):
         super().__init__(table, partition, bucket, max_seq_number,
                          options, write_cols, changelog_producer)
         # Defaults to deduplicate so direct callers (tests / future code
         # paths that don't go through FileStoreWrite) don't accidentally
         # skip the merge step entirely.
         self._merge_function = merge_function or DeduplicateMergeFunction()
+        self._restored_delete_seq_ranges = (
+            None if external_delete_seq_ranges is None
+            else merge_seq_intervals(external_delete_seq_ranges)
+        )
+        self._external_delete_seq_ranges = (
+            None if self._restored_delete_seq_ranges is None
+            else list(self._restored_delete_seq_ranges)
+        )
+        self._delete_seq_snapshot_id = delete_seq_snapshot_id
+        self._delete_range_refresher = delete_range_refresher
         self._sparse_value_schema = (
             PyarrowFieldParser.from_paimon_schema(table.fields)
             if self.options.get(py_options.MERGE_ENGINE) == MergeEngine.SPARSE_UPDATE else None)
@@ -136,16 +212,24 @@ class KeyValueDataWriter(DataWriter):
         if pending is None or pending.num_rows == 0:
             self._buffer.reset()
             return
+        self._refresh_external_delete_ranges()
         sorted_data = self._sort_by_primary_key(pending)
-        folded = self._merge_pending_by_pk(sorted_data)
-        if folded.num_rows == 0:
+        stages = self._fold_pending_by_pk(sorted_data)
+        if not stages:
             self._buffer.reset()
             return
-        # Park the folded rows in the buffer for ``_roll_write`` to drain. Both
-        # the sort and the fold are idempotent on their own output -- PKs are
-        # unique once folded -- so a retry over what is left is still correct.
-        self._buffer.reset(folded)
-        self._roll_write(folded)
+        last_idx = len(stages) - 1
+        for idx, stage in enumerate(stages):
+            try:
+                self._roll_write(stage, reset_on_finish=(idx == last_idx))
+            except Exception:
+                # Narrow the buffer once on failure so retries skip finished
+                # chunks and stages without rebuilding the tail on every write.
+                remaining = (
+                    self._buffer.materialize() if self._buffer.num_rows > 0 else None
+                )
+                self._reset_remaining_buffer(remaining, stages[idx + 1:])
+                raise
 
     def _has_pending_input_changelog(self):
         return self._input_changelog_buffer is not None and self._input_changelog_buffer.num_rows > 0
@@ -168,10 +252,83 @@ class KeyValueDataWriter(DataWriter):
 
     def abort(self):
         super().abort()
+        restored = getattr(self, '_restored_delete_seq_ranges', None)
+        self._external_delete_seq_ranges = (
+            None if restored is None else list(restored)
+        )
         if self._input_changelog_buffer is not None:
             self._input_changelog_buffer.reset()
 
-    def _roll_write(self, data: pa.Table) -> None:
+    def _reset_remaining_buffer(
+        self,
+        remaining: Optional[pa.Table],
+        trailing_stages: Optional[List[pa.Table]],
+    ) -> None:
+        parts = []
+        if remaining is not None and remaining.num_rows > 0:
+            parts.append(remaining)
+        if trailing_stages:
+            for stage in trailing_stages:
+                if stage.num_rows > 0:
+                    parts.append(stage)
+        if not parts:
+            self._buffer.reset()
+        elif len(parts) == 1:
+            self._buffer.reset(parts[0])
+        else:
+            self._buffer.reset(pa.concat_tables(parts))
+
+    def _refresh_external_delete_ranges(self) -> None:
+        refresher = getattr(self, '_delete_range_refresher', None)
+        if refresher is None or self._external_delete_seq_ranges is None:
+            return
+        if (not self._preserves_delete_reset()
+                or not py_options.sequence_field(self.options)):
+            return
+        new_snap_id, added_ranges = refresher(self._delete_seq_snapshot_id)
+        self._delete_seq_snapshot_id = new_snap_id
+        if added_ranges is None:
+            self._restored_delete_seq_ranges = None
+            self._external_delete_seq_ranges = None
+        elif added_ranges:
+            if self._restored_delete_seq_ranges is not None:
+                self._restored_delete_seq_ranges = merge_seq_intervals(
+                    self._restored_delete_seq_ranges + added_ranges
+                )
+            self._external_delete_seq_ranges = merge_seq_intervals(
+                self._external_delete_seq_ranges + added_ranges
+            )
+
+    def _record_flushed_deletes(self, chunk: pa.Table) -> None:
+        ranges = getattr(self, '_external_delete_seq_ranges', None)
+        if ranges is None or chunk.num_rows == 0 or not self._preserves_delete_reset():
+            return
+        seq_fields = py_options.sequence_field(self.options)
+        if not seq_fields:
+            return
+        kind_col = chunk.column('_VALUE_KIND')
+        if not pc.any(pc.equal(kind_col, RowKind.DELETE.value)).as_py():
+            return
+        kinds = kind_col.to_pylist()
+        del_indices = [i for i, k in enumerate(kinds) if k == RowKind.DELETE.value]
+        seq_cols = [chunk.column(f).take(del_indices).to_pylist() for f in seq_fields]
+        del_seqs = [tuple(col[i] for col in seq_cols) for i in range(len(del_indices))]
+        if any(v is None for seq in del_seqs for v in seq):
+            self._external_delete_seq_ranges = None
+            return
+        self._external_delete_seq_ranges = merge_seq_intervals(
+            ranges + [(min(del_seqs), max(del_seqs))]
+        )
+
+    def _write_chunk_and_track_deletes(self, chunk: pa.Table) -> None:
+        self._write_data_to_file(chunk)
+        self._record_flushed_deletes(chunk)
+
+    def _roll_write(
+        self,
+        data: pa.Table,
+        reset_on_finish: bool = True,
+    ) -> None:
         """Write ``data`` as one or more files, each <= target_file_size.
 
         ``data`` is required to be PK-unique (the fold guarantees
@@ -180,50 +337,104 @@ class KeyValueDataWriter(DataWriter):
         Reuses ``_find_optimal_split_point`` / ``_write_data_to_file``
         from the base class.
 
-        The buffer is narrowed to the rows still unwritten after each file, so
-        a failure part way through leaves the remainder -- and only the
-        remainder -- for whoever flushes next.
+        Only if writing fails does the buffer get narrowed to the remaining
+        unwritten rows, keeping the normal multi-stage path linear.
         """
-        while data.num_rows > 0:
-            if data.nbytes <= self.target_file_size:
-                self._write_data_to_file(data)
-                self._buffer.reset()
-                return
-            split_row = self._find_optimal_split_point(
-                data, self.target_file_size)
-            if split_row <= 0:
-                # Single row already exceeds target_file_size; nothing
-                # to gain from further slicing, write it as-is.
-                self._write_data_to_file(data)
-                self._buffer.reset()
-                return
-            self._write_data_to_file(data.slice(0, split_row))
-            data = data.slice(split_row)
-            self._buffer.reset(data)
+        try:
+            while data.num_rows > 0:
+                if data.nbytes <= self.target_file_size:
+                    self._write_chunk_and_track_deletes(data)
+                    data = data.slice(0, 0)
+                    break
+                split_row = self._find_optimal_split_point(
+                    data, self.target_file_size)
+                if split_row <= 0:
+                    # Single row already exceeds target_file_size; nothing
+                    # to gain from further slicing, write it as-is.
+                    self._write_chunk_and_track_deletes(data)
+                    data = data.slice(0, 0)
+                    break
+                self._write_chunk_and_track_deletes(data.slice(0, split_row))
+                data = data.slice(split_row)
+        except Exception:
+            self._reset_remaining_buffer(data, None)
+            raise
+        if reset_on_finish:
+            self._buffer.reset()
 
-    def _merge_pending_by_pk(self, data: pa.Table) -> pa.Table:
-        """Fold same-PK runs in ``data`` using ``self._merge_function``.
+    def _preserves_delete_reset(self) -> bool:
+        from pypaimon.execution.python.read.reader.aggregation_merge_function import (
+            AggregateMergeFunction,
+        )
+        from pypaimon.execution.python.read.reader.reducer_merge_function_wrapper import (
+            ReducerMergeFunctionWrapper,
+        )
 
-        ``data`` is required to already be sorted by
-        ``(primary_key, sequence.field, _SEQUENCE_NUMBER)``. ``_flush_all`` is the
-        only caller and runs ``_sort_by_primary_key`` immediately
-        before this method, so the precondition holds.
+        mf = self._merge_function
+        if isinstance(mf, ReducerMergeFunctionWrapper):
+            mf = mf.merge_function
+        return isinstance(mf, AggregateMergeFunction) and mf._remove_record_on_delete
 
-        NOTE(follow-up): the merge runs row-by-row over
-        ``data.to_pydict()`` / ``pa.Table.from_pydict``. Arrow types
-        with non-trivial Python representations (Decimal128 with
-        specific precision/scale, timestamps with timezone or
-        sub-millisecond units, durations, deeply nested structs) can
-        drift across this round-trip. A columnar merge implementation
-        would close the gap and is tracked as a follow-up; until
-        then, partial-update on those types should be avoided in
-        pypaimon.
-        """
+    def _fold_run(
+        self,
+        run: List[dict],
+        pooled_kv: KeyValue,
+        col_names: List[str],
+    ) -> Optional[KeyValue]:
+        self._merge_function.reset()
+        for r in run:
+            pooled_kv.replace(self._row_to_tuple(r, col_names))
+            self._merge_function.add(pooled_kv)
+        return self._merge_function.get_result()
+
+    @staticmethod
+    def _split_run_for_delete_reset(
+        run: List[dict],
+        kind_col: str,
+        sequence_fields: List[str],
+        delete_intervals: Optional[List[Tuple[tuple, tuple]]] = None,
+    ) -> List[List[dict]]:
+        # Without a user sequence field, _SEQUENCE_NUMBER increases across commits so no
+        # committed file can hold a DELETE between rows of this batch. With sequence.field,
+        # only sequence positions overlapping or straddling external deletes must stay apart.
+        if sequence_fields and (delete_intervals is None or delete_intervals):
+            seq_groups: List[List[dict]] = []
+            cur_group: List[dict] = []
+            cur_zone = None
+            for row in run:
+                row_seq = tuple(row[f] for f in sequence_fields)
+                zone = _delete_zone_key(row_seq, delete_intervals)
+                if cur_group and zone != cur_zone:
+                    seq_groups.append(cur_group)
+                    cur_group = []
+                cur_group.append(row)
+                cur_zone = zone
+            if cur_group:
+                seq_groups.append(cur_group)
+        else:
+            seq_groups = [run]
+
+        segments: List[List[dict]] = []
+        for group in seq_groups:
+            split_idx = None
+            if len(group) > 1:
+                for k in range(len(group) - 2, -1, -1):
+                    if group[k][kind_col] == RowKind.DELETE.value:
+                        split_idx = k
+                        break
+            if split_idx is not None:
+                segments.append(group[:split_idx + 1])
+                segments.append(group[split_idx + 1:])
+            else:
+                segments.append(group)
+        return segments
+
+    def _fold_pending_by_pk(self, data: pa.Table) -> List[pa.Table]:
         n = data.num_rows
         if n < 2 and self._sparse_value_schema is None:
             # Single-row buffer cannot have duplicates; sidestep the
             # row-by-row pyarrow round-trip in the common streaming case.
-            return data
+            return [data] if n > 0 else []
 
         col_names = data.schema.names
         # ``to_pydict`` works on pyarrow >= 6 (Python 3.6 CI ships 6.0.1),
@@ -236,23 +447,17 @@ class KeyValueDataWriter(DataWriter):
         # _SEQUENCE_NUMBER and _VALUE_KIND columns added by
         # _add_system_fields). Everything to the right is the value side.
         value_arity = len(col_names) - key_arity - 2
+        kind_col = col_names[key_arity + 1]
 
-        # Pool one ``KeyValue`` for the whole fold. Safe because:
-        # - ``DeduplicateMergeFunction.add`` stores the kv reference; the
-        #   reused instance always carries the most recent ``replace``,
-        #   which is exactly the "latest wins" the engine wants.
-        # - ``PartialUpdateMergeFunction.add`` also stores a reference,
-        #   but ``get_result`` snapshots key + sequence into a fresh
-        #   tuple before returning, so the consumed result is decoupled
-        #   from any later ``replace`` on the pooled kv.
-        # - ``FirstRowMergeFunction.add`` ``copy()``s the first kv, so it
-        #   keeps the first row rather than tracking later ``replace``s on
-        #   the pooled kv (which would otherwise yield the last row).
-        # This drops per-row ``KeyValue``/``OffsetRow`` allocations and
-        # the resulting GC churn on large buffers.
+        # Pool one ``KeyValue`` for the whole fold.
         pooled_kv = KeyValue(key_arity, value_arity)
+        preserve_reset = self._preserves_delete_reset()
+        sequence_fields = (
+            py_options.sequence_field(self.options) if preserve_reset else []
+        )
+        delete_intervals = getattr(self, '_external_delete_seq_ranges', None)
 
-        merged_rows: List[dict] = []
+        per_key_folded: List[List[dict]] = []
         i = 0
         while i < n:
             j = i
@@ -261,22 +466,65 @@ class KeyValueDataWriter(DataWriter):
                     self._key_tuple(rows[j], col_names, key_arity) == first_key:
                 j += 1
             run = rows[i:j]
-            self._merge_function.reset()
-            for r in run:
-                pooled_kv.replace(self._row_to_tuple(r, col_names))
-                self._merge_function.add(pooled_kv)
-            result_kv = self._merge_function.get_result()
-            if result_kv is not None:
-                merged_rows.append(
-                    self._kv_to_row(result_kv, col_names,
-                                    key_arity, value_arity))
+            segments = (
+                self._split_run_for_delete_reset(
+                    run, kind_col, sequence_fields, delete_intervals)
+                if preserve_reset and len(run) > 1
+                else [run]
+            )
+            folded: List[dict] = []
+            for seg in segments:
+                result_kv = self._fold_run(seg, pooled_kv, col_names)
+                if result_kv is not None:
+                    folded.append(
+                        self._kv_to_row(result_kv, col_names,
+                                        key_arity, value_arity))
+            if folded:
+                per_key_folded.append(folded)
             i = j
 
-        if not merged_rows:
+        max_stages = max((len(segs) for segs in per_key_folded), default=0)
+        if max_stages == 0:
+            return []
+        if preserve_reset and sequence_fields and max_stages > _MAX_DELETE_RESET_STAGES:
+            raise NotImplementedError(
+                "aggregation.remove-record-on-delete with sequence.field cannot "
+                "split a single key across {} distinct sequence stages overlapping "
+                "external delete ranges within the {} L0 stage limit per flush; "
+                "flush smaller batches, advance sequences past committed deletes, "
+                "or keep value stats enabled for sequence.field.".format(
+                    max_stages, _MAX_DELETE_RESET_STAGES
+                )
+            )
+        stage_buckets: List[List[dict]] = [[] for _ in range(max_stages)]
+        for segs in per_key_folded:
+            for idx, row in enumerate(segs[:-1]):
+                stage_buckets[idx].append(row)
+            stage_buckets[max_stages - 1].append(segs[-1])
+
+        stages: List[pa.Table] = []
+        for stage_rows in stage_buckets:
+            if stage_rows:
+                result_dict = {name: [r[name] for r in stage_rows]
+                               for name in data.schema.names}
+                stages.append(
+                    pa.Table.from_pydict(result_dict, schema=data.schema))
+        return stages
+
+    def _merge_pending_by_pk(self, data: pa.Table) -> pa.Table:
+        """Fold same-PK runs in ``data`` using ``self._merge_function``.
+
+        ``data`` is required to already be sorted by
+        ``(primary_key, sequence.field, _SEQUENCE_NUMBER)``. ``_flush_all`` is the
+        only caller and runs ``_sort_by_primary_key`` immediately
+        before this method, so the precondition holds.
+        """
+        stages = self._fold_pending_by_pk(data)
+        if not stages:
             return data.slice(0, 0)
-        result_dict = {name: [r[name] for r in merged_rows]
-                       for name in data.schema.names}
-        return pa.Table.from_pydict(result_dict, schema=data.schema)
+        if len(stages) == 1:
+            return stages[0]
+        return pa.concat_tables(stages)
 
     @staticmethod
     def _key_tuple(row: dict, col_names: List[str], key_arity: int) -> tuple:

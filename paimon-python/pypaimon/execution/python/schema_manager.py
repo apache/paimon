@@ -658,6 +658,39 @@ def _validate_partial_update_delete_options(options: dict, primary_keys: List[st
             "'partial-update.remove-record-on-sequence-group' option must be part of sequence groups")
 
 
+def _validate_aggregation_delete_options(
+    options: dict, fields: List[DataField], primary_keys: List[str]
+):
+    """Mirror the delete conflict check in Java FieldAggregatorFactory, which Java runs on
+    every schema change through SchemaValidation#validateMergeFunction."""
+    from pypaimon.execution.python.common.options import field_option
+
+    core_options = CoreOptions(Options(options))
+    if not primary_keys or core_options.get(py_options.MERGE_ENGINE) != MergeEngine.AGGREGATE:
+        return
+    if not py_options.aggregation_remove_record_on_delete(core_options):
+        return
+
+    remove_key = py_options.AGGREGATION_REMOVE_RECORD_ON_DELETE.key()
+    conflict = "{} and {} have conflicting behavior so should not be enabled at the same time."
+    checked = set()
+    for field in fields:
+        checked.add(field.name)
+        if field_option(core_options, field.name, "ignore-retract", bool, False):
+            raise ValueError(conflict.format(
+                remove_key,
+                f"fields.{field.name}.ignore-retract",
+            ))
+    prefix = "fields."
+    suffix = ".ignore-retract"
+    for option_key in options:
+        if option_key.startswith(prefix) and option_key.endswith(suffix):
+            field_name = option_key[len(prefix):-len(suffix)]
+            if (field_name and field_name not in checked
+                    and field_option(core_options, field_name, "ignore-retract", bool, False)):
+                raise ValueError(conflict.format(remove_key, option_key))
+
+
 def _validate_primary_key_blob_fields(
     fields: List[DataField],
     options: dict,
@@ -1184,6 +1217,8 @@ class SchemaManager:
         )
         _validate_row_tracking(new_schema.options, new_schema.primary_keys)
         _validate_partial_update_delete_options(new_schema.options, new_schema.primary_keys)
+        _validate_aggregation_delete_options(
+            new_schema.options, new_schema.fields, new_schema.primary_keys)
         schema_path = self.get_schema_path(new_schema.id)
         try:
             result = self.file_io.try_to_write_atomic(schema_path, JSON.to_json(new_schema, indent=2))

@@ -30,6 +30,9 @@ import unittest
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.execution.python.read.reader.aggregate import (create_field_aggregator)
+from pypaimon.execution.python.read.reader.aggregate.field_aggregator import (
+    FieldIgnoreRetractAgg,
+)
 from pypaimon.execution.python.read.reader.aggregation_merge_function import (
     AggregateMergeFunction,
     build_field_aggregators,
@@ -262,6 +265,142 @@ class AggregateMergeFunctionTest(unittest.TestCase):
             AggregateMergeFunction(
                 key_arity=1, value_arity=2,
                 field_aggregators=[_make_agg("sum", "BIGINT")],
+            )
+
+    def test_nullables_and_field_names_length_mismatch_raises(self):
+        aggs = [_make_agg("primary_key", "BIGINT", "id"), _make_agg("sum", "BIGINT", "v")]
+        with self.assertRaises(ValueError):
+            AggregateMergeFunction(
+                key_arity=1, value_arity=2, field_aggregators=aggs, nullables=[True]
+            )
+        with self.assertRaises(ValueError):
+            AggregateMergeFunction(
+                key_arity=1, value_arity=2, field_aggregators=aggs, value_field_names=["id"]
+            )
+
+    def test_remove_record_on_delete_removes_row(self):
+        mf = AggregateMergeFunction(
+            key_arity=1,
+            value_arity=2,
+            field_aggregators=[
+                _make_agg("primary_key", "BIGINT", "id"),
+                _make_agg("sum", "BIGINT", "v"),
+            ],
+            remove_record_on_delete=True,
+        )
+        mf.reset()
+        mf.add(_kv((1,), 1, RowKind.INSERT, (1, 10)))
+        mf.add(_kv((1,), 2, RowKind.DELETE, (1, 10)))
+        result = mf.get_result()
+        self.assertEqual(result.value_row_kind_byte, RowKind.DELETE.value)
+        self.assertEqual(result.sequence_number, 2)
+        self.assertEqual(_result_value(result), (1, 10))
+
+    def test_remove_record_on_delete_insert_after_delete_resets_aggregate(self):
+        mf = AggregateMergeFunction(
+            key_arity=1,
+            value_arity=3,
+            field_aggregators=[
+                _make_agg("primary_key", "BIGINT", "id"),
+                _make_agg("sum", "BIGINT", "v"),
+                _make_agg("max", "BIGINT", "m"),
+            ],
+            remove_record_on_delete=True,
+        )
+        mf.reset()
+        mf.add(_kv((1,), 1, RowKind.INSERT, (1, 10, 100)))
+        mf.add(_kv((1,), 2, RowKind.DELETE, (1, 10, 100)))
+        mf.add(_kv((1,), 3, RowKind.INSERT, (1, 3, 5)))
+        result = mf.get_result()
+        self.assertEqual(result.value_row_kind_byte, RowKind.INSERT.value)
+        self.assertEqual(result.sequence_number, 3)
+        self.assertEqual(_result_value(result), (1, 3, 5))
+
+    def test_remove_record_on_delete_update_before_still_retracts(self):
+        mf = AggregateMergeFunction(
+            key_arity=1,
+            value_arity=2,
+            field_aggregators=[
+                _make_agg("primary_key", "BIGINT", "id"),
+                _make_agg("sum", "BIGINT", "v"),
+            ],
+            remove_record_on_delete=True,
+        )
+        mf.reset()
+        mf.add(_kv((1,), 1, RowKind.INSERT, (1, 10)))
+        mf.add(_kv((1,), 2, RowKind.UPDATE_BEFORE, (1, 3)))
+        result = mf.get_result()
+        self.assertEqual(result.value_row_kind_byte, RowKind.INSERT.value)
+        self.assertEqual(_result_value(result), (1, 7))
+
+        max_mf = AggregateMergeFunction(
+            key_arity=1,
+            value_arity=2,
+            field_aggregators=[
+                _make_agg("primary_key", "BIGINT", "id"),
+                _make_agg("max", "BIGINT", "m"),
+            ],
+            remove_record_on_delete=True,
+        )
+        max_mf.reset()
+        max_mf.add(_kv((1,), 1, RowKind.INSERT, (1, 10)))
+        with self.assertRaises(NotImplementedError):
+            max_mf.add(_kv((1,), 2, RowKind.UPDATE_BEFORE, (1, 10)))
+
+    def test_remove_record_on_delete_validates_not_null_on_delete(self):
+        mf = AggregateMergeFunction(
+            key_arity=1,
+            value_arity=2,
+            field_aggregators=[
+                _make_agg("primary_key", "BIGINT", "id"),
+                _make_agg("sum", "BIGINT", "v"),
+            ],
+            nullables=[False, False],
+            value_field_names=["id", "v"],
+            remove_record_on_delete=True,
+        )
+        mf.reset()
+        with self.assertRaisesRegex(ValueError, "Field 'v' cannot be null"):
+            mf.add(_kv((1,), 1, RowKind.DELETE, (1, None)))
+
+    def test_remove_record_on_delete_reset_clears_delete_flag(self):
+        mf = AggregateMergeFunction(
+            key_arity=1,
+            value_arity=2,
+            field_aggregators=[
+                _make_agg("primary_key", "BIGINT", "id"),
+                _make_agg("sum", "BIGINT", "v"),
+            ],
+            remove_record_on_delete=True,
+        )
+        mf.reset()
+        mf.add(_kv((1,), 1, RowKind.DELETE, (1, 10)))
+        self.assertEqual(mf.get_result().value_row_kind_byte, RowKind.DELETE.value)
+
+        mf.reset()
+        mf.add(_kv((2,), 2, RowKind.INSERT, (2, 5)))
+        result = mf.get_result()
+        self.assertEqual(result.value_row_kind_byte, RowKind.INSERT.value)
+        self.assertEqual(_result_value(result), (2, 5))
+
+    def test_remove_record_on_delete_conflicts_with_ignore_retract(self):
+        options = CoreOptions(Options({
+            "aggregation.remove-record-on-delete": "true",
+            "fields.v.ignore-retract": "true",
+        }))
+        with self.assertRaisesRegex(ValueError, "have conflicting behavior"):
+            create_field_aggregator(AtomicType("BIGINT"), "v", "sum", options=options)
+
+        with self.assertRaisesRegex(ValueError, "have conflicting behavior"):
+            AggregateMergeFunction(
+                key_arity=1,
+                value_arity=2,
+                field_aggregators=[
+                    _make_agg("primary_key", "BIGINT", "id"),
+                    FieldIgnoreRetractAgg(_make_agg("sum", "BIGINT", "v")),
+                ],
+                value_field_names=["id", "v"],
+                remove_record_on_delete=True,
             )
 
 

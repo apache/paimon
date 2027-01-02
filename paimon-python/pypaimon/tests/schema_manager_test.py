@@ -717,6 +717,54 @@ class TestOptionValidation(unittest.TestCase):
         manager.commit_changes([SetOption("partial-update.remove-record-on-delete", "true")])
         self.assertEqual(manager.latest().options["partial-update.remove-record-on-delete"], "true")
 
+    def test_create_rejects_conflicting_aggregation_delete_options(self):
+        conflict = "{} and {} have conflicting behavior so should not be enabled at the same time."
+        expected = conflict.format("aggregation.remove-record-on-delete", "fields.ts.ignore-retract")
+        for i, options in enumerate([
+            {"merge-engine": "aggregation", "aggregation.remove-record-on-delete": "true",
+             "fields.ts.ignore-retract": "true"},
+            {"merge-engine": "aggregation", "aggregation.remove-record-on-delete": "TRUE",
+             "fields.ts.ignore-retract": "TRUE"},
+        ]):
+            with self.subTest(options=options):
+                manager = SchemaManager(self.file_io, f"{self.table_path}_agg_{i}")
+                with self.assertRaises(ValueError) as ctx:
+                    manager.create_table(self._group_schema(options))
+                self.assertEqual(expected, str(ctx.exception))
+                self.assertIsNone(manager.latest())
+        # Only PK aggregation tables with both flags enabled are rejected, like Java.
+        for i, (options, primary_keys) in enumerate([
+            ({"merge-engine": "aggregation", "aggregation.remove-record-on-delete": "true",
+              "fields.ts.ignore-retract": "false"}, ["id"]),
+            ({"merge-engine": "aggregation", "aggregation.remove-record-on-delete": "false",
+              "fields.ts.ignore-retract": "true"}, ["id"]),
+            ({"merge-engine": "deduplicate", "aggregation.remove-record-on-delete": "true",
+              "fields.ts.ignore-retract": "true"}, ["id"]),
+            ({"merge-engine": "aggregation", "aggregation.remove-record-on-delete": "true",
+              "fields.ts.ignore-retract": "true"}, []),
+        ]):
+            manager = SchemaManager(self.file_io, f"{self.table_path}_agg_ok_{i}")
+            manager.create_table(self._group_schema(options, primary_keys))
+
+    def test_alter_rejects_enabling_aggregation_delete_with_ignore_retract_conflict(self):
+        manager = SchemaManager(self.file_io, f"{self.table_path}_agg_set_ignore")
+        manager.create_table(self._group_schema({
+            "merge-engine": "aggregation",
+            "aggregation.remove-record-on-delete": "true",
+        }))
+        with self.assertRaisesRegex(RuntimeError, "have conflicting behavior"):
+            manager.commit_changes([SetOption("fields.ts.ignore-retract", "true")])
+        self.assertEqual(manager.latest().id, 0)
+
+        manager2 = SchemaManager(self.file_io, f"{self.table_path}_agg_set_remove")
+        manager2.create_table(self._group_schema({
+            "merge-engine": "aggregation",
+            "fields.ts.ignore-retract": "true",
+        }))
+        with self.assertRaisesRegex(RuntimeError, "have conflicting behavior"):
+            manager2.commit_changes([SetOption("aggregation.remove-record-on-delete", "true")])
+        self.assertEqual(manager2.latest().id, 0)
+
     def test_alter_validates_final_sequence_group_sort_order(self):
         group = "fields.ts,offset.sequence-group"
         order = group + ".sort-order"

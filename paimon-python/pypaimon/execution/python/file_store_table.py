@@ -497,11 +497,13 @@ class FileStoreTable(SchemaTable):
             raise ValueError("Cannot change bucket number")
         # Every reader and writer must agree on it, otherwise -D records written by one job make
         # the merge of the others fail. Mirrors Java AbstractFileStoreTable#checkImmutability.
-        remove_key = "partial-update.remove-record-on-delete"
-        if remove_key in options and _parse_boolean(options[remove_key]) != _parse_boolean(
-                self.table_schema.options.get(remove_key)):
-            raise ValueError(
-                f"Option '{remove_key}' cannot be changed by dynamic options, please use ALTER TABLE instead.")
+        for remove_key in (
+                "partial-update.remove-record-on-delete",
+                py_options.AGGREGATION_REMOVE_RECORD_ON_DELETE.key()):
+            if remove_key in options and _parse_boolean(options[remove_key]) != _parse_boolean(
+                    self.table_schema.options.get(remove_key)):
+                raise ValueError(
+                    f"Option '{remove_key}' cannot be changed by dynamic options, please use ALTER TABLE instead.")
         new_options = dict(self.options.to_map())
         for k, v in options.items():
             if v is None:

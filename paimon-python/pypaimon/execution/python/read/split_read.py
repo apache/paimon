@@ -1263,6 +1263,10 @@ class MergeFileSplitRead(SplitRead):
                 key_arity=len(self.trimmed_primary_key),
                 value_arity=self.value_arity,
                 field_aggregators=field_aggregators,
+                nullables=[f.type.nullable for f in self.value_fields],
+                value_field_names=[f.name for f in self.value_fields],
+                remove_record_on_delete=py_options.aggregation_remove_record_on_delete(
+                    self.table.options),
             ))
         return build_merge_function(
             engine=engine,

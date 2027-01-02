@@ -27,9 +27,12 @@ aggregation (sum / max / min / last_value / ...) per column.
 
 DELETE / UPDATE_BEFORE rows are retracted from each field through
 :meth:`FieldAggregator.retract`, like Java; aggregators without retract
-support raise unless ``fields.<field>.ignore-retract`` is set.
-``aggregation.remove-record-on-delete`` and the ``rbm64`` aggregator
-are not supported yet and are rejected up-front in
+support raise unless ``fields.<field>.ignore-retract`` is set. When
+``aggregation.remove-record-on-delete`` is enabled, a ``DELETE`` row
+removes the whole record (and subsequent records start a fresh
+aggregate), while ``UPDATE_BEFORE`` still retracts through
+:meth:`FieldAggregator.retract`. The ``rbm64`` aggregator is not
+supported yet and is rejected up-front in
 :mod:`pypaimon.execution.python.read.merge_engine_support`.
 """
 
@@ -42,7 +45,10 @@ from pypaimon.execution.python.read.reader.aggregate.aggregators import (
     NAME_LAST_VALUE,
     NAME_PRIMARY_KEY,
 )
-from pypaimon.execution.python.read.reader.aggregate.field_aggregator import FieldAggregator
+from pypaimon.execution.python.read.reader.aggregate.field_aggregator import (
+    FieldAggregator,
+    FieldIgnoreRetractAgg,
+)
 from pypaimon.schema.data_types import DataField
 from pypaimon.execution.python.table.row.key_value import KeyValue
 from pypaimon.table.row.row_kind import RowKind
@@ -132,15 +138,44 @@ class AggregateMergeFunction:
     def __init__(self,
                  key_arity: int,
                  value_arity: int,
-                 field_aggregators: List[FieldAggregator]):
+                 field_aggregators: List[FieldAggregator],
+                 nullables: Optional[List[bool]] = None,
+                 value_field_names: Optional[List[str]] = None,
+                 remove_record_on_delete: bool = False):
         if len(field_aggregators) != value_arity:
             raise ValueError(
                 "field_aggregators length {} does not match value_arity "
                 "{}".format(len(field_aggregators), value_arity)
             )
+        if nullables is not None and len(nullables) != value_arity:
+            raise ValueError(
+                "nullables length {} does not match value_arity {}".format(
+                    len(nullables), value_arity)
+            )
+        if value_field_names is not None and len(value_field_names) != value_arity:
+            raise ValueError(
+                "value_field_names length {} does not match value_arity {}".format(
+                    len(value_field_names), value_arity)
+            )
+        if remove_record_on_delete:
+            for i, agg in enumerate(field_aggregators):
+                if isinstance(agg, FieldIgnoreRetractAgg):
+                    field_ref = (
+                        value_field_names[i]
+                        if value_field_names is not None
+                        else "<field>"
+                    )
+                    raise ValueError(
+                        "aggregation.remove-record-on-delete and fields.{}.ignore-retract "
+                        "have conflicting behavior so should not be enabled at the same time.".format(
+                            field_ref)
+                    )
         self._key_arity = key_arity
         self._value_arity = value_arity
         self._field_aggregators = field_aggregators
+        self._nullables = nullables
+        self._value_field_names = value_field_names
+        self._remove_record_on_delete = remove_record_on_delete
         # Parallel to value indices. Reset at the start of every key
         # group; updated in-place as ``add()`` calls feed rows in.
         self._accumulators: List[Any] = [None] * value_arity
@@ -149,14 +184,40 @@ class AggregateMergeFunction:
         # snapshot those values into a fresh tuple in ``get_result()``
         # so the result is not aliased to upstream's reused KeyValue.
         self._latest_kv: Optional[KeyValue] = None
+        self._current_delete_row: bool = False
 
     def reset(self) -> None:
         self._accumulators = [None] * self._value_arity
         for agg in self._field_aggregators:
             agg.reset()
         self._latest_kv = None
+        self._current_delete_row = False
+
+    def _init_row(self, value_row: Any) -> None:
+        for i in range(self._value_arity):
+            val = value_row.get_field(i)
+            if val is None and self._nullables is not None and not self._nullables[i]:
+                field_desc = (
+                    "'{}'".format(self._value_field_names[i])
+                    if self._value_field_names is not None
+                    else "at index {}".format(i)
+                )
+                raise ValueError("Field {} cannot be null".format(field_desc))
+            self._accumulators[i] = val
 
     def add(self, kv: KeyValue) -> None:
+        if self._current_delete_row:
+            self._accumulators = [None] * self._value_arity
+            for agg in self._field_aggregators:
+                agg.reset()
+        self._current_delete_row = False
+
+        if self._remove_record_on_delete and kv.value_row_kind_byte == RowKind.DELETE.value:
+            self._current_delete_row = True
+            self._init_row(kv.value)
+            self._latest_kv = kv
+            return
+
         is_retract = not RowKind.is_add_byte(kv.value_row_kind_byte)
         for i, agg in enumerate(self._field_aggregators):
             input_val = kv.value.get_field(i)
@@ -180,9 +241,13 @@ class AggregateMergeFunction:
         key_values = tuple(
             kv.key.get_field(i) for i in range(self._key_arity)
         )
+        row_kind = (
+            RowKind.DELETE.value if self._current_delete_row
+            else RowKind.INSERT.value
+        )
         result_row = key_values + (
             kv.sequence_number,
-            RowKind.INSERT.value,
+            row_kind,
         ) + tuple(self._accumulators)
 
         result = KeyValue(self._key_arity, self._value_arity)

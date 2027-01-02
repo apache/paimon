@@ -40,12 +40,6 @@ from pypaimon.execution.python.common.table_options import IGNORE_DELETE_KEYS, M
 _PARTIAL_UPDATE_UNSUPPORTED_BOOLEAN_OPTIONS = IGNORE_DELETE_KEYS + (
     "partial-update.remove-record-on-sequence-group",
 )
-# Boolean-valued options that, when truthy, opt the table into the
-# delete-removal behaviour the Python ``AggregateMergeFunction`` does
-# not implement.
-_AGGREGATION_UNSUPPORTED_BOOLEAN_OPTIONS = (
-    "aggregation.remove-record-on-delete",
-)
 # Aggregator identifiers the ``aggregation`` engine knows how to
 # build. Duplicated from the registration site in
 # ``aggregate/aggregators.py`` so this guard has no import-time
@@ -215,8 +209,7 @@ def check_supported(table) -> None:
                 "options that pypaimon does not yet implement: {}. The "
                 "supported subset is per-key field aggregation with the "
                 "built-in aggregators ({}); "
-                "aggregation.remove-record-on-delete "
-                "and other aggregators (rbm64) "
+                "other aggregators (rbm64) "
                 "are not yet supported. "
                 "Open an issue to track support.".format(
                     ", ".join(sorted(unsupported)),
@@ -262,24 +255,19 @@ def aggregation_unsupported_options(table) -> Set[str]:
     ``AggregateMergeFunction`` does not yet support. Empty set means
     the configuration is safe to run.
 
-    Three families of options are rejected:
+    Two families of options are rejected:
 
-    1. ``aggregation.remove-record-on-delete``: removing the whole
-       record on DELETE is not implemented.
-    2. Sequence-group configuration: ``fields.<f>.sequence-group`` is not
+    1. Sequence-group configuration: ``fields.<f>.sequence-group`` is not
        supported (top-level ``sequence.field`` is honored, see
        ``builtin_seq_comparator``).
-    3. Out-of-scope aggregator selections: ``fields.<f>.aggregate-
+    2. Out-of-scope aggregator selections: ``fields.<f>.aggregate-
        function`` and ``fields.default-aggregate-function`` set to an
        identifier this engine doesn't support yet (e.g. ``rbm64``).
     """
     flagged: Set[str] = set()
     raw = table.options.to_map()
     for key, value in raw.items():
-        if (key in _AGGREGATION_UNSUPPORTED_BOOLEAN_OPTIONS
-                and _option_is_truthy(value)):
-            flagged.add(key)
-        elif key == _DEFAULT_AGGREGATE_FUNCTION_KEY:
+        if key == _DEFAULT_AGGREGATE_FUNCTION_KEY:
             if value not in _AGGREGATION_SUPPORTED_AGG_FUNCS:
                 flagged.add(key)
         elif key.startswith(_FIELDS_PREFIX):

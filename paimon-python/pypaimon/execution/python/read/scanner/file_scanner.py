@@ -610,13 +610,13 @@ class FileScanner:
             snapshot_id=self._scanned_snapshot_id,
         )
 
-    def plan_files(self) -> List[ManifestEntry]:
+    def plan_files(self, keep_stats: bool = False) -> List[ManifestEntry]:
         manifest_files, snapshot = self.manifest_scanner()
         self._scanned_snapshot = snapshot
         self._scanned_snapshot_id = snapshot.id if snapshot else None
         if len(manifest_files) == 0:
             return []
-        return self.read_manifest_entries(manifest_files)
+        return self.read_manifest_entries(manifest_files, keep_stats=keep_stats)
 
     def _eval_global_index(self, snapshot=None):
         # Snapshot indexes include values from columns omitted by a file window.

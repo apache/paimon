@@ -294,9 +294,9 @@ class PartialUpdateMergeEngineE2ETest(unittest.TestCase):
     def test_unsupported_aggregation_write_rejected(self):
         table = self._create_pk_table(
             'agg_unsupported', merge_engine='aggregation',
-            extra_options={'aggregation.remove-record-on-delete': 'true'})
+            extra_options={'fields.a.aggregate-function': 'rbm64'})
         with self.assertRaisesRegex(
-                NotImplementedError, 'aggregation.remove-record-on-delete'):
+                NotImplementedError, 'rbm64'):
             self._write(table, [{'id': 1, 'a': 'x', 'b': None, 'c': None}])
         self.assertIsNone(table.snapshot_manager().get_latest_snapshot())
 

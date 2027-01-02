@@ -31,7 +31,7 @@ def resolve_bucket_snapshot(table, base_snapshot_id=None):
     return snapshot
 
 
-def live_bucket_files(table, partition):
+def live_bucket_files(table, partition, keep_stats=False):
     """Restore writer state from all levels of the selected partition, without a SELECT."""
     from pypaimon.execution.python.read.builder import PythonReadBuilder
 
@@ -46,6 +46,8 @@ def live_bucket_files(table, partition):
         ]))
     scanner = builder.new_scan()._file_scanner()
     scanner.skip_level0 = False
+    if keep_stats:
+        return scanner.plan_files(keep_stats=True)
     return scanner.plan_files()
 
 

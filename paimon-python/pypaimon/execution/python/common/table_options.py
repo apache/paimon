@@ -124,6 +124,10 @@ IGNORE_DELETE_KEYS = (
     "ignore-delete", "first-row.ignore-delete", "deduplicate.ignore-delete", "partial-update.ignore-delete",
 )
 
+AGGREGATION_REMOVE_RECORD_ON_DELETE: ConfigOption[bool] = ConfigOption(
+    "aggregation.remove-record-on-delete", bool, default_value=False,
+    description="Whether to remove the whole row in aggregation engine when -D records are received.")
+
 SEQUENCE_FIELD: ConfigOption[str] = ConfigOption(
     "sequence.field", str,
     description=(
@@ -742,6 +746,10 @@ def ignore_delete(options) -> bool:
         if val is not None:
             return OptionsUtils.convert_to_boolean(val)
     return False
+
+
+def aggregation_remove_record_on_delete(options) -> bool:
+    return options.get(AGGREGATION_REMOVE_RECORD_ON_DELETE)
 
 
 def family_index_search_mode(options, option, default=None):

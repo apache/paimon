@@ -88,6 +88,13 @@ the same method. Changing a builder affects only operations created afterward.
 Native Parquet writes support ordinary append tables, primary-key tables
 and Data Evolution tables.
 
+For primary-key tables with `merge-engine=aggregation` and
+`aggregation.remove-record-on-delete=true`, open the catalog or table with
+`native.enabled=false` for writing as well as reading. The native writer does
+not yet preserve a `DELETE` reset across a delete followed by a reinsert in the
+same write batch, and switching only the reader is insufficient for data already
+written with `native.enabled=true`.
+
 For append tables, call `with_write_type()` before writing to select columns.
 Arrow input can use the full schema or the selected columns in the specified
 order. Include any columns needed for partitioning or bucket assignment.
