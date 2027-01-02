@@ -344,10 +344,12 @@ class NativeTableWrite(DistributedWrite):
         return self
 
     def write_arrow(self, data, bucket=None):
-        return self._execution.write_arrow(data, bucket)
+        from pypaimon.schema.arrow_schema import normalize_arrow_times
+        return self._execution.write_arrow(normalize_arrow_times(data), bucket)
 
     def write_arrow_batch(self, data, bucket=None):
-        return self._execution.write_arrow_batch(data, bucket)
+        from pypaimon.schema.arrow_schema import normalize_arrow_times
+        return self._execution.write_arrow_batch(normalize_arrow_times(data), bucket)
 
     @cached_property
     def _input_schema(self):

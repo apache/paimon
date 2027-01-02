@@ -58,13 +58,23 @@ def read_arrow_schema(fields):
     ])
 
 
+def _string_type(data_type):
+    return pa.string() if pa.types.is_large_string(data_type) else data_type
+
+
+def _time_type(data_type):
+    return pa.time32('ms') if pa.types.is_time(data_type) else data_type
+
+
 def _normalize_string_type(data_type, ignore_child_nullability=False):
+    return _convert_leaf_types(data_type, _string_type, ignore_child_nullability)
+
+
+def _convert_leaf_types(data_type, convert, ignore_child_nullability=False):
     def child(field):
-        field = field.with_type(_normalize_string_type(field.type, ignore_child_nullability))
+        field = field.with_type(_convert_leaf_types(field.type, convert, ignore_child_nullability))
         return field.with_nullable(True) if ignore_child_nullability else field
 
-    if pa.types.is_large_string(data_type):
-        return pa.string()
     if pa.types.is_struct(data_type):
         return pa.struct([child(field) for field in data_type])
     if (pa.types.is_list(data_type) or pa.types.is_large_list(data_type)
@@ -80,10 +90,35 @@ def _normalize_string_type(data_type, ignore_child_nullability=False):
         # includes the sorting flag. Preserve it along with the child fields.
         sorted_keys = data_type == pa.map_(data_type.key_field, data_type.item_field, keys_sorted=True)
         return pa.map_(
-            data_type.key_field.with_type(_normalize_string_type(data_type.key_type, ignore_child_nullability)),
+            data_type.key_field.with_type(
+                _convert_leaf_types(data_type.key_type, convert, ignore_child_nullability)),
             child(data_type.item_field),
             keys_sorted=sorted_keys)
-    return data_type
+    return convert(data_type)
+
+
+def normalize_time_schema(schema):
+    """Use the milliseconds of Paimon's TIME type for every Arrow time unit."""
+    return pa.schema([field.with_type(_convert_leaf_types(field.type, _time_type)) for field in schema],
+                     metadata=schema.metadata)
+
+
+def normalize_arrow_times(data):
+    """Convert written time values to milliseconds, and reject values that would be rounded."""
+    schema = normalize_time_schema(data.schema)
+    if data.schema.equals(schema, check_metadata=False):
+        return data
+    columns = []
+    for column, field in zip(data.columns, schema):
+        if column.type != field.type:
+            try:
+                column = cast_arrow(column, field.type)
+            except (ValueError, TypeError, NotImplementedError) as error:
+                raise ValueError("Cannot convert column '%s' to TIME, which Paimon stores in milliseconds: %s"
+                                 % (field.name, error)) from error
+        columns.append(column)
+    factory = pa.RecordBatch if isinstance(data, pa.RecordBatch) else pa.Table
+    return factory.from_arrays(columns, schema=schema)
 
 
 def arrow_schemas_compatible(source, target, check_top_level_nullability=True, allow_binary_compatibility=False,

@@ -51,6 +51,9 @@ Use these mappings when defining a `pyarrow.Schema` for a Paimon table. See [Cat
 | `datetime.date`     | `pyarrow.date32()`                     | `DATE`                            |
 | `datetime.time`     | `pyarrow.time32('ms')`                 | `TIME(p)`                         |
 
+PyPaimon stores `TIME` values in milliseconds. Arrow data can use any time unit, but writing it fails if a
+value has more than millisecond precision.
+
 ## Complex Types
 
 | Python Native Type | PyArrow Type                          | Paimon Type            |
