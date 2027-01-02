@@ -22,6 +22,8 @@ from copy import deepcopy
 from datetime import date
 from unittest.mock import patch
 
+import pyarrow as pa
+
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon import CatalogFactory
 from pypaimon.catalog.catalog_exception import ColumnNotExistException
@@ -1520,6 +1522,118 @@ class TestUpdateColumnDefaultValue(unittest.TestCase):
             ])
         self.assertIsNone(self._field("values").default_value)
         self.assertEqual(0, self.manager.latest().id)
+
+
+class TestAddColumnType(unittest.TestCase):
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.file_io = FileIO.get(self.temp_dir, Options({}))
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def _manager(self, name, **options):
+        manager = SchemaManager(self.file_io, f"{self.temp_dir}/{name}")
+        manager.create_table(Schema(fields=[
+            DataField(0, "id", AtomicType("INT")),
+            DataField(1, "info", RowType(True, [DataField(2, "uid", AtomicType("INT"))])),
+        ], options=options))
+        return manager
+
+    def _table_with_row(self, options=None):
+        catalog = CatalogFactory.create({"warehouse": self.temp_dir, **(options or {})})
+        catalog.create_database("db", False)
+        data = pa.table({"id": pa.array([1], pa.int32())})
+        catalog.create_table("db.t", Schema.from_pyarrow_schema(data.schema), False)
+        self._write(catalog, data)
+        return catalog, data
+
+    @staticmethod
+    def _write(catalog, data):
+        builder = catalog.get_table("db.t").new_batch_write_builder()
+        write, commit = builder.new_write(), builder.new_commit()
+        write.write_arrow(data)
+        commit.commit(write.prepare_commit())
+        write.close()
+        commit.close()
+
+    @staticmethod
+    def _read(catalog):
+        builder = catalog.get_table("db.t").new_read_builder()
+        return builder.new_read().to_arrow(builder.new_scan().plan().splits())
+
+    def test_rejects_unusable_types(self):
+        manager = self._manager("rejected")
+        invalid = [AtomicType(name) for name in (
+            "INT(10)", "BIGINT(10)", "STRING(10)", "BOOLEAN(1)", "BLOB(1)", "VARIANT(1)",
+            "DECIMAL()", "DECIMAL(0, 0)", "DECIMAL(77, 2)", "DECIMAL(5, 10)", "DECIMAL(40, 41)",
+            "UNKNOWN")]
+        for inner in (AtomicType("INT(10)"), AtomicType("DECIMAL(5, 10)")):
+            invalid.extend([
+                ArrayType(True, inner),
+                MultisetType(True, inner),
+                MapType(True, AtomicType("STRING", False), inner),
+                MapType(True, AtomicType(inner.type, False), AtomicType("INT")),
+                RowType(True, [DataField(0, "x", ArrayType(True, inner))]),
+            ])
+        for data_type in invalid:
+            for path in ("added", ["info", "added"]):
+                with self.subTest(data_type=str(data_type), path=path):
+                    with self.assertRaises(ValueError) as error:
+                        manager.commit_changes([SchemaChange.add_column(path, data_type)])
+                    name = path if isinstance(path, str) else ".".join(path)
+                    self.assertIn(f"Cannot add column {name} with type {data_type}", str(error.exception))
+                    self.assertEqual(0, manager.latest().id)
+
+    def test_accepts_usable_types(self):
+        manager = self._manager("accepted", **{
+            "row-tracking.enabled": "true", "data-evolution.enabled": "true"})
+        types = [AtomicType(name) for name in (
+            "TINYINT", "SMALLINT", "INT", "integer", "BIGINT", "FLOAT", "DOUBLE", "DOUBLE PRECISION",
+            "BOOLEAN", "STRING", "CHAR(3)", "VARCHAR(10)", "BYTES", "BINARY(3)", "VARBINARY(3)",
+            "BLOB", "VARIANT", "DECIMAL", "DECIMAL(10)", "DECIMAL(10,2)", "DECIMAL(5, 5)",
+            "DECIMAL(76, 2)", "DATE", "TIME", "TIME(3)", "TIMESTAMP", "TIMESTAMP(9)",
+            "TIMESTAMP_LTZ(3)", "TIMESTAMP(3) WITH LOCAL TIME ZONE", "TIMESTAMP WITH LOCAL TIME ZONE")]
+        types.extend([
+            ArrayType(True, AtomicType("DECIMAL(10, 2)")),
+            ArrayType(True, AtomicType("BLOB")),
+            MapType(True, AtomicType("STRING", False), AtomicType("VARIANT")),
+            MultisetType(True, AtomicType("STRING")),
+            VectorType(True, AtomicType("FLOAT"), 3),
+            RowType(True, [DataField(0, "x", AtomicType("INT")), DataField(1, "y", AtomicType("DATE"))]),
+        ])
+        for i, data_type in enumerate(types):
+            with self.subTest(data_type=str(data_type)):
+                manager.commit_changes([SchemaChange.add_column(f"c{i}", data_type)])
+                self.assertEqual(f"c{i}", manager.latest().fields[-1].name)
+
+    def test_table_stays_usable_after_rejected_type(self):
+        catalog, data = self._table_with_row()
+        for data_type in (
+            AtomicType("INT(10)"),
+            AtomicType("DECIMAL(100, 2)"),
+            AtomicType("DECIMAL(5, 10)"),
+            ArrayType(True, AtomicType("INT(10)")),
+        ):
+            with self.subTest(data_type=str(data_type)):
+                # The Python catalog wraps the ValueError, the Rust catalog raises its own.
+                with self.assertRaises((RuntimeError, ValueError)):
+                    catalog.alter_table("db.t", [SchemaChange.add_column("added", data_type)])
+                self.assertEqual(data, self._read(catalog))
+        self._write(catalog, data)
+        self.assertEqual([1, 1], self._read(catalog)["id"].to_pylist())
+
+    def test_drop_column_repairs_unreadable_table(self):
+        catalog, data = self._table_with_row({"native.enabled": "false"})
+        with patch("pypaimon.execution.python.schema_manager._validate_add_column_type"):
+            catalog.alter_table("db.t", [SchemaChange.add_column("added", AtomicType("INT(10)"))])
+        with self.assertRaisesRegex(ValueError, "Unsupported data type"):
+            self._read(catalog)
+
+        catalog.alter_table("db.t", [SchemaChange.drop_column("added")])
+        self.assertEqual(data, self._read(catalog))
 
 
 class TestOssSchemaLookup(unittest.TestCase):
