@@ -577,10 +577,32 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
                         String.format(
                                 "rest-register-v%d-%s.metadata.json",
                                 metadata.currentSnapshotId(), UUID.randomUUID()));
-        if (!fileIO.tryToWriteAtomic(registerPath, metadata.toJson())) {
+        if (!fileIO.tryToWriteAtomic(registerPath, withDesiredProperties(metadata).toJson())) {
             throw new IOException("Metadata file to register already exists: " + registerPath);
         }
         return registerPath;
+    }
+
+    private IcebergMetadata withDesiredProperties(IcebergMetadata metadata) {
+        return new IcebergMetadata(
+                metadata.formatVersion(),
+                metadata.tableUuid(),
+                metadata.location(),
+                metadata.lastSequenceNumber(),
+                metadata.lastUpdatedMs(),
+                metadata.lastColumnId(),
+                metadata.schemas(),
+                metadata.currentSchemaId(),
+                metadata.partitionSpecs(),
+                metadata.defaultSpecId(),
+                metadata.lastPartitionId(),
+                metadata.sortOrders(),
+                metadata.defaultSortOrderId(),
+                metadata.snapshots(),
+                metadata.currentSnapshotId(),
+                metadata.nextRowId(),
+                desiredProperties(),
+                metadata.refs());
     }
 
     private void verifyRegistered(TableMetadata newMetadata) {
@@ -794,36 +816,35 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
     // if the values differ from what the REST catalog already has. This avoids
     // emitting a redundant SetProperties update on every commit.
     //
-    // This also merges in user-supplied custom properties (metadata.iceberg.table-properties.*),
-    // since setProperties() merges into the existing property map rather than replacing it
-    // (see TableMetadata.Builder#setProperties), so these persist across the create, recreate,
-    // and steady-state update paths that all route through this method via
-    // updatesForCorrectBase().
+    // setProperties() merges into the existing property map rather than replacing it
+    // (see TableMetadata.Builder#setProperties). The create, recreate and steady-state update
+    // paths all route through this method via updatesForCorrectBase(). The registration path
+    // takes the metadata as it is, so writeRegisterFile() puts the same desiredProperties()
+    // into the file.
     private void updateProperties(TableMetadata.Builder update) {
-        String desiredMax = String.valueOf(icebergOptions.previousVersionsMax());
-        String desiredDeleteAfter = String.valueOf(icebergOptions.deleteAfterCommitEnabled());
-
+        Map<String, String> desired = desiredProperties();
         Map<String, String> current = icebergTable.properties();
         boolean changed =
-                !desiredMax.equals(current.get(METADATA_PREVIOUS_VERSIONS_MAX))
-                        || !desiredDeleteAfter.equals(
-                                current.get(METADATA_DELETE_AFTER_COMMIT_ENABLED));
-
-        Map<String, String> customProperties = customTableProperties();
-        for (Map.Entry<String, String> entry : customProperties.entrySet()) {
-            if (!entry.getValue().equals(current.get(entry.getKey()))) {
-                changed = true;
-                break;
-            }
-        }
+                desired.entrySet().stream()
+                        .anyMatch(e -> !e.getValue().equals(current.get(e.getKey())));
 
         if (changed) {
-            Map<String, String> properties = new HashMap<>();
-            properties.put(METADATA_PREVIOUS_VERSIONS_MAX, desiredMax);
-            properties.put(METADATA_DELETE_AFTER_COMMIT_ENABLED, desiredDeleteAfter);
-            properties.putAll(customProperties);
-            update.setProperties(properties);
+            update.setProperties(desired);
         }
+    }
+
+    // The metadata retention properties plus the custom ones
+    // (metadata.iceberg.table-properties.*).
+    private Map<String, String> desiredProperties() {
+        Map<String, String> properties = new HashMap<>();
+        properties.put(
+                METADATA_PREVIOUS_VERSIONS_MAX,
+                String.valueOf(icebergOptions.previousVersionsMax()));
+        properties.put(
+                METADATA_DELETE_AFTER_COMMIT_ENABLED,
+                String.valueOf(icebergOptions.deleteAfterCommitEnabled()));
+        properties.putAll(customTableProperties());
+        return properties;
     }
 
     // Custom table properties requested via metadata.iceberg.table-properties.<key>, with
