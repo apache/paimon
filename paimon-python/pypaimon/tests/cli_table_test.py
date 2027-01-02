@@ -21,7 +21,7 @@ import shutil
 import tempfile
 import unittest
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from io import StringIO
 from pathlib import Path
@@ -2684,6 +2684,17 @@ class CliTableTest(unittest.TestCase):
             'read', identifier, '--snapshot-id', '1', '--select', 'id', '--format', 'json',
             '--where', "ts = '2020-01-01 00:00:00.123456'")
         self.assertEqual([{'id': 1}], json.loads(output))
+
+    def test_cli_table_read_with_where_timestamp_ltz(self):
+        identifier = 'test_db.where_timestamp_ltz'
+        schema = Schema.from_pyarrow_schema(pa.schema([('id', pa.int64()), ('ts', pa.timestamp('us', tz='UTC'))]))
+        self.catalog.create_table(identifier, schema, False)
+        for day in (1, 2):
+            self._append_table_row(identifier, id=day, ts=datetime(2020, 1, day, tzinfo=timezone.utc))
+
+        output = self._run_table_command_success(
+            'read', identifier, '--select', 'id', '--format', 'json', '--where', "ts > '2020-01-01 01:00:00+01:00'")
+        self.assertEqual([{'id': 2}], json.loads(output))
 
     def test_cli_table_read_with_where_and(self):
         """Test table read with --where AND condition via CLI."""

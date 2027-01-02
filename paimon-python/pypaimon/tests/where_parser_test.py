@@ -20,7 +20,9 @@ import decimal
 import os
 import shutil
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
 
 import pyarrow as pa
 from parameterized import parameterized
@@ -322,15 +324,60 @@ class WhereParserParseTest(unittest.TestCase):
             predicate = parse_where_clause("ts = '2024-01-02T03:04'", [field])
             self.assertEqual(predicate.literals, [datetime.datetime(2024, 1, 2, 3, 4)])
 
-    def test_timestamp_ltz_literal_stays_string(self):
+    def test_timestamp_ltz_literal_with_offset(self):
         schema = Schema.from_pyarrow_schema(pa.schema([('ts', pa.timestamp('us', tz='UTC'))]))
         self.assertEqual(schema.fields[0].type.type, 'TIMESTAMP_LTZ(6)')
-        literal = '2024-01-02 03:04:05+01:00'
-        for name in (schema.fields[0].type.type, 'TIMESTAMP(6) WITH LOCAL TIME ZONE', 'TIMESTAMP WITH LOCAL TIME ZONE'):
-            with self.subTest(type_name=name):
-                field = DataField.from_dict({'id': 0, 'name': 'ts', 'type': name})
-                predicate = parse_where_clause("ts = '{}'".format(literal), [field])
-                self.assertEqual(predicate.literals, [literal])
+        expected = datetime.datetime(2024, 1, 2, 3, 4, 5, 120000, tzinfo=datetime.timezone.utc)
+        for name in (schema.fields[0].type.type, 'timestamp_ltz', 'TIMESTAMP_LTZ( 6 ) NOT NULL',
+                     'TIMESTAMP(6) WITH LOCAL TIME ZONE', 'TIMESTAMP(6) WITH LOCAL TIME ZONE NOT NULL',
+                     'TIMESTAMP WITH LOCAL TIME ZONE'):
+            field = DataField.from_dict({'id': 0, 'name': 'ts', 'type': name})
+            for literal in ('2024-01-02 03:04:05.12Z', '2024-01-02T03:04:05.12+00:00', '2024-01-02 04:04:05.12+01:00',
+                            '2024-01-02 08:34:05.12+0530', '2024-01-01 22:04:05.12-05'):
+                with self.subTest(type_name=name, literal=literal):
+                    value, = parse_where_clause("ts = '{}'".format(literal), [field]).literals
+                    self.assertEqual(value, expected)
+                    self.assertEqual(value.utcoffset(), datetime.timedelta())
+
+    @unittest.skipUnless(hasattr(time, 'tzset'), 'Requires time.tzset')
+    def test_timestamp_ltz_literal_without_offset_is_local(self):
+        try:
+            with patch.dict(os.environ, {'TZ': 'America/New_York'}):
+                time.tzset()
+                for literal, expected in [
+                    ('2024-01-02', (2024, 1, 2, 5)),
+                    ('2024-07-02 03:04:05.000006', (2024, 7, 2, 7, 4, 5, 6)),
+                    # Java moves a time in a DST gap forward and uses the earlier of two repeated times.
+                    ('2024-03-10 02:30:00', (2024, 3, 10, 7, 30)),
+                    ('2024-11-03 01:30:00', (2024, 11, 3, 5, 30)),
+                ]:
+                    with self.subTest(literal=literal):
+                        self.assertEqual(_cast_literal(literal, 'TIMESTAMP_LTZ(6)'),
+                                         datetime.datetime(*expected, tzinfo=datetime.timezone.utc))
+        finally:
+            time.tzset()
+
+    def test_sub_microsecond_timestamp_ltz_literals(self):
+        for precision in (7, 8, 9):
+            fraction = '123456789'[:precision]
+            value = _cast_literal('1969-12-31 23:00:00.' + fraction + '-01:00', 'TIMESTAMP_LTZ({})'.format(precision))
+            self.assertEqual(value.value, int(fraction.ljust(9, '0')))
+            self.assertEqual(value.utcoffset(), datetime.timedelta())
+
+    @parameterized.expand([
+        ('text', 'yesterday'),
+        ('zone_name', '2024-01-02 03:04:05 UTC'),
+        ('date_with_offset', '2024-01-02+01:00'),
+        ('invalid_date', '2024-02-30 03:04:05Z'),
+        ('invalid_offset', '2024-01-02 03:04:05+24:00'),
+        ('seven_fractional_digits', '2024-01-02 03:04:05.1234567Z'),
+        ('before_year_one', '0001-01-01 00:00:00+01:00'),
+    ])
+    def test_invalid_timestamp_ltz_literal(self, name, literal):
+        field = DataField(0, 'ts', AtomicType('TIMESTAMP_LTZ(6)'))
+        with self.assertRaisesRegex(ValueError, 'Invalid TIMESTAMP_LTZ literal') as context:
+            parse_where_clause("ts = '{}'".format(literal), [field])
+        self.assertIn(repr(literal), str(context.exception))
 
     def test_not_in(self):
         predicate = parse_where_clause("id NOT IN (4, 5)", self.fields)
@@ -838,6 +885,36 @@ class ReadBuilderTimestampFilterTest(unittest.TestCase):
     def test_timestamp_where_with_like_residual(self):
         where = "name LIKE 'zz%' OR ts NOT IN ('2020-01-01 00:00:00.123456', '2021-01-01 00:00:00')"
         self.assertEqual(self._scan_ids(self.append_table, where), [3])
+
+    @parameterized.expand([(file_format, pk) for file_format in ('parquet', 'orc', 'avro') for pk in (False, True)])
+    def test_timestamp_ltz_where(self, file_format, primary_key):
+        schema = pa.schema([
+            pa.field('id', pa.int32(), nullable=False), ('name', pa.string()), ('ts', pa.timestamp('us', tz='UTC'))])
+        name = 'default.where_ltz_{}_{}'.format(file_format, primary_key)
+        options = {'file.format': file_format}
+        if primary_key:
+            options['bucket'] = '1'
+        catalog = CatalogFactory.create({'warehouse': self.tempdir})
+        catalog.create_table(name, Schema.from_pyarrow_schema(
+            schema, primary_keys=['id'] if primary_key else None, options=options), False)
+        table = catalog.get_table(name)
+        start = datetime.datetime(2024, 3, 1, microsecond=123456, tzinfo=datetime.timezone.utc)
+        hour = datetime.timedelta(hours=1)
+        self._write(table, schema, {
+            'id': [1, 2, 3, 4], 'name': ['a'] * 4, 'ts': [start, start + hour, start + 2 * hour, None]})
+        first, second = "'2024-03-01 00:00:00.123456Z'", "'2024-03-01T02:00:00.123456+01:00'"
+        for where, expected in [
+            ('ts = ' + second, [2]), ('ts != ' + second, [1, 3]), ('ts < ' + second, [1]), ('ts <= ' + second, [1, 2]),
+            ('ts > ' + second, [3]), ('ts >= ' + second, [2, 3]),
+            ('ts IN ({}, {})'.format(first, second), [1, 2]), ('ts NOT IN ({}, {})'.format(first, second), [3]),
+            ('ts BETWEEN {} AND {}'.format(first, second), [1, 2]),
+            ('ts NOT BETWEEN {} AND {}'.format(first, second), [3]),
+            ('ts IS NULL', [4]), ('ts IS NOT NULL', [1, 2, 3]),
+            ("name LIKE 'a%' AND ts > " + first, [2, 3]),
+        ]:
+            with self.subTest(where=where):
+                self.assertEqual(self._scan_ids(table, where), expected)
+
 
 if __name__ == '__main__':
     unittest.main()

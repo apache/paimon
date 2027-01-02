@@ -109,6 +109,7 @@ paimon table read mydb.users -w "email IS NOT NULL"
 
 Literal values are automatically cast to the appropriate Python type based on the table schema (e.g., `INT` fields cast to `int`, `DOUBLE` to `float`).
 For a `TIMESTAMP` column, use a date alone for midnight or a date and time such as `created_at >= '2024-01-01T12:30:00.123456'`, with a space or `T` separator, up to six fractional digits, and no time zone offset.
+For a `TIMESTAMP_LTZ` column, the same forms can end with `Z` or an offset such as `+01:00`. Without one, the value is in the local time zone of the machine running the command.
 
 Output:
 ```
