@@ -510,8 +510,3 @@ Choose [file sizes](./data-evolution-maintenance#file-sizing) with future
 partial-update costs in mind. See the [metadata reference](./data-evolution-file-layout#compact-write-column-metadata)
 before enabling compact write-column encoding, and use the
 [`$files` query](./data-evolution-file-layout#inspect-the-layout) to inspect alignment.
-
-## Splitting descriptor scans
-
-Flink batch scans with `blob-as-descriptor` can split a large group of disjoint
-BLOB files covered by one ordinary file across idle readers.
