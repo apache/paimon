@@ -123,7 +123,7 @@ CALL sys.create_global_index(
     `table` => 'db.my_table',
     index_column => 'embedding',
     index_type => 'es-index',
-    options => 'global-index.es-index.fields.embedding.algorithm=hnsw,global-index.es-index.fields.embedding.dimension=768,global-index.es-index.fields.embedding.metric=cosine'
+    options => 'global-index.es-index.fields.embedding.algorithm=hnsw;global-index.es-index.fields.embedding.dimension=768;global-index.es-index.fields.embedding.metric=cosine'
 );
 
 -- Multi-column: vector (primary) + full-text + keyword + scalar in one index.
@@ -131,7 +131,7 @@ CALL sys.create_global_index(
     `table` => 'db.my_table',
     index_column => 'embedding,content,category,price',
     index_type => 'es-index',
-    options => 'global-index.es-index.fields.embedding.algorithm=diskbbq,global-index.es-index.fields.embedding.dimension=768,global-index.es-index.fields.embedding.metric=cosine,global-index.es-index.fields.content.analyzer=standard,global-index.es-index.fields.category.type=keyword'
+    options => 'global-index.es-index.fields.embedding.algorithm=diskbbq;global-index.es-index.fields.embedding.dimension=768;global-index.es-index.fields.embedding.metric=cosine;global-index.es-index.fields.content.analyzer=standard;global-index.es-index.fields.category.type=keyword'
 );
 ```
 
@@ -182,8 +182,8 @@ Vector routes and full-text routes over an `es-index` can also be combined with 
 
 ### Flink SQL
 
-Flink exposes vector search as a `CALL` procedure. The procedure returns JSON-serialized rows as
-strings.
+Flink exposes vector search and full-text search as `CALL` procedures. The procedures return
+JSON-serialized rows as strings.
 
 ```sql
 -- Vector search: top-5 nearest neighbors on the primary vector column
@@ -202,11 +202,20 @@ CALL sys.vector_search(
     top_k => 5,
     projection => 'id,content'
 );
+
+-- Full-text search on a companion full-text column, using the JSON query DSL
+CALL sys.full_text_search(
+    `table` => 'db.my_table',
+    `column` => 'content',
+    query => '{"match":{"query":"paimon lake format"}}',
+    top_k => 10,
+    projection => 'id,content'
+);
 ```
 
-> **Note.** Flink SQL currently exposes vector search only. For full-text search and hybrid search
-> over an `es-index`, use Spark SQL (the `full_text_search` / `hybrid_search` table-valued functions)
-> or the Java API (`Table.newFullTextSearchBuilder()` / `Table.newHybridSearchBuilder()`).
+> **Note.** Flink SQL has no hybrid search procedure. For hybrid search over an `es-index`, use
+> Spark SQL (the `hybrid_search` table-valued function) or the Java API
+> (`Table.newHybridSearchBuilder()`).
 
 ## Drop ES Index
 
