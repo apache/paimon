@@ -55,6 +55,7 @@ def load_from_lerobot(
         append: bool = False,
         max_parallelism: Optional[int] = None,
         dry_run: bool = False,
+        expected_datasets_snapshot_uuid: Optional[str] = None,
 ) -> Optional[dict]:
     """Import one or more LeRobot v3 sources into a new Paimon table group.
 
@@ -70,6 +71,7 @@ def load_from_lerobot(
     ``_datasets`` retains source metadata. ``tag_name`` pins component snapshots.
     FileIO credentials come from ``source_options``. Use ``append=True`` to
     append to an existing group. ``options`` applies when creating a group.
+    On retry, pass the verified ``_datasets`` snapshot UUID as ``expected_datasets_snapshot_uuid``.
     An integer parallelism above one or ``parallelism="auto"`` uses Ray.
     In auto mode, ``max_parallelism`` limits how many Ray tasks are outstanding.
     With ``dry_run=True``, return source counts and the proposed table changes.
@@ -80,6 +82,11 @@ def load_from_lerobot(
         raise RuntimeError(
             "load_from_lerobot requires Python 3.10 or newer; install and "
             "run 'pypaimon[lerobot]' on a supported Python version.")
+    if expected_datasets_snapshot_uuid is not None:
+        if not append:
+            raise ValueError("expected_datasets_snapshot_uuid requires append=True.")
+        if not isinstance(expected_datasets_snapshot_uuid, str) or not expected_datasets_snapshot_uuid.strip():
+            raise ValueError("expected_datasets_snapshot_uuid must be a non-empty string.")
     if isinstance(batch_size, bool) or not isinstance(batch_size, int) \
             or batch_size <= 0:
         raise ValueError("batch_size must be a positive integer.")
@@ -119,7 +126,7 @@ def load_from_lerobot(
         connection, table_name, source, batch_size, options,
         _validated_source_options(source_options), tag_name, parallelism,
         dataset_name, extra_dataset_fields, schema_evolution, append, max_parallelism,
-        dry_run=dry_run)
+        dry_run=dry_run, expected_datasets_snapshot_uuid=expected_datasets_snapshot_uuid)
 
 
 def _validated_counts(info, source):

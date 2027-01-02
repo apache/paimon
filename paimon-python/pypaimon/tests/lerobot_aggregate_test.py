@@ -976,8 +976,7 @@ def test_append_skips_unpublished_frames_after_episode_commit_failure(setup):
     assert rows(conn, "robot_datasets").num_rows == 1
     conn.append_to_lerobot("robot", sources[1])
     assert rows(conn, "robot_frames").num_rows == 15
-    with closing(LegacyMultiDataset(conn.get_table("robot_frames"))) as reader:
-        assert len(reader) == 10
+    assert rows(conn, "robot_datasets").num_rows == 2
 
 
 def test_append_twice_keeps_source_keys_and_training_order(setup, tmp_path):

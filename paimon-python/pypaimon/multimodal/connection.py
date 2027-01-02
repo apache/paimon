@@ -145,7 +145,8 @@ class MultimodalConnection:
             schema_evolution=True,
             append=False,
             max_parallelism=None,
-            dry_run: bool = False) -> Optional[dict]:
+            dry_run: bool = False,
+            expected_datasets_snapshot_uuid: Optional[str] = None) -> Optional[dict]:
         """Import LeRobot v3 sources using table_name as the group prefix.
 
         Creates <table_name>_frames, <table_name>_episodes, and
@@ -153,6 +154,7 @@ class MultimodalConnection:
 
         parallelism="auto" sizes Ray tasks from the source data.
         max_parallelism limits the number of outstanding tasks in auto mode.
+        For retries, pass the verified _datasets snapshot UUID as expected_datasets_snapshot_uuid.
         With dry_run=True, return the import plan without writing to the catalog.
         """
         from pypaimon.multimodal.lerobot import load_from_lerobot
@@ -171,6 +173,7 @@ class MultimodalConnection:
             append=append,
             max_parallelism=max_parallelism,
             dry_run=dry_run,
+            expected_datasets_snapshot_uuid=expected_datasets_snapshot_uuid,
         )
 
     def append_to_lerobot(
@@ -185,12 +188,14 @@ class MultimodalConnection:
             dataset_name=None,
             extra_dataset_fields=None,
             schema_evolution=True,
-            dry_run: bool = False) -> Optional[dict]:
+            dry_run: bool = False,
+            expected_datasets_snapshot_uuid: Optional[str] = None) -> Optional[dict]:
         """Append LeRobot v3 datasets to a source-local three-table group.
 
         Pass multiple sources in one call for Ray-parallel preparation. Only
         one append call may commit to a given group at a time; its three tables
         do not share a transaction.
+        For retries, pass the verified _datasets snapshot UUID as expected_datasets_snapshot_uuid.
         With dry_run=True, return the proposed schema changes without applying them.
         """
         from pypaimon.multimodal.lerobot import load_from_lerobot
@@ -202,6 +207,7 @@ class MultimodalConnection:
             schema_evolution=schema_evolution,
             append=True,
             dry_run=dry_run,
+            expected_datasets_snapshot_uuid=expected_datasets_snapshot_uuid,
         )
 
     def scan_lerobot_episodes(

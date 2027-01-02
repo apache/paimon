@@ -109,7 +109,8 @@ def _recover_incomplete_append(connection, table_name):
     """Only the first import into a precreated group needs an empty baseline."""
     from pypaimon.multimodal.lerobot.dataset import _read_arrow
 
-    frames = _resolve_import_target(connection, table_name, append=True).raw_table
+    table, _ = _resolve_import_target(connection, table_name, append=True)
+    frames = table.raw_table
     identifiers = _companion_table_identifiers(frames)
     datasets = connection.catalog.get_table(identifiers["datasets"])
     episodes = connection.catalog.get_table(identifiers["episodes"])
@@ -623,7 +624,7 @@ def _resolve_import_target(connection, table_name, append):
                 if Identifier.from_string(identifiers[name]) != Identifier.from_string(expected):
                     raise ValueError("LeRobot target %s has an invalid %s companion: expected %s, found %s."
                                      % (prefix, name, expected, identifiers[name]))
-        return table
+        return table, snapshot
     if _table_exists(connection.catalog, frames_name):
         raise ValueError("LeRobot target %s already exists; use a new target table." % frames_name)
 
@@ -632,7 +633,7 @@ def _resolve_import_target(connection, table_name, append):
         if _table_exists(connection.catalog, companion):
             raise ValueError(
                 "LeRobot target %s is incomplete. %s already exists without %s." % (prefix, companion, frames_name))
-    return None
+    return None, None
 
 
 def _open_import_dataset(stack, source, info, *, download_videos, episodes=None):
@@ -644,7 +645,7 @@ def _open_import_dataset(stack, source, info, *, download_videos, episodes=None)
     return dataset
 
 
-def _read_append_target(connection, table, options, tag_name, *, dry_run):
+def _read_append_target(connection, table, options, tag_name, *, dry_run, dataset_snapshot):
     from pypaimon.multimodal.lerobot.dataset import _read_arrow, _source_dataset_ranges
 
     if options:
@@ -668,7 +669,9 @@ def _read_append_target(connection, table, options, tag_name, *, dry_run):
                                  % (tag_name, component.identifier))
     if _DATASET_ID_COLUMN not in _target_schema(tables["episodes"]).names:
         raise ValueError("LeRobot append requires a source-local table group.")
-    dataset_snapshot = tables["datasets"].latest_snapshot()
+    # A timed-out publication may have completed during source preflight.
+    if tables["datasets"].latest_snapshot() != dataset_snapshot:
+        raise RuntimeError("Dataset publication changed. Check Dataset IDs before retrying.")
     if dataset_snapshot is None or dataset_snapshot.next_row_id == 0:
         source_rows = []
     else:
@@ -806,7 +809,8 @@ def _load_source_plan(source, ordinal, name, resources, *, open_source, extra_da
 def _import_sources(connection, table_name, sources, batch_size, options,
                     source_options, tag_name, parallelism=1,
                     dataset_name=None, extra_dataset_fields=None,
-                    schema_evolution=True, append=False, max_parallelism=None, *, dry_run=False):
+                    schema_evolution=True, append=False, max_parallelism=None, *, dry_run=False,
+                    expected_datasets_snapshot_uuid=None):
     from pypaimon.multimodal.lerobot.api import _create_target_table, _plan_target_table
 
     use_ray = parallelism != 1
@@ -816,7 +820,10 @@ def _import_sources(connection, table_name, sources, batch_size, options,
             _require_ray()
         sources = [_ray_source_uri(source) for source in sources]
     _validate_source_kerberos(sources, source_options, "LeRobot")
-    table = _resolve_import_target(connection, table_name, append)
+    table, dataset_snapshot = _resolve_import_target(connection, table_name, append)
+    if expected_datasets_snapshot_uuid is not None and (
+            dataset_snapshot is None or dataset_snapshot.uuid != expected_datasets_snapshot_uuid):
+        raise RuntimeError("Dataset publication changed. Check Dataset IDs before retrying.")
     with ExitStack() as stack:
         resources = [stack.enter_context(ExitStack()) for _ in sources]
         open_source = partial(connection.catalog._source_file_io, source_options)
@@ -830,7 +837,7 @@ def _import_sources(connection, table_name, sources, batch_size, options,
         source_rows = ()
         if append:
             components, source_rows, ranges, fence = _read_append_target(
-                connection, table, options, tag_name, dry_run=dry_run)
+                connection, table, options, tag_name, dry_run=dry_run, dataset_snapshot=dataset_snapshot)
         previous = source_rows[-1]["id"] if source_rows else None
         for plan in plans:
             previous = _next_dataset_uuid(previous)

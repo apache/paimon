@@ -34,6 +34,7 @@ pytestmark = pytest.mark.skipif(sys.version_info < (3, 10), reason="LeRobot impo
 def test_append_only_published_sources(tmp_path, rest_client, stop):
     pytest.importorskip("av")
     pytest.importorskip("torch")
+    pytest.importorskip("datasets")
     conn = pm.MultimodalConnection(rest_client)
     first, failed, last = [
         source(tmp_path / key, frames=n, value=value, video=True)
@@ -84,10 +85,11 @@ def test_append_only_published_sources(tmp_path, rest_client, stop):
 
 
 @pytest.mark.python_only
-@pytest.mark.parametrize("early", [True, False])
-def test_delayed_dataset_commit(tmp_path, rest_client, early):
+@pytest.mark.parametrize("timing", ["before_retry", "preflight", "before_fence", "after_fence"])
+def test_delayed_dataset_commit(tmp_path, rest_client, timing):
     conn = pm.MultimodalConnection(rest_client)
-    first, failed, last = [source(tmp_path / key) for key in "abc"]
+    first = source(tmp_path / "a")
+    failed = source(tmp_path / "b", frames=7)
     conn.load_from_lerobot("robot", first)
     name = conn._identifier("robot_datasets")
     conn.catalog.alter_table(name, [SchemaChange.set_option("commit.max-retries", "0")])
@@ -104,26 +106,46 @@ def test_delayed_dataset_commit(tmp_path, rest_client, early):
     with patch.object(catalog_type, "commit_snapshot", hold), pytest.raises(RuntimeError):
         conn.append_to_lerobot("robot", failed)
     assert blocked
+    snapshot = conn.catalog.get_table(name).latest_snapshot()
+    assert snapshot.next_row_id == 1
     commit_messages = aggregate._commit_messages
+    load = aggregate._load_source_plan
     replayed = []
 
-    def replay(commit, messages, **kwargs):
-        if not messages and early:
+    def replay(stage):
+        if stage == timing:
             replayed.append(original(*blocked[0]))
+
+    def preflight(*args, **kwargs):
+        replay("preflight")
+        return load(*args, **kwargs)
+
+    def fence(commit, messages, **kwargs):
+        if not messages:
+            replay("before_fence")
         result = commit_messages(commit, messages, **kwargs)
-        if not messages and not early:
-            replayed.append(original(*blocked[0]))
+        if not messages:
+            replay("after_fence")
         return result
 
-    with patch.object(aggregate, "_commit_messages", replay):
-        if early:
-            with pytest.raises(RuntimeError):
-                conn.append_to_lerobot("robot", last)
+    replay("before_retry")
+    with patch.object(aggregate, "_load_source_plan", preflight), patch.object(aggregate, "_commit_messages", fence):
+        if timing == "after_fence":
+            conn.append_to_lerobot("robot", failed, expected_datasets_snapshot_uuid=snapshot.uuid)
+        elif timing == "before_retry":
+            with pytest.raises(RuntimeError, match="Check Dataset IDs"):
+                conn.load_from_lerobot("robot", failed, append=True, expected_datasets_snapshot_uuid=snapshot.uuid)
         else:
-            conn.append_to_lerobot("robot", last)
-    assert replayed == [early]
-    assert rows(conn, "robot_datasets").num_rows == 2
-    assert rows(conn, "robot_frames").num_rows == (10 if early else 15)
+            with pytest.raises(RuntimeError, match="Check Dataset IDs"):
+                conn.append_to_lerobot("robot", failed)
+    assert replayed == [timing != "after_fence"]
+    published = rows(conn, "robot_datasets")
+    assert published.num_rows == 2
+    frames = rows(conn, "robot_frames")
+    assert frames.num_rows == (19 if timing == "after_fence" else 12)
+    assert sum(json.loads(info)["total_frames"] for info in published["info"].to_pylist()) == 12
+    ids = set(published["id"].to_pylist())
+    assert sum(key in ids for key in frames["dataset_id"].to_pylist()) == 12
 
 
 def test_lost_dataset_response_keeps_published_source(tmp_path, rest_client):
@@ -143,3 +165,18 @@ def test_lost_dataset_response_keeps_published_source(tmp_path, rest_client):
     conn.append_to_lerobot("robot", third)
     assert published < set(rows(conn, "robot_datasets")["id"].to_pylist())
     assert rows(conn, "robot_frames").num_rows == 15
+
+
+def test_append_snapshot_precondition(tmp_path, rest_client):
+    conn = pm.MultimodalConnection(rest_client)
+    first, second = [source(tmp_path / key) for key in "ab"]
+    with pytest.raises(ValueError, match="requires append=True"):
+        conn.load_from_lerobot("robot", first, expected_datasets_snapshot_uuid="unexpected")
+    conn.load_from_lerobot("robot", first)
+    with pytest.raises(ValueError, match="non-empty string"):
+        conn.append_to_lerobot("robot", second, expected_datasets_snapshot_uuid="")
+    snapshot = conn.catalog.get_table(conn._identifier("robot_datasets")).latest_snapshot()
+    conn.append_to_lerobot("robot", second, expected_datasets_snapshot_uuid=snapshot.uuid)
+    with pytest.raises(RuntimeError, match="Check Dataset IDs"):
+        conn.append_to_lerobot("robot", second, expected_datasets_snapshot_uuid=snapshot.uuid)
+    assert rows(conn, "robot_datasets").num_rows == 2
