@@ -105,6 +105,44 @@ public class ConsumersTableTest extends TableTestBase {
     }
 
     @Test
+    public void testConsumerIdWithTrailingSlash() throws Exception {
+        Predicate alias = consumerIdEqual("id1/");
+
+        assertThat(readWithFilter(consumersTable, alias, true)).isEmpty();
+        assertThat(readWithFilter(consumersTable, alias)).isEmpty();
+    }
+
+    @Test
+    public void testFilterByConsumerIdWithEmbeddedSlash() throws Exception {
+        manager.resetConsumer("team/alice", new Consumer(8));
+
+        assertThat(readWithFilter(consumersTable, consumerIdEqual("team/alice"), true))
+                .containsExactly(GenericRow.of(BinaryString.fromString("team/alice"), 8L));
+    }
+
+    @Test
+    public void testConsumerIdInWithPathAlias() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(consumersTable.rowType());
+        BinaryString id = BinaryString.fromString("id2");
+        Predicate predicate = builder.in(0, Arrays.asList(BinaryString.fromString("id1//"), id));
+
+        assertThat(readWithFilter(consumersTable, predicate))
+                .containsExactly(GenericRow.of(id, 6L));
+    }
+
+    @Test
+    public void testConsumerIdWithPathAliasBeforeProjection() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(consumersTable.rowType());
+        Predicate filter =
+                PredicateBuilder.and(
+                        consumerIdEqual("id1/"),
+                        builder.in(0, Arrays.asList(BinaryString.fromString("id1/"), null)));
+
+        int nextSnapshotId = builder.indexOf("next_snapshot_id");
+        assertThat(readWithFilter(consumersTable, filter, true, nextSnapshotId)).isEmpty();
+    }
+
+    @Test
     public void testFilterByConsumerIdTransform() throws Exception {
         PredicateBuilder builder = new PredicateBuilder(ConsumersTable.TABLE_TYPE);
         DataField consumerIdField = ConsumersTable.TABLE_TYPE.getFields().get(0);

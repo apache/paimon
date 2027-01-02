@@ -262,6 +262,10 @@ public class ConsumersTable implements ReadonlyTable {
                 consumers = new HashMap<>();
                 ConsumerManager consumerManager = new ConsumerManager(fileIO, location, branch);
                 for (String consumerId : consumerIds) {
+                    // Path strips trailing slashes, so looking up "a/" would return "a"'s progress.
+                    if (consumerId.endsWith(Path.SEPARATOR)) {
+                        continue;
+                    }
                     consumerManager
                             .consumer(consumerId)
                             .ifPresent(
