@@ -21,7 +21,7 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 from pypaimon.tests.commit_utils import message_files, python_message
 from pypaimon.execution.python.common import table_options as py_options
@@ -427,16 +427,203 @@ class TestFileStoreCommit(unittest.TestCase):
         file_store_commit = self._create_file_store_commit()
         file_store_commit.snapshot_manager.get_snapshot_by_id.return_value = None
 
-        with self.assertRaisesRegex(
-                RuntimeError, "snapshot 1 cannot be found"):
-            file_store_commit._is_duplicate_commit(
-                CommitFailRetryResult(None),
-                Mock(id=3),
-                11,
-                "APPEND",
-            )
+        with patch('pypaimon.execution.python.write.file_store_commit.time.sleep') as mock_sleep:
+            with self.assertRaisesRegex(
+                    RuntimeError, "snapshot 1 cannot be found"):
+                file_store_commit._is_duplicate_commit(
+                    CommitFailRetryResult(None),
+                    Mock(id=3),
+                    11,
+                    "APPEND",
+                )
 
-        file_store_commit.snapshot_manager.get_snapshot_by_id.assert_called_once_with(1)
+        expected_delays = FileStoreCommit._SNAPSHOT_LOOKUP_RETRY_DELAYS_SECONDS
+        self.assertEqual(
+            [call(delay) for delay in expected_delays],
+            mock_sleep.call_args_list,
+        )
+        self.assertEqual(
+            [call(1)] * (1 + len(expected_delays)),
+            file_store_commit.snapshot_manager.get_snapshot_by_id.call_args_list,
+        )
+
+    def test_duplicate_commit_reuses_latest_snapshot_for_single_step_advance(
+            self, mock_manifest_list_manager, mock_manifest_file_manager):
+        file_store_commit = self._create_file_store_commit()
+        file_store_commit.snapshot_manager.get_snapshot_by_id.side_effect = (
+            AssertionError("latest_snapshot must be reused without OSS lookup")
+        )
+
+        # Single-step CAS advance by another writer (159429 -> 159430).
+        other_latest = Mock(
+            id=159430,
+            commit_user='other_user',
+            commit_identifier=99,
+            commit_kind='APPEND',
+        )
+        with patch('pypaimon.execution.python.write.file_store_commit.time.sleep') as mock_sleep:
+            self.assertFalse(file_store_commit._is_duplicate_commit(
+                CommitFailRetryResult(Mock(id=159429)),
+                other_latest,
+                11,
+                'APPEND',
+            ))
+            mock_sleep.assert_not_called()
+
+        # Single-step advance where latest_snapshot is our own commit (including first snapshot).
+        matching_latest = Mock(
+            id=1,
+            commit_user='test_user',
+            commit_identifier=11,
+            commit_kind='APPEND',
+        )
+        lease = Mock()
+        with patch('pypaimon.execution.python.write.file_store_commit.time.sleep') as mock_sleep:
+            self.assertTrue(file_store_commit._is_duplicate_commit(
+                CommitFailRetryResult(None),
+                matching_latest,
+                11,
+                'APPEND',
+                lease=lease,
+            ))
+            mock_sleep.assert_not_called()
+        lease.close.assert_called_once()
+        file_store_commit.snapshot_manager.get_snapshot_by_id.assert_not_called()
+
+    def test_duplicate_commit_retries_missing_intermediate_snapshot(
+            self, mock_manifest_list_manager, mock_manifest_file_manager):
+        file_store_commit = self._create_file_store_commit()
+        matching_intermediate = Mock(
+            id=159430,
+            commit_user='test_user',
+            commit_identifier=11,
+            commit_kind='APPEND',
+        )
+        other_latest = Mock(
+            id=159431,
+            commit_user='other_user',
+            commit_identifier=99,
+            commit_kind='APPEND',
+        )
+        file_store_commit.snapshot_manager.get_snapshot_by_id.side_effect = [
+            None,
+            None,
+            matching_intermediate,
+        ]
+        lease = Mock()
+
+        with patch('pypaimon.execution.python.write.file_store_commit.time.sleep') as mock_sleep:
+            self.assertTrue(file_store_commit._is_duplicate_commit(
+                CommitFailRetryResult(Mock(id=159429)),
+                other_latest,
+                11,
+                'APPEND',
+                lease=lease,
+            ))
+
+        lease.close.assert_called_once()
+        self.assertEqual([call(0.05), call(0.1)], mock_sleep.call_args_list)
+        self.assertEqual(
+            [call(159430), call(159430), call(159430)],
+            file_store_commit.snapshot_manager.get_snapshot_by_id.call_args_list,
+        )
+
+        # Intermediate snapshot appears after one retry and belongs to another writer;
+        # latest_snapshot (159431) is reused without issuing another lookup.
+        file_store_commit.snapshot_manager.get_snapshot_by_id.reset_mock()
+        other_intermediate = Mock(
+            id=159430,
+            commit_user='other_user',
+            commit_identifier=98,
+            commit_kind='APPEND',
+        )
+        file_store_commit.snapshot_manager.get_snapshot_by_id.side_effect = [
+            None,
+            other_intermediate,
+        ]
+
+        with patch('pypaimon.execution.python.write.file_store_commit.time.sleep') as mock_sleep:
+            self.assertFalse(file_store_commit._is_duplicate_commit(
+                CommitFailRetryResult(Mock(id=159429)),
+                other_latest,
+                11,
+                'APPEND',
+            ))
+
+        self.assertEqual([call(0.05)], mock_sleep.call_args_list)
+        self.assertEqual(
+            [call(159430), call(159430)],
+            file_store_commit.snapshot_manager.get_snapshot_by_id.call_args_list,
+        )
+
+    def test_try_commit_single_step_cas_conflict_and_uncertain_reuse_latest_snapshot(
+            self, mock_manifest_list_manager, mock_manifest_file_manager):
+        # Case 1: CAS conflict where concurrent writer advanced 10 -> 11, and
+        # snapshot-11 is not yet visible via get_snapshot_by_id (OSS write lag).
+        file_store_commit = self._create_file_store_commit()
+        self.mock_table.identifier = 'default.test_table'
+        self.mock_table.options.rest_commit_retry_acquire_lock.return_value = False
+        self.mock_table.options.commit_discard_duplicate_files.return_value = False
+        self.mock_table.options.data_evolution_enabled.return_value = False
+        self.mock_table.options.row_tracking_enabled.return_value = False
+        self.mock_table.schema_manager.latest.return_value = Mock(id=7)
+        file_store_commit.commit_max_retries = 2
+        file_store_commit.commit_timeout = 10 ** 9
+        file_store_commit._commit_retry_wait = Mock()
+        file_store_commit._write_manifest_files = Mock(return_value=[self._manifest_meta('delta')])
+        file_store_commit._generate_partition_statistics = Mock(return_value=[])
+        file_store_commit.manifest_list_manager.read_all.return_value = [self._manifest_meta('before')]
+
+        snap_10 = Mock(
+            id=10, uuid='u-10', total_record_count=10, index_manifest=None, watermark=None,
+            commit_user='other_user', commit_identifier=1, commit_kind='APPEND',
+        )
+        snap_11_other = Mock(
+            id=11, uuid='u-11', total_record_count=12, index_manifest=None, watermark=None,
+            commit_user='other_user', commit_identifier=2, commit_kind='APPEND',
+        )
+        file_store_commit.snapshot_manager.get_latest_snapshot.side_effect = [snap_10, snap_11_other]
+        file_store_commit.snapshot_manager.get_snapshot_by_id.return_value = None
+
+        snapshot_commit = MagicMock()
+        snapshot_commit.__enter__.return_value = snapshot_commit
+        snapshot_commit.__exit__.return_value = False
+        snapshot_commit.commit.side_effect = [False, True]
+        file_store_commit.snapshot_commit = snapshot_commit
+
+        commit_entry = Mock(kind=0)
+        commit_entry.file.row_count = 2
+        commit_entry.file.first_row_id = None
+
+        file_store_commit._try_commit(
+            commit_kind='APPEND',
+            commit_identifier=11,
+            commit_entries_plan=lambda snapshot: [commit_entry],
+        )
+
+        self.assertEqual(2, snapshot_commit.commit.call_count)
+        self.assertEqual(12, snapshot_commit.commit.call_args_list[1][0][1].id)
+        self.assertEqual('test_user', snapshot_commit.commit.call_args_list[1][0][1].commit_user)
+        file_store_commit.snapshot_manager.get_snapshot_by_id.assert_not_called()
+
+        # Case 2: Uncertain timeout where our own commit actually landed as snapshot 11,
+        # and snapshot-11 is not yet visible via get_snapshot_by_id.
+        snap_11_ours = Mock(
+            id=11, uuid='u-11', total_record_count=12, index_manifest=None, watermark=None,
+            commit_user='test_user', commit_identifier=11, commit_kind='APPEND',
+        )
+        file_store_commit.snapshot_manager.get_latest_snapshot.side_effect = [snap_10, snap_11_ours]
+        snapshot_commit.commit.reset_mock()
+        snapshot_commit.commit.side_effect = [TimeoutError('lost response')]
+
+        file_store_commit._try_commit(
+            commit_kind='APPEND',
+            commit_identifier=11,
+            commit_entries_plan=lambda snapshot: [commit_entry],
+        )
+
+        self.assertEqual(1, snapshot_commit.commit.call_count)
+        file_store_commit.snapshot_manager.get_snapshot_by_id.assert_not_called()
 
     def _run_manifest_commit_attempt(self, commit_side_effect=None,
                                      commit_result=None, retry_result=None,

@@ -144,6 +144,11 @@ class FileStoreCommit:
     org.apache.paimon.operation.FileStoreCommitImpl in Java.
     """
 
+    # Bounded backoff delays (seconds) when polling for an intermediate snapshot
+    # (snapshot_id < latest_snapshot.id) whose file may not yet be visible in
+    # object storage after a REST catalog CAS advance.
+    _SNAPSHOT_LOOKUP_RETRY_DELAYS_SECONDS = (0.05, 0.1, 0.2, 0.5, 1.0)
+
     def __init__(self, snapshot_commit: SnapshotCommit, table, commit_user: str,
                  commit_callbacks: Optional[List[CommitCallback]] = None,
                  close_commit_callbacks: bool = True):
@@ -839,6 +844,24 @@ class FileStoreCommit:
         return self.manifest_file_manager.rolling_write(
             commit_entries, self.manifest_target_size, base_name)
 
+    def _get_snapshot_with_retry(self, snapshot_id: int) -> Optional[Snapshot]:
+        """Look up an intermediate snapshot with bounded short backoff retries."""
+        snapshot = self.snapshot_manager.get_snapshot_by_id(snapshot_id)
+        if snapshot is not None:
+            return snapshot
+        for delay_seconds in self._SNAPSHOT_LOOKUP_RETRY_DELAYS_SECONDS:
+            logger.debug(
+                "Snapshot %d is not visible yet during duplicate commit check; "
+                "retrying in %.3fs.",
+                snapshot_id,
+                delay_seconds,
+            )
+            time.sleep(delay_seconds)
+            snapshot = self.snapshot_manager.get_snapshot_by_id(snapshot_id)
+            if snapshot is not None:
+                return snapshot
+        return None
+
     def _is_duplicate_commit(
             self,
             retry_result,
@@ -853,7 +876,10 @@ class FileStoreCommit:
                 start_check_snapshot_id = retry_result.latest_snapshot.id + 1
 
             for snapshot_id in range(start_check_snapshot_id, latest_snapshot.id + 1):
-                snapshot = self.snapshot_manager.get_snapshot_by_id(snapshot_id)
+                if snapshot_id == latest_snapshot.id:
+                    snapshot = latest_snapshot
+                else:
+                    snapshot = self._get_snapshot_with_retry(snapshot_id)
                 if snapshot is None:
                     raise RuntimeError(
                         "Cannot determine whether commit {} by user {} "
