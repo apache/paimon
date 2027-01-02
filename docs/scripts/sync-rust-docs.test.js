@@ -21,46 +21,19 @@ const test = require('node:test');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const {convertMarkdown, syncRustDocs} = require('./sync-rust-docs');
+const {syncRustDocs} = require('./sync-rust-docs');
 
-test('extracts the heading after the license and routes edits upstream', () => {
-  const source = '<!-- license -->\r\n\r\n# Creating a Release\r\n';
-  const page = convertMarkdown(source, 'release/creating-a-release.md');
-  assert.ok(page.startsWith('---\ntitle: "Creating a Release"\n'));
-  assert.ok(page.includes('custom_edit_url: https://github.com/apache/paimon-rust/edit/main/docs/src/release/creating-a-release.md'));
-  assert.ok(page.endsWith('<!-- license -->\n\n# Creating a Release\n'));
+test('edit links point to the repository that owns the page', () => {
+  const {editUrl} = require('../docusaurus.config').presets[0][1].docs;
+  for (const section of ['rust', 'pypaimon']) {
+    assert.equal(editUrl({docPath: `${section}/nested/guide.mdx`}),
+      `https://github.com/apache/paimon-rust/edit/main/docs/${section}/pages/nested/guide.mdx`);
+  }
+  assert.equal(editUrl({docPath: 'program-api/rust-api.md'}),
+    'https://github.com/apache/paimon/edit/master/docs/docs/program-api/rust-api.md');
 });
 
-test('converts titled and nested MkDocs admonitions without changing surrounding text', () => {
-  const page = convertMarkdown([
-    '# Example',
-    '!!! warning "Schema"',
-    '',
-    '    First line',
-    '    Second line',
-    '',
-    '1. Publish',
-    '',
-    '    !!! note',
-    '        Keep the key.',
-    '',
-    '2. Verify',
-  ].join('\n'), 'example.md');
-  assert.ok(page.includes(':::warning Schema\nFirst line\nSecond line\n:::\n\n1. Publish'));
-  assert.ok(page.endsWith('    :::note\n    Keep the key.\n    :::\n\n2. Verify'));
-});
-
-test('uses the current site version and the Docusaurus SQL anchor', () => {
-  const page = convertMarkdown(
-    '# Example\n[Go](https://paimon.apache.org/docs/rust/go-binding/)\n',
-    'release/guide.md',
-  );
-  assert.ok(page.includes('[Go](../go-binding.md)'));
-  const sql = convertMarkdown('# SQL\n[DDL](#drop-temporary-table-drop-temporary-view)', 'sql.md');
-  assert.ok(sql.includes('[DDL](#drop-temporary-table--drop-temporary-view)'));
-});
-
-test('imports the PyPaimon sidebar, MDX and images at their original public paths', t => {
+test('imports both Docusaurus sections without rewriting Markdown or MDX', t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'paimon-docs-'));
   t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
   const source = path.join(dir, 'source');
@@ -71,20 +44,23 @@ test('imports the PyPaimon sidebar, MDX and images at their original public path
     fs.writeFileSync(file, contents);
   };
   const read = name => fs.readFileSync(path.join(site, name), 'utf8');
-  const mdx = 'title: Reading\n---\n\nimport Tabs from "@theme/Tabs";\n\n<Tabs />\n';
-  const sidebar = '{"type":"category","label":"PyPaimon","items":["pypaimon/reading"]}';
-  write('src/index.md', '# Rust\n');
+  const mdx = '---\ntitle: Reading\n---\n\nimport Tabs from "@theme/Tabs";\n\n<Tabs />\n';
+  const rust = '---\ntitle: Rust\n---\n\n:::note\nRead this first.\n:::\n';
+  write('rust/pages/index.md', rust);
+  write('rust/pages/release/img/diagram.png', 'diagram');
+  write('rust/sidebar.json', '{"items":["rust/index"]}');
   write('pypaimon/pages/index.md', '# PyPaimon\n');
-  write('pypaimon/pages/reading.mdx', '---\n' + mdx);
-  write('pypaimon/sidebar.json', sidebar);
+  write('pypaimon/pages/reading.mdx', mdx);
+  write('pypaimon/sidebar.json', '{"items":["pypaimon/reading"]}');
   write('static/img/pypaimon/overview.svg', '<svg/>');
   write('static/img/lerobot-data-model.svg', '<svg id="lerobot"/>');
 
   syncRustDocs(source, site);
-  assert.equal(read('docs/pypaimon/sidebar.json'), sidebar);
-  assert.equal(read('docs/pypaimon/reading.mdx'),
-    '---\ncustom_edit_url: https://github.com/apache/paimon-rust/edit/main/docs/pypaimon/pages/reading.mdx\n' + mdx);
-  assert.ok(read('docs/pypaimon/index.md').endsWith('---\n# PyPaimon\n'));
+  assert.equal(read('docs/rust/index.md'), rust);
+  assert.equal(read('docs/rust/sidebar.json'), '{"items":["rust/index"]}');
+  assert.equal(read('docs/rust/release/img/diagram.png'), 'diagram');
+  assert.equal(read('docs/pypaimon/reading.mdx'), mdx);
+  assert.equal(read('docs/pypaimon/sidebar.json'), '{"items":["pypaimon/reading"]}');
   assert.equal(read('static/img/pypaimon/overview.svg'), '<svg/>');
   assert.equal(read('static/img/lerobot-data-model.svg'), '<svg id="lerobot"/>');
 
@@ -95,5 +71,5 @@ test('imports the PyPaimon sidebar, MDX and images at their original public path
 
   fs.unlinkSync(path.join(site, 'docs/pypaimon/.generated'));
   assert.throws(() => syncRustDocs(source, site), /Refusing to replace/);
-  assert.ok(read('docs/pypaimon/index.md').includes('# PyPaimon'));
+  assert.equal(read('docs/pypaimon/index.md'), '# PyPaimon\n');
 });

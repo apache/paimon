@@ -44,12 +44,12 @@ The public paths stay under `/docs/<version>/pypaimon/` and `/docs/<version>/rus
 | PyPaimon Markdown and MDX | `docs/pypaimon/pages/` |
 | PyPaimon navigation | `docs/pypaimon/sidebar.json` |
 | PyPaimon diagrams | `docs/static/img/` |
-| Rust guides | `docs/src/` |
+| Rust Markdown and MDX | `docs/rust/pages/` |
+| Rust navigation | `docs/rust/sidebar.json` |
 
-For a new PyPaimon page, update the page and the sidebar in the same Rust PR.
-For a new Rust guide, also update `sidebars.js` and the descriptions in
-`scripts/sync-rust-docs.js` here. The generated directories are ignored by Git.
-To preview an unpublished change, run these commands in this directory.
+For either section, update the page and its sidebar in the same Rust PR.
+The build copies both sections verbatim. The generated directories are ignored
+by Git. To preview an unpublished change, run these commands in this directory.
 
 ```bash
 PAIMON_RUST_DIR=/path/to/paimon-rust yarn start
