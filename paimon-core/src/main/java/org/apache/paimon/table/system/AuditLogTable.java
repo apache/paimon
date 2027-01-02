@@ -549,8 +549,9 @@ public class AuditLogTable implements DataTable, ReadonlyTable {
         }
 
         @Override
-        public Plan readIncrementalDiff(Snapshot before) {
-            return wrapped.readIncrementalDiff(before);
+        public Plan readIncrementalDiff(Snapshot before, boolean keepDelete) {
+            // AuditLogRead always keeps deletes
+            return wrapped.readIncrementalDiff(before, true);
         }
 
         @Override

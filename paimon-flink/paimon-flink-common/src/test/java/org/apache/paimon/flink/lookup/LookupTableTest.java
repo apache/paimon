@@ -30,6 +30,7 @@ import org.apache.paimon.flink.lookup.FullCacheLookupTable.TableBulkLoader;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
@@ -37,6 +38,7 @@ import org.apache.paimon.schema.SchemaUtils;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
+import org.apache.paimon.table.Table;
 import org.apache.paimon.table.TableTestBase;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
@@ -1095,6 +1097,41 @@ public class LookupTableTest extends TableTestBase {
         result = table.get(row(1));
         assertThat(result).hasSize(1);
         assertRow(result.get(0), 1, -1, 111);
+    }
+
+    @TestTemplate
+    public void testCompactDiffRemovesRowNoLongerMatchingFilter() throws Exception {
+        Options options = new Options();
+        options.set(CoreOptions.MERGE_ENGINE, CoreOptions.MergeEngine.PARTIAL_UPDATE);
+        options.set(CoreOptions.FORCE_LOOKUP, true);
+        options.set(CoreOptions.BUCKET, 1);
+        FileStoreTable dimTable = createTable(singletonList("f0"), options);
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+        Predicate filter =
+                PredicateBuilder.and(builder.greaterThan(0, 0), builder.greaterThan(2, 100));
+        FullCacheLookupTable.Context context =
+                new FullCacheLookupTable.Context(
+                        dimTable,
+                        new int[] {0, 1, 2},
+                        filter,
+                        filter,
+                        tempDir.toFile(),
+                        singletonList("f1"),
+                        null);
+        assertThat(context.table.newRead()).isInstanceOf(LookupCompactDiffRead.class);
+        table = FullCacheLookupTable.create(context, 0);
+
+        Table writeOnly =
+                dimTable.copy(Collections.singletonMap(CoreOptions.WRITE_ONLY.key(), "true"));
+        write(writeOnly, ioManager, GenericRow.of(1, 1, 110));
+        compact(dimTable, BinaryRow.EMPTY_ROW, 0, ioManager, true);
+        table.open();
+        assertThat(table.get(row(1))).hasSize(1);
+
+        write(writeOnly, ioManager, GenericRow.of(1, 1, 90));
+        compact(dimTable, BinaryRow.EMPTY_ROW, 0, ioManager, true);
+        table.refresh();
+        assertThat(table.get(row(1))).isEmpty();
     }
 
     @TestTemplate

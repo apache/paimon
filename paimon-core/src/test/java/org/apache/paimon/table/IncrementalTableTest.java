@@ -1076,6 +1076,65 @@ public class IncrementalTableTest extends TableTestBase {
                 .isInstanceOf(InconsistentTagBucketException.class);
     }
 
+    @ParameterizedTest
+    @CsvSource({"true,true", "true,false", "false,false"})
+    public void testShardedDiffWhenRescaleMovesAllKeys(boolean dv, boolean mergeOnRead)
+            throws Exception {
+        Identifier identifier = identifier("T");
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("pt", DataTypes.INT())
+                        .column("pk", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .partitionKeys("pt")
+                        .primaryKey("pt", "pk")
+                        .option("bucket", "2")
+                        .option("bucket-function.type", "mod")
+                        .option("deletion-vectors.enabled", String.valueOf(dv))
+                        .option("deletion-vectors.merge-on-read", String.valueOf(mergeOnRead))
+                        .build(),
+                false);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+        write(table, ioManager, GenericRow.of(1, 2, 0), GenericRow.of(1, 6, 1));
+        table.createTag("before", table.snapshotManager().latestSnapshotId());
+        // a new partition has nothing to compare
+        write(table, ioManager, GenericRow.of(2, 2, 0));
+        table.createTag("new_partition", table.snapshotManager().latestSnapshotId());
+        assertThat(readKeysOfShard(table, "before,new_partition", 0)).containsExactly(2);
+
+        // all keys move from bucket 0 to bucket 2, which belong to different shards
+        catalog.alterTable(identifier, SchemaChange.setOption("bucket", "4"), false);
+        table = (FileStoreTable) catalog.getTable(identifier);
+        BatchWriteBuilder builder = table.newBatchWriteBuilder().withOverwrite();
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            write.withIOManager(ioManager);
+            write.write(GenericRow.of(1, 2, 0));
+            write.write(GenericRow.of(1, 6, 1));
+            commit.commit(write.prepareCommit());
+        }
+        table.createTag("after", table.snapshotManager().latestSnapshotId());
+        assertThat(read(table, Pair.of(INCREMENTAL_BETWEEN, "new_partition,after"))).isEmpty();
+        FileStoreTable rescaled = table;
+        for (int shard : new int[] {0, 2}) {
+            assertThatThrownBy(() -> readKeysOfShard(rescaled, "new_partition,after", shard))
+                    .isInstanceOf(InconsistentTagBucketException.class);
+        }
+    }
+
+    private List<Integer> readKeysOfShard(Table table, String between, int shard) throws Exception {
+        ReadBuilder builder =
+                table.copy(Collections.singletonMap(INCREMENTAL_BETWEEN.key(), between))
+                        .newReadBuilder()
+                        .withShard(shard, 3);
+        List<Integer> keys = new ArrayList<>();
+        builder.newRead()
+                .createReader(builder.newScan().plan())
+                .forEachRemaining(row -> keys.add(row.getInt(1)));
+        return keys;
+    }
+
     @Test
     public void testFixedBucketRescaleWithDeletionVectors() throws Exception {
         Identifier identifier = identifier("T");

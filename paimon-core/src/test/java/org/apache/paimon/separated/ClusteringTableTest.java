@@ -38,6 +38,7 @@ import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.PrimaryKeyFileStoreTable;
 import org.apache.paimon.table.Table;
@@ -336,6 +337,85 @@ class ClusteringTableTest {
         long pending = target.latestSnapshot().get().id();
         compact(target);
         assertThat(incrementalDiff(target, pending)).containsExactly("+I[4, 5]");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testShardedAuditLogDiffWithValueFilter(boolean mergeOnRead) throws Exception {
+        Table target =
+                table.copy(
+                        singletonMap(
+                                DELETION_VECTORS_MERGE_ON_READ.key(), String.valueOf(mergeOnRead)));
+        for (int i = 0; i < 8; i++) {
+            writeRows(target, singletonList(GenericRow.of(i, 100 + i)));
+        }
+        long before = target.latestSnapshot().get().id();
+        writeRows(target, singletonList(GenericRow.of(1, 5)));
+        writeRows(target, singletonList(GenericRow.ofKind(RowKind.DELETE, 2, 102)));
+        writeRows(target, singletonList(GenericRow.of(3, 200)));
+
+        Map<String, String> options = new HashMap<>();
+        options.put(INCREMENTAL_BETWEEN.key(), before + "," + target.latestSnapshot().get().id());
+        options.put(INCREMENTAL_BETWEEN_SCAN_MODE.key(), "diff");
+        Table auditLog = new AuditLogTable((FileStoreTable) target.copy(options));
+        // key 1 no longer matches the filter, but it is not deleted
+        Predicate filter = new PredicateBuilder(auditLog.rowType()).greaterThan(2, 50);
+        List<String> rows = new ArrayList<>();
+        for (int shard = 0; shard < 3; shard++) {
+            ReadBuilder builder = auditLog.newReadBuilder().withFilter(filter).withShard(shard, 3);
+            builder.newRead()
+                    .executeFilter()
+                    .withIOManager(ioManager)
+                    .createReader(builder.newScan().plan())
+                    .forEachRemaining(
+                            row ->
+                                    rows.add(
+                                            DataFormatTestUtil.internalRowToString(
+                                                    row, auditLog.rowType())));
+        }
+        assertThat(rows).containsExactlyInAnyOrder("+I[-D, 2, 102]", "+I[+I, 3, 200]");
+    }
+
+    @Test
+    public void testShardedDiffIgnoresPendingFilesBeforeRescale() throws Exception {
+        Identifier identifier = Identifier.create("default", "first_row_no_dv_table");
+        writeRows(
+                createFirstRowTableWithoutDv().copy(singletonMap(WRITE_ONLY.key(), "true")),
+                singletonList(GenericRow.of(1, 10)));
+        long before = catalog.getTable(identifier).latestSnapshot().get().id();
+
+        catalog.alterTable(identifier, SchemaChange.setOption(BUCKET.key(), "4"), false);
+        Table rescaled = catalog.getTable(identifier);
+        BatchWriteBuilder writeBuilder = rescaled.newBatchWriteBuilder().withOverwrite();
+        try (BatchTableWrite write = writeBuilder.newWrite().withIOManager(ioManager);
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            for (int i = 1; i <= 8; i++) {
+                write.write(GenericRow.of(i, 10 * i));
+            }
+            commit.commit(write.prepareCommit());
+        }
+        compact(rescaled);
+
+        // The start snapshot is empty for batch reads, so its bucket number does not matter.
+        List<String> expected = incrementalDiff(rescaled, before);
+        assertThat(expected).hasSize(8);
+        Map<String, String> options = new HashMap<>();
+        options.put(INCREMENTAL_BETWEEN.key(), before + "," + rescaled.latestSnapshot().get().id());
+        options.put(INCREMENTAL_BETWEEN_SCAN_MODE.key(), "diff");
+        Table diff = rescaled.copy(options);
+        List<String> rows = new ArrayList<>();
+        for (int shard = 0; shard < 3; shard++) {
+            ReadBuilder builder = diff.newReadBuilder().withShard(shard, 3);
+            builder.newRead()
+                    .withIOManager(ioManager)
+                    .createReader(builder.newScan().plan())
+                    .forEachRemaining(
+                            row ->
+                                    rows.add(
+                                            DataFormatTestUtil.internalRowToString(
+                                                    row, diff.rowType())));
+        }
+        assertThat(rows).containsExactlyInAnyOrderElementsOf(expected);
     }
 
     @Test

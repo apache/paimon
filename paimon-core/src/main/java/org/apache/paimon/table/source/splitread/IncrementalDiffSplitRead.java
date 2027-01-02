@@ -28,6 +28,8 @@ import org.apache.paimon.mergetree.compact.MergeFunctionWrapper;
 import org.apache.paimon.operation.MergeFileSplitRead;
 import org.apache.paimon.operation.SplitRead;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.predicate.PredicateVisitor;
 import org.apache.paimon.reader.ReadBatchSizer;
 import org.apache.paimon.reader.ReaderSupplier;
 import org.apache.paimon.reader.RecordReader;
@@ -46,6 +48,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
+import java.util.stream.Collectors;
 
 /** A {@link SplitRead} for batch incremental diff. */
 public class IncrementalDiffSplitRead implements SplitRead<InternalRow> {
@@ -56,6 +59,7 @@ public class IncrementalDiffSplitRead implements SplitRead<InternalRow> {
     private final MergeFileSplitRead mergeRead;
 
     private boolean forceKeepDelete = false;
+    @Nullable private Predicate predicate;
     @Nullable private RowType readType;
 
     public IncrementalDiffSplitRead(MergeFileSplitRead mergeRead) {
@@ -82,7 +86,7 @@ public class IncrementalDiffSplitRead implements SplitRead<InternalRow> {
 
     @Override
     public SplitRead<InternalRow> withFilter(@Nullable Predicate predicate) {
-        mergeRead.withFilter(predicate);
+        this.predicate = predicate;
         return this;
     }
 
@@ -94,6 +98,7 @@ public class IncrementalDiffSplitRead implements SplitRead<InternalRow> {
 
     @Override
     public RecordReader<InternalRow> createReader(Split s) throws IOException {
+        mergeRead.withFilter(forceKeepDelete ? keyPredicate() : predicate);
         IncrementalSplit split = (IncrementalSplit) s;
         RecordReader<KeyValue> reader =
                 readDiff(
@@ -121,6 +126,20 @@ public class IncrementalDiffSplitRead implements SplitRead<InternalRow> {
             reader = reader.transform(kv -> kv.replaceValue(projectedRow.replaceRow(kv.value())));
         }
         return KeyValueTableRead.unwrap(reader, mergeRead.tableSchema().options());
+    }
+
+    /**
+     * Only the part on primary keys can be pushed down when deletes are kept. If a value filter
+     * skips only the new version of a key, the key looks deleted.
+     */
+    @Nullable
+    private Predicate keyPredicate() {
+        List<String> primaryKeys = mergeRead.tableSchema().primaryKeys();
+        List<Predicate> keyFilters =
+                PredicateBuilder.splitAnd(predicate).stream()
+                        .filter(p -> primaryKeys.containsAll(PredicateVisitor.collectFieldNames(p)))
+                        .collect(Collectors.toList());
+        return keyFilters.isEmpty() ? null : PredicateBuilder.and(keyFilters);
     }
 
     private static RecordReader<KeyValue> readDiff(

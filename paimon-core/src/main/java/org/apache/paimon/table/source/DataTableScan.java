@@ -25,6 +25,15 @@ public interface DataTableScan extends InnerTableScan {
     DataTableScan withShard(int indexOfThisSubtask, int numberOfParallelSubtasks);
 
     /**
+     * Same as {@link #withShard}, for a batch scan which is the starting phase of a stream. It has
+     * to assign files to shards the same way as the following stream scan, because each shard may
+     * switch to the stream scan at a different snapshot.
+     */
+    default DataTableScan withStreamingShard(int indexOfThisSubtask, int numberOfParallelSubtasks) {
+        return withShard(indexOfThisSubtask, numberOfParallelSubtasks);
+    }
+
+    /**
      * Stops the partition part of an authorization rule from pruning here, for a scan whose
      * physical partitions are not the ones the rule speaks about — a chain table maps a branch
      * partition onto a different logical one.
