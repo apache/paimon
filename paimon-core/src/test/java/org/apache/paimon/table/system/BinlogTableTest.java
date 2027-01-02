@@ -212,6 +212,13 @@ public class BinlogTableTest extends TableTestBase {
         GenericRow expected = GenericRow.of(new GenericArray(new Object[] {6}));
         assertThat(readWithFilter(table, filter, false, col)).contains(expected);
         assertThat(readWithFilter(table, filter, true, col)).containsExactly(expected);
+
+        ReadBuilder limited =
+                table.newReadBuilder()
+                        .withFilter(filter)
+                        .withProjection(new int[] {col})
+                        .withLimit(1);
+        assertThat(readRows(limited, limited.newScan().plan(), true)).containsExactly(expected);
     }
 
     @Test

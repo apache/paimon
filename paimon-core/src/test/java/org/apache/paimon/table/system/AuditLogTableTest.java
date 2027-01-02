@@ -110,6 +110,22 @@ public class AuditLogTableTest extends TableTestBase {
                 .containsExactlyInAnyOrderElementsOf(getExpectedResult());
         assertThat(readWithFilter(table, before, true)).isEmpty();
         assertThat(readWithFilter(table, insert, true, 2, 1)).containsExactly(GenericRow.of(3, 2));
+
+        Predicate update = builder.equal(kind, BinaryString.fromString("+U"));
+        Predicate partition = builder.greaterOrEqual(builder.indexOf("pt"), 2);
+        Predicate mixed = PredicateBuilder.and(partition, update);
+        for (Predicate filter : Arrays.asList(update, mixed)) {
+            ReadBuilder limited =
+                    table.newReadBuilder()
+                            .withFilter(filter)
+                            .withProjection(new int[] {builder.indexOf("pk")})
+                            .withLimit(1);
+            assertThat(readRows(limited, true)).as("%s", filter).containsExactly(GenericRow.of(1));
+        }
+
+        assertThat(table.newScan().withLimit(1).plan().splits()).hasSize(1);
+        assertThat(table.newScan().withLimit(1).withFilter(partition).plan().splits()).hasSize(1);
+        assertThat(table.newScan().withLimit(1).withFilter(mixed).plan().splits()).hasSize(2);
     }
 
     @Test
@@ -385,6 +401,11 @@ public class AuditLogTableTest extends TableTestBase {
         if (projection.length > 0) {
             builder.withProjection(projection);
         }
+        return readRows(builder, executeFilter);
+    }
+
+    private List<InternalRow> readRows(ReadBuilder builder, boolean executeFilter)
+            throws Exception {
         TableRead read = builder.newRead();
         if (executeFilter) {
             read.executeFilter();
