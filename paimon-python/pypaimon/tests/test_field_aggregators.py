@@ -609,6 +609,22 @@ class FieldProductAggTest(unittest.TestCase):
                 BigDecimal("3.000000000000000000"),
             )
 
+    def test_decimal_retract_rounds_only_after_exact_division(self):
+        # Dividing by two gives 39 significant digits before rounding to the column scale.
+        agg = _make("product", "DECIMAL(38,2)")
+        self.assertEqual(
+            agg.retract(BigDecimal("999999999999999999999999999999999999.99"), BigDecimal("2.00")),
+            BigDecimal("500000000000000000000000000000000000.00"),
+        )
+
+    def test_decimal_retract_terminating_fraction_with_large_divisor(self):
+        agg = _make("product", "DECIMAL(38,18)")
+        # 1 / 2**60 terminates, but the exact coefficient has 42 digits.
+        self.assertEqual(
+            agg.retract(BigDecimal("1.000000000000000000"), BigDecimal("1152921504606846976.000000000000000000")),
+            BigDecimal("0.000000000000000001"),
+        )
+
     def test_decimal_divide_high_precision_exact(self):
         agg = _make("product", "DECIMAL(38,0)")
 
