@@ -78,4 +78,32 @@ class ReplaceTableWithRestCatalogTest extends PaimonSparkTestWithRestCatalogBase
       checkAnswer(sql("SELECT * FROM t ORDER BY id"), Seq((2L, "x2"), (3L, "x3")).toDF())
     }
   }
+
+  test("Replace table with REST catalog: falls back to drop and create when unsupported") {
+    withTable("ft") {
+      sql("""
+            |CREATE TABLE ft (id INT, data STRING) USING csv
+            |TBLPROPERTIES ('format-table.implementation' = 'paimon')
+            |""".stripMargin)
+
+      // the REST server cannot replace format tables in place, so staging falls back
+      val stagingCatalog = spark.sessionState.catalogManager
+        .catalog("paimon")
+        .asInstanceOf[org.apache.spark.sql.connector.catalog.StagingTableCatalog]
+      val properties = new java.util.HashMap[String, String]()
+      properties.put("provider", "csv")
+      properties.put("format-table.implementation", "paimon")
+      stagingCatalog.stageReplace(
+        org.apache.spark.sql.connector.catalog.Identifier
+          .of(Array(spark.catalog.currentDatabase), "ft"),
+        new org.apache.spark.sql.types.StructType()
+          .add("id", org.apache.spark.sql.types.IntegerType)
+          .add("name", org.apache.spark.sql.types.StringType),
+        Array.empty[org.apache.spark.sql.connector.expressions.Transform],
+        properties
+      )
+
+      Assertions.assertEquals(Seq("id", "name"), spark.table("ft").schema.fieldNames.toSeq)
+    }
+  }
 }

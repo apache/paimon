@@ -306,7 +306,8 @@ public class FileSystemSchemaManager implements SchemaManager {
         return fileIO.tryToWriteAtomic(schemaPath, newSchema.toString());
     }
 
-    private void validateSchema(TableSchema newSchema) {
+    /** Validate a schema the same way {@link #commit} does, without writing it. */
+    public void validateSchema(TableSchema newSchema) {
         newSchema.options().keySet().forEach(CoreOptions::validateSchemaOption);
         Optional<TableSchema> previous = latest();
         if (previous.isPresent()) {

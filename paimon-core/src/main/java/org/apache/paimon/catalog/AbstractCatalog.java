@@ -555,7 +555,7 @@ public abstract class AbstractCatalog implements Catalog {
         List<String> oldPartitionKeys = ((FileStoreTable) existing).schema().partitionKeys();
         List<String> newPartitionKeys = newSchema.partitionKeys();
         if (!Objects.equals(oldPartitionKeys, newPartitionKeys)) {
-            throw new UnsupportedOperationException(
+            throw new ReplaceTableNotSupportedException(
                     "replaceTable does not support changing partition keys (old="
                             + oldPartitionKeys
                             + ", new="
@@ -566,7 +566,12 @@ public abstract class AbstractCatalog implements Catalog {
         String strategy = DATA_FILE_EXTERNAL_PATHS_STRATEGY.key();
         SchemaValidation.validateExternalPathStrategyChange(
                 existing.options().get(strategy), newSchema.options().get(strategy));
-        replaceTableImpl(identifier, (FileStoreTable) existing, newSchema);
+
+        // Validate the new schema the same way the schema commit will, before truncating.
+        FileStoreTable existingTable = (FileStoreTable) existing;
+        new FileSystemSchemaManager(existingTable.fileIO(), existingTable.location())
+                .validateSchema(TableSchema.create(existingTable.schema().id() + 1, newSchema));
+        replaceTableImpl(identifier, existingTable, newSchema);
     }
 
     private void dropAndCreateTable(Identifier identifier, Schema newSchema)

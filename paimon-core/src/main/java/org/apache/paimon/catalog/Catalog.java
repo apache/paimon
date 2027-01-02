@@ -379,10 +379,11 @@ public interface Catalog extends AutoCloseable {
      * @param ignoreIfNotExists if true, do nothing when the table does not exist
      * @throws TableNotExistException if the table does not exist and {@code ignoreIfNotExists} is
      *     false
+     * @throws ReplaceTableNotSupportedException if the table cannot be replaced in place
      */
     default void replaceTable(Identifier identifier, Schema newSchema, boolean ignoreIfNotExists)
             throws TableNotExistException {
-        throw new UnsupportedOperationException(
+        throw new ReplaceTableNotSupportedException(
                 "Catalog " + getClass().getName() + " does not support replaceTable.");
     }
 
@@ -1557,6 +1558,18 @@ public interface Catalog extends AutoCloseable {
 
         public String getTableId() {
             return tableId;
+        }
+    }
+
+    /**
+     * Exception thrown by {@link #replaceTable} when the table cannot be replaced in place, for
+     * example because the catalog does not implement it or the partition keys change. Callers may
+     * fall back to dropping and re-creating the table, which other failures must not trigger.
+     */
+    class ReplaceTableNotSupportedException extends UnsupportedOperationException {
+
+        public ReplaceTableNotSupportedException(String message) {
+            super(message);
         }
     }
 

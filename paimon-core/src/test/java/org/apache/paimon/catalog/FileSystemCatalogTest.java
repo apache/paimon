@@ -148,6 +148,75 @@ public class FileSystemCatalogTest extends CatalogTestBase {
     }
 
     @Test
+    public void testReplaceTableValidatesBeforeTruncating() throws Exception {
+        catalog.createDatabase("replace_validation_db", false);
+        Identifier identifier = Identifier.create("replace_validation_db", "t");
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .build(),
+                false);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+        BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            write.write(GenericRow.of(7, 70));
+            commit.commit(write.prepareCommit());
+        }
+        assertTableUntouched(identifier);
+
+        // changelog-producer requires primary keys
+        Schema changelogWithoutPk =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .option(CoreOptions.CHANGELOG_PRODUCER.key(), "input")
+                        .build();
+        assertThatThrownBy(() -> catalog.replaceTable(identifier, changelogWithoutPk, false))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .isNotInstanceOf(Catalog.ReplaceTableNotSupportedException.class)
+                .hasMessageContaining("changelog-producer");
+        assertTableUntouched(identifier);
+
+        // only checked when the schema is committed
+        Schema collectOnInt =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("id")
+                        .option(CoreOptions.BUCKET.key(), "1")
+                        .option(CoreOptions.MERGE_ENGINE.key(), "aggregation")
+                        .option("fields.v.aggregate-function", "collect")
+                        .build();
+        assertThatThrownBy(() -> catalog.replaceTable(identifier, collectOnInt, false))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Data type for collect column must be 'Array'");
+        assertTableUntouched(identifier);
+
+        Schema changePartitionKeys =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .partitionKeys("v")
+                        .build();
+        assertThatThrownBy(() -> catalog.replaceTable(identifier, changePartitionKeys, false))
+                .isInstanceOf(Catalog.ReplaceTableNotSupportedException.class)
+                .hasMessageContaining("partition keys");
+        assertTableUntouched(identifier);
+    }
+
+    private void assertTableUntouched(Identifier identifier) throws Exception {
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(table.schema().id()).isEqualTo(0L);
+        assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(1L);
+        assertThat(read(table, null, null, null, null))
+                .extracting(row -> row.getInt(0) + ":" + row.getInt(1))
+                .containsExactly("7:70");
+    }
+
+    @Test
     public void testValidateFormatTableDefaultOptions() throws Exception {
         String database = "format_table_default_validation_db";
         catalog.createDatabase(database, false);
