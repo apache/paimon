@@ -34,6 +34,7 @@ import org.apache.paimon.table.Table;
 import org.apache.paimon.table.system.SystemTableLoader;
 import org.apache.paimon.utils.DVMetaCache;
 import org.apache.paimon.utils.SegmentsCache;
+import org.apache.paimon.utils.StringUtils;
 
 import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Cache;
 import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Caffeine;
@@ -46,6 +47,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Predicate;
 
 import static org.apache.paimon.catalog.Identifier.DEFAULT_MAIN_BRANCH;
 import static org.apache.paimon.catalog.Identifier.SYSTEM_BRANCH_PREFIX;
@@ -253,6 +255,7 @@ public class CachingCatalog extends DelegateCatalog {
             super.dropTable(identifier, ignoreIfNotExists);
         } finally {
             // a failed drop may already have removed the table
+            invalidateBranchPartitions(identifier);
             invalidateTable(identifier);
         }
 
@@ -262,6 +265,26 @@ public class CachingCatalog extends DelegateCatalog {
                     && identifier.getDatabaseName().equals(i.getDatabaseName())) {
                 tableCache.invalidate(i);
             }
+        }
+    }
+
+    private void invalidateBranchPartitions(Identifier identifier) {
+        if (partitionCache == null
+                || identifier.getDatabaseName() == null
+                || identifier.getObjectName() == null) {
+            return;
+        }
+
+        String branchPrefix =
+                identifier.getObjectName() + SYSTEM_TABLE_SPLITTER + SYSTEM_BRANCH_PREFIX;
+        Predicate<Identifier> isBranch =
+                key ->
+                        identifier.getDatabaseName().equals(key.getDatabaseName())
+                                && StringUtils.startsWith(key.getObjectName(), branchPrefix);
+        // A branch can have a cached listing or a pending load without a cached table.
+        synchronized (partitionCacheLock) {
+            partitionCache.asMap().keySet().removeIf(isBranch);
+            partitionLoadTokens.asMap().keySet().removeIf(isBranch);
         }
     }
 

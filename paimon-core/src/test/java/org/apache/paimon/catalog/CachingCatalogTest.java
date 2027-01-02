@@ -203,6 +203,75 @@ class CachingCatalogTest extends CatalogTestBase {
     }
 
     @Test
+    public void testListBranchPartitionsAfterDropTable() throws Exception {
+        CachingCatalog cached = new TestableCachingCatalog(catalog, EXPIRATION_TTL, ticker);
+        Identifier main = new Identifier("db", "orders");
+        Identifier branch = new Identifier("db", "orders", "audit");
+        cached.createTable(
+                main,
+                Schema.newBuilder()
+                        .column("pt", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .partitionKeys("pt")
+                        .build(),
+                false);
+        cached.getTable(main).createBranch("audit");
+        // Only the partition list, not the branch table, goes through the cache.
+        BatchWriteBuilder builder = catalog.getTable(branch).newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            write.write(GenericRow.of(1, 42));
+            commit.commit(write.prepareCommit());
+        }
+
+        assertThat(cached.listPartitions(branch)).hasSize(1);
+        cached.dropTable(main, false);
+        assertThatThrownBy(() -> cached.listPartitions(branch))
+                .isInstanceOf(Catalog.TableNotExistException.class);
+    }
+
+    @Test
+    public void testDropTableDuringBranchPartitionLoad() throws Exception {
+        Catalog wrapped = Mockito.mock(Catalog.class);
+        CachingCatalog cached = new TestableCachingCatalog(wrapped, EXPIRATION_TTL, ticker);
+        Identifier main = new Identifier("db", "orders");
+        Identifier branch = new Identifier("db", "orders", "audit");
+        Partition oldPartition = new Partition(singletonMap("pt", "old"), 1, 1, 1, 1, -1, false);
+        when(wrapped.listPartitions(branch))
+                .thenAnswer(
+                        invocation -> {
+                            // Drop after the listing is read but before it can be cached.
+                            cached.dropTable(main, false);
+                            return singletonList(oldPartition);
+                        })
+                .thenThrow(new Catalog.TableNotExistException(branch));
+
+        cached.listPartitions(branch);
+        assertThatThrownBy(() -> cached.listPartitions(branch))
+                .isInstanceOf(Catalog.TableNotExistException.class);
+    }
+
+    @Test
+    public void testFailedDropTableInvalidatesOnlyItsBranchPartitions() throws Exception {
+        Catalog wrapped = Mockito.mock(Catalog.class);
+        TestableCachingCatalog cached = new TestableCachingCatalog(wrapped, EXPIRATION_TTL, ticker);
+        Identifier main = new Identifier("db", "orders");
+        Identifier audit = new Identifier("db", "orders", "audit");
+        Identifier history = new Identifier("db", "orders", "history");
+        Identifier otherTable = new Identifier("db", "orders_old", "audit");
+        Identifier otherDatabase = new Identifier("other_db", "orders", "audit");
+        for (Identifier branch : new Identifier[] {audit, history, otherTable, otherDatabase}) {
+            when(wrapped.listPartitions(branch)).thenReturn(emptyList());
+            cached.listPartitions(branch);
+        }
+
+        RESTException timeout = new RESTException("HTTP 504");
+        Mockito.doThrow(timeout).when(wrapped).dropTable(main, false);
+        assertThatThrownBy(() -> cached.dropTable(main, false)).isSameAs(timeout);
+        assertThat(cached.partitionCache().asMap()).containsOnlyKeys(otherTable, otherDatabase);
+    }
+
+    @Test
     public void testDropBranchInvalidatesOnlyTargetBranch() throws Exception {
         Catalog wrapped = Mockito.mock(Catalog.class);
         TestableCachingCatalog catalog =
