@@ -30,6 +30,7 @@ import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.BooleanType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.DoubleType;
 import org.apache.paimon.types.FloatType;
@@ -226,12 +227,12 @@ class ParquetFiltersTest {
         test(
                 schema,
                 builder.in(0, Arrays.asList("1", "2", "3")),
-                "or(eq(string1, Binary{\"1\"}), or(eq(string1, Binary{\"2\"}), eq(string1, Binary{\"3\"})))",
+                "or(eq(string1, Binary{1 constant bytes, [49]}), or(eq(string1, Binary{1 constant bytes, [50]}), eq(string1, Binary{1 constant bytes, [51]})))",
                 true);
         test(
                 schema,
                 builder.notIn(0, Arrays.asList("1", "2", "3")),
-                "and(and(noteq(string1, Binary{\"1\"}), noteq(string1, Binary{\"2\"})), noteq(string1, Binary{\"3\"}))",
+                "and(and(noteq(string1, Binary{1 constant bytes, [49]}), noteq(string1, Binary{1 constant bytes, [50]})), noteq(string1, Binary{1 constant bytes, [51]}))",
                 true);
     }
 
@@ -260,17 +261,177 @@ class ParquetFiltersTest {
     }
 
     @Test
-    public void testEndsWithIsNotPushedToParquet() {
+    public void testStringMatchIsPushedToParquet() {
         RowType rowType =
                 new RowType(
                         Collections.singletonList(new DataField(0, "string1", new VarCharType())));
         MessageType schema = ParquetSchemaConverter.convertToParquetMessageType(rowType);
         PredicateBuilder builder = new PredicateBuilder(rowType);
 
-        FilterCompat.Filter filter =
-                ParquetFilters.convert(
-                        Collections.singletonList(builder.endsWith(0, "abc")), schema, true);
-        assertThat(filter).isEqualTo(FilterCompat.NOOP);
+        test(
+                schema,
+                builder.endsWith(0, "abc"),
+                "userdefinedbyinstance(string1, ENDS_WITH(abc))",
+                true);
+        test(
+                schema,
+                builder.contains(0, "abc"),
+                "userdefinedbyinstance(string1, CONTAINS(abc))",
+                true);
+        test(
+                schema,
+                builder.like(0, BinaryString.fromString("a_c%")),
+                "userdefinedbyinstance(string1, LIKE(a_c%))",
+                true);
+    }
+
+    @Test
+    public void testStringMatchIsNotPushedToBinaryOrMalformedPattern() {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {DataTypes.BYTES(), DataTypes.STRING()},
+                        new String[] {"bytes1", "string1"});
+        MessageType schema = ParquetSchemaConverter.convertToParquetMessageType(rowType);
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+
+        test(schema, builder.contains(0, new byte[] {1}), "", false);
+        // a trailing escape is a malformed LIKE pattern, left to the engine
+        test(schema, builder.like(1, BinaryString.fromString("abc\\")), "", false);
+        // U+FFFD may stand for malformed bytes an engine decoded through a String
+        test(schema, builder.endsWith(1, BinaryString.fromString("\uFFFD")), "", false);
+        test(schema, builder.contains(1, "a\uFFFDb"), "", false);
+    }
+
+    @Test
+    public void testStringLiteralKeepsBytesAndReplacementCharacterIsNotPushed() {
+        RowType rowType =
+                new RowType(
+                        Collections.singletonList(new DataField(0, "string1", new VarCharType())));
+        MessageType schema = ParquetSchemaConverter.convertToParquetMessageType(rowType);
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+
+        // malformed UTF-8 reaches parquet byte for byte
+        test(
+                schema,
+                builder.equal(0, BinaryString.fromBytes(new byte[] {'a', (byte) 0xFE})),
+                "eq(string1, Binary{2 constant bytes, [97, -2]})",
+                true);
+
+        // U+FFFD may stand for malformed bytes an engine decoded through a String
+        BinaryString lossy = BinaryString.fromString("a\uFFFD");
+        test(schema, builder.equal(0, lossy), "", false);
+        test(schema, builder.notEqual(0, lossy), "", false);
+        test(schema, builder.lessThan(0, lossy), "", false);
+        test(schema, builder.greaterOrEqual(0, lossy), "", false);
+        test(schema, builder.startsWith(0, lossy), "", false);
+        test(schema, builder.in(0, Arrays.asList("a\uFFFD", "b")), "", false);
+        // and gives up the whole OR, not only its own branch
+        test(
+                schema,
+                PredicateBuilder.or(builder.contains(0, "xyz"), builder.equal(0, lossy)),
+                "",
+                false);
+        test(
+                schema,
+                PredicateBuilder.or(builder.endsWith(0, "xyz"), builder.startsWith(0, lossy)),
+                "",
+                false);
+    }
+
+    @Test
+    public void testStringMatchDictionaryFilter() {
+        PrimitiveType primitiveType =
+                Types.optional(PrimitiveTypeName.BINARY)
+                        .as(LogicalTypeAnnotation.stringType())
+                        .named("path");
+        MessageType schema =
+                new MessageType("paimon_schema", Collections.singletonList(primitiveType));
+        PredicateBuilder builder =
+                new PredicateBuilder(
+                        new RowType(
+                                Collections.singletonList(
+                                        new DataField(0, "path", new VarCharType()))));
+        DictionaryPageReadStore dictionaries =
+                stringDictionary("/api/orders", "/api/users", "/health");
+        List<ColumnChunkMetaData> dictionaryEncoded =
+                Collections.singletonList(stringChunk(primitiveType, true));
+        List<ColumnChunkMetaData> fallbackToPlain =
+                Collections.singletonList(stringChunk(primitiveType, false));
+
+        Predicate[] matching = {
+            builder.contains(0, "users"),
+            builder.endsWith(0, "alth"),
+            builder.like(0, BinaryString.fromString("/api/%s")),
+            builder.like(0, BinaryString.fromString("/healt_"))
+        };
+        Predicate[] missing = {
+            builder.contains(0, "refund"),
+            builder.endsWith(0, "/api"),
+            builder.like(0, BinaryString.fromString("%pay%")),
+            builder.like(0, BinaryString.fromString("/health_"))
+        };
+        for (Predicate predicate : matching) {
+            assertThat(
+                            DictionaryFilter.canDrop(
+                                    convert(schema, predicate), dictionaryEncoded, dictionaries))
+                    .as(predicate.toString())
+                    .isFalse();
+        }
+        for (Predicate predicate : missing) {
+            assertThat(
+                            DictionaryFilter.canDrop(
+                                    convert(schema, predicate), dictionaryEncoded, dictionaries))
+                    .as(predicate.toString())
+                    .isTrue();
+            // a chunk with plain-encoded pages holds values outside the dictionary
+            assertThat(
+                            DictionaryFilter.canDrop(
+                                    convert(schema, predicate), fallbackToPlain, dictionaries))
+                    .as(predicate.toString())
+                    .isFalse();
+        }
+    }
+
+    private static DictionaryPageReadStore stringDictionary(String... values) {
+        BytesInput[] entries = new BytesInput[values.length * 2];
+        for (int i = 0; i < values.length; i++) {
+            byte[] bytes = values[i].getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            entries[i * 2] = BytesInput.fromInt(bytes.length);
+            entries[i * 2 + 1] = BytesInput.from(bytes);
+        }
+        DictionaryPage page =
+                new DictionaryPage(BytesInput.concat(entries), values.length, Encoding.PLAIN);
+        return new DictionaryPageReadStore() {
+            @Override
+            public DictionaryPage readDictionaryPage(ColumnDescriptor descriptor) {
+                return page;
+            }
+
+            @Override
+            public void close() {}
+        };
+    }
+
+    private static ColumnChunkMetaData stringChunk(PrimitiveType type, boolean dictionaryOnly) {
+        EncodingStats.Builder stats =
+                new EncodingStats.Builder()
+                        .addDictEncoding(Encoding.PLAIN)
+                        .addDataEncoding(Encoding.RLE_DICTIONARY);
+        if (!dictionaryOnly) {
+            stats.addDataEncoding(Encoding.PLAIN);
+        }
+        return ColumnChunkMetaData.get(
+                ColumnPath.get(type.getName()),
+                type,
+                CompressionCodecName.UNCOMPRESSED,
+                stats.build(),
+                new HashSet<>(Arrays.asList(Encoding.PLAIN, Encoding.RLE_DICTIONARY, Encoding.RLE)),
+                null,
+                0,
+                0,
+                3,
+                0,
+                0);
     }
 
     @Test
@@ -1290,7 +1451,7 @@ class ParquetFiltersTest {
         test(
                 schema,
                 nestedPredicate(rowType, "user", "addr", "city"),
-                "eq(user.addr.city, Binary{\"Beijing\"})",
+                "eq(user.addr.city, Binary{7 constant bytes, [66, 101, 105, 106, 105, 110, 103]})",
                 true);
     }
 
@@ -1373,7 +1534,7 @@ class ParquetFiltersTest {
         test(
                 schema,
                 nestedPredicate(rowType, "user", "addr", "city"),
-                "eq(user.addr.city, Binary{\"Beijing\"})",
+                "eq(user.addr.city, Binary{7 constant bytes, [66, 101, 105, 106, 105, 110, 103]})",
                 true);
     }
 

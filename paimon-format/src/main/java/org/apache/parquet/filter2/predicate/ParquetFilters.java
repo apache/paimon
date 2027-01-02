@@ -22,9 +22,13 @@ import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.format.parquet.ParquetSchemaConverter;
+import org.apache.paimon.predicate.Contains;
+import org.apache.paimon.predicate.EndsWith;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.FunctionVisitor;
+import org.apache.paimon.predicate.LeafBinaryFunction;
 import org.apache.paimon.predicate.LeafPredicate;
+import org.apache.paimon.predicate.Like;
 import org.apache.paimon.predicate.NestedFieldTransform;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.types.ArrayType;
@@ -56,6 +60,7 @@ import org.apache.paimon.types.VectorType;
 import org.apache.parquet.filter2.compat.FilterCompat;
 import org.apache.parquet.filter2.predicate.Operators.DoubleColumn;
 import org.apache.parquet.filter2.predicate.Operators.FloatColumn;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
@@ -81,6 +86,8 @@ public class ParquetFilters {
 
     /** Columns here are named, never indexed, so a nested field's index is left unset. */
     private static final int UNUSED_INDEX = -1;
+
+    private static final BinaryString REPLACEMENT_CHARACTER = BinaryString.fromString("\uFFFD");
 
     private ParquetFilters() {}
 
@@ -254,12 +261,12 @@ public class ParquetFilters {
 
         @Override
         public FilterPredicate visitEndsWith(FieldRef fieldRef, Object literal) {
-            throw new UnsupportedOperationException();
+            return stringMatch(fieldRef, EndsWith.INSTANCE, literal);
         }
 
         @Override
         public FilterPredicate visitContains(FieldRef fieldRef, Object literal) {
-            throw new UnsupportedOperationException();
+            return stringMatch(fieldRef, Contains.INSTANCE, literal);
         }
 
         @Override
@@ -279,7 +286,35 @@ public class ParquetFilters {
 
         @Override
         public FilterPredicate visitLike(FieldRef fieldRef, Object literal) {
-            throw new UnsupportedOperationException();
+            return stringMatch(fieldRef, Like.INSTANCE, literal);
+        }
+
+        /**
+         * A string match min/max cannot bound, pushed down as a {@link StringMatchPredicate} so
+         * that a row group whose dictionary holds no matching value can still be dropped.
+         */
+        private FilterPredicate stringMatch(
+                FieldRef fieldRef, LeafBinaryFunction function, Object literal) {
+            DataTypeRoot root = fieldRef.type().getTypeRoot();
+            if ((root != DataTypeRoot.CHAR && root != DataTypeRoot.VARCHAR)
+                    || !(literal instanceof BinaryString || literal instanceof String)) {
+                throw new UnsupportedOperationException();
+            }
+            Operators.Column<?> column = toParquetColumn(fieldRef);
+            if (!(column instanceof Operators.BinaryColumn)) {
+                throw new UnsupportedOperationException();
+            }
+            BinaryString pattern = exactString(literal).copy();
+            StringMatchPredicate predicate =
+                    new StringMatchPredicate(function, fieldRef.type(), pattern);
+            try {
+                // A pattern the function rejects, such as a malformed LIKE escape, is left to the
+                // engine instead of failing the read.
+                predicate.keep(Binary.EMPTY);
+            } catch (RuntimeException e) {
+                throw new UnsupportedOperationException(e);
+            }
+            return FilterApi.userDefined((Operators.BinaryColumn) column, predicate);
         }
 
         @Override
@@ -521,14 +556,29 @@ public class ParquetFilters {
         }
 
         private Comparable<?> toBinary(Object value) {
-            if (value instanceof String) {
-                return Binary.fromString((String) value);
-            } else if (value instanceof BinaryString) {
-                return Binary.fromString(value.toString());
+            if (value instanceof String || value instanceof BinaryString) {
+                return Binary.fromConstantByteArray(exactString(value).toBytes());
             } else if (value instanceof byte[]) {
                 return Binary.fromReusedByteArray((byte[]) value);
             }
             throw new UnsupportedOperationException();
+        }
+
+        /**
+         * The string literal with its bytes kept: a String round trip replaces malformed UTF-8.
+         * U+FFFD is what such a round trip leaves behind, so a literal holding it may no longer
+         * hold the bytes the engine compares with, and no filter is built on it. That gives up the
+         * whole predicate it belongs to, the other branch of an OR included.
+         */
+        private BinaryString exactString(Object literal) {
+            BinaryString string =
+                    literal instanceof BinaryString
+                            ? (BinaryString) literal
+                            : BinaryString.fromString((String) literal);
+            if (string.contains(REPLACEMENT_CHARACTER)) {
+                throw new UnsupportedOperationException();
+            }
+            return string;
         }
 
         /** Returns the smallest binary value strictly greater than all values with this prefix. */
@@ -709,10 +759,10 @@ public class ParquetFilters {
     /** A column the file actually holds: its own spelling of the path, and its physical type. */
     private static class FileColumn {
 
-        private final String path;
+        private final ColumnPath path;
         private final PrimitiveType type;
 
-        private FileColumn(String path, PrimitiveType type) {
+        private FileColumn(ColumnPath path, PrimitiveType type) {
             this.path = path;
             this.type = type;
         }
@@ -741,7 +791,9 @@ public class ParquetFilters {
             FieldRef fieldRef, MessageType fileSchema, boolean caseSensitive) {
         Type matched = findChild(fileSchema, fieldRef.name(), caseSensitive);
         if (matched != null) {
-            return toFileColumn(matched.getName(), matched);
+            // a dotted top-level name is one component, never split into a nested path
+            return unambiguous(
+                    toFileColumn(ColumnPath.get(matched.getName()), matched), fileSchema);
         }
 
         String[] parts = fieldRef.name().split("\\.");
@@ -751,7 +803,7 @@ public class ParquetFilters {
 
         FileColumn walked = walkGroups(fileSchema, parts, caseSensitive);
         if (fieldRef.index() == UNUSED_INDEX) {
-            return walked;
+            return walked == null ? null : unambiguous(walked, fileSchema);
         }
         if (walked != null) {
             throw new UnsupportedOperationException();
@@ -759,11 +811,29 @@ public class ParquetFilters {
         return null;
     }
 
+    /**
+     * parquet-mr looks a dictionary up by dot-joined path, so of two columns joining to the same
+     * string - a top-level {@code a.b} beside a nested {@code a -> b} - it reads the dictionary of
+     * whichever comes last. Neither can be filtered.
+     */
+    private static FileColumn unambiguous(FileColumn column, MessageType fileSchema) {
+        String joined = column.path.toDotString();
+        if (joined.indexOf('.') >= 0) {
+            int sharing = 0;
+            for (String[] path : fileSchema.getPaths()) {
+                if (String.join(".", path).equals(joined) && ++sharing > 1) {
+                    throw new UnsupportedOperationException();
+                }
+            }
+        }
+        return column;
+    }
+
     /** Descends {@code fileSchema} through {@code parts}, or null if any segment is missing. */
     @Nullable
     private static FileColumn walkGroups(
             MessageType fileSchema, String[] parts, boolean caseSensitive) {
-        StringBuilder resolved = new StringBuilder();
+        String[] resolved = new String[parts.length];
         GroupType parent = fileSchema;
         for (int i = 0; i < parts.length; i++) {
             Type child = findChild(parent, parts[i], caseSensitive);
@@ -775,13 +845,10 @@ public class ParquetFilters {
                 // predicate on it outright.
                 throw new UnsupportedOperationException();
             }
-            if (i > 0) {
-                resolved.append('.');
-            }
-            resolved.append(child.getName());
+            resolved[i] = child.getName();
 
             if (i == parts.length - 1) {
-                return toFileColumn(resolved.toString(), child);
+                return toFileColumn(ColumnPath.get(resolved), child);
             }
             if (child.isPrimitive()) {
                 return null;
@@ -791,7 +858,7 @@ public class ParquetFilters {
         return null;
     }
 
-    private static FileColumn toFileColumn(String path, Type field) {
+    private static FileColumn toFileColumn(ColumnPath path, Type field) {
         if (!field.isPrimitive()) {
             throw new UnsupportedOperationException();
         }
@@ -829,7 +896,7 @@ public class ParquetFilters {
         PrimitiveType.PrimitiveTypeName[] acceptable = acceptableTypes(fieldRef.type());
         FileColumn fileColumn = findFileColumn(fieldRef, fileSchema, caseSensitive);
         if (fileColumn == null) {
-            return new PushdownTarget(fieldRef.name(), acceptable[0]);
+            return new PushdownTarget(ColumnPath.fromDotString(fieldRef.name()), acceptable[0]);
         }
         PrimitiveType fileType = fileColumn.type;
 
@@ -894,10 +961,10 @@ public class ParquetFilters {
      */
     private static class PushdownTarget {
 
-        private final String name;
+        private final ColumnPath name;
         private final PrimitiveType.PrimitiveTypeName type;
 
-        private PushdownTarget(String name, PrimitiveType.PrimitiveTypeName type) {
+        private PushdownTarget(ColumnPath name, PrimitiveType.PrimitiveTypeName type) {
             this.name = name;
             this.type = type;
         }
@@ -987,18 +1054,18 @@ public class ParquetFilters {
             PushdownTarget target = pushdownTarget(fieldRef, fileSchema, caseSensitive);
             switch (target.type) {
                 case BOOLEAN:
-                    return FilterApi.booleanColumn(target.name);
+                    return new Operators.BooleanColumn(target.name);
                 case INT32:
-                    return FilterApi.intColumn(target.name);
+                    return new Operators.IntColumn(target.name);
                 case INT64:
-                    return FilterApi.longColumn(target.name);
+                    return new Operators.LongColumn(target.name);
                 case FLOAT:
-                    return FilterApi.floatColumn(target.name);
+                    return new Operators.FloatColumn(target.name);
                 case DOUBLE:
-                    return FilterApi.doubleColumn(target.name);
+                    return new Operators.DoubleColumn(target.name);
                 case BINARY:
                 case FIXED_LEN_BYTE_ARRAY:
-                    return FilterApi.binaryColumn(target.name);
+                    return new Operators.BinaryColumn(target.name);
                 default:
                     throw new UnsupportedOperationException();
             }
@@ -1075,12 +1142,12 @@ public class ParquetFilters {
             PrimitiveType primitiveType = column.type;
             switch (primitiveType.getPrimitiveTypeName()) {
                 case INT32:
-                    return FilterApi.intColumn(column.path);
+                    return new Operators.IntColumn(column.path);
                 case INT64:
-                    return FilterApi.longColumn(column.path);
+                    return new Operators.LongColumn(column.path);
                 case BINARY:
                 case FIXED_LEN_BYTE_ARRAY:
-                    return FilterApi.binaryColumn(column.path);
+                    return new Operators.BinaryColumn(column.path);
                 default:
                     throw new UnsupportedOperationException();
             }
@@ -1090,7 +1157,7 @@ public class ParquetFilters {
         public Operators.Column<?> visit(TimestampType timestampType) {
             int precision = timestampType.getPrecision();
             if (precision <= 6) {
-                return FilterApi.longColumn(
+                return new Operators.LongColumn(
                         timestampColumn(fieldRef, fileSchema, caseSensitive).path);
             }
             // precision > 6 uses INT96, not supported for filter pushdown
@@ -1101,7 +1168,7 @@ public class ParquetFilters {
         public Operators.Column<?> visit(LocalZonedTimestampType localZonedTimestampType) {
             int precision = localZonedTimestampType.getPrecision();
             if (precision <= 6) {
-                return FilterApi.longColumn(
+                return new Operators.LongColumn(
                         timestampColumn(fieldRef, fileSchema, caseSensitive).path);
             }
             // precision > 6 uses INT96, not supported for filter pushdown
@@ -1185,6 +1252,49 @@ public class ParquetFilters {
         @Override
         public boolean inverseCanDrop(Statistics<Float> statistics) {
             return false;
+        }
+    }
+
+    /**
+     * Keeps string values a Paimon {@link LeafBinaryFunction} matches. Min/max statistics cannot
+     * bound a substring or pattern match, so only the dictionary level can drop a row group.
+     */
+    public static class StringMatchPredicate extends UserDefinedPredicate<Binary>
+            implements Serializable {
+        private static final long serialVersionUID = 1L;
+
+        private final LeafBinaryFunction function;
+        private final org.apache.paimon.types.DataType type;
+        private final BinaryString literal;
+
+        public StringMatchPredicate(
+                LeafBinaryFunction function,
+                org.apache.paimon.types.DataType type,
+                BinaryString literal) {
+            this.function = function;
+            this.type = type;
+            this.literal = literal;
+        }
+
+        @Override
+        public boolean keep(Binary value) {
+            return value != null
+                    && function.test(type, BinaryString.fromBytes(value.getBytes()), literal);
+        }
+
+        @Override
+        public boolean canDrop(Statistics<Binary> statistics) {
+            return false;
+        }
+
+        @Override
+        public boolean inverseCanDrop(Statistics<Binary> statistics) {
+            return false;
+        }
+
+        @Override
+        public String toString() {
+            return function.toJson() + "(" + literal + ")";
         }
     }
 }

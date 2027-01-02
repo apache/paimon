@@ -24,7 +24,7 @@ import org.apache.paimon.spark.{PaimonInputPartition, PaimonScan, PaimonSparkTes
 import org.apache.paimon.spark.catalyst.optimizer.PushDownDisjunctivePredicates
 import org.apache.paimon.table.source.{DataSplit, Split}
 
-import org.apache.spark.sql.{DataFrame, Row}
+import org.apache.spark.sql.{Column, DataFrame, Row}
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, EqualTo, Expression, Literal, Substring}
 import org.apache.spark.sql.catalyst.optimizer.LikeSimplification
@@ -34,6 +34,7 @@ import org.apache.spark.sql.connector.read.{InputPartition, ScanBuilder, Support
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
+import org.apache.spark.sql.functions.{col, expr, lit}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.assertj.core.api.{Assertions => assertj}
 import org.junit.jupiter.api.Assertions
@@ -874,6 +875,78 @@ abstract class PaimonPushDownTestBase extends PaimonSparkTestBase with AdaptiveS
             sql("SELECT v FROM T WHERE id IN (3, NULL) OR id IS NULL ORDER BY v"),
             Row("b") :: Row("c") :: Nil)
         }
+    }
+  }
+
+  test("Paimon pushDown: string match with a malformed UTF-8 literal") {
+    withTable("T") {
+      sql("CREATE TABLE T (s STRING) TBLPROPERTIES ('bucket' = '-1', 'file.format' = 'parquet')")
+      sql("INSERT INTO T SELECT CAST(X'61FE' AS STRING) FROM range(100)")
+
+      // through the Column API: the endswith and contains SQL functions need Spark 3.3
+      val malformed = expr("CAST(X'FE' AS STRING)")
+      assert(spark.table("T").where(col("s").endsWith(malformed)).count() == 100)
+      assert(spark.table("T").where(col("s").contains(malformed)).count() == 100)
+
+      // nor may a malformed literal in the other branch of an OR prune the rows it matches
+      val literal = expr("CAST(X'61FE' AS STRING)")
+      assert(
+        spark.table("T").where(col("s").contains("xyz") || col("s") === literal).count() == 100)
+      assert(
+        spark
+          .table("T")
+          .where(col("s").endsWith("xyz") || col("s").startsWith(literal))
+          .count() == 100)
+    }
+  }
+
+  test("Paimon pushDown: dotted column name shared with a nested field") {
+    withTable("T") {
+      sql("""
+            |CREATE TABLE T (`request.path` STRING, request STRUCT<path: STRING>)
+            |TBLPROPERTIES ('bucket' = '-1', 'file.format' = 'parquet', 'metadata.stats-mode' = 'none')
+            |""".stripMargin)
+      sql("INSERT INTO T SELECT '/api/refund', named_struct('path', '/health') FROM range(100)")
+
+      // counting the nested field keeps both columns, which share a dot-joined path, in the scan
+      val dotted = col("`request.path`")
+      Seq(dotted.contains("refund"), dotted.endsWith("refund"), dotted === "/api/refund").foreach {
+        condition =>
+          val matched = spark.table("T").where(condition).selectExpr("count(request.path)")
+          assert(matched.head().getLong(0) == 100, condition)
+      }
+    }
+  }
+
+  test("Paimon pushDown: string filters return what Spark filters from a full scan") {
+    withTable("T", "D") {
+      sql("CREATE TABLE T (s STRING) TBLPROPERTIES ('bucket' = '-1', 'file.format' = 'parquet')")
+      // a file per value, so that a wrongly pruned one loses its rows
+      Seq("CAST(X'61FE' AS STRING)", "'abc'", "'/api/refund'", "CAST(NULL AS STRING)").foreach(
+        value => sql(s"INSERT INTO T SELECT $value FROM range(100)"))
+      sql("""
+            |CREATE TABLE D (`request.path` STRING, request STRUCT<path: STRING>)
+            |TBLPROPERTIES ('bucket' = '-1', 'file.format' = 'parquet', 'metadata.stats-mode' = 'none')
+            |""".stripMargin)
+      sql("INSERT INTO D SELECT '/api/refund', named_struct('path', '/health') FROM range(100)")
+      sql("INSERT INTO D SELECT '/health', named_struct('path', '/api/refund') FROM range(100)")
+
+      val literals = Seq(lit("abc"), lit("refund"), expr("CAST(X'61FE' AS STRING)"))
+      // every leaf alone, then beside a string match in an OR
+      def conditions(c: Column): Seq[Column] = {
+        val leaves = literals.flatMap(
+          l => Seq(c.contains(l), c.endsWith(l), c.startsWith(l), c === l, c >= l)) ++
+          Seq(c.like("a_c%"), c.isNull)
+        leaves ++ Seq(c.contains("xyz"), c.endsWith("refund")).flatMap(m => leaves.map(m || _))
+      }
+      Seq("T" -> col("s"), "D" -> col("`request.path`"), "D" -> col("request.path")).foreach {
+        case (table, column) =>
+          // a checkpointed scan is cut off from the source: nothing is pushed, Spark filters it
+          val unpushed = spark.table(table).localCheckpoint()
+          conditions(column).foreach(
+            condition =>
+              checkAnswer(spark.table(table).where(condition), unpushed.where(condition).collect()))
+      }
     }
   }
 

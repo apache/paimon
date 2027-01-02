@@ -40,6 +40,7 @@ import org.apache.paimon.format.SupportsWriterMetadata;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.FieldRef;
+import org.apache.paimon.predicate.FieldTransform;
 import org.apache.paimon.predicate.NestedFieldTransform;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
@@ -75,6 +76,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /** A parquet {@link FormatReadWriteTest}. */
 public class ParquetFormatReadWriteTest extends FormatReadWriteTest {
@@ -838,6 +841,308 @@ public class ParquetFormatReadWriteTest extends FormatReadWriteTest {
             reader.forEachRemaining(row -> rows.add(serializer.copy(row)));
         }
         return rows;
+    }
+
+    /**
+     * A substring match prunes, by dictionary, the row groups holding no matching value, and keeps
+     * whole the one that does: its non-matching rows come back too, left to the engine.
+     */
+    @Test
+    public void testStringMatchPrunesRowGroupsByDictionary() throws Exception {
+        Options options = new Options();
+        // a tiny row-group size gives a row group per 100 rows
+        options.set("parquet.block.size", "1");
+        ParquetFileFormat format =
+                new ParquetFileFormat(new FileFormatFactory.FormatContext(options, 1024, 1024));
+        RowType rowType = RowType.builder().field("path", DataTypes.STRING()).build();
+        String[][] groups = {
+            {"/api/orders", "/api/users"}, {"/api/refund", "/api/orders"}, {"/health", null}
+        };
+        GenericRow[] written = new GenericRow[300];
+        for (int i = 0; i < written.length; i++) {
+            String value = groups[i / 100][i % 2];
+            written[i] = GenericRow.of(value == null ? null : BinaryString.fromString(value));
+        }
+        write(format.createWriterFactory(rowType), file, written);
+
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+        Assertions.assertThat(readPaths(format, rowType, builder.contains(0, "refund")))
+                .hasSize(100)
+                .containsOnly("/api/refund", "/api/orders");
+        Assertions.assertThat(readPaths(format, rowType, builder.endsWith(0, "alth")))
+                .hasSize(100)
+                .containsOnly("/health", null);
+        Assertions.assertThat(
+                        readPaths(
+                                format,
+                                rowType,
+                                builder.like(0, BinaryString.fromString("/api/_s%"))))
+                .hasSize(100)
+                .contains("/api/users");
+        Assertions.assertThat(readPaths(format, rowType, builder.contains(0, "pay"))).isEmpty();
+    }
+
+    /** A top-level name spelled with a dot is one column, never split into a nested path. */
+    @Test
+    public void testFilterOnDottedTopLevelName() throws Exception {
+        ParquetFileFormat format =
+                new ParquetFileFormat(
+                        new FileFormatFactory.FormatContext(new Options(), 1024, 1024));
+        RowType rowType = RowType.builder().field("request.path", DataTypes.STRING()).build();
+        GenericRow[] written = new GenericRow[100];
+        for (int i = 0; i < written.length; i++) {
+            written[i] = GenericRow.of(BinaryString.fromString("/api/refund"));
+        }
+        write(format.createWriterFactory(rowType), file, written);
+
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+        Assertions.assertThat(
+                        readPaths(
+                                format,
+                                rowType,
+                                builder.equal(0, BinaryString.fromString("/api/refund"))))
+                .hasSize(100);
+        Assertions.assertThat(
+                        readPaths(
+                                format,
+                                rowType,
+                                builder.contains(0, BinaryString.fromString("refund"))))
+                .hasSize(100);
+    }
+
+    /** A literal holding malformed UTF-8 matches by its bytes, not by a String round trip. */
+    @Test
+    public void testStringMatchOnMalformedUtf8Literal() throws Exception {
+        ParquetFileFormat format =
+                new ParquetFileFormat(
+                        new FileFormatFactory.FormatContext(new Options(), 1024, 1024));
+        RowType rowType = RowType.builder().field("path", DataTypes.STRING()).build();
+        byte[] bytes = {'a', (byte) 0xFE};
+        GenericRow[] written = new GenericRow[100];
+        for (int i = 0; i < written.length; i++) {
+            written[i] = GenericRow.of(BinaryString.fromBytes(bytes));
+        }
+        write(format.createWriterFactory(rowType), file, written);
+
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+        BinaryString suffix = BinaryString.fromBytes(new byte[] {(byte) 0xFE});
+        Assertions.assertThat(
+                        readRows(
+                                format,
+                                rowType,
+                                Collections.singletonList(builder.contains(0, suffix))))
+                .hasSize(100);
+        Assertions.assertThat(
+                        readRows(
+                                format,
+                                rowType,
+                                Collections.singletonList(builder.endsWith(0, suffix))))
+                .hasSize(100);
+    }
+
+    /**
+     * parquet-mr reads dictionaries by dot-joined path, so a dotted top-level column and a nested
+     * field joining to the same string cannot be told apart and neither is filtered.
+     */
+    @Test
+    public void testFilterOnDottedTopLevelNameSharedWithNestedField() throws Exception {
+        ParquetFileFormat format =
+                new ParquetFileFormat(
+                        new FileFormatFactory.FormatContext(new Options(), 1024, 1024));
+        RowType rowType =
+                RowType.builder()
+                        .field("request.path", DataTypes.STRING())
+                        .field(
+                                "request",
+                                DataTypes.ROW(DataTypes.FIELD(10, "path", DataTypes.STRING())))
+                        .build();
+        GenericRow[] written = new GenericRow[100];
+        for (int i = 0; i < written.length; i++) {
+            written[i] =
+                    GenericRow.of(
+                            BinaryString.fromString("/api/refund"),
+                            GenericRow.of(BinaryString.fromString("/health")));
+        }
+        write(format.createWriterFactory(rowType), file, written);
+
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+        Predicate[] matching = {
+            builder.contains(0, BinaryString.fromString("refund")),
+            builder.endsWith(0, BinaryString.fromString("refund")),
+            builder.equal(0, BinaryString.fromString("/api/refund")),
+            builder.in(
+                    0,
+                    Arrays.<Object>asList(
+                            BinaryString.fromString("/api/refund"),
+                            BinaryString.fromString("/api/orders")))
+        };
+        for (Predicate predicate : matching) {
+            Assertions.assertThat(readRows(format, rowType, Collections.singletonList(predicate)))
+                    .as(predicate.toString())
+                    .hasSize(100);
+        }
+    }
+
+    /**
+     * A literal of malformed UTF-8 compares by its bytes in every predicate, and one holding U+FFFD
+     * - what a String round trip leaves of such bytes - is not pushed down, whichever branch of an
+     * OR it sits in.
+     */
+    @Test
+    public void testMalformedUtf8LiteralBesideStringMatch() throws Exception {
+        ParquetFileFormat format =
+                new ParquetFileFormat(
+                        new FileFormatFactory.FormatContext(new Options(), 1024, 1024));
+        RowType rowType = RowType.builder().field("path", DataTypes.STRING()).build();
+        byte[] bytes = {'a', (byte) 0xFE};
+        GenericRow[] written = new GenericRow[100];
+        for (int i = 0; i < written.length; i++) {
+            written[i] = GenericRow.of(BinaryString.fromBytes(bytes));
+        }
+        write(format.createWriterFactory(rowType), file, written);
+
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+        BinaryString missing = BinaryString.fromString("xyz");
+        for (BinaryString literal :
+                new BinaryString[] {
+                    BinaryString.fromBytes(bytes), BinaryString.fromString("a\uFFFD")
+                }) {
+            Predicate[] matching = {
+                builder.equal(0, literal),
+                builder.startsWith(0, literal),
+                builder.greaterOrEqual(0, literal),
+                PredicateBuilder.or(builder.contains(0, missing), builder.equal(0, literal)),
+                PredicateBuilder.or(builder.endsWith(0, missing), builder.startsWith(0, literal)),
+                PredicateBuilder.or(
+                        builder.like(0, BinaryString.fromString("%xyz%")),
+                        builder.in(0, Arrays.<Object>asList(literal, missing)))
+            };
+            for (Predicate predicate : matching) {
+                Assertions.assertThat(
+                                readRows(format, rowType, Collections.singletonList(predicate)))
+                        .as(predicate.toString())
+                        .hasSize(100);
+            }
+        }
+    }
+
+    /**
+     * Pushdown may read more rows than a predicate matches, never fewer: each predicate is read
+     * with pushdown and compared with the whole file filtered by the predicate itself. Columns,
+     * stored values, literals and predicates are crossed instead of picked one by one, so a new
+     * pushdown is covered by adding it to {@link #stringPredicates}.
+     */
+    @Test
+    public void testStringPushdownKeepsMatchingRows() throws Exception {
+        Options options = new Options();
+        // a row group per 100 rows, so that a wrongly pruned one loses its rows
+        options.set("parquet.block.size", "1");
+        ParquetFileFormat format =
+                new ParquetFileFormat(new FileFormatFactory.FormatContext(options, 1024, 1024));
+        DataType string = DataTypes.STRING();
+        DataType nested = DataTypes.ROW(DataTypes.FIELD(10, "b", string));
+        // the filtered column first, alone or beside one that joins to the same dotted name
+        DataType[][] types = {{string}, {string}, {nested}, {string, nested}, {nested, string}};
+        String[][] names = {{"s"}, {"a.b"}, {"a"}, {"a.b", "a"}, {"a", "a.b"}};
+        BinaryString malformed = BinaryString.fromBytes(new byte[] {'a', (byte) 0xFE});
+        // each row group alternates two of these
+        List<BinaryString> values =
+                Stream.of("/api/orders", "/api/users", "/api/refund", "\u9000\u6b3e/x", "/health")
+                        .map(BinaryString::fromString)
+                        .collect(Collectors.toList());
+        values.addAll(Arrays.asList(null, BinaryString.fromString("a\uFFFD"), malformed));
+        List<BinaryString> literals =
+                Stream.of("refund", "users", "nope", "\u9000\u6b3e", "", "a\uFFFD")
+                        .map(BinaryString::fromString)
+                        .collect(Collectors.toList());
+        literals.add(malformed);
+
+        boolean pruned = false;
+        for (int shape = 0; shape < types.length; shape++) {
+            RowType rowType = RowType.of(types[shape], names[shape]);
+            GenericRow[] written = new GenericRow[values.size() * 50];
+            for (int i = 0; i < written.length; i++) {
+                written[i] = new GenericRow(rowType.getFieldCount());
+                for (int field = 0; field < rowType.getFieldCount(); field++) {
+                    BinaryString value =
+                            field == 0
+                                    ? values.get(i / 100 * 2 + i % 2)
+                                    : BinaryString.fromString("/api/other");
+                    written[i].setField(
+                            field, types[shape][field] == nested ? GenericRow.of(value) : value);
+                }
+            }
+            fileIO.deleteQuietly(file);
+            write(format.createWriterFactory(rowType), file, written);
+            List<InternalRow> unfiltered = readRows(format, rowType, Collections.emptyList());
+
+            FieldRef ref = new FieldRef(0, names[shape][0], types[shape][0]);
+            Transform column =
+                    types[shape][0] == nested
+                            ? new NestedFieldTransform(ref, Collections.singletonList("b"))
+                            : new FieldTransform(ref);
+            for (Predicate predicate :
+                    stringPredicates(new PredicateBuilder(rowType), column, literals)) {
+                List<InternalRow> pushed =
+                        readRows(format, rowType, PredicateBuilder.splitAnd(predicate));
+                Assertions.assertThat(pushed.stream().filter(predicate::test).count())
+                        .as("%s on %s", predicate, rowType)
+                        .isEqualTo(unfiltered.stream().filter(predicate::test).count());
+                pruned |= pushed.size() < unfiltered.size();
+            }
+        }
+        // otherwise nothing above was filtered at all
+        Assertions.assertThat(pruned).isTrue();
+    }
+
+    private static List<Predicate> stringPredicates(
+            PredicateBuilder builder, Transform column, List<BinaryString> literals) {
+        List<Predicate> leaves = new ArrayList<>();
+        leaves.add(builder.isNull(column));
+        leaves.add(builder.isNotNull(column));
+        for (BinaryString literal : literals) {
+            // more than 20 literals: fewer become an OR of equals
+            List<Object> many =
+                    new ArrayList<>(Collections.nCopies(21, BinaryString.fromString("nope")));
+            many.add(literal);
+            leaves.add(builder.equal(column, literal));
+            leaves.add(builder.notEqual(column, literal));
+            leaves.add(builder.lessThan(column, literal));
+            leaves.add(builder.greaterOrEqual(column, literal));
+            leaves.add(builder.in(column, many));
+            leaves.add(builder.notIn(column, many));
+            leaves.add(builder.startsWith(column, literal));
+            leaves.add(builder.endsWith(column, literal));
+            leaves.add(builder.contains(column, literal));
+        }
+        for (String pattern : new String[] {"/api/_s%", "%a%s%", "a_"}) {
+            leaves.add(builder.like(column, BinaryString.fromString(pattern)));
+            leaves.add(builder.notLike(column, BinaryString.fromString(pattern)));
+        }
+
+        List<Predicate> predicates = new ArrayList<>(leaves);
+        // each leaf beside a string match: what one side pushes down, the other has to allow
+        for (Predicate match :
+                new Predicate[] {
+                    builder.contains(column, BinaryString.fromString("nope")),
+                    builder.endsWith(column, BinaryString.fromString("users")),
+                    builder.like(column, BinaryString.fromString("%a%s%"))
+                }) {
+            for (Predicate leaf : leaves) {
+                predicates.add(PredicateBuilder.or(match, leaf));
+                predicates.add(PredicateBuilder.and(match, leaf));
+            }
+        }
+        return predicates;
+    }
+
+    private List<String> readPaths(ParquetFileFormat format, RowType rowType, Predicate predicate)
+            throws IOException {
+        List<String> paths = new ArrayList<>();
+        for (InternalRow row : readRows(format, rowType, Collections.singletonList(predicate))) {
+            paths.add(row.isNullAt(0) ? null : row.getString(0).toString());
+        }
+        return paths;
     }
 
     @Test
