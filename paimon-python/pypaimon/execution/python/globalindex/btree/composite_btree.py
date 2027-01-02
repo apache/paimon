@@ -170,8 +170,8 @@ def plan_composite(fields, predicate):
     equal_columns = 0
     range_predicates = []
     covered_predicates = []
-    for field, comparator, scalar in zip(
-            fields, comparators, serializer._serializers):
+    for field, comparator, scalar, type_name in zip(
+            fields, comparators, serializer._serializers, serializer._types):
         column = []
         sources = []
         for child in conjuncts:
@@ -186,7 +186,7 @@ def plan_composite(fields, predicate):
             for literal in leaf.literals or []:
                 if literal is None:
                     continue
-                if not _literal_supported(field.type.type.upper(), literal):
+                if not _literal_supported(type_name, literal):
                     return None
                 try:
                     converted = scalar.deserialize(scalar.serialize(literal))
@@ -204,7 +204,7 @@ def plan_composite(fields, predicate):
                       else selected.literals or [])
         values = []
         for value in candidates:
-            if value is None and (selected.method != 'isNull' or not field.type.nullable):
+            if value is None and (selected.method != 'isNull' or not field.is_nullable()):
                 continue
             if all(_matches(value, leaf, comparator) for leaf in column):
                 if not any(compare_nullable(value, old, comparator) == 0 for old in values):

@@ -204,7 +204,7 @@ def test_not_null_mask_adapts_only_output_schema(rest_catalog, table_mode, mask)
     builder.with_projection(['masked', 'id'])
     splits = builder.new_scan().plan().splits()
     reader = builder.new_read()
-    assert not reader.read_type[0].type.nullable
+    assert not reader.read_type[0].is_nullable()
     with native_only(), reader.to_arrow_batch_reader(splits) as batches:
         batch = batches.read_next_batch()
         assert batches.schema.equals(batch.schema, check_metadata=True)

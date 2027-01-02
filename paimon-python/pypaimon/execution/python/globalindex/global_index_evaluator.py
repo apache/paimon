@@ -29,7 +29,7 @@ from pypaimon.execution.python.globalindex.global_index_evaluation import Global
 from pypaimon.execution.python.globalindex.key_serializer import (
     INTEGER_KEY_BITS, create_serializer, integer_literal_supported)
 from pypaimon.common.predicate import Predicate
-from pypaimon.schema.data_types import AtomicType, DataField
+from pypaimon.schema.data_types import AtomicType, DataField, DataType, field_data_type
 
 
 class GlobalIndexEvaluator:
@@ -80,7 +80,8 @@ class GlobalIndexEvaluator:
             f.set_result(None)
             return f
 
-        if not self._literals_supported(field, predicate):
+        data_type = field_data_type(field)
+        if not self._literals_supported(data_type, predicate):
             return _completed_future(None)
 
         field_id = field.id
@@ -89,7 +90,7 @@ class GlobalIndexEvaluator:
             readers = self._readers_function(field)
             self._index_readers_cache[field_id] = readers
 
-        field_ref = FieldRef(predicate.index, predicate.field, str(field.type))
+        field_ref = FieldRef(predicate.index, predicate.field, str(data_type))
 
         reader_futures = []
         for reader in readers:
@@ -123,10 +124,10 @@ class GlobalIndexEvaluator:
         return all_done
 
     @staticmethod
-    def _literals_supported(field: DataField, predicate: Predicate) -> bool:
-        if not isinstance(field.type, AtomicType):
+    def _literals_supported(data_type: DataType, predicate: Predicate) -> bool:
+        if not isinstance(data_type, AtomicType):
             return True
-        type_name = field.type.type.upper()
+        type_name = data_type.type.upper()
         if type_name in INTEGER_KEY_BITS:
             return all(literal is None or integer_literal_supported(type_name, literal)
                        for literal in predicate.literals or ())
@@ -135,7 +136,7 @@ class GlobalIndexEvaluator:
         # Like Native, decline a physical index lookup if conversion would
         # round a comparison literal. The original predicate must then filter
         # the data; a rounded bitmap lookup can silently discard matching rows.
-        serializer = create_serializer(field.type)
+        serializer = create_serializer(data_type)
         compare = serializer.create_comparator()
         try:
             return all(literal is None or compare(

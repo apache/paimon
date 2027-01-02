@@ -52,7 +52,7 @@ from pypaimon.execution.python.manifest.index_manifest_file import IndexManifest
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.execution.python.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
-from pypaimon.schema.data_types import AtomicType, DataField
+from pypaimon.schema.data_types import AtomicType, DataField, field_data_type
 from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.tests.data_evolution_test_helpers import (
@@ -436,12 +436,10 @@ class CompositeBTreeFallbackTest(
                     self.assertEqual(expected, actual)
 
     def test_composite_plan_requires_left_prefix_and_bounded_in(self):
-        fields = [
-            DataField(0, 'a', AtomicType('INT')),
-            DataField(1, 'b', AtomicType('INT')),
-        ]
+        fields = self._create_table().fields
         builder = PredicateBuilder(fields)
         self.assertIsNone(plan_composite(fields, builder.equal('b', 1)))
+        self.assertEqual(1, len(plan_composite(fields, builder.is_null('a')).intervals))
         self.assertIsNone(plan_composite(
             fields, builder.is_in('a', list(range(257)))))
         self.assertEqual(256, len(plan_composite(
@@ -550,8 +548,8 @@ class CompositeBTreeFallbackTest(
                 self._rows(table, predicate)
 
     def test_unused_composite_preserves_scalar_read_parallelism(self):
-        fields = [DataField(i, name, AtomicType('INT'))
-                  for i, name in enumerate(('a', 'b', 'x', 'y'))]
+        schema = pa.schema([(name, pa.int32()) for name in ('a', 'b', 'x', 'y')])
+        fields = self._create_table(schema).fields
         builder = PredicateBuilder(fields)
         predicate = PredicateBuilder.and_predicates([
             builder.equal('b', 1), builder.equal('x', 1), builder.equal('y', 1),
@@ -561,7 +559,7 @@ class CompositeBTreeFallbackTest(
             scalar_files = []
             for field in fields[1:]:
                 writer = BTreeIndexWriter(
-                    file_io, index_path, create_serializer(field.type))
+                    file_io, index_path, create_serializer(field_data_type(field)))
                 writer.write(1, 0)
                 written = writer.finish()[0]
                 scalar_files.append(IndexFileMeta(

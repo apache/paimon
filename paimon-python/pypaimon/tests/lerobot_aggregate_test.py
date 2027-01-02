@@ -3739,7 +3739,7 @@ def test_append_evolves_frame_and_dataset_columns(setup, tmp_path, import_parall
     assert frames["index"].to_pylist() == list(range(5)) * 3
     current = conn.get_table("merged_frames").raw_table
     assert {f.name: f.id for f in current.fields if f.name in field_ids} == field_ids
-    assert next(f.type.nullable for f in current.fields if f.name == "humidity")
+    assert current.field_dict["humidity"].is_nullable()
     datasets = rows(conn, "merged_datasets").sort_by("id")
     assert datasets["notes"].to_pylist() == [None, None, "# Third dataset"]
     assert datasets["config"].to_pylist() == [None, None, None]

@@ -27,12 +27,14 @@ from pypaimon.execution.python.globalindex.key_serializer import (
     _parse_precision,
 )
 from pypaimon.execution.python.utils.numeric_utils import java_float_compare
+from pypaimon.schema.data_types import field_data_type
 
 
 class CompositeKeySerializer(KeySerializer):
     def __init__(self, fields):
-        self._types = [field.type.type.upper() for field in fields]
-        self._serializers = [create_serializer(field.type) for field in fields]
+        types = [field_data_type(field) for field in fields]
+        self._types = [data_type.type.upper() for data_type in types]
+        self._serializers = [create_serializer(data_type) for data_type in types]
         self._comparators = [
             java_float_compare if type_name in ('FLOAT', 'DOUBLE')
             else serializer.create_comparator()

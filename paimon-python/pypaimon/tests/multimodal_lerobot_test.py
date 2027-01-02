@@ -4376,7 +4376,7 @@ class LeRobotImportTest(unittest.TestCase):
 
         table = self.connection.get_table("robot_data_frames")
         schema = table.raw_table.fields
-        types = {field.name: str(field.type) for field in schema}
+        types = {field.name: str(field_data_type(field)) for field in schema}
         self.assertEqual("ARRAY<FLOAT> NOT NULL", types["observation.state"])
         self.assertEqual(
             "ARRAY<ARRAY<FLOAT>> NOT NULL",
