@@ -24,7 +24,8 @@ from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.common.table_options import ChangelogProducer, MergeEngine
 from pypaimon.execution.python.schema.arrow_schema import normalize_arrow_strings, project_arrow_batch
-from pypaimon.schema.arrow_schema import arrow_schemas_compatible, normalize_arrow_write_nullability
+from pypaimon.schema.arrow_schema import (
+    arrow_schemas_compatible, normalize_arrow_times, normalize_arrow_write_nullability, normalize_time_schema)
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.row.blob import BlobConsumer
 from pypaimon.execution.python.write.row_utils import require_columns, row_to_named_values, validate_write_columns
@@ -344,7 +345,7 @@ class PythonTableWrite(DistributedWrite):
                                 for field in data.schema], metadata=data.schema.metadata)
             data = (pa.RecordBatch.from_arrays(data.columns, schema=schema) if isinstance(data, pa.RecordBatch)
                     else pa.Table.from_arrays(data.columns, schema=schema))
-        data = normalize_arrow_strings(data)
+        data = normalize_arrow_times(normalize_arrow_strings(data))
         physical = self._project_write_input(data, selected) if selected is not None else data
         target = self.table_pyarrow_schema
         if physical.schema.names != target.names:
@@ -374,7 +375,7 @@ class PythonTableWrite(DistributedWrite):
         # Legacy schema-only callers have no row-kind options to evaluate.
         # A real writer must defer casts until ignored events have been removed.
         if getattr(self, 'table', None) is None:
-            data = normalize_arrow_strings(data)
+            data = normalize_arrow_times(normalize_arrow_strings(data))
         self._validate_pyarrow_schema(
             data.schema, check_nested_nullability=getattr(self, 'table', None) is None)
         return data
@@ -424,7 +425,7 @@ class PythonTableWrite(DistributedWrite):
     def _is_compatible_pyarrow_schema(
             self, data_schema: pa.Schema, expected_schema: pa.Schema, *, check_nested_nullability=True) -> bool:
         return arrow_schemas_compatible(
-            data_schema, expected_schema, check_top_level_nullability=False,
+            normalize_time_schema(data_schema), expected_schema, check_top_level_nullability=False,
             allow_binary_compatibility=True, check_nested_nullability=check_nested_nullability)
 
     def _write_cols_pyarrow_schema(self, write_cols: List[str]) -> pa.Schema:
