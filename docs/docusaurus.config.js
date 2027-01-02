@@ -60,7 +60,13 @@ const config = {
         docs: {
           routeBasePath: '/',
           sidebarPath: './sidebars.js',
-          editUrl: 'https://github.com/apache/paimon/edit/master/docs/',
+          editUrl: ({docPath}) => {
+            const imported = /^(rust|pypaimon)\/(.+)$/.exec(docPath);
+            if (imported) {
+              return `https://github.com/apache/paimon-rust/edit/main/docs/${imported[1]}/pages/${imported[2]}`;
+            }
+            return `https://github.com/apache/paimon/edit/master/docs/docs/${docPath}`;
+          },
           beforeDefaultRemarkPlugins: [
             require('./src/plugins/remark-variable-interpolation'),
           ],
@@ -171,7 +177,7 @@ const config = {
       prism: {
         theme: require('prism-react-renderer').themes.github,
         darkTheme: require('prism-react-renderer').themes.dracula,
-        additionalLanguages: ['java', 'scala', 'sql', 'bash', 'json', 'yaml', 'markup', 'properties'],
+        additionalLanguages: ['java', 'scala', 'sql', 'bash', 'json', 'yaml', 'markup', 'properties', 'rust', 'go', 'c'],
       },
       docs: {
         sidebar: {
