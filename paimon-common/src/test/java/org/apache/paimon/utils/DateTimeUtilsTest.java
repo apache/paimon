@@ -98,6 +98,23 @@ public class DateTimeUtilsTest {
     }
 
     @Test
+    public void testParseTimestampDataInvalidCalendarDate() {
+        for (String text :
+                new String[] {
+                    "2023-02-29 12:00:00", "2024-04-31", "2023-2-29T24:00", "2024-04-31 24:00:00"
+                }) {
+            assertThatThrownBy(() -> DateTimeUtils.parseTimestampData(text, 3))
+                    .isInstanceOf(DateTimeParseException.class);
+            assertThatThrownBy(
+                            () -> DateTimeUtils.parseTimestampData(text, 3, DateTimeUtils.UTC_ZONE))
+                    .isInstanceOf(DateTimeParseException.class);
+        }
+        assertParsedTimestamp("2024-02-29 12:00:00", LocalDateTime.of(2024, 2, 29, 12, 0));
+        assertParsedTimestamp("2024-02-29T24:00", LocalDateTime.of(2024, 3, 1, 0, 0));
+        assertParsedTimestamp("2024-12-31 24:00:00", LocalDateTime.of(2025, 1, 1, 0, 0));
+    }
+
+    @Test
     public void testParseTimestampDataInYearZero() {
         LocalDateTime lowest = LocalDateTime.of(0, 1, 1, 0, 0);
         String formatted = DateTimeUtils.formatLocalDateTime(lowest, 3);
