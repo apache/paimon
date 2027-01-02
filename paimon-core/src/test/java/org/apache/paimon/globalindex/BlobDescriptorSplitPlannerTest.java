@@ -36,20 +36,67 @@ import static org.assertj.core.api.Assertions.assertThat;
 class BlobDescriptorSplitPlannerTest {
     @Test
     void testOnlyUseIdleReaders() {
-        DataFileMeta[] files = new DataFileMeta[513];
-        files[0] = file("base.parquet", 0, 512);
-        for (int i = 1; i < files.length; i++) {
-            files[i] = file(i + ".blob", i - 1, 1);
-        }
-        DataSplit large = split(files);
+        DataSplit large = group(512);
         List<Split> inputs = Arrays.asList(large, large);
         assertThat(BlobDescriptorSplitPlanner.plan(inputs, 2)).isSameAs(inputs);
         assertThat(BlobDescriptorSplitPlanner.plan(inputs, 4)).hasSize(4);
         assertThat(BlobDescriptorSplitPlanner.plan(Collections.singletonList(large), 64))
                 .hasSize(4);
-        DataSplit small = split(Arrays.copyOf(files, 129));
+        DataSplit small = group(255);
         assertThat(BlobDescriptorSplitPlanner.plan(Collections.singletonList(small), 8))
                 .containsExactly(small);
+    }
+
+    @Test
+    void testMoreInputsThanIdleReaders() {
+        List<Split> inputs =
+                Arrays.asList(group(512), group(512), group(512), group(512), group(512));
+        List<Split> result = BlobDescriptorSplitPlanner.plan(inputs, 8);
+        assertThat(result).hasSize(8);
+        assertThat(result.subList(0, 6))
+                .extracting(BlobDescriptorSplitPlannerTest::blobCount)
+                .containsExactly(256, 256, 256, 256, 256, 256);
+        assertThat(result.get(6)).isSameAs(inputs.get(3));
+        assertThat(result.get(7)).isSameAs(inputs.get(4));
+    }
+
+    @Test
+    void testAllocateByLoadAndIgnoreUnsupportedGroups() {
+        DataSplit unsupported =
+                DataSplit.builder()
+                        .withPartition(BinaryRow.EMPTY_ROW)
+                        .withBucket(0)
+                        .withBucketPath("bucket-0")
+                        .withDataFiles(group(100).dataFiles())
+                        .isStreaming(true)
+                        .build();
+        List<Split> result =
+                BlobDescriptorSplitPlanner.plan(
+                        Arrays.asList(group(5), unsupported, group(10)), 6, 1);
+        assertThat(result).hasSize(6);
+        assertThat(result.get(2)).isSameAs(unsupported);
+        assertThat(result)
+                .extracting(BlobDescriptorSplitPlannerTest::blobCount)
+                .containsExactly(3, 2, 100, 4, 3, 3);
+    }
+
+    private static int blobCount(Split split) {
+        return split instanceof IndexedSplit
+                ? ((IndexedSplit) split).dataSplit().dataFiles().size() - 1
+                : ((DataSplit) split).dataFiles().size() - 1;
+    }
+
+    private static DataSplit group(int count) {
+        DataFileMeta[] files = new DataFileMeta[count + 1];
+        files[0] = file("base.parquet", 0, count);
+        for (int i = 1; i < files.length; i++) {
+            files[i] = file(i + ".blob", i - 1, 1);
+        }
+        return split(files);
+    }
+
+    private static List<Split> plan(DataSplit input) {
+        return BlobDescriptorSplitPlanner.plan(Collections.singletonList(input), 2, 1);
     }
 
     @Test
@@ -59,7 +106,7 @@ class BlobDescriptorSplitPlannerTest {
         DataFileMeta b = file("b.blob", 140, 10);
         DataFileMeta c = file("c.blob", 170, 10);
         DataSplit input = split(base, c, a, b);
-        List<Split> result = BlobDescriptorSplitPlanner.split(input, 2);
+        List<Split> result = plan(input);
         assertThat(result).hasSize(2);
         IndexedSplit first = (IndexedSplit) result.get(0);
         IndexedSplit second = (IndexedSplit) result.get(1);
@@ -87,7 +134,7 @@ class BlobDescriptorSplitPlannerTest {
                                         file("b.blob", 10, 10)))
                         .withDataDeletionFiles(Collections.nCopies(3, null))
                         .build();
-        assertThat(BlobDescriptorSplitPlanner.split(input, 1)).hasSize(2);
+        assertThat(plan(input)).hasSize(2);
     }
 
     @Test
@@ -100,11 +147,10 @@ class BlobDescriptorSplitPlannerTest {
                 Arrays.asList(
                         split(base, a, overlapping), split(base, a, outside),
                         split(base, file("update.parquet", 100, 100), a), split(a, outside))) {
-            assertThat(BlobDescriptorSplitPlanner.split(input, 1)).containsExactly(input);
+            assertThat(plan(input)).containsExactly(input);
         }
         DataSplit input = split(base, a);
-        assertThat(BlobDescriptorSplitPlanner.split(input, 1)).containsExactly(input);
-        assertThat(BlobDescriptorSplitPlanner.split(input, 0)).containsExactly(input);
+        assertThat(plan(input)).containsExactly(input);
         DataSplit streaming =
                 DataSplit.builder()
                         .withPartition(BinaryRow.EMPTY_ROW)
@@ -113,7 +159,7 @@ class BlobDescriptorSplitPlannerTest {
                         .withDataFiles(Arrays.asList(base, a, outside))
                         .isStreaming(true)
                         .build();
-        assertThat(BlobDescriptorSplitPlanner.split(streaming, 1)).containsExactly(streaming);
+        assertThat(plan(streaming)).containsExactly(streaming);
         DataSplit withDv =
                 DataSplit.builder()
                         .withPartition(BinaryRow.EMPTY_ROW)
@@ -127,7 +173,7 @@ class BlobDescriptorSplitPlannerTest {
                                         null,
                                         null))
                         .build();
-        assertThat(BlobDescriptorSplitPlanner.split(withDv, 1)).containsExactly(withDv);
+        assertThat(plan(withDv)).containsExactly(withDv);
     }
 
     private static DataSplit split(DataFileMeta... files) {
