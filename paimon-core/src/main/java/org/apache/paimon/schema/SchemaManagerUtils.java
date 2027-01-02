@@ -48,11 +48,8 @@ import org.apache.paimon.utils.LazyField;
 import org.apache.paimon.utils.Preconditions;
 import org.apache.paimon.utils.StringUtils;
 
-import org.apache.paimon.shade.guava30.com.google.common.collect.FluentIterable;
 import org.apache.paimon.shade.guava30.com.google.common.collect.ImmutableList;
 import org.apache.paimon.shade.guava30.com.google.common.collect.Iterables;
-import org.apache.paimon.shade.guava30.com.google.common.collect.Maps;
-import org.apache.paimon.shade.guava30.com.google.common.collect.Streams;
 
 import javax.annotation.Nullable;
 
@@ -104,6 +101,8 @@ import static org.apache.paimon.catalog.Identifier.DEFAULT_MAIN_BRANCH;
 import static org.apache.paimon.catalog.Identifier.UNKNOWN_DATABASE;
 import static org.apache.paimon.mergetree.compact.PartialUpdateMergeFunction.SEQUENCE_GROUP;
 import static org.apache.paimon.mergetree.compact.PartialUpdateMergeFunction.SEQUENCE_GROUP_SORT_ORDER;
+import static org.apache.paimon.mergetree.compact.PartialUpdateMergeFunction.isSequenceGroupOption;
+import static org.apache.paimon.mergetree.compact.PartialUpdateMergeFunction.isSequenceGroupSortOrderOption;
 import static org.apache.paimon.schema.ColumnDirectiveUtils.applyAddColumnDirective;
 import static org.apache.paimon.schema.ColumnDirectiveUtils.parseAddColumnComment;
 import static org.apache.paimon.types.BlobType.isBlobFileField;
@@ -161,11 +160,16 @@ final class SchemaManagerUtils {
         List<DataField> newFields = new ArrayList<>(oldTableSchema.fields());
         AtomicInteger highestFieldId = new AtomicInteger(oldTableSchema.highestFieldId());
         String newComment = oldTableSchema.comment();
-        List<String> newPrimaryKeys = oldTableSchema.primaryKeys();
+        List<String> newPrimaryKeys = new ArrayList<>(oldTableSchema.primaryKeys());
+        // A temporary name can contain a comma even though the final option cannot encode it.
+        Map<String, List<String>> pendingFields = new HashMap<>();
+        List<SequenceGroupOption> sequenceGroups = new ArrayList<>();
         for (SchemaChange change : changes) {
             if (change instanceof SetOption) {
                 SetOption setOption = (SetOption) change;
-                String oldValue = oldOptions.get(setOption.key());
+                pendingFields.remove(setOption.key());
+                sequenceGroups.removeIf(group -> group.matches(setOption.key()));
+                String oldValue = newOptions.get(setOption.key());
                 String newValue = setOption.value();
                 boolean unchanged =
                         Objects.equals(oldValue, newValue)
@@ -190,6 +194,8 @@ final class SchemaManagerUtils {
                 }
             } else if (change instanceof RemoveOption) {
                 RemoveOption removeOption = (RemoveOption) change;
+                pendingFields.remove(removeOption.key());
+                sequenceGroups.removeIf(group -> group.matches(removeOption.key()));
                 if (CoreOptions.TYPE.key().equals(removeOption.key())) {
                     throw new UnsupportedOperationException("Change 'type' is not supported yet.");
                 }
@@ -311,6 +317,15 @@ final class SchemaManagerUtils {
                                     Catalog.ColumnAlreadyExistException {
                         assertColumnExists(newFields, fieldName, lazyIdentifier);
                         assertColumnNotExists(newFields, rename.newName(), lazyIdentifier);
+                        if (rename.fieldNames().length == 1) {
+                            renameTopLevelReferences(
+                                    rename,
+                                    newPrimaryKeys,
+                                    newOptions,
+                                    pendingFields,
+                                    sequenceGroups);
+                        }
+
                         for (int i = 0; i < newFields.size(); i++) {
                             DataField field = newFields.get(i);
                             if (!field.name().equals(fieldName)) {
@@ -336,7 +351,7 @@ final class SchemaManagerUtils {
                 applyRenameToRowDeduplicateIgnoreFields(newOptions, rename);
             } else if (change instanceof DropColumn) {
                 DropColumn drop = (DropColumn) change;
-                dropColumnValidation(oldTableSchema, drop);
+                dropColumnValidation(oldTableSchema, newPrimaryKeys, drop);
                 if (drop.fieldNames().length == 1) {
                     String dropName = drop.fieldNames()[0];
                     String key = statsModeKey(dropName);
@@ -367,7 +382,7 @@ final class SchemaManagerUtils {
             } else if (change instanceof UpdateColumnType) {
                 UpdateColumnType update = (UpdateColumnType) change;
                 assertNotUpdatingPartitionKeys(oldTableSchema, update.fieldNames(), "update");
-                assertNotUpdatingPrimaryKeys(oldTableSchema, update.fieldNames(), "update");
+                assertNotUpdatingPrimaryKeys(newPrimaryKeys, update.fieldNames(), "update");
                 assertNotUpdatingPrimaryKeyIndexColumn(
                         oldTableSchema, update.fieldNames(), "update type of");
                 assertNotChangingBlobColumnType(
@@ -419,7 +434,7 @@ final class SchemaManagerUtils {
                 UpdateColumnNullability update = (UpdateColumnNullability) change;
                 if (update.newNullability()) {
                     assertNotUpdatingPrimaryKeys(
-                            oldTableSchema, update.fieldNames(), "change nullability of");
+                            newPrimaryKeys, update.fieldNames(), "change nullability of");
                 }
                 updateNestedColumn(
                         newFields,
@@ -491,10 +506,16 @@ final class SchemaManagerUtils {
                     throw new UnsupportedOperationException(
                             "Cannot drop primary keys on a non-empty table.");
                 }
-                newPrimaryKeys = Collections.emptyList();
+                newPrimaryKeys.clear();
             } else {
                 throw new UnsupportedOperationException("Unsupported change: " + change.getClass());
             }
+        }
+
+        pendingFields.forEach(SchemaManagerUtils::checkFieldList);
+
+        for (SequenceGroupOption group : sequenceGroups) {
+            group.writeTo(newOptions);
         }
 
         // We change TableSchema to Schema, because we want to deal with primary-key and
@@ -503,9 +524,8 @@ final class SchemaManagerUtils {
                 new Schema(
                         newFields,
                         oldTableSchema.partitionKeys(),
-                        applyNotNestedColumnRename(
-                                newPrimaryKeys, Iterables.filter(changes, RenameColumn.class)),
-                        applyRenameColumnsToOptions(newOptions, changes),
+                        newPrimaryKeys,
+                        newOptions,
                         newComment);
 
         TableSchema newTableSchema =
@@ -515,7 +535,7 @@ final class SchemaManagerUtils {
                         highestFieldId.get(),
                         newSchema.partitionKeys(),
                         newSchema.primaryKeys(),
-                        applyRenameColumnToSequenceGroupDeleteOption(newSchema, changes),
+                        newSchema.options(),
                         newSchema.comment());
         newTableSchema.options().keySet().forEach(CoreOptions::validateSchemaOption);
         String strategy = DATA_FILE_EXTERNAL_PATHS_STRATEGY.key();
@@ -526,40 +546,27 @@ final class SchemaManagerUtils {
         return newTableSchema;
     }
 
-    private static Map<String, String> applyRenameColumnToSequenceGroupDeleteOption(
-            Schema schema, List<SchemaChange> changes) {
-        Map<String, String> options = schema.options();
-        String key = PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP.key();
-        String value = options.get(key);
-        // Migrate the row deletion list for a standalone top-level rename only.
-        // A batch can reuse the old column name, so the list must move with the sequence-group
-        // keys and sort-order options.
-        if (value == null
-                || changes.size() != 1
-                || !(changes.get(0) instanceof RenameColumn)
-                || schema.primaryKeys().isEmpty()
-                || CoreOptions.fromMap(options).mergeEngine()
-                        != CoreOptions.MergeEngine.PARTIAL_UPDATE) {
-            return options;
+    private static void renameTopLevelReferences(
+            RenameColumn rename,
+            List<String> primaryKeys,
+            Map<String, String> options,
+            Map<String, List<String>> pendingFields,
+            List<SequenceGroupOption> sequenceGroups) {
+        String source = rename.fieldNames()[0];
+        String target = rename.newName();
+        Collections.replaceAll(primaryKeys, source, target);
+        Map<String, String> renamedOptions =
+                applyRenameColumnsToOptions(options, pendingFields, sequenceGroups, source, target);
+        if (!primaryKeys.isEmpty()) {
+            renameFieldList(
+                    renamedOptions,
+                    pendingFields,
+                    PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP.key(),
+                    source,
+                    target);
         }
-
-        RenameColumn rename = (RenameColumn) changes.get(0);
-        List<String> fields = Arrays.asList(value.split(FIELDS_SEPARATOR));
-        if (rename.fieldNames().length == 1 && fields.contains(rename.fieldNames()[0])) {
-            List<String> renamedFields =
-                    applyNotNestedColumnRename(
-                            fields,
-                            Collections.singletonMap(rename.fieldNames()[0], rename.newName()));
-            String renamedValue = String.join(FIELDS_SEPARATOR, renamedFields);
-            // Check that the merge function will parse the same list of fields.
-            checkArgument(
-                    renamedFields.equals(Arrays.asList(renamedValue.split(FIELDS_SEPARATOR))),
-                    "Column '%s' cannot be represented in '%s'.",
-                    rename.newName(),
-                    key);
-            options.put(key, renamedValue);
-        }
-        return options;
+        options.clear();
+        options.putAll(renamedOptions);
     }
 
     // gets the rootType at the defined depth
@@ -744,49 +751,20 @@ final class SchemaManagerUtils {
     }
 
     static Map<String, String> applyRenameColumnsToOptions(
-            Map<String, String> options, Iterable<SchemaChange> changes) {
-        Iterable<RenameColumn> renameColumns =
-                FluentIterable.from(changes)
-                        .filter(RenameColumn.class)
-                        .filter(rename -> rename.fieldNames().length == 1);
+            Map<String, String> options,
+            Map<String, List<String>> pendingFields,
+            List<SequenceGroupOption> sequenceGroups,
+            String source,
+            String target) {
+        Map<String, String> newOptions = new HashMap<>(options);
+        renameFieldList(newOptions, pendingFields, BUCKET_KEY.key(), source, target);
+        renameFieldList(newOptions, pendingFields, SEQUENCE_FIELD.key(), source, target);
 
-        if (Iterables.isEmpty(renameColumns)) {
-            return options;
-        }
-
-        Map<String, String> newOptions = Maps.newHashMap(options);
-
-        Map<String, String> renameMappings =
-                Streams.stream(renameColumns)
-                        .collect(
-                                Collectors.toMap(
-                                        rename -> rename.fieldNames()[0], RenameColumn::newName));
-
-        // case 1: the option key is fixed and only value may contain field names
-
-        // bucket key rename
-        String bucketKeysStr = options.get(BUCKET_KEY.key());
-        if (!StringUtils.isNullOrWhitespaceOnly(bucketKeysStr)) {
-            List<String> bucketColumns = Arrays.asList(bucketKeysStr.split(","));
-            List<String> newBucketColumns =
-                    applyNotNestedColumnRename(bucketColumns, renameMappings);
-            newOptions.put(BUCKET_KEY.key(), String.join(",", newBucketColumns));
-        }
-
-        // sequence field rename
-        String sequenceFieldsStr = options.get(SEQUENCE_FIELD.key());
-        if (!StringUtils.isNullOrWhitespaceOnly(sequenceFieldsStr)) {
-            List<String> sequenceFields = Arrays.asList(sequenceFieldsStr.split(","));
-            List<String> newSequenceFields =
-                    applyNotNestedColumnRename(sequenceFields, renameMappings);
-            newOptions.put(SEQUENCE_FIELD.key(), String.join(",", newSequenceFields));
-        }
-
-        // case 2: the option key is composed of certain fixed prefixes, suffixes, and the field
-        // name, while the option value doesn't contain field names.
+        // These options reference a field only in the key.
         List<Function<String, String>> fieldNameToOptionKeys =
                 ImmutableList.of(
                         fieldName -> FIELDS_PREFIX + "." + fieldName + "." + AGG_FUNCTION,
+                        fieldName -> FIELDS_PREFIX + "." + fieldName + "." + NESTED_KEY,
                         fieldName -> FIELDS_PREFIX + "." + fieldName + "." + IGNORE_RETRACT,
                         fieldName -> FIELDS_PREFIX + "." + fieldName + "." + SUM_FAIL_ON_OVERFLOW,
                         fieldName ->
@@ -828,104 +806,147 @@ final class SchemaManagerUtils {
                                         + "."
                                         + MAP_SHARED_SHREDDING_COLUMN_PLACEMENT_POLICY);
 
-        for (RenameColumn rename : renameColumns) {
-            String fieldName = rename.fieldNames()[0];
-            String newFieldName = rename.newName();
-
-            for (Function<String, String> fieldNameToKey : fieldNameToOptionKeys) {
-                String key = fieldNameToKey.apply(fieldName);
-                if (newOptions.containsKey(key)) {
-                    String value = newOptions.remove(key);
-                    newOptions.put(fieldNameToKey.apply(newFieldName), value);
-                }
+        for (Function<String, String> fieldNameToKey : fieldNameToOptionKeys) {
+            String key = fieldNameToKey.apply(source);
+            if (newOptions.containsKey(key)) {
+                String value = newOptions.remove(key);
+                newOptions.put(fieldNameToKey.apply(target), value);
             }
         }
 
-        // case 3: option keys may contain multiple field names, as may their values
+        // Keep ordering and protected fields as lists until the batch is complete.
+        // An intermediate name like "price,USD" must not turn into two references.
         for (String key : options.keySet()) {
-            if (key.startsWith(FIELDS_PREFIX)) {
-                String matchedSuffix = null;
-                boolean valueContainsFieldNames = true;
-                if (key.endsWith(SEQUENCE_GROUP_SORT_ORDER)) {
-                    matchedSuffix = SEQUENCE_GROUP_SORT_ORDER;
-                    valueContainsFieldNames = false;
-                } else if (key.endsWith(SEQUENCE_GROUP)) {
-                    matchedSuffix = SEQUENCE_GROUP;
-                } else if (key.endsWith(NESTED_KEY)) {
-                    matchedSuffix = NESTED_KEY;
-                    // The value names fields of the array element.
-                    valueContainsFieldNames = false;
-                }
-
-                if (matchedSuffix != null) {
-                    // Both the key and value may contain field names. If we were to perform a
-                    // "match then replace" operation, the conditions would become quite complex.
-                    // Instead, we directly make a replacement across all instances
-                    String keyFieldsStr =
-                            key.substring(
-                                    FIELDS_PREFIX.length() + 1,
-                                    key.length() - matchedSuffix.length() - 1);
-                    List<String> keyFields = Arrays.asList(keyFieldsStr.split(","));
-                    List<String> newKeyFields =
-                            applyNotNestedColumnRename(keyFields, renameMappings);
-
-                    String newValue = newOptions.remove(key);
-                    if (valueContainsFieldNames) {
-                        newValue =
-                                String.join(
-                                        ",",
-                                        applyNotNestedColumnRename(
-                                                Arrays.asList(newValue.split(",")),
-                                                renameMappings));
-                    }
-                    newOptions.put(
-                            FIELDS_PREFIX
-                                    + "."
-                                    + String.join(",", newKeyFields)
-                                    + "."
-                                    + matchedSuffix,
-                            newValue);
-                }
+            if (isSequenceGroupOption(key) || isSequenceGroupSortOrderOption(key)) {
+                sequenceGroups.add(new SequenceGroupOption(key, newOptions.remove(key)));
             }
         }
-
+        for (SequenceGroupOption group : sequenceGroups) {
+            group.rename(source, target);
+        }
         return newOptions;
     }
 
-    // Apply column rename changes on not nested columns to the list of column names, this will not
-    // change the order of the column names
-    static List<String> applyNotNestedColumnRename(
-            List<String> columns, Iterable<RenameColumn> renames) {
-        if (Iterables.isEmpty(renames)) {
-            return columns;
-        }
-
-        Map<String, String> columnNames = Maps.newHashMap();
-        for (RenameColumn renameColumn : renames) {
-            if (renameColumn.fieldNames().length == 1) {
-                columnNames.put(renameColumn.fieldNames()[0], renameColumn.newName());
+    private static void renameFieldList(
+            Map<String, String> options,
+            Map<String, List<String>> pendingFields,
+            String key,
+            String source,
+            String target) {
+        boolean deleteGroup = PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP.key().equals(key);
+        List<String> fields = pendingFields.get(key);
+        if (fields == null) {
+            String value = options.get(key);
+            if (StringUtils.isNullOrWhitespaceOnly(value)) {
+                return;
+            }
+            // Match the reader of each option. Only bucket keys ignore blank entries.
+            if (deleteGroup) {
+                if (CoreOptions.fromMap(options).mergeEngine()
+                        != CoreOptions.MergeEngine.PARTIAL_UPDATE) {
+                    return;
+                }
+                fields = Arrays.asList(value.split(FIELDS_SEPARATOR));
+            } else if (BUCKET_KEY.key().equals(key)) {
+                fields = normalizeKeyList(value);
+            } else {
+                fields = new ArrayList<>(CoreOptions.fromMap(options).sequenceField());
             }
         }
-        return applyNotNestedColumnRename(columns, columnNames);
+        if (!Collections.replaceAll(fields, source, target)) {
+            return;
+        }
+        if (Iterables.any(fields, field -> !canRepresent(key, field))) {
+            pendingFields.put(key, fields);
+            options.remove(key);
+        } else {
+            pendingFields.remove(key);
+            options.put(key, String.join(FIELDS_SEPARATOR, fields));
+        }
     }
 
-    static List<String> applyNotNestedColumnRename(
-            List<String> columns, Map<String, String> renameMapping) {
-
-        // The order of the column names will be preserved, as a non-parallel stream is used here.
-        return columns.stream()
-                .map(column -> renameMapping.getOrDefault(column, column))
-                .collect(Collectors.toList());
+    private static boolean canRepresent(String key, String field) {
+        if (field.contains(FIELDS_SEPARATOR)) {
+            return false;
+        }
+        // Sequence groups use exact names, including leading and trailing spaces.
+        if (BUCKET_KEY.key().equals(key) || SEQUENCE_FIELD.key().equals(key)) {
+            return !field.isEmpty() && field.equals(field.trim());
+        }
+        return true;
     }
 
-    static void dropColumnValidation(TableSchema schema, DropColumn change) {
+    private static void checkFieldList(String key, List<String> fields) {
+        for (String field : fields) {
+            checkArgument(
+                    canRepresent(key, field),
+                    "Column '%s' cannot be represented in '%s'.",
+                    field,
+                    key);
+        }
+    }
+
+    private static final class SequenceGroupOption {
+        private final List<String> orderingFields;
+        private final List<String> protectedFields;
+        private final String suffix;
+        private String key;
+        private String value;
+
+        private SequenceGroupOption(String key, String value) {
+            this.key = key;
+            this.value = value;
+            boolean sortOrder = isSequenceGroupSortOrderOption(key);
+            suffix = sortOrder ? SEQUENCE_GROUP_SORT_ORDER : SEQUENCE_GROUP;
+            String names =
+                    key.substring(FIELDS_PREFIX.length() + 1, key.length() - suffix.length() - 1);
+            orderingFields = Arrays.asList(names.split(FIELDS_SEPARATOR));
+            protectedFields =
+                    sortOrder
+                            ? Collections.emptyList()
+                            : Arrays.asList(value.split(FIELDS_SEPARATOR));
+        }
+
+        private void rename(String source, String target) {
+            // SET and RESET use the exact key, even when "s," and "s" read the same field.
+            if (Collections.replaceAll(orderingFields, source, target)) {
+                key =
+                        FIELDS_PREFIX
+                                + "."
+                                + String.join(FIELDS_SEPARATOR, orderingFields)
+                                + "."
+                                + suffix;
+            }
+            if (Collections.replaceAll(protectedFields, source, target)) {
+                value = String.join(FIELDS_SEPARATOR, protectedFields);
+            }
+        }
+
+        private boolean matches(String key) {
+            // A SET for the two fields s,t must not replace a single field temporarily named "s,t".
+            return this.key.equals(key)
+                    && Iterables.all(orderingFields, field -> canRepresent(key, field));
+        }
+
+        private void writeTo(Map<String, String> options) {
+            checkFieldList(key, orderingFields);
+            checkFieldList(key, protectedFields);
+            checkArgument(
+                    !options.containsKey(key),
+                    "Duplicate sequence group option '%s' after rename.",
+                    key);
+            options.put(key, value);
+        }
+    }
+
+    static void dropColumnValidation(
+            TableSchema schema, List<String> primaryKeys, DropColumn change) {
         // primary keys and partition keys can't be nested columns
         if (change.fieldNames().length > 1) {
             return;
         }
         String columnToDrop = change.fieldNames()[0];
-        if (schema.partitionKeys().contains(columnToDrop)
-                || schema.primaryKeys().contains(columnToDrop)) {
+        if (schema.partitionKeys().contains(columnToDrop) || primaryKeys.contains(columnToDrop)) {
             throw new UnsupportedOperationException(
                     String.format("Cannot drop partition key or primary key: [%s]", columnToDrop));
         }
@@ -946,13 +967,13 @@ final class SchemaManagerUtils {
     }
 
     static void assertNotUpdatingPrimaryKeys(
-            TableSchema schema, String[] fieldNames, String operation) {
+            List<String> primaryKeys, String[] fieldNames, String operation) {
         // primary keys can't be nested columns
         if (fieldNames.length > 1) {
             return;
         }
         String fieldName = fieldNames[0];
-        if (schema.primaryKeys().contains(fieldName)) {
+        if (primaryKeys.contains(fieldName)) {
             throw new UnsupportedOperationException(
                     String.format("Cannot %s primary key", operation));
         }
