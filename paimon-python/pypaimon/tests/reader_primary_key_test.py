@@ -496,9 +496,7 @@ class PkReaderTest(unittest.TestCase):
 
         snapshot_manager = table.snapshot_manager()
         latest_snapshot = snapshot_manager.get_latest_snapshot()
-        read_builder = table.new_read_builder()
-        table_scan = read_builder.new_scan()
-        file_scanner = PythonTableScan(table_scan)._file_scanner()
+        file_scanner = PythonTableScan(table)._file_scanner()
         manifest_list_manager = file_scanner.manifest_list_manager
         manifest_files = manifest_list_manager.read_all(latest_snapshot)
 

@@ -22,6 +22,7 @@ from copy import copy
 
 import pyarrow as pa
 
+from pypaimon.common.read_support import managed_arrow_reader
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.auth_transform import _collect_all_field_refs_from_transform, parse_column_masking
 from pypaimon.multimodal.blob_read import contains_header, fetch_blob_bodies
@@ -106,10 +107,10 @@ def export_lance(query, uri, *, mode, blob_mode, storage_options, blob_paralleli
         blob_columns, descriptor_columns, unresolved_views = _blob_reference_columns(
             query._table, fields, policies, read_payloads)
     read = builder.new_read()
-    if read_payloads and descriptor_columns and hasattr(read._execution, 'configure_lance_export'):
-        read._execution.configure_lance_export(descriptor_columns, _check_descriptor_column)
-    reader = read._to_managed_arrow_batch_reader(
-        plan, blob_parallelism=blob_parallelism if read_payloads else None)
+    if read_payloads and descriptor_columns and hasattr(read, 'configure_lance_export'):
+        read.configure_lance_export(descriptor_columns, _check_descriptor_column)
+    reader = managed_arrow_reader(
+        read, plan, blob_parallelism=blob_parallelism if read_payloads else None)
     batches = None
     failure = None
     try:

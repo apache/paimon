@@ -430,7 +430,8 @@ def test_ray_preparation_does_not_require_python_datafusion(
         predicate = ctx.self_merge_scan_predicate
         assert (predicate['method'], predicate['field'], predicate['literals']) == ('greaterThan', 'value', [0])
         builder = table.new_read_builder().for_update().with_filter(predicate)
-        assert builder._predicate is predicate
+        predicate['literals'][0] = 1
+        assert builder._predicate['literals'] == [0]
         plan = builder.new_scan().plan()
         assert builder.new_read().to_arrow(plan).num_rows == 0
     else:
@@ -555,12 +556,12 @@ def test_ray_merge_binds_condition_before_source_projection(tmp_path, source_mod
             'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
             'scan.mode': source_mode if name == 'src' else 'latest-full',
         }), False)
-    with patch('pypaimon.read.table_read.TableRead.to_ray', autospec=True) as load:
+    with patch('pypaimon.ray.split_provider.to_ray', autospec=True) as load:
         ctx = merge._prepare(
             'default.t', 'default.src', options,
             [WhenMatched.update({'value': 5}, 's.key > 0 AND/*tag*/s.flag = 1 /* s.unused */')],
             [], {'id': 'key'})
-    read = load.call_args.args[0]
+    read = load.call_args.args[0]._read_options
     assert read.table.is_snapshot_pinned()
     assert read.update_read == (source_mode == 'latest-full')
     assert {f.name for f in read.read_type} == {'key', 'flag'}
@@ -584,14 +585,14 @@ def test_ray_merge_projects_each_join_before_reading_source(tmp_path):
             'deletion-vectors.enabled': 'true',
         }), False)
 
-    with patch('pypaimon.read.table_read.TableRead.to_ray', autospec=True) as load:
+    with patch('pypaimon.ray.split_provider.to_ray', autospec=True) as load:
         ctx = merge._prepare(
             'default.t', 'default.src', options,
             [WhenMatched.update({'b': SourceColumnRef('val')}, 's.key > t.floor AND s.flag = 1'),
              WhenMatched.delete('s.flag = 0'), WhenMatched.update({'a': 42})],
             [WhenNotMatched({'a': SourceColumnRef('new_val')}, 's.key > 0')], {'id': 'key'})
 
-    assert [f.name for f in load.call_args.args[0].read_type] == ['key', 'flag', 'val', 'new_val']
+    assert [f.name for f in load.call_args.args[0]._read_options.read_type] == ['key', 'flag', 'val', 'new_val']
     assert ctx.plan.updates.output_schema.names == ['_ROW_ID', 'a', 'b']
     assert ctx.plan.updates.target_columns == ['_ROW_ID', 'id', 'a', 'b', 'floor']
     assert ctx.plan.updates.source_columns == ['key', 'flag', 'val']
@@ -615,7 +616,8 @@ def test_ray_merge_uses_the_resolved_source_for_table_aliases(tmp_path):
     tables = {name: catalog.get_table('default.t') for name in ('default.t', 'default.alias')}
     with patch.object(CatalogFactory, 'create', return_value=catalog), \
             patch.object(catalog, 'get_table', side_effect=tables.__getitem__), \
-            patch('pypaimon.read.table_read.TableRead.to_ray', side_effect=AssertionError('unexpected source scan')):
+            patch('pypaimon.ray.split_provider.to_ray',
+                  side_effect=AssertionError('unexpected source scan')):
         ctx = merge._prepare('default.t', 'default.alias', options,
                              [WhenMatched.update({'v': 5})], [], iter(['_ROW_ID']))
     assert ctx.is_self_merge

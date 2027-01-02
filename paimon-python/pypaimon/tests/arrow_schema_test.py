@@ -47,8 +47,8 @@ def test_native_declared_fields_keep_nested_comments(tmp_path):
     for child in (declared[0].type[0], declared[1].type.value_type[0], declared[2].type.item_type[0]):
         assert child.equals(leaf, check_metadata=True)
     from pypaimon.common.read_projection import output_schema
-    read = table.new_read_builder().with_projection(["person.name"]).new_read()
-    assert output_schema(declared, read.output_projection)[0].metadata == leaf.metadata
+    builder = table.new_read_builder().with_projection(["person.name"])
+    assert output_schema(declared, builder.output_projection())[0].metadata == leaf.metadata
 
 
 class ArrowSchemaTest(unittest.TestCase):

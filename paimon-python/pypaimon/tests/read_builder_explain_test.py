@@ -140,7 +140,7 @@ class ReadBuilderExplainTest(unittest.TestCase):
         self.assertRegex(str(empty), r'Projection:\s+\[\]')
 
         read = rb.with_projection(['val', 'id']).new_read()
-        self.assertEqual(['val', 'id'], read._output_arrow_schema().names)
+        self.assertEqual(['val', 'id'], read._read_options.output_schema().names)
         self.assertEqual(['val', 'id'], read.to_arrow(plan_splits).column_names)
         self.assertEqual(['val', 'id'], rb.explain().projection)
 

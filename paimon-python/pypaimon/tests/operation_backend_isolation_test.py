@@ -26,7 +26,8 @@ import pytest
 from pypaimon.tests.split_utils import SCAN_PLANS
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.execution.python.read.search import hybrid_search
-from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilderImpl, HybridSearchRouteBuilder
+from pypaimon.execution.common.search_builders import HybridSearchBuilderImpl
+from pypaimon.table.source.hybrid_search_builder import HybridSearchRouteBuilder
 from pypaimon.table.source.search_execution import SearchTaskExecutor
 from pypaimon.tests import read_backend_retention_test as retention
 from pypaimon.execution.common.row_id import create_shard_update_execution
@@ -224,8 +225,8 @@ def test_unauthorized_scan_never_opens_manifests(search_table, operation):
     from pypaimon.catalog.catalog_exception import TableNoPermissionException
 
     scan = search_table.new_read_builder().new_scan()
-    scan._execution._query_auth_fn = Mock(side_effect=TableNoPermissionException(search_table.identifier))
-    with patch.object(scan._execution, '_file_scanner', side_effect=AssertionError('Unauthorized file access')), \
+    scan._query_auth_fn = Mock(side_effect=TableNoPermissionException(search_table.identifier))
+    with patch.object(scan, '_file_scanner', side_effect=AssertionError('Unauthorized file access')), \
             pytest.raises(TableNoPermissionException):
         operation(scan)
 
@@ -243,7 +244,6 @@ def test_python_plan_captures_reconfigured_ranges_without_selecting_native(searc
     before = plan_scan(scan)
     assert builder.new_read().to_arrow(before.splits())['id'].to_pylist() == (
         [1] if mutation == 'append' else [1, 2])
-    execution = scan._execution
     if mutation == 'endpoint':
         ranges[0].to = 0
         expected = [1]
@@ -260,5 +260,5 @@ def test_python_plan_captures_reconfigured_ranges_without_selecting_native(searc
         after = plan_scan(scan)
         actual = builder.new_read().to_arrow(after.splits())
     assert actual['id'].to_pylist() == expected
-    assert scan._execution is execution
+    assert reader.to_arrow(before)['id'].to_pylist() == ([1] if mutation == 'append' else [1, 2])
     assert after.snapshot_id == before.snapshot_id

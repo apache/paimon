@@ -47,11 +47,9 @@ class _SystemPrimaryKeys(list):
 class SystemTable(Table):
     """Read-only view backed by metadata of a base data table.
 
-    Subclasses declare the system table name, schema and primary keys.
+    Subclasses declare the system table name and logical keys.
     The base table's execution backend reads the metadata.
     """
-
-    _schema = None
 
     def __init__(self, base_table: Table):
         self.base_table = base_table

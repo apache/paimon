@@ -253,7 +253,7 @@ class RESTAOReadWritePy36Test(RESTBaseTest):
 
         # to test GenericRow ability
         latest_snapshot = table.snapshot_manager().get_latest_snapshot()
-        file_scanner = PythonTableScan(table_scan)._file_scanner()
+        file_scanner = PythonTableScan(table)._file_scanner()
         manifest_files = file_scanner.manifest_list_manager.read_all(latest_snapshot)
         manifest_entries = file_scanner.manifest_file_manager.read(
             manifest_files[0].file_name,

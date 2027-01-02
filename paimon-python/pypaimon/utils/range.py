@@ -18,6 +18,7 @@
 """Range utilities for global index."""
 
 from dataclasses import dataclass
+from operator import index
 from typing import List
 
 
@@ -29,8 +30,7 @@ class Range:
     to: int
 
     def __post_init__(self):
-        if self.from_ > self.to:
-            raise ValueError(f"Invalid range: from ({self.from_}) > to ({self.to})")
+        _check_order(self.from_, self.to)
 
     def contains(self, value: int) -> bool:
         """Check if the range contains the given value."""
@@ -147,3 +147,18 @@ class Range:
 
     def __repr__(self) -> str:
         return f"Range({self.from_}, {self.to})"
+
+
+def _check_order(start, end):
+    if start > end:
+        raise ValueError(f"Invalid range: from ({start}) > to ({end})")
+
+
+def row_id_bounds(value):
+    """Capture inclusive int64 endpoints, including edits to a mutable Range."""
+    start, end = (value.from_, value.to) if isinstance(value, Range) else value
+    start, end = index(start), index(end)
+    _check_order(start, end)
+    if start < -(1 << 63) or end >= 1 << 63:
+        raise OverflowError("Row IDs must fit in int64")
+    return start, end

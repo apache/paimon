@@ -242,7 +242,8 @@ class PythonPostponeBucketPlanner:
 
     @staticmethod
     def _load_bucket_metadata(table):
-        scan = table.new_read_builder().new_scan()._execution._file_scanner()
+        from pypaimon.execution.python.read.builder import PythonReadBuilder
+        scan = PythonReadBuilder(table).new_scan()._file_scanner()
         manifest_files, _ = scan.manifest_scanner()
         entries = scan.manifest_file_manager.read_entries_parallel(
             manifest_files,
@@ -319,7 +320,7 @@ class PythonPostponeBucketPlanner:
         self,
         partition_stats,
     ) -> Dict[Tuple, int]:
-        if isinstance(partition_stats, pa.RecordBatchReader):
+        if isinstance(partition_stats, pa.ipc.RecordBatchReader):
             partition_stats = self.combine_statistics(partition_stats)
         for partition, (row_count, data_size) in partition_stats.items():
             partition = tuple(partition)

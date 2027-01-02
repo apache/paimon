@@ -24,8 +24,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
-from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilderImpl
+from pypaimon.execution.common.search_builders import FullTextSearchBuilderImpl
+from pypaimon.execution.common.search_builders import HybridSearchBuilderImpl
 from pypaimon.execution.python.read.search.vector_search_read import DataEvolutionVectorRead
 from pypaimon.tests.index import sorted_index_build_test as indexes
 from pypaimon.tests.vector_search_filter_test import match_query

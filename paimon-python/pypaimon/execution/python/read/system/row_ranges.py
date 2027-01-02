@@ -22,7 +22,7 @@ import pyarrow
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.read.system.files import _render_partition
 from pypaimon.schema.data_types import PyarrowFieldParser
-from pypaimon.table.system.row_ranges_table import TABLE_TYPE
+from pypaimon.execution.python.read.system.definitions import ROW_RANGES
 from pypaimon.execution.python.utils.range_helper import RangeHelper
 
 
@@ -33,7 +33,7 @@ def build_rows(table, predicate) -> pyarrow.Table:
 
 
 def build_row_ranges(entries, snapshot_id):
-    schema = PyarrowFieldParser.from_paimon_schema(TABLE_TYPE.fields)
+    schema = PyarrowFieldParser.from_paimon_schema(ROW_RANGES.fields)
     files_by_partition = defaultdict(list)
     for entry in entries:
         files_by_partition[entry.partition].append(entry.file)

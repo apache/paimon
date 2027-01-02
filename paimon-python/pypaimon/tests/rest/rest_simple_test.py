@@ -176,9 +176,9 @@ class RESTSimpleTest(RESTBaseTest):
     def test_with_shard_ao_fixed_bucket(self):
         schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'],
                                             options={'bucket': '5', 'bucket-key': 'item_id'})
-        self.rest_catalog.drop_table('default.test_with_slice_ao_fixed_bucket', True)
-        self.rest_catalog.create_table('default.test_with_slice_ao_fixed_bucket', schema, False)
-        table = self.rest_catalog.get_table('default.test_with_slice_ao_fixed_bucket')
+        self.rest_catalog.drop_table('default.test_with_row_position_slice_ao_fixed_bucket', True)
+        self.rest_catalog.create_table('default.test_with_row_position_slice_ao_fixed_bucket', schema, False)
+        table = self.rest_catalog.get_table('default.test_with_row_position_slice_ao_fixed_bucket')
         write_builder = table.new_batch_write_builder()
         # first write
         table_write = write_builder.new_write()
@@ -599,7 +599,7 @@ class RESTSimpleTest(RESTBaseTest):
         # Test invalid case with number_of_para_subtasks = 1
         with self.assertRaises(Exception) as context:
             read_builder.new_scan().with_shard(1, 1).plan()
-        self.assertEqual(str(context.exception), "idx_of_this_subtask must be less than number_of_para_subtasks")
+        self.assertRegex(str(context.exception), "idx_of_this_subtask|shard index out of range")
 
     def test_with_shard_pk_dynamic_bucket(self):
         schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['user_id'], primary_keys=['user_id', 'dt'])

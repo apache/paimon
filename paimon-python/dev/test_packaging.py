@@ -319,13 +319,17 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/python/read/blob_batch.py",
             "pypaimon/execution/python/read/row_id_index.py",
             "pypaimon/execution/python/read/system/row_ranges.py",
-            "pypaimon/read/scan_request.py",
+            "pypaimon/execution/common/read.py",
+            "pypaimon/execution/python/read/builder.py",
+            "pypaimon/execution/python/read/scan_request.py",
             "pypaimon/execution/python/read/search/search_types.py",
             "pypaimon/execution/python/read/search/vector_search_split.py",
             "pypaimon/execution/python/read/search/full_text_search_split.py",
             "pypaimon/execution/native/read/search_result.py",
             "pypaimon/execution/python/write/postpone_bucket.py",
-            "pypaimon/table/source/search_filters.py",
+            "pypaimon/execution/common/search_builders.py",
+            "pypaimon/execution/common/schema_table.py",
+            "pypaimon/execution/python/read/system/definitions.py",
             "pypaimon/execution/python/write/input_routing.py",
         )
         for name in execution_files:
@@ -334,6 +338,7 @@ class PackagingTest(unittest.TestCase):
             if name.startswith("pypaimon/execution/") and name.endswith(".py"):
                 self.assertIn(name.split("/")[2], ("common", "python", "native", "__init__.py"))
         internal_aliases = (
+            "pypaimon/table/source/search_filters.py",
             "pypaimon/execution/native/file_table.py",
             "pypaimon/table/paths.py",
             "pypaimon/table/metadata_reader.py",
@@ -355,18 +360,7 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/api/rest_api.py",
             "pypaimon/catalog/rest/rest_token_file_io.py",
             "pypaimon/multimodal/lerobot/episode_index.py",
-            "pypaimon/read/auth_support.py",
-            "pypaimon/read/datasource/torch_dataset.py",
-            "pypaimon/read/datasource/ray_datasource.py",
-            "pypaimon/read/datasource/split_provider.py",
-            "pypaimon/read/read_support.py",
-            "pypaimon/read/read_explain.py",
-            "pypaimon/read/query_auth_split.py",
-            "pypaimon/read/plan.py",
-            "pypaimon/read/split.py",
-            "pypaimon/read/sliced_split.py",
             "pypaimon/globalindex/indexed_split.py",
-            "pypaimon/read/query_auth_projection.py",
             "pypaimon/execution/common/bucket_plan.py",
             "pypaimon/execution/native/write/postpone_bucket.py",
             "pypaimon/execution/native/write/native_merge_into.py",
@@ -374,7 +368,6 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/native/write/native_write.py",
             "pypaimon/execution/native/write/native_blob_rows.py",
             "pypaimon/ray/write_task.py",
-            "pypaimon/read/read_dispatch.py",
             "pypaimon/globalindex/index_dispatch.py",
             "pypaimon/table/source/search_dispatch.py",
             "pypaimon/execution/python/write/external_path_provider.py",
@@ -382,7 +375,6 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/common/map_blob_key_serializer.py",
             "pypaimon/utils/blob_view_lookup.py",
             "pypaimon/utils/numeric_utils.py",
-            "pypaimon/read/interval_partition.py",
             "pypaimon/casting/__init__.py",
             "pypaimon/casting/data_type_casts.py",
             "pypaimon/casting/schema_evolution.py",
@@ -400,7 +392,6 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/native/catalog/rest_catalog.py",
             "pypaimon/execution/native/rest_catalog.py",
             "pypaimon/multimodal/primary_key_batch_lookup.py",
-            "pypaimon/execution/native/read/builder.py",
             "pypaimon/execution/native/read/file_scan.py",
             "pypaimon/manifest/manifest_file_manager.py",
             "pypaimon/manifest/manifest_list_manager.py",
@@ -422,12 +413,8 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/python/read/system_table_read.py",
             "pypaimon/execution/python/read/system_table_scan.py",
             "pypaimon/common/merge_engine_dispatch.py",
-            "pypaimon/read/native_plan.py",
-            "pypaimon/read/file_scanner.py",
             "pypaimon/execution/common/stream_cursor.py",
-            "pypaimon/read/streaming_table_scan.py",
             "pypaimon/execution/native/read/streaming_table_scan.py",
-            "pypaimon/read/native_row_iterator.py",
             "pypaimon/table/source/full_text_read.py",
             "pypaimon/table/source/search_types.py",
             "pypaimon/table/source/search_split.py",
@@ -460,12 +447,13 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/index/pksorted/pk_sorted_index_group.py",
         )
 
-        def check_write_package(paths, prefix=""):
+        def check_read_write_packages(paths, prefix=""):
+            self.assertFalse(any(name.startswith(prefix + "pypaimon/read/") for name in paths))
             root = prefix + "pypaimon/write/"
             self.assertEqual({name[len(root):] for name in paths if name.startswith(root)},
                              {"__init__.py", "commit_callback.py"})
 
-        check_write_package(names)
+        check_read_write_packages(names)
         for name in internal_aliases:
             self.assertNotIn(name, names)
         for suffix in ("/LICENSE", "/NOTICE"):
@@ -478,7 +466,7 @@ class PackagingTest(unittest.TestCase):
                 self.assertIn(prefix + name, names)
             for name in execution_files:
                 self.assertIn(prefix + name, names)
-            check_write_package(names, prefix)
+            check_read_write_packages(names, prefix)
             for name in internal_aliases:
                 self.assertNotIn(prefix + name, names)
             self.assertFalse(any("requirements.txt" in name or "requirements-dev.txt" in name

@@ -80,7 +80,11 @@ class _Reader:
         self.rows = rows
         self.batches = batches
 
-    def _output_arrow_schema(self):
+    @property
+    def _read_options(self):
+        return self
+
+    def output_schema(self):
         return pa.schema([pa.field('id', pa.int64())])
 
     def to_iterator(self, splits):
@@ -251,8 +255,12 @@ def test_torch_dataset_adapters_do_not_import_either_execution_backend():
                 include_row_kind = False
                 nested_name_paths = None
                 table = SimpleNamespace(options=SimpleNamespace(get=lambda key: False),
-                                        _read=SimpleNamespace(batches=lambda: Reader.batches))
-                def _output_arrow_schema(self):
+                                        _data=batches)
+                @property
+                def _read_options(self):
+                    return self
+
+                def output_schema(self):
                     return pa.schema([pa.field('id', pa.int64())])
                 def to_arrow(self, splits):
                     return pa.table({'id': [7, 11]})
@@ -260,7 +268,7 @@ def test_torch_dataset_adapters_do_not_import_either_execution_backend():
                     yield Row()
                 def to_arrow_batch_reader(self, splits):
                     return pa.RecordBatchReader.from_batches(
-                        self._output_arrow_schema(), [
+                        self.output_schema(), [
                             pa.record_batch([pa.array([7, 11])], names=['id'])])
 
             reader = Reader()

@@ -28,7 +28,7 @@ from pypaimon.execution.python.rest.api_response import GetTableSnapshotResponse
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.catalog.metadata import TableSnapshot
-from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
+from pypaimon.execution.common.search_builders import FullTextSearchBuilderImpl
 from pypaimon.tests.index import sorted_index_build_test as indexes
 from pypaimon.tests.vector_search_filter_test import match_query, boost_query
 

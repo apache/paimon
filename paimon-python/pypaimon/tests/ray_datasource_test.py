@@ -32,7 +32,6 @@ from pypaimon.tests.split_utils import python_split
 from pypaimon.table.source.split import split_files
 from pypaimon.ray.datasource import RayDatasource
 from pypaimon.ray.split_provider import CatalogSplitProvider
-from pypaimon.read.table_read import TableRead
 
 
 @pytest.fixture
@@ -282,6 +281,7 @@ def test_filter_keeps_unknown_row_count_with_limit(catalog_options):
 def test_ray_limit_is_applied_inside_worker_reader(catalog_options):
     source = RayDatasource(CatalogSplitProvider("default.data", catalog_options, limit=4))
     task = source.get_read_tasks(1, per_task_row_limit=2)[0]
+    TableRead = type(CatalogFactory.create(catalog_options).get_table("default.data").new_read_builder().new_read())
     original = TableRead.to_arrow_batch_reader
     limits = []
 
@@ -328,6 +328,7 @@ def test_worker_closes_batch_reader(catalog_options, finish, fail_close):
     reader.read_next_batch.side_effect = batches
     reader.close.side_effect = close_error
 
+    TableRead = type(CatalogFactory.create(catalog_options).get_table("default.data").new_read_builder().new_read())
     with patch.object(TableRead, "to_arrow_batch_reader", return_value=reader):
         blocks = task.read_fn()
         if finish == "cancelled":

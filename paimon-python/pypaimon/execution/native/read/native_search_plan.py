@@ -45,8 +45,8 @@ def configure_search(native, request):
 
 
 def new_vector_scan(request):
-    from pypaimon.execution.native.read.native_vector_search import _native_vector_builder
-    native = _native_vector_builder(request, request._native_batch_search)
+    from pypaimon.execution.native.read.native_vector_search import _vector_builder
+    native = _vector_builder(request)
     if getattr(request, '_multi_vector', None) is not None:
         native.with_multi_vector(request._multi_vector)
     return native.new_vector_search_scan()
@@ -72,19 +72,23 @@ def execute_batch_vector(request):
     return batch_vector_query(request).execute()
 
 
-def new_full_text_scan(request):
+def _text_builder(request):
     from pypaimon.execution.native.read.native_full_text_search import _native_full_text_builder
-    return _native_full_text_builder(request).new_full_text_scan()
+    if request._execution is None:
+        request._execution = _native_full_text_builder(request)
+    return request._execution
+
+
+def new_full_text_scan(request):
+    return _text_builder(request).new_full_text_scan()
 
 
 def new_full_text_read(request):
-    from pypaimon.execution.native.read.native_full_text_search import _native_full_text_builder
-    return _native_full_text_builder(request).new_full_text_read()
+    return _text_builder(request).new_full_text_read()
 
 
 def execute_full_text(request):
-    from pypaimon.execution.native.read.native_full_text_search import _native_full_text_builder
-    return _native_full_text_builder(request).execute()
+    return _text_builder(request).execute()
 
 
 def execute_hybrid(builder, executor):
@@ -106,7 +110,7 @@ def rank(builder, results):
 
 
 def _standard_hybrid_builder(builder):
-    from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilderImpl
+    from pypaimon.execution.common.search_builders import HybridSearchBuilderImpl
     # Instance and subclass hooks own their execution protocol. Native cannot
     # replace them, and copying their owner would change observable side effects.
     return type(builder) is HybridSearchBuilderImpl and not any(name in vars(builder) for name in (

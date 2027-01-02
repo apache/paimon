@@ -19,21 +19,32 @@
 """Python views of a Rust table and its versioned metadata."""
 
 from copy import copy
+from functools import lru_cache, partial
 
-from pypaimon.execution.native.read.split_adapter import read_splits
 from pypaimon.execution.native.table import new_read_builder
-from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.table.bucket_mode import BucketMode
-from pypaimon.table.table import Table
+from pypaimon.execution.common.schema_table import SchemaTable
 
 
-class RustTable(Table):
+@lru_cache(maxsize=1)
+def _register_read_types():
+    from pypaimon_rust import TableRead, TableScan
+    from pypaimon.table import source
+    source.TableScan.register(TableScan)
+    source.TableRead.register(TableRead)
+
+
+class RustTable(SchemaTable):
     """Keep PyPaimon's builders and return types over the catalog's native table."""
+
+    def __new__(cls, *args, **kwargs):
+        # Pickle allocates a table without running __init__.
+        _register_read_types()
+        return super().__new__(cls)
 
     def __init__(self, file_io, identifier, table_path, table_schema, *,
                  catalog_loader=None, table_type=None, native=None):
         from pypaimon_rust import TableType
-
         self.catalog_loader = catalog_loader
         self.table_type = table_type or TableType(table_schema.options.get('type', TableType.TABLE))
         if native is not None and table_schema.options.get('query-auth.enabled', 'false') not in ('true', 'false'):
@@ -43,16 +54,28 @@ class RustTable(Table):
         self._native_schema = (table_schema, table_schema.options.copy()) if native is not None else None
         self._applied_dynamic_options = {}
         self._init_from_schema(file_io, identifier, table_path, table_schema)
-        if self.table_type is TableType.OBJECT_TABLE and not self.fields:
+        if self.table_type is TableType.OBJECT_TABLE and not self.field_names:
             # REST can omit the object columns. Rust supplies the fixed metadata schema.
             self._set_schema(self._native_table().schema())
 
-    def _set_schema(self, table_schema, fields=None):
+    @property
+    def table_schema(self):
+        # Python field consumers expect DataField.type and logical bucket keys.
+        from pypaimon.execution.native.schema import public_schema
+        if self._public_schema is None:
+            self._public_schema = public_schema(self._schema)
+        return self._public_schema
+
+    @table_schema.setter
+    def table_schema(self, schema):
+        self._schema = schema
+        self._public_schema = None
+
+    def _arrow_schema(self):
         from pypaimon_rust import TableSchema
-        from pypaimon.execution.native.schema import data_fields
-        if isinstance(table_schema, TableSchema):
-            fields = data_fields(table_schema.fields)
-        super()._set_schema(table_schema, fields)
+        if isinstance(self._schema, TableSchema):
+            return self._schema.to_arrow_schema()
+        return self._read.schema_for_fields(self.fields)
 
     @property
     def _table_type_name(self):
@@ -67,10 +90,10 @@ class RustTable(Table):
         return self.table_path
 
     def schema(self):
-        return self.table_schema
+        return self._schema
 
     def comment(self):
-        return self.table_schema.comment
+        return self._schema.comment
 
     def format(self):
         from pypaimon.table.format.format import Format
@@ -99,23 +122,23 @@ class RustTable(Table):
         # Keep manually supplied schemas lazy until a branch or snapshot needs storage.
         schema_only = self._native is None and self.table_type in (TableType.TABLE, TableType.MATERIALIZED_TABLE)
         if schema_only and resolve_time_travel:
-            selectors = self.table_schema.options.keys() | options.keys()
+            selectors = self._schema.options.keys() | options.keys()
             schema_only = 'branch' not in options and selectors.isdisjoint(SCAN_KEYS)
 
         native = None
         if self.table_type is TableType.ICEBERG_TABLE or (
-                not options and (not resolve_time_travel or self.table_schema.options.keys().isdisjoint(SCAN_KEYS))):
-            schema = self.table_schema.copy(new_options=self.options.with_overrides(options))
+                not options and (not resolve_time_travel or self._schema.options.keys().isdisjoint(SCAN_KEYS))):
+            schema = self._schema.copy(new_options=self.options.with_overrides(options))
         elif schema_only:
             from pypaimon_rust import TableSchema as NativeSchema
             changes = _options_to_native(options, overrides=True)
-            schema = NativeSchema.copy_with_options(schema_json(self.table_schema), changes)
+            schema = NativeSchema.copy_with_options(schema_json(self._schema), changes)
         else:
             changes = _options_to_native(applied if self._native is None else options, overrides=True)
             base = self._native_table()
             native = base.copy(changes) if resolve_time_travel else base.copy_without_time_travel(changes)
             schema = native.schema()
-            if not options and schema == self.table_schema:
+            if not options and schema == self._schema:
                 native = base
         identifier = self.identifier
         if 'branch' in options:
@@ -166,13 +189,17 @@ class RustTable(Table):
 
     def _row_id_index(self, splits):
         from pypaimon_rust import RowIdReadIndex
-        return RowIdReadIndex(read_splits(self, splits))
+        return RowIdReadIndex(splits, _convert_split=partial(self._read.read_split, self))
 
     def new_read_builder(self):
         from pypaimon_rust import TableType
         if self.table_type is TableType.ICEBERG_TABLE:
             raise self._unsupported("read")
-        return ReadBuilder(self)
+        return self._read.NativeReadBuilder(self)
+
+    def new_stream_read_builder(self):
+        self._require_file_store("stream read")
+        return self._read.NativeStreamReadBuilder(self)
 
     @property
     def _search(self):
@@ -278,7 +305,7 @@ class RustTable(Table):
         native = self._native_table().copy_with_latest_schema()
         schema = native.schema()
         # REST clients can independently assign a creation time to the same schema.
-        if schema.id == self.table_schema.id and schema.options == self.table_schema.options:
+        if schema.id == self._schema.id and schema.options == self._schema.options:
             return self
         return self._with_schema(native, schema)
 

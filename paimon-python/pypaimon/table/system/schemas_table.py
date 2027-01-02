@@ -19,19 +19,7 @@
 
 from typing import List
 
-from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.table.system.system_table import SystemTable
-
-
-TABLE_TYPE = RowType(False, [
-    DataField(0, "schema_id", AtomicType("BIGINT", nullable=False)),
-    DataField(1, "fields", AtomicType("STRING", nullable=False)),
-    DataField(2, "partition_keys", AtomicType("STRING", nullable=False)),
-    DataField(3, "primary_keys", AtomicType("STRING", nullable=False)),
-    DataField(4, "options", AtomicType("STRING", nullable=False)),
-    DataField(5, "comment", AtomicType("STRING", nullable=True)),
-    DataField(6, "update_time", AtomicType("TIMESTAMP(3)", nullable=False)),
-])
 
 
 class SchemasTable(SystemTable):
@@ -39,8 +27,6 @@ class SchemasTable(SystemTable):
 
     def system_table_name(self) -> str:
         return "schemas"
-
-    _schema = TABLE_TYPE
 
     def _primary_keys(self) -> List[str]:
         return ["schema_id"]

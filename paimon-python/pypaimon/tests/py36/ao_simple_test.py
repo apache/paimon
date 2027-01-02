@@ -117,8 +117,8 @@ class AOSimpleTest(RESTBaseTest):
     def test_with_shard_ao_fixed_bucket(self):
         schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'],
                                             options={'bucket': '5', 'bucket-key': 'item_id'})
-        self.rest_catalog.create_table('default.test_with_slice_ao_fixed_bucket', schema, False)
-        table = self.rest_catalog.get_table('default.test_with_slice_ao_fixed_bucket')
+        self.rest_catalog.create_table('default.test_with_row_position_slice_ao_fixed_bucket', schema, False)
+        table = self.rest_catalog.get_table('default.test_with_row_position_slice_ao_fixed_bucket')
         write_builder = table.new_batch_write_builder()
         # first write
         table_write = write_builder.new_write()

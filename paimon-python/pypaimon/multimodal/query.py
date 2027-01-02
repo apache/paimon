@@ -21,6 +21,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pyarrow as pa
 
+from pypaimon.common.read_support import managed_arrow_reader
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.projection_parser import resolve_projection_columns
@@ -96,8 +97,7 @@ class ScanQuery:
 
         read_builder = self._configured_read_builder()
         plan = read_builder.new_scan().plan()
-        return read_builder.new_read()._to_managed_arrow_batch_reader(
-            plan, blob_parallelism=blob_parallelism)
+        return managed_arrow_reader(read_builder.new_read(), plan, blob_parallelism=blob_parallelism)
 
     def export_lance(
             self, uri, *, mode="create", blob_mode="materialize",
@@ -361,7 +361,7 @@ class ScanQuery:
 
         with ExitStack() as stack:
             if streaming:
-                batches = stack.enter_context(read._to_managed_arrow_batch_reader(plan, blob_parallelism=parallelism))
+                batches = stack.enter_context(managed_arrow_reader(read, plan, blob_parallelism=parallelism))
             else:
                 batches = (read.to_arrow(plan, blob_parallelism=parallelism),)
             for batch in batches:
@@ -454,7 +454,7 @@ class ScanQuery:
             else:
                 scalar_indices.append(len(columns))
             columns.append((alias, path))
-        read_builder._set_projection(*project_columns(fields, columns))
+        read_builder.with_read_type(*project_columns(fields, columns))
         return scalar_indices, blob_indices
 
     def _coerce_predicate(self, predicate, method):

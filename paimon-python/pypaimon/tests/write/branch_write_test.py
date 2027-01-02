@@ -302,7 +302,7 @@ def test_branch_schema_evolution_is_independent(tmp_path, rest_client, rest):
 
 @pytest.mark.parametrize('rest', [False, True], ids=['filesystem', 'rest'])
 def test_branch_predicate_upsert_and_batch_updates(tmp_path, rest_client, rest):
-    from pypaimon.read.table_read import TableRead
+    from pypaimon_rust import TableRead
     from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 
     catalog, main = _table(tmp_path, rest_client, rest, {

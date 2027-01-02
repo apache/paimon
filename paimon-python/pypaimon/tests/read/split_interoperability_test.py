@@ -35,7 +35,7 @@ from pypaimon.tests.commit_utils import python_messages
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
-from pypaimon.execution.native.read.table_read import native_read
+from pypaimon.tests.split_utils import observe_reads
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.native.read.split_adapter import plan_split
 from pypaimon.schema.schema_change import SchemaChange
@@ -95,7 +95,7 @@ class PlanIntegrationTest(unittest.TestCase):
         plan = scan.plan()
         if not native:
             from pypaimon.execution.python.read.table_scan import PythonTableScan
-            self.assertIsInstance(scan._execution, PythonTableScan)
+            self.assertIsInstance(scan, PythonTableScan)
         rows = rb.new_read().to_arrow(plan.splits()).to_pylist()
         return plan_snapshot_id(plan), sorted(rows, key=lambda r: r['k'])
 
@@ -260,11 +260,9 @@ class PlanIntegrationTest(unittest.TestCase):
 
         with patch(
                 'pypaimon.execution.native.read.split_adapter.plan_split',
-                wraps=plan_split) as bridge, patch(
-                    'pypaimon.execution.native.read.table_read.native_read',
-                    wraps=native_read) as rust_read, patch(
-                        'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
-                        side_effect=AssertionError('Python reader was used')):
+                wraps=plan_split) as bridge, observe_reads() as rust_read, patch(
+                    'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
+                    side_effect=AssertionError('Python reader was used')):
             rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
 
         self.assertEqual(rows, [{'k': 1}, {'k': 2}, {'k': 3}])
@@ -308,9 +306,7 @@ class PlanIntegrationTest(unittest.TestCase):
 
         with patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
-                side_effect=AssertionError('Python reader was used')), patch(
-                    'pypaimon.execution.native.read.table_read.native_read',
-                    wraps=native_read) as rust_read:
+                side_effect=AssertionError('Python reader was used')), observe_reads() as rust_read:
             rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
 
         self.assertEqual(rows, [{'k': 20, 'v': 'b'}])
@@ -390,8 +386,7 @@ class PlanIntegrationTest(unittest.TestCase):
         plan = builder.new_scan().plan()
         self.assertEqual(len(plan.splits()), 4)
 
-        with patch('pypaimon.execution.native.read.table_read.native_read',
-                   wraps=native_read) as prepare, \
+        with observe_reads() as prepare, \
                 patch(
                     'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                     side_effect=AssertionError('Python reader was used')):
@@ -405,8 +400,7 @@ class PlanIntegrationTest(unittest.TestCase):
         ])
         prepare.assert_called_once()
 
-        with patch('pypaimon.execution.native.read.table_read.native_read',
-                   wraps=native_read) as prepare, \
+        with observe_reads() as prepare, \
                 patch(
                     'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                     side_effect=AssertionError('Python reader was used')):
@@ -440,7 +434,8 @@ class PlanIntegrationTest(unittest.TestCase):
             native = sorted(
                 native_read_instance.to_arrow(plan.splits()).to_pylist(),
                 key=lambda row: row['k'])
-            native_read_instance.include_row_kind = True
+            from pypaimon.common.read_support import copy_reader
+            native_read_instance = copy_reader(native_read_instance, include_row_kind=True)
             with_row_kind = native_read_instance.to_arrow(
                 plan.splits()).to_pylist()
 
@@ -755,7 +750,7 @@ class PlanIntegrationTest(unittest.TestCase):
             if shard is not None:
                 scan.with_shard(*shard)
             if slice_ is not None:
-                scan.with_slice(*slice_)
+                scan.with_row_position_slice(*slice_)
             if native:
                 with patch(
                         'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
@@ -1051,9 +1046,7 @@ class PlanIntegrationTest(unittest.TestCase):
         self.assertTrue(all(is_native_split(split)
                             for split in plan.splits()))
 
-        with patch(
-                'pypaimon.execution.native.read.table_read.native_read',
-                wraps=native_read) as native, patch(
+        with observe_reads() as native, patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                 side_effect=AssertionError('Python reader used')):
             result = builder.new_read().to_arrow(
@@ -1162,8 +1155,7 @@ class PlanIntegrationTest(unittest.TestCase):
                         'blob-as-descriptor': value,
                     }).new_read_builder()
                     splits = builder.new_scan().plan().splits()
-                    with patch('pypaimon.execution.native.read.table_read.native_read',
-                               wraps=native_read) as native, patch(
+                    with observe_reads() as native, patch(
                             'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                             side_effect=AssertionError('Python reader used')):
                         result = builder.new_read().to_arrow(splits)
@@ -1224,9 +1216,7 @@ class PlanIntegrationTest(unittest.TestCase):
             self.assertTrue(all(is_native_split(split)
                                 for split in plan.splits()))
 
-            with patch(
-                    'pypaimon.execution.native.read.table_read.native_read',
-                    wraps=native_read) as native, patch(
+            with observe_reads() as native, patch(
                     'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                     side_effect=AssertionError('Python reader used')):
                 result = builder.new_read().to_arrow(plan.splits())
@@ -1267,8 +1257,7 @@ class PlanIntegrationTest(unittest.TestCase):
             plan = builder.new_scan().plan()
             self.assertTrue(all(is_native_split(split)
                                 for split in plan.splits()))
-            with patch('pypaimon.execution.native.read.table_read.native_read',
-                       wraps=native_read) as native:
+            with observe_reads() as native:
                 with patch('pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                            side_effect=AssertionError('Python reader used')):
                     result = builder.new_read().to_arrow(plan.splits())
@@ -1308,9 +1297,7 @@ class PlanIntegrationTest(unittest.TestCase):
                 native_table = table
                 builder = native_table.new_read_builder()
                 plan = builder.new_scan().plan()
-                with patch(
-                        'pypaimon.execution.native.read.table_read.native_read',
-                        wraps=native_read) as native, patch(
+                with observe_reads() as native, patch(
                         'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                         side_effect=AssertionError('Python reader was used')):
                     result = builder.new_read().to_arrow(plan.splits())
@@ -1340,7 +1327,7 @@ class PlanIntegrationTest(unittest.TestCase):
                       side_effect=AssertionError("fallback")):
             scan = builder.new_scan().with_global_index_result(selection)
             from pypaimon_rust import TableScan as RustTableScan
-            self.assertIsInstance(scan._execution, RustTableScan)
+            self.assertIsInstance(scan, RustTableScan)
             plan = scan.plan()
         rows = self._native_rows(builder, plan)
 
@@ -1513,8 +1500,7 @@ class PlanIntegrationTest(unittest.TestCase):
         native_table = self.cat.get_table('default.pt_t')
         builder = native_table.new_read_builder()
         plan = builder.new_scan().plan()
-        with patch('pypaimon.execution.native.read.table_read.native_read',
-                   wraps=native_read) as prepare:
+        with observe_reads() as prepare:
             rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
         prepare.assert_called_once()
         self.assertEqual(sorted(rows, key=lambda row: row['k']), [

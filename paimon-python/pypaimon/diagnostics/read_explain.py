@@ -27,16 +27,10 @@ from pypaimon.table.source.split import split_metadata
 from pypaimon.table.bucket_mode import BucketMode
 
 
-def explain(builder, verbose: bool = False) -> ExplainResult:
-    result, _ = explain_with_splits(builder, verbose)
-    return result
-
-
 def explain_with_splits(builder, verbose=True):
     """Return the execution inputs alongside diagnostics from a single planning pass."""
     table = builder.table
-    scan = builder.new_scan()
-    plan, summary = scan.table._read.planner.explain(scan._execution)
+    plan, summary = table._read.explain(builder.new_scan())
     snapshot_id = plan_snapshot_id(plan)
     projection = None
     if builder.output_projection() is not None or builder.read_type() != table.fields:

@@ -684,18 +684,10 @@ class FileStoreWrite:
                                 return latest.id, None
                             new_intervals.append(seq_range)
         if expired_or_missing:
+            from pypaimon.execution.python.write.bucket_metadata import live_bucket_files
+
             latest_table = self.table._copy_with_snapshot(latest)
-            read_builder = latest_table.new_read_builder()
-            pb = read_builder.new_predicate_builder()
-            preds = [
-                pb.is_null(k) if v is None else pb.equal(k, v)
-                for k, v in zip(self.table.partition_keys, partition)
-            ]
-            scanner = read_builder.with_filter(
-                pb.and_predicates(preds)
-            ).new_scan()._execution._file_scanner()
-            scanner.skip_level0 = False
-            for entry in scanner.plan_files(keep_stats=True):
+            for entry in live_bucket_files(latest_table, partition, keep_stats=True):
                 if entry.bucket == bucket:
                     has_delete, seq_range = self._extract_delete_seq_range(
                         entry.file, seq_fields
@@ -712,32 +704,24 @@ class FileStoreWrite:
             self._bucket_delete_seq_ranges[partition] = {}
             self._delete_range_snapshot_ids[partition] = 0
             return {}
-        read_builder = self._sequence_read_table().new_read_builder()
-        predicate_builder = read_builder.new_predicate_builder()
-        sub_predicates = []
-        for key, value in zip(self.table.partition_keys, partition):
-            # Java PartitionPredicate uses IS NULL for null partition values.
-            # Equality to NULL cannot locate the files whose sequence we restore.
-            sub_predicates.append(predicate_builder.is_null(key) if value is None
-                                  else predicate_builder.equal(key, value))
-        partition_filter = predicate_builder.and_predicates(sub_predicates)
-
-        scanner = read_builder.with_filter(partition_filter).new_scan()._execution._file_scanner()
-        # Sequence restoration reads file metadata, not query results. As in
-        # Java's writer scan, include L0 and do not require SELECT or apply row
-        # filters/masks to internal state. Public all-file scans require unrestricted access.
-        scanner.skip_level0 = False
+        from pypaimon.execution.python.write.bucket_metadata import live_bucket_files
 
         max_seq_numbers = {}
         previous = None
         expected = self._runtime_total_buckets.get(partition, self.options.get(CoreOptions.BUCKET))
+        restore_table = self._sequence_read_table()
+        restored_snap = getattr(restore_table, '_read_snapshot', None)
+        if restored_snap is None:
+            restored_snap = restore_table.resolve_snapshot()
         seq_fields = (
             py_options.sequence_field(self.options)
             if self._tracks_delete_sequence_ranges() else []
         )
         delete_intervals_by_bucket = {}
         unbounded_delete_buckets = set()
-        for entry in scanner.plan_files(keep_stats=bool(seq_fields)):
+        for entry in live_bucket_files(
+            restore_table, partition, keep_stats=bool(seq_fields)
+        ):
             # Check the whole partition, skipping postpone and dynamic files, like Java.
             if previous is None and 0 < entry.total_buckets != expected:
                 previous = entry.total_buckets
@@ -759,7 +743,9 @@ class FileStoreWrite:
         for b, ivals in delete_intervals_by_bucket.items():
             delete_ranges[b] = merge_seq_intervals(ivals)
         self._bucket_delete_seq_ranges[partition] = delete_ranges
-        self._delete_range_snapshot_ids[partition] = scanner._scanned_snapshot_id or 0
+        self._delete_range_snapshot_ids[partition] = (
+            restored_snap.id if restored_snap is not None else 0
+        )
         self._previous_total_buckets[partition] = previous
         return max_seq_numbers
 

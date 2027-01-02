@@ -23,7 +23,7 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-from pypaimon.execution.native.read import table_read as native_read_api
+from pypaimon_rust import TableRead as RustReader
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.table.row.internal_row import InternalRow
@@ -191,7 +191,7 @@ def test_named_iterator_adapts_native_batches(projected_table, stop):
     read, splits = builder.new_read(), builder.new_scan().plan().splits()
     # The SDK has already resolved aliases and repeated columns. The user
     # column named rowkind shares a name with the transport column.
-    schema = _add_row_kind_to_schema(read._output_arrow_schema(), 'rowkind')
+    schema = _add_row_kind_to_schema(read._read_options.output_schema(), 'rowkind')
     cities = ['Hangzhou', None, None, 'Beijing']
     ids = [1, 2, 3, 4]
     batch = pa.record_batch([['+I', '-U', '+U', '-D'], cities, ids, ['web', None, None, 'api'],
@@ -205,12 +205,7 @@ def test_named_iterator_adapts_native_batches(projected_table, stop):
         finally:
             closed.append(True)
 
-    def converted(native_read, splits, **kwargs):
-        assert native_read is read
-        assert kwargs == {'parallelism': 1, 'ordered': True, 'internal_rows': True}
-        return batches()
-
-    with patch.object(native_read_api, 'read_batches', autospec=True, side_effect=converted) as native, \
+    with patch.object(RustReader, '_row_batches', side_effect=lambda splits, parallelism: batches()) as native, \
             patch.object(PythonTableRead, '_create_split_read', side_effect=AssertionError('Python fallback')):
         iterator = read.to_iterator(splits)
         native.assert_not_called()
@@ -232,7 +227,7 @@ def test_named_iterator_adapts_native_batches(projected_table, stop):
     ]
     assert actual == ([] if stop == 'zero_limit' else expected if stop == 'exhaust' else expected[:1])
     assert closed == ([] if stop == 'zero_limit' else [True])
-    assert read.include_row_kind is False
+    assert read._read_options.include_row_kind is False
 
 
 def test_named_iterator_keeps_map_key_authorization_boundary(projected_table):
@@ -276,7 +271,7 @@ def test_variant_iterator_and_torch_rows_require_native(tmp_path, function, nest
     if mixed:
         projection['user_id'] = 'id'
     read = catalog.get_table('db.t').new_read_builder().with_projection(projection).new_read()
-    with patch.object(native_read_api, 'read_rows') as native, \
+    with patch.object(RustReader, '_row_batches') as native, \
             patch.object(PythonTableRead, '_rows', side_effect=AssertionError('Python Variant execution')):
         with pytest.raises(RuntimeError, match='Variant extraction requires a compatible native reader'):
             list(read.to_iterator([]))

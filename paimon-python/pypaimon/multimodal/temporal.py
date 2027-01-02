@@ -27,6 +27,7 @@ from threading import Event
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pypaimon.common.read_support import managed_arrow_reader
 from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.utils.arrow_utils import as_array
 from pypaimon.snapshot import time_travel_util
@@ -681,9 +682,8 @@ def _query_schema_and_paths(query):
     })
     builder = query._configured_read_builder(table)
     schema = table_arrow_schema(table, builder._output_fields())
-    paths = builder._output_name_paths()
-    if paths is None:
-        paths = [[field.name] for field in schema]
+    projection = builder.output_projection()
+    paths = [path for _, path in projection.columns] if projection else [[field.name] for field in schema]
     return schema, paths
 
 
@@ -708,7 +708,7 @@ def _metadata_batches(query, on, by, batch_size, plan=None):
     if getattr(query, "_temporal_empty", False):
         return
     read = read_builder.new_read()
-    reader = read._to_managed_arrow_batch_reader(splits)
+    reader = managed_arrow_reader(read, splits)
 
     def validated():
         for batch in reader:
@@ -717,7 +717,7 @@ def _metadata_batches(query, on, by, batch_size, plan=None):
             yield metadata
 
     try:
-        for batch in read.table._data.rebatch(validated(), batch_size):
+        for batch in read_builder.table._data.rebatch(validated(), batch_size):
             yield pa.Table.from_batches([batch])
     finally:
         reader.close()
@@ -784,14 +784,7 @@ class _RowIdFetcher:
         })
         plan_builder = table.new_read_builder()
         if visible_projection is not None:
-            plan_projection = visible_projection
-            projected = table.new_read_builder().with_projection(
-                visible_projection)
-            projected_paths = projected._output_name_paths()
-            if projected_paths is not None:
-                plan_projection = list(dict.fromkeys(
-                    path[0] for path in projected_paths))
-            plan_builder = plan_builder.with_projection(plan_projection)
+            plan_builder.with_projection(list(dict.fromkeys(path[0] for path in visible_paths)))
         query._apply_filters(plan_builder)
         projection = visible_projection or [field.name for field in table.fields]
         self._read, splits, self._schema, self.metadata_plan = table._temporal.payload_read(

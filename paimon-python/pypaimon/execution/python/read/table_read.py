@@ -20,11 +20,19 @@ import random
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import replace
 from functools import partial
-from typing import Dict, Iterator, List, Optional
+from typing import Dict, Iterator, List, Optional, TYPE_CHECKING, Union
 
 import pyarrow
 
+from pypaimon.common import cached_property
+from pypaimon.common.read_projection import output_schema
+from pypaimon.common.read_support import ReadOptions, read_options
+from pypaimon.table import source
+from pypaimon.table.source.plan import ScanPlan
+from pypaimon.table.source.split import PlannedSplit
+from pypaimon.torch.factory import TorchReadMixin
 from pypaimon.execution.python.read.split_adapter import read_splits
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
@@ -1116,14 +1124,9 @@ def _has_blob_payloads(read) -> bool:
     return any(field.name in inline_fields for field in read._scan_read_type)
 
 
-def read_rows(read, splits):
-    return read._execution.read_rows(splits)
-
-
 def _with_row_id(read):
     """Read the physical row ID last, independently of the user's visible columns."""
     from pypaimon.common.read_projection import OutputProjection
-    from pypaimon.read.table_read import TableRead
     from pypaimon.table.special_fields import SpecialFields
 
     fields = list(read.read_type)
@@ -1139,8 +1142,7 @@ def _with_row_id(read):
     while hidden in aliases:
         hidden = '_' + hidden
     columns.append((hidden, [row_id.name]))
-    return TableRead(**read._read_options(
-        read_type=fields, limit=None, output_projection=OutputProjection(columns, named=True)))
+    return replace(read, read_type=fields, limit=None, output_projection=OutputProjection(columns, named=True))
 
 
 def read_row_ids(read, splits, row_ids, *, blob_parallelism=None):
@@ -1160,13 +1162,93 @@ def read_row_ids(read, splits, row_ids, *, blob_parallelism=None):
     return data.remove_column(data.num_columns - 1).take(positions)
 
 
-def arrow_batch_reader(read, splits, parallelism, blob_parallelism, *, managed=False):
-    return read._execution._arrow_reader(splits, parallelism, blob_parallelism, managed=managed)
+if TYPE_CHECKING:
+    import pandas
 
 
-def to_arrow(read, splits, parallelism, blob_parallelism):
-    return read._execution._materialize(splits, parallelism, blob_parallelism)
+class PythonReader(ReadOptions, TorchReadMixin, source.TableRead):
+    """Read files with a worker-local projection, authorization and file caches."""
 
+    @cached_property
+    def _execution(self):
+        return PythonTableRead(self)
 
-def schema_for_read(read):
-    return read_arrow_schema(read.read_type)
+    _read_row_ids = read_row_ids
+
+    def configure_lance_export(self, columns, validate):
+        self._execution.configure_lance_export(columns, validate)
+
+    def to_ray(self, splits, **options):
+        from pypaimon.ray.split_provider import to_ray
+        return to_ray(self, splits, **options)
+
+    __getstate__ = read_options
+
+    def to_iterator(self, splits: Union[ScanPlan, List[PlannedSplit]]) -> Iterator:
+        """Lazily read InternalRows from a scan Plan or its list of splits.
+
+        Rows retain their kind separately from projected fields. Like the
+        Python split reader, the iterator reuses its row view and visits splits
+        in order. Close the iterator when stopping before exhaustion.
+
+        Named columns and nested paths retain their projection order. Named
+        VARIANT extraction expressions require native reading.
+        """
+        if self.limit is None or self.limit > 0:
+            yield from self._execution.read_rows(splits)
+
+    def to_arrow_batch_reader(
+            self,
+            splits: Union[ScanPlan, List[PlannedSplit]],
+            *,
+            parallelism: Optional[int] = None,
+            blob_parallelism: Optional[int] = None) -> pyarrow.ipc.RecordBatchReader:
+        """Stream Arrow batches in readiness order, with optional concurrency limits."""
+        return self._execution._arrow_reader(splits, parallelism, blob_parallelism, managed=False)
+
+    def _to_managed_arrow_batch_reader(self, splits, blob_parallelism=None, parallelism=None):
+        """Also close a retained Python generator on early exit."""
+        return self._execution._arrow_reader(splits, parallelism, blob_parallelism, managed=True)
+
+    def to_arrow(
+        self,
+        splits: Union[ScanPlan, List[PlannedSplit]],
+        *,
+        parallelism: Optional[int] = None,
+        blob_parallelism: Optional[int] = None,
+    ) -> pyarrow.Table:
+        """Materialize a plan or split list in the supplied split order.
+
+        Explicit parallelism overrides the table option. A concurrent read with
+        a limit may return different subsets depending on the worker schedule.
+        """
+        return self._execution._materialize(splits, parallelism, blob_parallelism)
+
+    def output_schema(self):
+        """Describe the logical projection without opening a reader."""
+        return output_schema(read_arrow_schema(self.read_type), self.output_projection)
+
+    def to_pandas(
+        self,
+        splits: Union[ScanPlan, List[PlannedSplit]],
+        parallelism: Optional[int] = None,
+    ) -> "pandas.DataFrame":
+        """Read ``splits`` into a pandas ``DataFrame``.
+
+        See :meth:`to_arrow` for the semantics of ``parallelism``.
+        """
+        arrow_table = self.to_arrow(splits, parallelism=parallelism)
+        return arrow_table.to_pandas()
+
+    def to_duckdb(self, splits: List[PlannedSplit], table_name: str,
+                  connection: Optional["DuckDBPyConnection"] = None,
+                  parallelism: Optional[int] = None) -> "DuckDBPyConnection":
+        """Materialize ``splits`` into an in-memory table registered with DuckDB.
+
+        See :meth:`to_arrow` for the semantics of ``parallelism``.
+        """
+        import duckdb
+
+        con = connection or duckdb.connect(database=":memory:")
+        con.register(table_name, self.to_arrow(splits, parallelism=parallelism))
+        return con

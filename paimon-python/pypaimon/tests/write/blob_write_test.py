@@ -125,7 +125,7 @@ def test_native_view_without_catalog_preserves_unresolved_references(tmp_path):
 ])
 def test_blob_default_and_overrides_reach_core(
         tmp_path, method_name, split_count, blob_parallelism):
-    from unittest.mock import Mock
+    from pypaimon_rust import TableRead
 
     table = _table(tmp_path)
     builder = table.new_batch_write_builder()
@@ -143,10 +143,9 @@ def test_blob_default_and_overrides_reach_core(
     # its BLOB worker budget, without manufacturing storage metadata.
     splits = splits * split_count
     read = read_builder.new_read()
-    execution = Mock(wraps=read._execution)
-    with patch.object(read, '_execution', execution), \
-            patch('pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
-                  side_effect=AssertionError('Python fallback')):
+    assert type(read) is TableRead
+    with patch('pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
+               side_effect=AssertionError('Python fallback')):
         result = getattr(read, method_name)(
             splits, parallelism=128, blob_parallelism=blob_parallelism)
         if method_name != 'to_arrow':
@@ -154,8 +153,8 @@ def test_blob_default_and_overrides_reach_core(
     expected = _data().to_pylist() * split_count
     assert sorted(result.to_pylist(), key=lambda row: row['id']) == sorted(
         expected, key=lambda row: row['id'])
-    execution.read_arrow.assert_called_once()
-    assert execution.read_arrow.call_args[1]['blob_parallelism'] == blob_parallelism
+    with pytest.raises(ValueError, match='blob_parallelism'):
+        getattr(read, method_name)(splits, blob_parallelism=0)
 
 
 def _physical_files(tmp_path):

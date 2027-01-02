@@ -99,7 +99,7 @@ def test_retained_delete_persists_only_required_values(tmp_path, native, input_,
             assert _read(table) == expected
             predicate = table.new_read_builder().new_predicate_builder().equal('value', 'before')
             assert _read(table, predicate) == expected
-            assert not table.table_schema.fields[2].type.nullable
+            assert not table.fields[2].type.nullable
             if native:
                 assert is_native_writer(writer)
         finally:

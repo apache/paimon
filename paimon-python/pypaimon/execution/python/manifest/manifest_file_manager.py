@@ -252,6 +252,7 @@ class ManifestFileManager:
             buffer, early_entry_filter, partition_filter,
             self.partition_keys_fields)
 
+        file_schemas = {}
         physical_columns = {}
         for record, partition, prefix_filtered in records:
             if not prefix_filtered and early_entry_filter is not None:
@@ -279,10 +280,14 @@ class ManifestFileManager:
             )
 
             schema_id = file_dict['_SCHEMA_ID']
-            if schema_id == self.table.table_schema.id:
-                file_schema = self.table.table_schema
-            else:
-                file_schema = self.table.schema_manager.get_schema(schema_id)
+            if schema_id not in file_schemas:
+                schema = (self.table.table_schema if schema_id == self.table.table_schema.id
+                          else self.table.schema_manager.get_schema(schema_id))
+                # BinaryRow needs Python field types even when a Native table
+                # supplies the historical schema for a writer's manifest scan.
+                file_schemas[schema_id] = (schema if isinstance(schema, TableSchema)
+                                           else TableSchema.from_dict(schema.to_dict()))
+            file_schema = file_schemas[schema_id]
             if file_dict.get('_WRITE_COLS') is None and schema_id not in physical_columns:
                 physical_columns[schema_id] = [field.name for field in data_file_fields(file_schema)]
             fields = self._get_value_stats_fields(file_dict, file_schema)

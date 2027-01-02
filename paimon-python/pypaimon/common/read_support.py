@@ -17,18 +17,46 @@
 
 """Shared reader ownership, row selection and read options."""
 
-from typing import Optional
+from dataclasses import dataclass, fields
+from typing import List, Optional, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from pypaimon.common.predicate import Predicate
+    from pypaimon.common.read_projection import OutputProjection
+    from pypaimon.schema.data_types import DataField
+    from pypaimon.table.table import Table
 
 
 MAX_TOTAL_BLOB_WORKERS = 64
 
 
-def restore_state(obj, state):
-    """Restore both normal attributes and slots declared by reader subclasses."""
-    attributes, slots = state if isinstance(state, tuple) else (state, {})
-    vars(obj).update(attributes)
-    for name, value in slots.items():
-        setattr(obj, name, value)
+@dataclass(eq=False, repr=False, frozen=True)
+class ReadOptions:
+    """Portable inputs for worker reads. Runtime handles stay in the creating process."""
+
+    table: "Table"
+    predicate: Optional["Predicate"]
+    read_type: Optional[List["DataField"]]
+    include_row_kind: bool = False
+    output_projection: Optional["OutputProjection"] = None
+    limit: Optional[int] = None
+    update_read: bool = False
+
+    @property
+    def _read_options(self):
+        return self
+
+
+def managed_arrow_reader(read, splits, **options):
+    """Python streams also own their generator. Native Arrow streams own all resources."""
+    open_reader = getattr(read, '_to_managed_arrow_batch_reader', None) or read.to_arrow_batch_reader
+    return open_reader(splits, **options)
+
+
+def read_options(read):
+    """Capture constructor fields without copying the table or any process-local handles."""
+    options = read._read_options
+    return {field.name: getattr(options, field.name) for field in fields(ReadOptions)}
 
 
 def close_read_source(source, primary_error=None):
@@ -42,6 +70,12 @@ def close_read_source(source, primary_error=None):
         # failure: an explicit close must still surface its own cleanup error.
         if primary_error is None or isinstance(primary_error, GeneratorExit):
             raise
+
+
+def copy_reader(read, **changes):
+    options = read_options(read)
+    options.update(changes)
+    return options["table"]._read.reader_type(**options)
 
 
 def close_read_sources(*sources, primary_error=None):

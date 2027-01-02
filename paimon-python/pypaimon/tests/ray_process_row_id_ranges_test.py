@@ -139,7 +139,8 @@ class ProcessRowIdRangesTest(unittest.TestCase):
             SimpleNamespace(files=[SimpleNamespace(first_row_id=0, row_count=2), column]),
         ]
         batches = []
-        with mock.patch("pypaimon.read.table_scan.TableScan.plan", return_value=plan) as scan:
+        scan_type = type(self.catalog.get_table(target).new_read_builder().new_scan())
+        with mock.patch.object(scan_type, "plan", return_value=plan) as scan:
             process_row_id_ranges(target, self.catalog_options, rows_per_commit=1, processor=batches.append)
         scan.assert_called_once_with(all_files=True)
         self.assertEqual([[Range(0, 3)], [Range(4, 5)]], batches)

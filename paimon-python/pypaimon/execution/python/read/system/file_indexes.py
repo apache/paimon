@@ -31,10 +31,10 @@ from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.execution.python.read.system.files import _render_partition
 from pypaimon.utils.path import resolve_path, to_file_io_path
-from pypaimon.table.system.file_indexes_table import TABLE_TYPE
+from pypaimon.execution.python.read.system.definitions import FILE_INDEXES
 
 
-_FILE_FIELDS = TABLE_TYPE.fields[:3]  # partition, bucket and file_path
+_FILE_FIELDS = FILE_INDEXES.fields[:3]  # partition, bucket and file_path
 _FILE_NAMES = [field.name for field in _FILE_FIELDS]
 
 
@@ -73,7 +73,7 @@ def _file_predicate(predicate: Predicate) -> Optional[Predicate]:
 
 def build_rows(table, predicate) -> pyarrow.Table:
     file_filter = _file_predicate(predicate) if predicate is not None else None
-    schema = PyarrowFieldParser.from_paimon_schema(TABLE_TYPE.fields)
+    schema = PyarrowFieldParser.from_paimon_schema(FILE_INDEXES.fields)
     columns = {name: [] for name in schema.names}
     snapshot = table.resolve_snapshot()
     if snapshot is not None:

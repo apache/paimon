@@ -27,7 +27,7 @@ from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.execution.python.file_store_table import FileStoreTable
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
-from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
+from pypaimon.execution.common.search_builders import FullTextSearchBuilderImpl
 from pypaimon.execution.python.read.search.primary_key_full_text_read import PrimaryKeyFullTextRead
 from pypaimon.execution.python.read.search.primary_key_full_text_scan import PrimaryKeyFullTextScan
 from pypaimon.execution.python.read.search.primary_key_full_text_scan import (
@@ -48,7 +48,7 @@ from pypaimon.execution.python.read.search.primary_key_vector_scan import (
 )
 from pypaimon.table.source.primary_key_scored_result import (
     PrimaryKeyScoredResult, PrimaryKeySearchPosition)
-from pypaimon.table.source.vector_search_builder import VectorSearchBuilderImpl
+from pypaimon.execution.common.search_builders import VectorSearchBuilderImpl
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.table.source.split import DataSplit
 from pypaimon.table.row.generic_row import GenericRow

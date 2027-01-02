@@ -73,7 +73,7 @@ def search(frames, kind="vector", **options):
 
 def test_search_dataset_uses_compact_row_ranges(frames):
     dataset = search(frames).to_torch(streaming=False)
-    assert dataset.table_read.predicate is None
+    assert dataset.table_read._read_options.predicate is None
     assert len(dataset) == 2
     assert sorted(row["state"] for row in dataset) == [2, 5]
 

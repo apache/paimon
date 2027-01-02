@@ -138,7 +138,8 @@ def test_raw_worker_streams_nullable_batches_and_closes_reader(table, fail_read)
 
     source = batches()
     arrow = _ClosableArrowBatchReader.from_batches(schema, source)
-    table_read = SimpleNamespace(table=reader._table, _to_managed_arrow_batch_reader=Mock(return_value=arrow))
+    table_read = SimpleNamespace(_read_options=SimpleNamespace(table=reader._table),
+                                 to_arrow_batch_reader=Mock(return_value=arrow))
     context = (table_read, reader._vector_column, QUERIES, 1, "l2")
     if fail_read:
         with pytest.raises(RuntimeError, match="injected read failure"):
@@ -146,7 +147,7 @@ def test_raw_worker_streams_nullable_batches_and_closes_reader(table, fail_read)
     else:
         results = search_module._search_batch_raw_split(context, "split")
         assert [list(scores) for scores in results] == [[0]] * 3
-    table_read._to_managed_arrow_batch_reader.assert_called_once_with(["split"])
+    table_read.to_arrow_batch_reader.assert_called_once_with(["split"])
     assert closed == [True]
     assert source.gi_frame is None
 

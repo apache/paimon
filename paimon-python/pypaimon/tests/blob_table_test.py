@@ -4734,7 +4734,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         actual = pa.concat_tables([actual1, actual2, actual3]).sort_by('id')
         self.assertEqual(actual, expected)
 
-    def test_dedicated_format_writer_with_slice(self):
+    def test_dedicated_format_writer_with_row_position_slice(self):
         """Test DedicatedFormatWriter with mixed data types in blob column."""
 
         # Create schema with blob column
@@ -4751,8 +4751,8 @@ class DedicatedFormatWriterTest(unittest.TestCase):
                 'data-evolution.enabled': 'true'
             }
         )
-        self.catalog.create_table('test_db.with_slice_test', schema, False)
-        table = self.catalog.get_table('test_db.with_slice_test')
+        self.catalog.create_table('test_db.with_row_position_slice_test', schema, False)
+        table = self.catalog.get_table('test_db.with_row_position_slice_test')
 
         # Use proper table API to create writer
         write_builder = table.new_batch_write_builder()
@@ -4786,7 +4786,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
 
         # Read data back using table API
         read_builder = table.new_read_builder()
-        table_scan = read_builder.new_scan().with_slice(2, 4)
+        table_scan = read_builder.new_scan().with_row_position_slice(2, 4)
         table_read = read_builder.new_read()
         splits = table_scan.plan().splits()
         result = table_read.to_arrow(splits)
@@ -5857,7 +5857,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         table_read = read_builder.new_read()
 
         self.assertEqual(
-            [field.name for field in table_read.read_type],
+            [field.name for field in read_builder.read_type()],
             ['picture', 'id'])
         self.assertEqual(
             [field.name for field in table_read._execution._scan_read_type],

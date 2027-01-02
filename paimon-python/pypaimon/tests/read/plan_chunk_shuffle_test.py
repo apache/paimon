@@ -153,6 +153,8 @@ def _chunks(table, seed, chunk_size=3, shard=None, predicate=None, projection=No
             assert split_streaming(split)
         if native:
             assert is_native_split(split)
+            if projection == ['id']:
+                assert all(not f.file_name.endswith('.blob') for f in split.data_files())
             with patch(
                     'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                     side_effect=AssertionError('Python reader was used')):

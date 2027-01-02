@@ -25,7 +25,7 @@ class EpisodeReader(EpisodeVideos):
     def read_episode_spans(table, splits, predicate, names):
         from pypaimon_rust.data import lerobot_video_spans
         builder = table.new_read_builder().with_filter(predicate).with_projection(_control_columns(table) + list(names))
-        with builder.new_read()._to_managed_arrow_batch_reader(splits, parallelism=1) as batches:
+        with builder.new_read().to_arrow_batch_reader(splits, parallelism=1) as batches:
             for batch in batches:
                 try:
                     yield from lerobot_video_spans(batch, names)

@@ -37,9 +37,8 @@ from pypaimon.common.options import Options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.read.plan import Plan
 from pypaimon.table.source.query_auth_split import QueryAuthSplit
-from pypaimon.read.scan_request import ScanRequest
-from pypaimon.diagnostics.scan_stats import ScanStats
-from pypaimon.read.table_scan import TableScan
+from pypaimon.execution.python.read.scanner.file_scanner import ScanStats
+from pypaimon.execution.python.read.table_scan import PythonTableScan
 
 
 class _FakeField:
@@ -71,15 +70,13 @@ class _FakeSplit:
         return 100
 
 
-class _FakeScan(TableScan):
+class _FakeScan(PythonTableScan):
     def __init__(self, plan, auth_result=None):
-        from pypaimon.execution.python.read.table_scan import PythonTableScan
         self.table = SimpleNamespace(identifier=Identifier("db", "table"))
         self.table.options = None
-        self._request = ScanRequest()
-        self._execution = PythonTableScan(self)
-        self._execution._file_scanner = lambda request: SimpleNamespace(skip_level0=False, scan=lambda: plan)
-        self._execution._authorize = lambda all_columns, request: auth_result if all_columns else None
+        self._query_auth_fn = None
+        self._file_scanner = lambda request: SimpleNamespace(skip_level0=False, scan=lambda: plan)
+        self._authorize = lambda all_columns, request: auth_result if all_columns else None
 
 
 def _simple_filter_json(field_name="dept", value="eng"):

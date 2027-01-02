@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 
 import pyarrow as pa
 
+from pypaimon.common.read_support import managed_arrow_reader
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexColumnUpdateAction, GlobalIndexSearchMode
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.multimodal.lerobot.dataset import (
@@ -151,7 +152,7 @@ class _EpisodePlan:
             masks.update(schema.names)
         if masks:
             schema = pa.schema([field.with_nullable(True) if field.name in masks else field for field in schema])
-        self.schema = output_schema(schema, self.read.output_projection)
+        self.schema = output_schema(schema, self.read._read_options.output_projection)
         self.output_schema = pa.schema([self.schema.field(name) for name in self.columns] +
                                        [pa.field(name, _CLIP) for name in video_columns])
         if video_columns:
@@ -170,7 +171,7 @@ class _EpisodePlan:
         seen = RoaringBitmap64() if remaining is None else None
         if self.video_columns:
             videos = _episode_videos(self.frames, self.dataset_id, self.video_columns, self.columns, self.schema)
-        with self.read._to_managed_arrow_batch_reader(self.metadata_plan, parallelism=1) as reader:
+        with managed_arrow_reader(self.read, self.metadata_plan, parallelism=1) as reader:
             # Group small metadata batches only when looking up the corresponding frames.
             windows = (_metadata_windows(reader) if self.video_columns else
                        (pa.Table.from_batches([batch]) for batch in reader))

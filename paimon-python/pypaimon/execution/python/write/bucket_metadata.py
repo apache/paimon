@@ -31,29 +31,26 @@ def resolve_bucket_snapshot(table, base_snapshot_id=None):
     return snapshot
 
 
-def bucket_read_builder(table, partition, snapshot):
-    """Pin metadata lookup and partition selection without creating a scanner."""
-    from pypaimon.common.options.core_options import CoreOptions
+def live_bucket_files(table, partition, keep_stats=False):
+    """Restore writer state from all levels of the selected partition, without a SELECT."""
+    from pypaimon.execution.python.read.builder import PythonReadBuilder
 
-    scan_table = table.copy({CoreOptions.SCAN_SNAPSHOT_ID.key(): str(snapshot.id)})
-    read_builder = scan_table.new_read_builder()
-    if scan_table.partition_keys:
-        predicate_builder = read_builder.new_predicate_builder()
-        predicates = [
-            predicate_builder.is_null(key) if value is None
-            else predicate_builder.equal(key, value)
-            for key, value in zip(scan_table.partition_keys, partition)
-        ]
-        read_builder.with_filter(predicate_builder.and_predicates(predicates))
-    return read_builder
+    # A Python assigner may be restoring metadata from a Native table handle.
+    builder = PythonReadBuilder(table)
+    if table.partition_keys:
+        pb = builder.new_predicate_builder()
+        # Equality to NULL cannot locate the files whose sequence we restore.
+        builder.with_filter(pb.and_predicates([
+            pb.is_null(key) if value is None else pb.equal(key, value)
+            for key, value in zip(table.partition_keys, partition)
+        ]))
+    scanner = builder.new_scan()._file_scanner()
+    scanner.skip_level0 = False
+    return scanner.plan_files(keep_stats=keep_stats)
 
 
 def dynamic_bucket_data_buckets(table, partition, snapshot):
-    from pypaimon.execution.python.read.table_scan import PythonTableScan
+    from pypaimon.common.options.core_options import CoreOptions
 
-    read_builder = bucket_read_builder(table, partition, snapshot)
-    # This internal manifest lookup returns no rows and must include every
-    # live bucket, independently of a SELECT policy or level-zero read option.
-    scanner = PythonTableScan(read_builder.new_scan())._file_scanner()
-    scanner.skip_level0 = False
-    return {entry.bucket for entry in scanner.plan_files()}
+    pinned = table.copy({CoreOptions.SCAN_SNAPSHOT_ID.key(): str(snapshot.id)})
+    return {entry.bucket for entry in live_bucket_files(pinned, partition)}

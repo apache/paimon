@@ -18,7 +18,6 @@
 """Read entry points load only the selected execution backend."""
 
 import ast
-import importlib
 import subprocess
 import sys
 import textwrap
@@ -29,7 +28,6 @@ from unittest.mock import Mock, patch
 import pytest
 
 from pypaimon.common.options import CoreOptions
-from pypaimon.execution.native.read import table_read as native_read_api
 
 
 def _run(script):
@@ -50,7 +48,7 @@ def test_table_api_does_not_import_file_store_or_execution():
 
         assert Table is PublicTable
         assert 'pypaimon.execution.python.file_store_table' not in sys.modules
-        assert 'pypaimon.read.read_builder' not in sys.modules
+        assert 'pypaimon.execution.common.read' not in sys.modules
         assert 'pypaimon.execution.common.write' not in sys.modules
         assert not any(name.startswith('pypaimon.execution.') for name in sys.modules)
     """)
@@ -106,13 +104,7 @@ def test_read_scan_and_stream_preparation_do_not_import_python_execution():
         import pyarrow as pa
         from pypaimon import CatalogFactory, Schema
         from pypaimon_rust import Plan
-        from pypaimon.read.table_read import TableRead
-        from pypaimon.read.table_scan import TableScan
-        from pypaimon.read.stream_read_builder import StreamReadBuilder
-
-        from pypaimon.table import source
-        assert issubclass(TableRead, source.TableRead)
-        assert issubclass(TableScan, source.TableScan)
+        from pypaimon_rust import TableRead, TableScan
         with tempfile.TemporaryDirectory() as path:
             catalog = CatalogFactory.create({'warehouse': path})
             catalog.create_database('default', True)
@@ -127,18 +119,17 @@ def test_read_scan_and_stream_preparation_do_not_import_python_execution():
             assert list(builder.new_read().to_iterator(plan)) == []
             assert builder.explain().native_planned
             assert plan.splits() == []
-            scan = SimpleNamespace(plan=lambda *, all_files=False: Plan(7, []))
-            with patch('pypaimon.execution.native.read.create_scan', return_value=scan):
-                assert builder.new_scan().plan().snapshot_id() == 7
-                assert builder.new_scan().plan(all_files=True).snapshot_id() == 7
-                assert builder.new_scan().scan_with_stats()[0].snapshot_id() == 7
+            assert type(builder.new_scan()) is TableScan
+            assert type(builder.new_read()) is TableRead
+            assert not builder.new_scan().plan(all_files=True)
+            assert plan.stats().final_splits == 0
             reader = builder.new_read()
             assert reader.to_arrow([]).num_rows == 0
             batches = reader.to_arrow_batch_reader([])
             batches.close()
             assert list(reader.to_iterator([])) == []
             from pypaimon_rust import StreamTableScan
-            stream = StreamReadBuilder(table).new_streaming_scan()
+            stream = table.new_stream_read_builder().new_streaming_scan()
             assert isinstance(stream, StreamTableScan)
             stream.restore(8)
             assert stream.checkpoint() == 8
@@ -193,43 +184,19 @@ def test_python_read_entrypoints_do_not_import_native_execution():
 
 
 @pytest.mark.parametrize('failure', [False, True])
-def test_stream_failure_does_not_create_a_python_reader(failure):
-    import pyarrow as pa
-    from pypaimon.read.table_read import TableRead
-
-    schema = pa.schema([('id', pa.int32())])
-    closed = []
-
-    def batches():
-        try:
-            yield pa.record_batch([[1]], schema=schema)
-            if failure:
-                raise OSError('native stream failed')
-        finally:
-            closed.append(True)
-
-    read = TableRead.__new__(TableRead)
-    read.table = SimpleNamespace(options=SimpleNamespace())
-    read.limit = None
-    read.include_row_kind = False
-    read.predicate = None
-    read._deferred_blob_fields = set()
-
-    class Stream:
-        def __arrow_c_stream__(self, requested_schema=None):
-            return pa.RecordBatchReader.from_batches(schema, batches()).__arrow_c_stream__()
-
-    from pypaimon.execution.native import read as native_builder
-    read.table._read = native_builder
-    with patch.object(native_read_api, 'read_batches', return_value=Stream()), \
-            patch.dict(sys.modules, {'pypaimon.execution.python.read.table_read': None}):
-        reader = read.to_arrow_batch_reader([], parallelism=1)
-        assert reader.read_next_batch().to_pydict() == {'id': [1]}
+def test_stream_failure_does_not_create_a_python_reader(tmp_path, failure):
+    from pypaimon.tests.read_execution_protocol_test import _table
+    builder = _table(tmp_path, True).new_read_builder()
+    plan = builder.new_scan().plan()
+    if failure:
+        next(tmp_path.rglob('*.parquet')).unlink()
+    with patch.dict(sys.modules, {'pypaimon.execution.python.read.table_read': None}):
         if failure:
-            with pytest.raises(OSError, match='native stream failed'):
-                reader.read_next_batch()
-        reader.close()
-    assert closed == [True]
+            with pytest.raises((OSError, ValueError, RuntimeError), match='parquet'):
+                list(builder.new_read().to_iterator(plan))
+        else:
+            with builder.new_read().to_arrow_batch_reader(plan) as reader:
+                assert reader.read_next_batch().to_pydict() == {'id': [1, 2, 3]}
 
 
 def test_python_vector_executor_opens_the_python_reader_directly():
@@ -246,7 +213,6 @@ def test_python_vector_executor_opens_the_python_reader_directly():
 @pytest.mark.parametrize('close_error', [False, True])
 def test_python_materialization_closes_a_retained_batch_source(outcome, close_error):
     import pyarrow as pa
-    from pypaimon.read.table_read import TableRead
 
     schema = pa.schema([('id', pa.int32())])
     events = []
@@ -280,14 +246,8 @@ def test_python_materialization_closes_a_retained_batch_source(outcome, close_er
                 raise cleanup
 
     source = Source()
-    read = TableRead.__new__(TableRead)
-    from pypaimon.execution.python.file_store_table import PythonReadBuilder
-    read.table = SimpleNamespace(_read=PythonReadBuilder)
-    read.include_row_kind = False
-    read.output_projection = None
-    read.limit = None
-    from pypaimon.execution.python.read.table_read import PythonTableRead
-
+    from pypaimon.execution.python.read.table_read import PythonReader, PythonTableRead
+    read = PythonReader(SimpleNamespace(), None, [])
     execution = PythonTableRead.__new__(PythonTableRead)
     execution.limit = read.limit
     execution.include_row_kind = read.include_row_kind
@@ -319,21 +279,16 @@ def test_python_materialization_closes_a_retained_batch_source(outcome, close_er
     assert events == ['generator-closed']
 
 
-def test_row_conversion_keeps_its_failure_when_closing_batches_also_fails():
-    from pypaimon.read.table_read import TableRead
-    from pypaimon.schema.data_types import AtomicType, DataField
+def test_row_conversion_keeps_its_failure_when_closing_batches_also_fails(tmp_path):
+    from pypaimon.tests.read_execution_protocol_test import _table
 
     primary = ValueError('invalid native row batch')
     source = Mock(close=Mock(side_effect=OSError('secondary close failure')))
-    read = TableRead.__new__(TableRead)
-    read.table = SimpleNamespace(options=SimpleNamespace())
-    read.read_type = [DataField(0, 'id', AtomicType('INT'))]
-    read.output_projection = None
-    row_iterator = importlib.import_module('pypaimon.execution.native.read.row_iterator')
-    with patch.object(native_read_api, 'read_batches', return_value=source), \
-            patch.object(row_iterator, 'native_rows', side_effect=primary), \
+    read = _table(tmp_path, True).new_read_builder().new_read()
+    with patch.object(type(read), '_row_batches', return_value=source), \
+            patch('pypaimon.execution.native.read.row_iterator.native_rows', side_effect=primary), \
             patch.dict(sys.modules, {'pypaimon.execution.python.read.table_read': None}):
-        rows = native_read_api.read_rows(read, [object()])
+        rows = read.to_iterator([object()])
         with pytest.raises(ValueError) as caught:
             next(rows)
     assert caught.value is primary

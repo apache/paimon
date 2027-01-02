@@ -30,7 +30,7 @@ from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.execution.python.read.plan import Plan
 from pypaimon.table.source.query_auth_split import QueryAuthSplit
-from pypaimon.diagnostics.scan_stats import ScanStats
+from pypaimon.execution.python.read.scanner.file_scanner import ScanStats
 from pypaimon.table.source.split import DataSplit
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.generic_row import GenericRow
@@ -181,8 +181,8 @@ def test_overlapping_normal_anchors_with_different_ranges_are_rejected():
         PythonRowIdPlan(Plan([split], 7))
 
 
-def test_selecting_python_stats_does_not_invent_native_counters(captured):
-    assert captured.plan().stats().planning_counters is None
+def test_selection_copies_python_scan_stats(captured):
+    assert captured.plan().stats().entries_total == 17
     selected = captured.select(pa.array([10]))
-    assert selected.stats().planning_counters is None
+    assert selected.stats() == captured.plan().stats()
     assert selected.stats() is not captured.plan().stats()
