@@ -41,6 +41,8 @@ import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeCasts;
+import org.apache.paimon.types.DataTypeChecks;
+import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.ReassignFieldId;
 import org.apache.paimon.types.RowType;
@@ -107,6 +109,9 @@ import static org.apache.paimon.mergetree.compact.PartialUpdateMergeFunction.SEQ
 import static org.apache.paimon.schema.ColumnDirectiveUtils.applyAddColumnDirective;
 import static org.apache.paimon.schema.ColumnDirectiveUtils.parseAddColumnComment;
 import static org.apache.paimon.types.BlobType.isBlobFileField;
+import static org.apache.paimon.types.DataTypeFamily.BINARY_STRING;
+import static org.apache.paimon.types.DataTypeFamily.CHARACTER_STRING;
+import static org.apache.paimon.types.DataTypeFamily.TIMESTAMP;
 import static org.apache.paimon.utils.DefaultValueUtils.validateDefaultValue;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkState;
@@ -394,6 +399,9 @@ final class SchemaManagerUtils {
                                                     sourceRootType,
                                                     targetRootType,
                                                     !disableExplicitTypeCasting)
+                                            && (!disableExplicitTypeCasting
+                                                    || preservesTypeCapacity(
+                                                            sourceRootType, targetRootType))
                                             && CastExecutors.resolve(sourceRootType, targetRootType)
                                                     != null,
                                     String.format(
@@ -613,6 +621,24 @@ final class SchemaManagerUtils {
             default:
                 return target;
         }
+    }
+
+    // The implicit cast rules compare type roots, but a smaller target can truncate old values.
+    private static boolean preservesTypeCapacity(DataType source, DataType target) {
+        if ((source.is(CHARACTER_STRING) && target.is(CHARACTER_STRING))
+                || (source.is(BINARY_STRING) && target.is(BINARY_STRING))) {
+            return DataTypeChecks.getLength(source) <= DataTypeChecks.getLength(target);
+        }
+        if (source instanceof DecimalType && target instanceof DecimalType) {
+            DecimalType from = (DecimalType) source;
+            DecimalType to = (DecimalType) target;
+            return from.getScale() <= to.getScale()
+                    && from.getPrecision() - from.getScale() <= to.getPrecision() - to.getScale();
+        }
+        if (source.is(TIMESTAMP) && target.is(TIMESTAMP)) {
+            return DataTypeChecks.getPrecision(source) <= DataTypeChecks.getPrecision(target);
+        }
+        return true;
     }
 
     static void assertNullabilityChange(
