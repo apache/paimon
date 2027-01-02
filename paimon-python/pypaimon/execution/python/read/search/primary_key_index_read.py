@@ -26,12 +26,13 @@ from pypaimon.table.source.primary_key_scored_result import PrimaryKeySearchPosi
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 
 
-def search_indexed_candidates(table, plan, limit, evaluate):
+def search_indexed_candidates(table, plan, limit, evaluate, bitmaps_for_split=None):
     # Both readers complete the search in evaluate(). Consume each result
     # before constructing the next payload's bitmap.
     def candidates():
         for split in plan.splits():
-            for payload, source, include in _indexed_payloads(table, split):
+            bitmaps = bitmaps_for_split(plan, split) if bitmaps_for_split is not None else None
+            for payload, source, include in _indexed_payloads(table, split, bitmaps):
                 row_count = sum(file.row_count for file in source.source_files)
                 result = evaluate(row_count, payload, include).result()
                 yield from _localized_candidates(result, split, source, include)
@@ -74,7 +75,7 @@ def _localize(source_files, local_row_id):
     raise ValueError("Primary-key index returned out-of-range local row id %s." % local_row_id)
 
 
-def _indexed_payloads(table, split):
+def _indexed_payloads(table, split, bitmaps=None):
     """Yield each searchable index file, its source metadata and its row ID filter.
 
     Check row ranges and deletion counts before loading any deletion vectors.
@@ -102,8 +103,12 @@ def _indexed_payloads(table, split):
             for source in meta.source_files:
                 name = source.file_name
                 deletion = active.get(name)
-                if deletion is not None and deletion.cardinality != 0 and name not in deleted:
-                    deleted[name] = DeletionVector.read(table.file_io, deletion).bit_map()
+                if deletion is None or deletion.cardinality == 0 or name in deleted:
+                    continue
+                bitmap = bitmaps.get(deletion) if bitmaps else None
+                if bitmap is None:
+                    bitmap = DeletionVector.read(table.file_io, deletion).bit_map()
+                deleted[name] = bitmap
         # Express the filter in this payload's row ID space. None allows all rows.
         # An empty bitmap lets us skip the payload.
         include = _include_row_ids(split, meta.source_files, deleted, active_files=active)

@@ -26,11 +26,13 @@ from pypaimon.execution.python.read.search.primary_key_index_read import (
     _position_allowed, _top_k, search_indexed_candidates)
 from pypaimon.execution.python.read.search.primary_key_splits import _partition_bytes, _position_key
 from pypaimon.table.source.primary_key_scored_result import PrimaryKeyScoredResult, PrimaryKeySearchPosition
+from pypaimon.execution.python.read.search.primary_key_vector_scan import _PrefilteredPlan
 from pypaimon.execution.python.read.search.vector_search_read import DataEvolutionVectorRead
 from pypaimon.execution.python.read.search.vector_search_read import (
     _iter_arrow_scores)
 from pypaimon.table.source.split import DataSplit
 from pypaimon.table.source.indexed_split import IndexedSplit
+from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
 from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
 from pypaimon.execution.python.read.search.search_types import PrimaryKeyVectorScanPlan, PrimaryKeyVectorSearchSplit
 from pypaimon.execution.python.read.search.vector_search_split import IndexVectorSearchSplit
@@ -38,6 +40,8 @@ from pypaimon.execution.python.read.search.vector_search_split import IndexVecto
 
 class PrimaryKeyVectorRead(DataEvolutionVectorRead):
     """Search PK vector payloads and localize payload row ids to data files."""
+
+    _executor = None
 
     def _new_distributed_reader(self, executor):
         if type(self) is not PrimaryKeyVectorRead:
@@ -91,7 +95,8 @@ class PrimaryKeyVectorRead(DataEvolutionVectorRead):
         def evaluate(row_count, payload, include):
             return self._eval(0, row_count - 1, [payload], self._query_vector, indexed_limit, include)
 
-        return search_indexed_candidates(self._table, plan, indexed_limit, evaluate)
+        return search_indexed_candidates(
+            self._table, plan, indexed_limit, evaluate, bitmaps_for_split=_preloaded_bitmaps)
 
     def _prepare_exact_search(self, plan):
         if py_options.vector_index_search_mode(self._table.options) == GlobalIndexSearchMode.FAST:
@@ -100,7 +105,7 @@ class PrimaryKeyVectorRead(DataEvolutionVectorRead):
         # When all index searches were filtered out, validate the persisted
         # metrics across buckets only if there is a live row to score.
         need_metric = self._index_metric is None and any(s.payloads for s in plan.splits())
-        splits = _exact_search_splits(self._table, plan.splits(), need_metric)
+        splits = _exact_search_splits(self._table, plan, need_metric, local=self._executor is None)
         if not splits:
             return None
         if need_metric:
@@ -228,27 +233,35 @@ class PrimaryKeyVectorRead(DataEvolutionVectorRead):
                     pass
 
 
+def _preloaded_bitmaps(plan, split):
+    if isinstance(plan, _PrefilteredPlan) and plan.snapshot_id == split.data_split.snapshot_id == plan.snapshot().id:
+        return plan.preloaded
+    return {}
+
+
 @dataclass(frozen=True)
 class _ExactSearchSplit(PrimaryKeyVectorSearchSplit):
-    # Only the first live file can have a DV loaded during metric validation.
-    # Keep it local to this bucket and leave the captured plan untouched.
+    # Local pre-filter hits or the first live DV loaded during metric validation.
     preloaded: dict
 
 
-def _exact_search_splits(table, splits, check_live_rows):
+def _exact_search_splits(table, plan, check_live_rows, local):
     """Prune empty buckets and files for both local and distributed search."""
     result = []
-    for split in splits:
+    for split in plan.splits():
         if not split.uncovered_data_files:
             continue
+        # Do not ship the pre-filter cache with distributed bucket tasks.
+        bitmaps = _preloaded_bitmaps(plan, split) if local else {}
         names = []
         preloaded = {}
         for file, ranges, deletion in _raw_files(split):
-            # Probe only until the first live file. Leave all other bitmap
-            # reads to the local reader or the bucket worker.
-            if (check_live_rows and deletion is not None
+            bitmap = bitmaps.get(deletion)
+            vector = BitmapDeletionVector(bitmap) if bitmap is not None else None
+            if (vector is None and check_live_rows and deletion is not None
                     and (ranges is not None or deletion.cardinality is None)):
                 vector = DeletionVector.read(table.file_io, deletion)
+            if vector is not None:
                 if not _has_live_rows(file, ranges, vector):
                     continue
                 preloaded[file.file_name] = vector

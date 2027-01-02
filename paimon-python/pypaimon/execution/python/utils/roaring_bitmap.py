@@ -24,3 +24,13 @@ class RoaringBitmap(_RoaringBitmap):
     def __init__(self):
         from pyroaring import BitMap
         self._data = BitMap()
+
+    def estimated_size_in_bytes(self) -> int:
+        """Estimate the native memory retained by this decoded bitmap."""
+        stats = self._data.get_statistics()
+        payload = (stats["n_bytes_array_containers"] + stats["n_bytes_bitset_containers"]
+                   + stats["n_bytes_run_containers"])
+        # At equal payload size, sparse bitmaps used about 47.5 bytes per
+        # additional container in local measurements. Round up to 48 bytes for
+        # the container header, directory entry and allocation overhead.
+        return payload + 48 * stats["n_containers"]

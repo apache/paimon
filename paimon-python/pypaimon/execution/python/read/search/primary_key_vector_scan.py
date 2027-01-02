@@ -18,12 +18,14 @@
 
 from collections import namedtuple
 from copy import copy
-from functools import reduce
+from functools import partial, reduce
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
+from pypaimon.common.options.core_options import GlobalIndexSearchMode
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.execution.python.read.search.search_types import (PrimaryKeyVectorSearchSplit, PrimaryKeyVectorScanPlan)
@@ -41,6 +43,10 @@ from pypaimon.execution.python.read.search.global_index_live_row_filter import t
 from pypaimon.execution.python.read.search.vector_search_scan import VectorSearchScan
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.utils.range import Range
+from pypaimon.execution.python.utils.roaring_bitmap import RoaringBitmap
+
+
+_DV_CACHE_BYTES = 8 * 1024 * 1024
 
 
 class PrimaryKeyVectorScan(VectorSearchScan):
@@ -78,12 +84,32 @@ class PrimaryKeyVectorScan(VectorSearchScan):
             elif isinstance(split, DataSplit):
                 source_splits.append((split, {}))
 
-        if self._filter is not None:
-            source_splits = [
-                (split, _residual_row_ranges(
-                    scan_table, self._filter, split, ranges))
-                for split, ranges in source_splits
-            ]
+        preloaded = {}
+        remaining = _DV_CACHE_BYTES
+
+        def cache_bitmap(excluded_files, data_file, deletion, bitmap):
+            nonlocal remaining
+            if data_file.file_name in excluded_files or not _should_read_source(data_file):
+                return
+            # Only 32-bit bitmaps have a memory estimate. Read 64-bit DVs as usual.
+            if not isinstance(bitmap, RoaringBitmap):
+                return
+            if deletion.length is None or deletion in preloaded:
+                return
+            # The 1 KiB floor limits the number of tiny entries. Check it and
+            # the serialized length first to skip collecting Roaring statistics
+            # when the entry cannot fit.
+            size = max(1024, deletion.length)
+            if size > remaining:
+                return
+            # The copied key, original key's __dict__, cache dictionary and Python
+            # wrappers added about 420–440 bytes per entry in local measurements.
+            # Round up to 512 bytes to allow for allocation overhead.
+            size = max(size, 512 + bitmap.estimated_size_in_bytes())
+            if size <= remaining:
+                # Keep the original section as the key even if the split is edited.
+                preloaded[copy(deletion)] = bitmap
+                remaining -= size
 
         index_type = self._index_type
         if index_type is None:
@@ -94,12 +120,33 @@ class PrimaryKeyVectorScan(VectorSearchScan):
             snapshot,
             lambda entry: _matches(entry, self._vector_column.id, index_type,
                                    self._partition_filter))
-        return PrimaryKeyVectorScanPlan(
-            snapshot.id,
-            _bucket_splits(
-                source_splits, entries, snapshot.id,
-                allow_pruned_sources=self._filter is not None),
-            snapshot)
+        splits = _bucket_splits(
+            source_splits, entries, snapshot.id,
+            allow_pruned_sources=self._filter is not None)
+
+        if self._filter is not None:
+            # FAST still pre-filters uncovered files, but never searches them.
+            indexed_only = py_options.vector_index_search_mode(scan_table.options) == GlobalIndexSearchMode.FAST
+            for split in splits:
+                excluded_files = set(split.uncovered_data_files) if indexed_only else ()
+                split.row_ranges_by_file.update(_residual_row_ranges(
+                    scan_table, self._filter, split.data_split, split.row_ranges_by_file,
+                    on_matched_dv=partial(cache_bitmap, excluded_files)))
+        if preloaded:
+            return _PrefilteredPlan(snapshot, splits, preloaded)
+        return PrimaryKeyVectorScanPlan(snapshot.id, splits, snapshot)
+
+
+class _PrefilteredPlan(PrimaryKeyVectorScanPlan):
+    """Keep pre-filter bitmaps for local index and exact searches."""
+
+    def __init__(self, snapshot, splits, preloaded):
+        super().__init__(snapshot.id, splits, snapshot)
+        self.preloaded = preloaded
+
+    def __reduce__(self):
+        # Workers load their own DVs from the public plan.
+        return PrimaryKeyVectorScanPlan, (self.snapshot_id, self.splits(), self.snapshot())
 
 
 def _matches(entry, field_id, index_type, partition_filter):
@@ -304,7 +351,7 @@ def _live_positions(vector, selected):
     return type(deleted).remove_all(candidates, deleted)
 
 
-def _residual_row_ranges(table, predicate, split, candidate_ranges):
+def _residual_row_ranges(table, predicate, split, candidate_ranges, on_matched_dv=None):
     """Evaluate the residual predicate on physical rows before ANN search."""
     from pypaimon.execution.python.read.split_read import _PreloadedDeletionVectorSplit
     from pypaimon.common.predicate_utils import (
@@ -332,6 +379,7 @@ def _residual_row_ranges(table, predicate, split, candidate_ranges):
             if not selected:
                 continue
 
+        vector = None
         if deletion_file is not None and deletion_file.cardinality != 0:
             # Use the same deletion vector for the predicate reader and the
             # physical positions of the rows it returns, in file order.
@@ -366,6 +414,8 @@ def _residual_row_ranges(table, predicate, split, candidate_ranges):
         except StopIteration:
             pass
         result[data_file.file_name] = tuple(matched)
+        if on_matched_dv is not None and matched and vector is not None:
+            on_matched_dv(data_file, deletion_file, vector.bit_map())
     return result
 
 
