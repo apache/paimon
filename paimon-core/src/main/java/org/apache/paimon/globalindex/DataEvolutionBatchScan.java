@@ -78,6 +78,8 @@ public class DataEvolutionBatchScan implements DataTableScan {
     private Predicate filter;
     private TopN topN;
     private Long pushDownLimit;
+    private int parallelism = 1;
+    private boolean readsBlob = true;
     // set when part of the filter reaches the reader only, so limit/TopN must not prune ahead of it
     private boolean rowIdFilterDeferred;
     private RowRangeIndex pushedRowRangeIndex;
@@ -162,6 +164,7 @@ public class DataEvolutionBatchScan implements DataTableScan {
 
     @Override
     public InnerTableScan withReadType(@Nullable RowType readType) {
+        readsBlob = readType == null || !readType.getBlobFieldIndices().isEmpty();
         batchScan.withReadType(readType);
         return this;
     }
@@ -289,6 +292,12 @@ public class DataEvolutionBatchScan implements DataTableScan {
         return batchScan.topNPartitions(num, partitionFieldCount);
     }
 
+    /** Target reader parallelism for batch descriptor scans. */
+    public DataEvolutionBatchScan withParallelism(int parallelism) {
+        this.parallelism = parallelism;
+        return this;
+    }
+
     @Override
     public Plan plan() {
         return table.coreOptions()
@@ -336,19 +345,13 @@ public class DataEvolutionBatchScan implements DataTableScan {
 
         if (rowRangeIndex == null) {
             Plan plan = batchScan.plan();
-            int maxFiles =
-                    table.coreOptions()
-                            .toConfiguration()
-                            .get(CoreOptions.BLOB_DESCRIPTOR_SCAN_MAX_FILES);
-            if (maxFiles > 0
+            if (parallelism > 1
+                    && readsBlob
                     && table.coreOptions().blobAsDescriptor()
                     && !queryAuthEnabled()
                     && pushDownLimit == null
                     && topN == null) {
-                List<Split> splits = new ArrayList<>();
-                for (Split split : plan.splits()) {
-                    splits.addAll(BlobDescriptorSplitPlanner.split(split, maxFiles));
-                }
+                List<Split> splits = BlobDescriptorSplitPlanner.plan(plan.splits(), parallelism);
                 return () -> splits;
             }
             return plan;

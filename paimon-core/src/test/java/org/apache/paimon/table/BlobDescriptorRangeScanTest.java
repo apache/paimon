@@ -22,6 +22,7 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.data.BlobData;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.globalindex.DataEvolutionBatchScan;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
@@ -58,7 +59,7 @@ public class BlobDescriptorRangeScanTest extends DataEvolutionTestBase {
         BatchWriteBuilder writer = table.newBatchWriteBuilder();
         try (BatchTableWrite write = writer.newWrite();
                 BatchTableCommit commit = writer.newCommit()) {
-            for (int i = 0; i < 20; i++) {
+            for (int i = 0; i < 400; i++) {
                 write.write(
                         GenericRow.of(i, i % 4 == 0 ? null : new BlobData(new byte[] {(byte) i})));
             }
@@ -66,20 +67,20 @@ public class BlobDescriptorRangeScanTest extends DataEvolutionTestBase {
         }
         FileStoreTable descriptors =
                 table.copy(Collections.singletonMap(CoreOptions.BLOB_AS_DESCRIPTOR.key(), "true"));
-        List<String> expected = read(descriptors);
-        FileStoreTable ranged =
-                descriptors.copy(
-                        Collections.singletonMap(
-                                CoreOptions.BLOB_DESCRIPTOR_SCAN_MAX_FILES.key(), "3"));
-        TableScan.Plan plan = ranged.newReadBuilder().newScan().plan();
-        assertThat(plan.splits()).hasSizeGreaterThan(1).allMatch(s -> s instanceof IndexedSplit);
-        assertThat(read(ranged)).containsExactlyElementsOf(expected);
-        assertThat(expected).hasSize(20);
-        PredicateBuilder predicate = new PredicateBuilder(ranged.rowType());
-        ReadBuilder filtered = ranged.newReadBuilder().withFilter(predicate.greaterOrEqual(0, 10));
+        ReadBuilder builder = descriptors.newReadBuilder();
+        TableScan.Plan baselinePlan = builder.newScan().plan();
+        assertThat(baselinePlan.splits()).hasSize(1);
+        TableScan.Plan plan = parallelPlan(builder);
+        assertThat(plan.splits()).hasSize(2).allMatch(s -> s instanceof IndexedSplit);
+        List<String> expected = read(builder, baselinePlan);
+        assertThat(read(builder, plan)).containsExactlyElementsOf(expected);
+        assertThat(expected).hasSize(400);
+        PredicateBuilder predicate = new PredicateBuilder(descriptors.rowType());
+        ReadBuilder filtered =
+                descriptors.newReadBuilder().withFilter(predicate.greaterOrEqual(0, 10));
         List<Integer> ids = new ArrayList<>();
         try (RecordReader<InternalRow> reader =
-                filtered.newRead().createReader(filtered.newScan().plan())) {
+                filtered.newRead().createReader(parallelPlan(filtered))) {
             reader.forEachRemaining(row -> ids.add(row.getInt(0)));
         }
         Collections.sort(ids);
@@ -93,21 +94,22 @@ public class BlobDescriptorRangeScanTest extends DataEvolutionTestBase {
         }
         Collections.sort(baselineIds);
         assertThat(ids).containsExactlyElementsOf(baselineIds);
-        assertThat(ranged.newReadBuilder().withLimit(5).newScan().plan().splits())
+        assertThat(parallelPlan(descriptors.newReadBuilder().withLimit(5)).splits())
                 .noneMatch(s -> s instanceof IndexedSplit);
-        // The option is inert for ordinary payload reads.
-        FileStoreTable payloads =
-                table.copy(
-                        Collections.singletonMap(
-                                CoreOptions.BLOB_DESCRIPTOR_SCAN_MAX_FILES.key(), "3"));
-        assertThat(payloads.newReadBuilder().newScan().plan().splits()).hasSize(1);
+        assertThat(parallelPlan(table.newReadBuilder()).splits()).hasSize(1);
+        assertThat(
+                        parallelPlan(descriptors.newReadBuilder().withProjection(new int[] {0}))
+                                .splits())
+                .hasSize(1);
     }
 
-    private List<String> read(FileStoreTable table) throws Exception {
-        ReadBuilder builder = table.newReadBuilder();
+    private TableScan.Plan parallelPlan(ReadBuilder builder) {
+        return ((DataEvolutionBatchScan) builder.newScan()).withParallelism(2).plan();
+    }
+
+    private List<String> read(ReadBuilder builder, TableScan.Plan plan) throws Exception {
         List<String> result = new ArrayList<>();
-        try (RecordReader<InternalRow> reader =
-                builder.newRead().createReader(builder.newScan().plan())) {
+        try (RecordReader<InternalRow> reader = builder.newRead().createReader(plan)) {
             reader.forEachRemaining(
                     row ->
                             result.add(

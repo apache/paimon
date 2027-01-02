@@ -35,6 +35,24 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class BlobDescriptorSplitPlannerTest {
     @Test
+    void testOnlyUseIdleReaders() {
+        DataFileMeta[] files = new DataFileMeta[513];
+        files[0] = file("base.parquet", 0, 512);
+        for (int i = 1; i < files.length; i++) {
+            files[i] = file(i + ".blob", i - 1, 1);
+        }
+        DataSplit large = split(files);
+        List<Split> inputs = Arrays.asList(large, large);
+        assertThat(BlobDescriptorSplitPlanner.plan(inputs, 2)).isSameAs(inputs);
+        assertThat(BlobDescriptorSplitPlanner.plan(inputs, 4)).hasSize(4);
+        assertThat(BlobDescriptorSplitPlanner.plan(Collections.singletonList(large), 64))
+                .hasSize(4);
+        DataSplit small = split(Arrays.copyOf(files, 129));
+        assertThat(BlobDescriptorSplitPlanner.plan(Collections.singletonList(small), 8))
+                .containsExactly(small);
+    }
+
+    @Test
     void testRangesPreserveGapsAndPruneFiles() {
         DataFileMeta base = file("base.parquet", 100, 100);
         DataFileMeta a = file("a.blob", 110, 10);

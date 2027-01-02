@@ -32,12 +32,38 @@ import java.util.List;
 /** Bounded row-range splits for the single-normal-file descriptor scan layout. */
 class BlobDescriptorSplitPlanner {
 
+    // Bound repeated reads of the ordinary file for small groups.
+    private static final int MIN_FILES_PER_SPLIT = 128;
+
+    static List<Split> plan(List<Split> inputs, int parallelism) {
+        if (inputs.size() >= parallelism || inputs.isEmpty()) {
+            return inputs;
+        }
+
+        long files = 0;
+        for (Split input : inputs) {
+            if (input instanceof DataSplit) {
+                files += ((DataSplit) input).dataFiles().size() - 1;
+            }
+        }
+        // Each input already occupies one slot. Bound the additional splits by the idle slots.
+        int slots = parallelism - inputs.size() + 1;
+        int target = (int) Math.max(MIN_FILES_PER_SPLIT, (files + slots - 1) / slots);
+        List<Split> result = new ArrayList<>();
+        for (Split input : inputs) {
+            result.addAll(split(input, target));
+        }
+        return result;
+    }
+
     static List<Split> split(Split input, int maxFiles) {
         if (maxFiles <= 0 || !(input instanceof DataSplit)) {
             return Collections.singletonList(input);
         }
         DataSplit split = (DataSplit) input;
-        if (split.isStreaming() || split.deletionFiles().isPresent()) {
+        if (split.dataFiles().size() <= maxFiles + 1L
+                || split.isStreaming()
+                || split.deletionFiles().isPresent()) {
             return Collections.singletonList(input);
         }
         DataFileMeta normal = null;
