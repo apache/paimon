@@ -27,6 +27,7 @@ import unittest
 from contextlib import contextmanager
 from unittest.mock import Mock, patch
 
+from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon import CatalogFactory, Schema
@@ -113,6 +114,50 @@ class TableWriteTest(unittest.TestCase):
         self.assertEqual(actual.to_pylist(), expected)
         expected_schema = read_arrow_schema(Schema.from_pyarrow_schema(arrow_schema(pa.string())).fields)
         self.assertEqual(actual.schema.remove_metadata(), expected_schema)
+
+    @parameterized.expand([
+        (mode, writer, reader) for mode in ('append', 'primary')
+        for writer in ('python', 'native') for reader in ('python', 'native')])
+    def test_avro_map_roundtrip_between_engines(self, mode, writer, reader):
+        if 'native' in (writer, reader) and not native_runtime_available():
+            self.skipTest('pypaimon-rust not installed')
+        catalogs = {engine: CatalogFactory.create({
+            'warehouse': self.warehouse, 'native.enabled': engine == 'native'}) for engine in (writer, reader)}
+        by_name, by_id = pa.map_(pa.string(), pa.int64()), pa.map_(pa.int32(), pa.string())
+        arrow_schema = pa.schema([
+            pa.field('id', pa.int32(), nullable=False),
+            ('by_name', by_name),
+            ('by_id', by_id),
+            ('list', pa.list_(by_id)),
+            ('nested', pa.struct([('m', pa.map_(pa.string(), by_id))])),
+        ])
+        name = 'default.avro_map_{}_{}_{}'.format(mode, writer, reader)
+        options = {'file.format': 'avro', 'bucket': '1' if mode == 'primary' else '-1'}
+        catalogs[writer].create_table(name, Schema.from_pyarrow_schema(
+            arrow_schema, primary_keys=['id'] if mode == 'primary' else [], options=options), False)
+
+        first = [
+            {'id': 1, 'by_name': [('a', 1)], 'by_id': [(1, 'x'), (2, None)], 'list': [[(1, 'x')], None, []],
+             'nested': {'m': [('a', [(1, 'x')])]}},
+            {'id': 2, 'by_name': None, 'by_id': None, 'list': None, 'nested': None},
+            {'id': 3, 'by_name': [], 'by_id': [], 'list': [], 'nested': {'m': None}},
+        ]
+        second = [{'id': 1 if mode == 'primary' else 4, 'by_name': [('b', None)], 'by_id': [(3, 'y')],
+                   'list': [[(4, None)]], 'nested': {'m': [('b', None)]}}]
+        table = catalogs[writer].get_table(name)
+        for rows in (first, second):
+            builder = table.new_batch_write_builder()
+            write, commit = builder.new_write(), builder.new_commit()
+            try:
+                write.write_arrow(pa.Table.from_pylist(rows, schema=arrow_schema))
+                commit.commit(write.prepare_commit())
+            finally:
+                write.close()
+                commit.close()
+
+        expected = {row['id']: row for row in first + second}
+        actual = self._read_sorted(catalogs[reader].get_table(name), [('id', 'ascending')])
+        self.assertEqual(actual.to_pylist(), [expected[key] for key in sorted(expected)])
 
     @classmethod
     def setUpClass(cls):

@@ -484,6 +484,78 @@ class DataTypesTest(unittest.TestCase):
 
         self.assertEqual([row["values"] for row in rows], values)
 
+    @parameterized.expand([
+        ("string_key", pa.string(), pa.field("value", pa.int64()), {"type": "map", "values": ["null", "long"]}),
+        ("large_string_key", pa.large_string(), pa.field("value", pa.int64(), nullable=False),
+         {"type": "map", "values": "long"}),
+    ])
+    def test_avro_string_key_map_schema(self, _, key_type, value_field, expected):
+        self.assertEqual(PyarrowFieldParser.to_avro_type(pa.map_(key_type, value_field), "tags"), expected)
+
+    @parameterized.expand([
+        ("nullable", pa.field("value", pa.string()), ["null", "string"]),
+        ("required", pa.field("value", pa.string(), nullable=False), "string"),
+    ])
+    def test_avro_other_key_map_schema(self, _, value_field, value_type):
+        avro_type = PyarrowFieldParser.to_avro_type(pa.map_(pa.int32(), value_field), "tags")
+        self.assertEqual(avro_type["type"], "array")
+        self.assertEqual(avro_type["logicalType"], "map")
+        self.assertEqual(avro_type["items"]["name"], "record_tags")
+        self.assertEqual(avro_type["items"]["fields"],
+                         [{"name": "key", "type": "int"}, {"name": "value", "type": value_type}])
+
+    def test_avro_map_roundtrip(self):
+        import datetime
+        import os
+        import tempfile
+
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.read.reader.format_avro_reader import FormatAvroReader
+
+        by_name = pa.map_(pa.string(), pa.int32())
+        by_id = pa.map_(pa.int32(), pa.string())
+        ts = datetime.datetime(2024, 1, 2, 3, 4, 5)
+        table = pa.table({
+            # Entries named like the fields of an entry record.
+            "by_name": pa.array([[("key", 1), ("value", None)], None, []], by_name),
+            "by_id": pa.array([[(1, "a"), (1, "b"), (2, None)], None, []], by_id),
+            "times": pa.array([[(ts, ts)], None, []], pa.map_(pa.timestamp("ms"), pa.timestamp("us"))),
+            "list": pa.array([[[("a", 1)], None, []], None, []], pa.list_(by_name)),
+            # Sibling arrays of maps need entry records with different names.
+            "left": pa.array([[[(1, "a")], None, []], None, []], pa.list_(by_id)),
+            "right": pa.array([[[(1, 2)], None, []], None, []], pa.large_list(pa.map_(pa.int32(), pa.int32()))),
+            "row": pa.array([{"m": [("a", 1)], "n": [(1, "a")]}, None, {"m": None, "n": []}],
+                            pa.struct([("m", by_name), ("n", by_id)])),
+            "map_of_map": pa.array([[("a", [(1, "x")]), ("b", None)], None, [("c", [])]],
+                                   pa.map_(pa.string(), by_id)),
+            "map_of_row": pa.array([[(1, {"m": [("a", 1)]}), (2, None)], None, []],
+                                   pa.map_(pa.int32(), pa.struct([("m", by_name)]))),
+        })
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "data.avro")
+            LocalFileIO().write_avro(path, table)
+            reader = FormatAvroReader(LocalFileIO(), path, table.column_names,
+                                      PyarrowFieldParser.to_paimon_schema(table.schema), None)
+            try:
+                actual = reader.read_arrow_batch()
+            finally:
+                reader.close()
+        self.assertEqual(actual.to_pydict(), table.to_pydict())
+
+    def test_avro_map_rejects_duplicate_string_keys(self):
+        import os
+        import tempfile
+
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
+
+        values = [[[("a", 1), ("a", 2)]]]
+        table = pa.table({"values": pa.array(values, pa.list_(pa.map_(pa.string(), pa.int32())))})
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "data.avro")
+            with self.assertRaisesRegex(ValueError, "duplicate keys"):
+                LocalFileIO().write_avro(path, table)
+            self.assertFalse(os.path.exists(path))
+
     def test_avro_nested_timestamp_roundtrips_on_non_utc_host(self):
         # A naive TIMESTAMP(0) nested in a ROW or ARRAY must survive a write on
         # a non-UTC host. fastavro converts a naive datetime using the host
