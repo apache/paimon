@@ -83,11 +83,11 @@ CREATE TABLE video_frames (
 <TabItem value="python" label="PyPaimon">
 
 Use Python 3.10 or newer and a PyPaimon build matching this documentation version,
-including its `.video` format and decoding APIs. To run the complete walkthrough from
-a matching source checkout, install from the repository root before starting Python:
+including its `.video` format and decoding APIs. Install the package with the
+following extras before starting Python.
 
 ```shell
-python -m pip install -e './paimon-python[torch,video]'
+python -m pip install 'pypaimon[torch,video]>=2.2'
 ```
 
 This installs the PyTorch and video extras used by the decoding example below.

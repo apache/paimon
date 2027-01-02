@@ -16,8 +16,8 @@
 #  limitations under the License.
 ################################################################################
 
-# Orchestrate Java and PyPaimon packaging. Java signing and Nexus staging, plus
-# the signed ASF source archives, remain Release Manager responsibilities.
+# Orchestrate Java packaging. Java signing and Nexus staging, plus
+# the signed ASF source archive, remain Release Manager responsibilities.
 
 name: Release
 
@@ -40,10 +40,6 @@ jobs:
   validation:
     name: Validate release tag
     runs-on: ubuntu-latest
-    outputs:
-      release_version: ${{ steps.release.outputs.release_version }}
-      release_kind: ${{ steps.release.outputs.release_kind }}
-      rc_number: ${{ steps.release.outputs.rc_number }}
     steps:
       - uses: actions/checkout@v6
 
@@ -60,7 +56,6 @@ jobs:
           maven-version: 3.8.8
 
       - name: Validate tag against project version
-        id: release
         shell: bash
         run: |
           set -euo pipefail
@@ -76,15 +71,6 @@ jobs:
           )"
           if [[ -z "${release_version}" || "${release_version}" == *-SNAPSHOT ]]; then
             echo "Project release version is invalid: ${release_version:-missing}" >&2
-            exit 1
-          fi
-
-          python_release_version="$(
-            sed -n 's/^VERSION = "\(.*\)"/\1/p' \
-              paimon-python/pypaimon/_version.py
-          )"
-          if [[ "${python_release_version}" != "${release_version}" ]]; then
-            echo "PyPaimon version ${python_release_version:-missing} does not match Paimon ${release_version}" >&2
             exit 1
           fi
 
@@ -106,38 +92,14 @@ jobs:
             exit 1
           fi
 
-          echo "release_version=${release_version}" >> "${GITHUB_OUTPUT}"
-          echo "release_kind=${release_kind}" >> "${GITHUB_OUTPUT}"
-          echo "rc_number=${rc_number}" >> "${GITHUB_OUTPUT}"
-
           echo "Validated ${release_kind} tag ${GITHUB_REF_NAME}"
           java -version
           mvn -version
 
   java:
     name: Java packages
+    needs: validation
     if: >-
       startsWith(github.ref, 'refs/tags/') &&
       contains(github.ref_name, '-rc')
     uses: ./.github/workflows/release-java.yml
-
-  python-package:
-    name: PyPaimon package
-    needs: validation
-    uses: ./.github/workflows/release-python.yml
-    with:
-      release_version: ${{ needs.validation.outputs.release_version }}
-
-  python-publish:
-    name: PyPaimon publish
-    needs: [validation, python-package]
-    if: >-
-      needs.validation.result == 'success' &&
-      startsWith(github.ref, 'refs/tags/') &&
-      needs.python-package.result == 'success'
-    uses: ./.github/workflows/release-python-publish.yml
-    with:
-      release_version: ${{ needs.validation.outputs.release_version }}
-    secrets:
-      TEST_PYPI_API_TOKEN: ${{ secrets.TEST_PYPI_API_TOKEN }}
-      PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}

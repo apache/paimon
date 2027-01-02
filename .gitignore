@@ -9,7 +9,6 @@
 *.iml
 *.ipr
 *.iws
-paimon-python/.idea/
 # VS Code
 .vscode/
 # Eclipse
@@ -36,10 +35,8 @@ metastore_db/
 
 ### Python ###
 *.pyc
-paimon-python/build/
-paimon-python/dist/
-paimon-python/*.egg-info/
-paimon-python/dev/log
+# PyPaimon is checked out separately for cross-language tests.
+/paimon-python/
 paimon-spark/paimon-spark-ut/PaimonLambdaFunctionfunction_test.java
 
 ### Misc ###

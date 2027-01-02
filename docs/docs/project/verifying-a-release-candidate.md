@@ -24,9 +24,8 @@ under the License.
 
 # Verifying a Release Candidate
 
-Verify a release candidate independently before voting. The signed Paimon and
-PyPaimon source archives are the release. Maven, TestPyPI, and GitHub Actions
-checks supplement source verification but do not replace it.
+Verify the signed Apache Paimon source archive independently before voting.
+Maven and GitHub Actions checks supplement source verification.
 
 Report only the checks, platforms, and tool versions that you actually used.
 For roles and artifact relationships, see the [release overview](./releases.md).
@@ -39,13 +38,11 @@ Keep notes for the [vote report](#report-your-vote).
 | Check | Evidence to record |
 | --- | --- |
 | [Collect inputs](#collect-the-candidate-inputs) | Version, RC number, source URLs, tag, commit, workflow, and staging URLs |
-| [Verify signatures and checksums](#verify-signatures-and-checksums) | Signing-key fingerprint and successful checks for both archives |
+| [Verify signatures and checksums](#verify-signatures-and-checksums) | Signing-key fingerprint and successful archive checks |
 | [Verify Git provenance](#verify-git-provenance) | Signed tag resolves to the announced commit |
-| [Inspect archives](#inspect-the-source-archives) | Expected source contents, versions, licenses, and legal reports |
+| [Inspect the archive](#inspect-the-source-archive) | Expected source contents, versions, licenses, and legal reports |
 | [Build Java from source](#build-java-from-the-source-archive) | JDK, Maven, platform, build scope, and test or smoke-test result |
 | [Inspect Java staging](#verify-the-java-staging-repository) | Closed repository, complete artifacts, and representative runtime checks |
-| [Build and test PyPaimon](#build-and-test-pypaimon-from-source) | Python versions, package contents, and actual test results |
-| [Check TestPyPI](#verify-the-testpypi-candidate) | Exact RC installation and representative read/write result |
 | [Review workflow evidence](#review-github-actions-evidence) | Matching provenance, package manifests, and successful packaging lanes |
 
 For a binding `+1`, download all signed source packages, verify them, compile
@@ -64,36 +61,30 @@ RC_TAG="release-${PAIMON_VERSION}-rc${RC_NUMBER}"
 
 PAIMON_RC_DIR="paimon-${PAIMON_VERSION}-rc${RC_NUMBER}"
 PAIMON_ARCHIVE="apache-paimon-${PAIMON_VERSION}-src.tgz"
-PYPAIMON_RC_DIR="pypaimon-${PAIMON_VERSION}-rc${RC_NUMBER}"
-PYPAIMON_ARCHIVE="pypaimon-${PAIMON_VERSION}.tar.gz"
 ```
 
-Download the candidates from ASF dist dev, not from a third-party mirror:
+Download the candidate directly from ASF dist dev.
 
 ```shell
 curl -O "https://dist.apache.org/repos/dist/dev/paimon/${PAIMON_RC_DIR}/${PAIMON_ARCHIVE}"
 curl -O "https://dist.apache.org/repos/dist/dev/paimon/${PAIMON_RC_DIR}/${PAIMON_ARCHIVE}.asc"
 curl -O "https://dist.apache.org/repos/dist/dev/paimon/${PAIMON_RC_DIR}/${PAIMON_ARCHIVE}.sha512"
 
-curl -O "https://dist.apache.org/repos/dist/dev/paimon/${PYPAIMON_RC_DIR}/${PYPAIMON_ARCHIVE}"
-curl -O "https://dist.apache.org/repos/dist/dev/paimon/${PYPAIMON_RC_DIR}/${PYPAIMON_ARCHIVE}.asc"
-curl -O "https://dist.apache.org/repos/dist/dev/paimon/${PYPAIMON_RC_DIR}/${PYPAIMON_ARCHIVE}.sha512"
 
 curl -O https://downloads.apache.org/paimon/KEYS
 ```
 
-Keep the workflow run URL, announced commit SHA, Java Nexus staging URL, and
-TestPyPI URL beside these files. All of them must identify this RC.
+Keep the workflow URL, announced commit SHA, and Java Nexus staging URL
+beside these files. All of them must identify this RC.
 
 ## Verify signatures and checksums
 
 ```shell
 gpg --import KEYS
 gpg --verify "${PAIMON_ARCHIVE}.asc" "${PAIMON_ARCHIVE}"
-gpg --verify "${PYPAIMON_ARCHIVE}.asc" "${PYPAIMON_ARCHIVE}"
 ```
 
-Confirm that both signatures are good and that the full signing-key fingerprint
+Confirm that the signature is good and that the full signing-key fingerprint
 belongs to the RM and appears in the downloaded `KEYS` file. Also inspect the
 exact key or subkey that produced each signature:
 
@@ -112,14 +103,12 @@ On Linux:
 
 ```shell
 sha512sum -c "${PAIMON_ARCHIVE}.sha512"
-sha512sum -c "${PYPAIMON_ARCHIVE}.sha512"
 ```
 
 On macOS:
 
 ```shell
 shasum -a 512 -c "${PAIMON_ARCHIVE}.sha512"
-shasum -a 512 -c "${PYPAIMON_ARCHIVE}.sha512"
 ```
 
 ## Verify Git provenance
@@ -138,16 +127,15 @@ release branch. The release branch may advance after the RC is tagged and does
 not need to remain equal to the RC commit; verify the immutable tag and candidate
 artifacts announced for the vote.
 
-## Inspect the source archives
+## Inspect the source archive
 
-List the archives before extracting them:
+List the archive before extracting it.
 
 ```shell
 tar tzf "${PAIMON_ARCHIVE}" | sed -n '1,100p'
-tar tzf "${PYPAIMON_ARCHIVE}" | sed -n '1,100p'
 
 # Use Python as well because macOS tar hides AppleDouble (._*) entries.
-python3 - "${PAIMON_ARCHIVE}" "${PYPAIMON_ARCHIVE}" <<'PY'
+python3 - "${PAIMON_ARCHIVE}" <<'PY'
 import sys
 import tarfile
 
@@ -179,8 +167,6 @@ Check at least the following:
 
 - The Paimon archive has exactly one top-level directory named
   `paimon-PAIMON_VERSION`.
-- The PyPaimon archive has exactly one top-level directory named
-  `pypaimon-PAIMON_VERSION`.
 - `LICENSE`, `NOTICE`, README files, build files, dependency declarations, and
   required source files are present and correct.
 - No Git metadata, IDE state, credentials, Maven `target` directories, Python
@@ -189,8 +175,6 @@ Check at least the following:
 - All bundled third-party material is compatible with the Apache License 2.0
   and is recorded in `LICENSE` or `NOTICE` where required.
 - Maven POMs use `PAIMON_VERSION` without `-SNAPSHOT`.
-- `paimon-python/pypaimon/_version.py` and PyPaimon package metadata use
-  `PAIMON_VERSION` without `.dev`.
 
 Extract the Paimon candidate:
 
@@ -198,25 +182,15 @@ Extract the Paimon candidate:
 tar xzf "${PAIMON_ARCHIVE}"
 ```
 
-Run the repository licensing checks. The PyPaimon checker temporarily extracts
-its source package and removes that temporary directory when it finishes:
+Run the repository licensing check.
 
 ```shell
 cd "paimon-${PAIMON_VERSION}"
 mvn -N -ntp -DskipTests apache-rat:check
 cd ..
-
-SOURCE_PACKAGE="${PYPAIMON_ARCHIVE}" \
-  "./paimon-${PAIMON_VERSION}/paimon-python/dev/check-licensing.sh"
 ```
 
-Review the generated reports rather than relying only on the exit codes.
-After the licensing check, extract a fresh PyPaimon source tree for the build
-and test steps below:
-
-```shell
-tar xzf "${PYPAIMON_ARCHIVE}"
-```
+Review the generated report for missing or unexpected files.
 
 ## Build Java from the source archive
 
@@ -317,70 +291,6 @@ Run this against at least one representative JAR from each lane. Also check
 that Java 8 artifacts can be loaded by a JDK 8 runtime; class-file inspection
 alone does not detect every use of a newer JDK API.
 
-## Build and test PyPaimon from source
-
-First build the official PyPaimon source candidate in an isolated environment:
-
-```shell
-python3 -m venv pypaimon-rc-venv
-. pypaimon-rc-venv/bin/activate
-python -m pip install --upgrade pip
-
-cd "pypaimon-${PAIMON_VERSION}"
-python -m pip install --group build
-python -m build
-python -m pip install "dist/pypaimon-${PAIMON_VERSION}"*.whl
-python -c "import pypaimon; print('PyPaimon import OK')"
-cd ..
-```
-
-Inspect the generated sdist and wheel. They must contain the expected Python
-sources, `LICENSE`, `NOTICE`, README, and package metadata, with no tests,
-caches, credentials, or unrelated build output.
-
-This guide covers a combined Paimon and PyPaimon release. The complete Python
-test suite for the PyPaimon candidate is supplied in the signed Paimon source
-archive; the PyPaimon source distribution must not be used by itself for an
-independent release. Run the tests from
-`paimon-PAIMON_VERSION/paimon-python` on as many supported Python versions as
-your environment allows. Use the Python matrix in the candidate's
-`.github/workflows/ci-python.yml` to select relevant versions rather
-than assuming that a matrix from another release applies:
-
-```shell
-(
-  cd "paimon-${PAIMON_VERSION}/paimon-python"
-  python -m pip install -e . --group dev
-  python -m pytest pypaimon/tests -v
-)
-```
-
-Some optional integration tests need additional services or packages. Record
-which tests ran, skipped, or failed.
-
-For Python 3.6/3.7, install a compatible `tomli`, run `python dev/install.py legacy`,
-and use `bash dev/lint-python.sh -i pytest` to select the supported core test subset.
-The complete dev group is intended for a modern Python environment.
-
-## Verify the TestPyPI candidate
-
-Install the exact RC version in a new environment:
-
-```shell
-python3 -m venv pypaimon-testpypi-venv
-. pypaimon-testpypi-venv/bin/activate
-python -m pip install \
-  --index-url https://test.pypi.org/simple/ \
-  --extra-index-url https://pypi.org/simple/ \
-  "pypaimon==${PAIMON_VERSION}rc${RC_NUMBER}"
-python -c "import pypaimon; print('TestPyPI package OK')"
-```
-
-Check the available files, package metadata, Python requirement, dependencies,
-license files, and a representative read/write operation. The RC suffix is the
-only intended version change from the final PyPaimon source candidate; any
-source-code difference is a release blocker.
-
 ## Review GitHub Actions evidence
 
 Open the workflow run linked in the vote email and confirm:
@@ -396,9 +306,7 @@ Open the workflow run linked in the vote email and confirm:
 - each lane's deploy-enabled expected-project inventory matches its POMs, main
   JARs, and source JARs in the combined repository, with Javadoc JARs retained
   where Maven produces them;
-- the Python packaging and Python publishing job results are clearly recorded;
-- the logs show the expected JDK and Python versions;
-- the TestPyPI version equals the version in the vote email;
+- the logs show the expected JDK versions,
 - no later rerun silently replaced a failed lane with artifacts from another
   commit.
 
@@ -420,13 +328,11 @@ binding, and list the checks you completed.
 
 Verified:
 - signed RC tag and announced commit SHA
-- Paimon and PyPaimon GPG signatures, RSA signing-key policy, and SHA-512 checksums
+- Paimon GPG signature, RSA signing-key policy, and SHA-512 checksum
 - LICENSE, NOTICE, source-only archive contents, and release versions
 - Paimon source build/test scope on <OS/ARCH>, JDK <version>, Maven <version>
 - Java staging repository and representative class-file targets
-- PyPaimon source build/tests on Python <versions>
-- TestPyPI installation and smoke test
-- GitHub Actions run provenance, Java package manifests, and Python artifacts
+- GitHub Actions run provenance and Java package manifests
 ```
 
 For a `-1`, describe the failure precisely enough for the RM to reproduce it.

@@ -18,11 +18,9 @@
 
 import os
 from pathlib import Path
-import re
 import shlex
 import subprocess
 import unittest
-import xml.etree.ElementTree as ET
 
 from plan import SUITES
 
@@ -103,18 +101,6 @@ class MavenCommandsTest(unittest.TestCase):
                                 env=dict(os.environ, CI_DRY_RUN='true'), capture_output=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b'Unknown CI suite', result.stderr)
-
-    def test_python_build_selects_runnable_modules_not_just_aggregator_poms(self):
-        root = SCRIPT.resolve().parents[2]
-        workflow = (root / '.github/workflows/ci-python.yml').read_text()
-        modules = set(re.search(r'-pl ([^\s]+) -am', workflow).group(1).split(','))
-        self.assertTrue({'paimon-core', 'paimon-lance', 'paimon-lumina',
-                         'paimon-vortex/paimon-vortex-format', 'paimon-full-text',
-                         'paimon-vector'}.issubset(modules))
-        for module in modules:
-            pom = ET.parse(root / module / 'pom.xml').getroot()
-            packaging = pom.findtext('{http://maven.apache.org/POM/4.0.0}packaging', 'jar')
-            self.assertNotEqual(packaging, 'pom', module)
 
 
 if __name__ == '__main__':
