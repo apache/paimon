@@ -601,7 +601,7 @@ class FileStoreWrite:
         from pypaimon.execution.python.common.table_options import MergeEngine
 
         return (
-            self.table.is_primary_key_table
+            bool(getattr(self.table, 'is_primary_key_table', False))
             and self.options.get(py_options.MERGE_ENGINE) == MergeEngine.AGGREGATE
             and py_options.aggregation_remove_record_on_delete(self.options)
             and bool(py_options.sequence_field(self.options))
@@ -710,13 +710,15 @@ class FileStoreWrite:
         previous = None
         expected = self._runtime_total_buckets.get(partition, self.options.get(CoreOptions.BUCKET))
         restore_table = self._sequence_read_table()
-        restored_snap = getattr(restore_table, '_read_snapshot', None)
-        if restored_snap is None:
-            restored_snap = restore_table.resolve_snapshot()
         seq_fields = (
             py_options.sequence_field(self.options)
             if self._tracks_delete_sequence_ranges() else []
         )
+        restored_snap = None
+        if seq_fields:
+            restored_snap = getattr(restore_table, '_read_snapshot', None)
+            if restored_snap is None and hasattr(restore_table, 'resolve_snapshot'):
+                restored_snap = restore_table.resolve_snapshot()
         delete_intervals_by_bucket = {}
         unbounded_delete_buckets = set()
         for entry in live_bucket_files(
@@ -739,13 +741,14 @@ class FileStoreWrite:
                         delete_intervals_by_bucket.setdefault(
                             entry.bucket, []
                         ).append(seq_range)
-        delete_ranges = {b: None for b in unbounded_delete_buckets}
-        for b, ivals in delete_intervals_by_bucket.items():
-            delete_ranges[b] = merge_seq_intervals(ivals)
-        self._bucket_delete_seq_ranges[partition] = delete_ranges
-        self._delete_range_snapshot_ids[partition] = (
-            restored_snap.id if restored_snap is not None else 0
-        )
+        if hasattr(self, '_bucket_delete_seq_ranges'):
+            delete_ranges = {b: None for b in unbounded_delete_buckets}
+            for b, ivals in delete_intervals_by_bucket.items():
+                delete_ranges[b] = merge_seq_intervals(ivals)
+            self._bucket_delete_seq_ranges[partition] = delete_ranges
+            self._delete_range_snapshot_ids[partition] = (
+                restored_snap.id if restored_snap is not None else 0
+            )
         self._previous_total_buckets[partition] = previous
         return max_seq_numbers
 

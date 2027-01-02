@@ -46,7 +46,9 @@ def live_bucket_files(table, partition, keep_stats=False):
         ]))
     scanner = builder.new_scan()._file_scanner()
     scanner.skip_level0 = False
-    return scanner.plan_files(keep_stats=keep_stats)
+    if keep_stats:
+        return scanner.plan_files(keep_stats=True)
+    return scanner.plan_files()
 
 
 def dynamic_bucket_data_buckets(table, partition, snapshot):
