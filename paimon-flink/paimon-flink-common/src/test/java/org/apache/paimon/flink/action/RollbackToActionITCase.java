@@ -168,6 +168,47 @@ public class RollbackToActionITCase extends ActionITCaseBase {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"action", "action_job"})
+    public void rollbackToTagWithNumericNameTest(String invoker) throws Exception {
+        FileStoreTable table =
+                createFileStoreTable(
+                        ROW_TYPE,
+                        Collections.emptyList(),
+                        Collections.singletonList("k"),
+                        Collections.emptyList(),
+                        Collections.emptyMap());
+        StreamWriteBuilder writeBuilder = table.newStreamWriteBuilder().withCommitUser(commitUser);
+        write = writeBuilder.newWrite();
+        commit = writeBuilder.newCommit();
+
+        writeData(rowData(1L, BinaryString.fromString("Hi")));
+        writeData(rowData(2L, BinaryString.fromString("Apache")));
+        writeData(rowData(2L, BinaryString.fromString("Paimon")));
+
+        // e.g. a daily tag created with 'tag.period-formatter' = 'without_dashes'
+        table.createTag("20240101", 2);
+
+        createAction(
+                        RollbackToAction.class,
+                        "rollback_to",
+                        "--warehouse",
+                        warehouse,
+                        "--database",
+                        database,
+                        "--table",
+                        tableName,
+                        "--version",
+                        "20240101",
+                        "--force_start_flink_job",
+                        Boolean.toString(invoker.equals("action_job")))
+                .run();
+
+        testBatchRead(
+                "SELECT * FROM `" + tableName + "`",
+                Arrays.asList(Row.of(1L, "Hi"), Row.of(2L, "Apache")));
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"action", "action_job", "procedure_named", "procedure_indexed"})
     public void rollbackToTimestampTest(String invoker) throws Exception {
         FileStoreTable table =

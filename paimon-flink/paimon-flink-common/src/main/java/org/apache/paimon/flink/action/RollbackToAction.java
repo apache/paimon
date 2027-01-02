@@ -49,7 +49,9 @@ public class RollbackToAction extends TableActionBase implements LocalAction {
             throw new IllegalArgumentException("Unknown table: " + identifier);
         }
 
-        if (version.chars().allMatch(Character::isDigit)) {
+        // a tag may be named like a snapshot ID, e.g. a daily tag '20240101'
+        if (version.chars().allMatch(Character::isDigit)
+                && !((DataTable) table).tagManager().tagExists(version)) {
             table.rollbackTo(Long.parseLong(version));
         } else {
             table.rollbackTo(version);
