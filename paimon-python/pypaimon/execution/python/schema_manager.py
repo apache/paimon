@@ -19,6 +19,8 @@ import re
 from collections import Counter
 from typing import List, Optional, Union
 
+import pyarrow
+
 from pypaimon.branch.branch_manager import BranchManager
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.catalog.catalog_exception import (ColumnAlreadyExistException,
@@ -35,7 +37,8 @@ from pypaimon.execution.python.schema.column_directive_utils import (
 from pypaimon.execution.python.schema.data_type_casts import can_execute_cast, supports_cast
 from pypaimon.execution.python.schema.nested_types import contains_type
 from pypaimon.schema.data_types import (ArrayType, AtomicInteger, AtomicType, DataField,
-                                        DataType, MapType, MultisetType, RowType,
+                                        DataType, MapType, MultisetType,
+                                        PyarrowFieldParser, RowType,
                                         VectorType, is_decimal256,
                                         is_array_blob_type, is_blob_file_field,
                                         is_blob_file_type, is_blob_type,
@@ -958,6 +961,25 @@ def _apply_move(fields: List[DataField], new_field: Optional[DataField], move):
         raise ValueError(f"Unsupported move type: {move.type}")
 
 
+def _validate_add_column_type(field_names: List[str], data_type: DataType):
+    """Reject types that would leave the table unreadable or unwritable once they are stored."""
+    from pypaimon.schema.data_types import DataTypeParser
+
+    def scale_exceeds_precision(nested_type):
+        if not isinstance(nested_type, AtomicType):
+            return False
+        arrow_type = PyarrowFieldParser.from_paimon_type(nested_type)
+        return pyarrow.types.is_decimal(arrow_type) and arrow_type.scale > arrow_type.precision
+
+    try:
+        # Check the type as it will be loaded from the schema file.
+        stored_type = DataTypeParser.parse_data_type(data_type.to_dict())
+        if contains_type(stored_type, scale_exceeds_precision):
+            raise ValueError("DECIMAL scale must not exceed its precision")
+    except Exception as e:
+        raise ValueError(f"Cannot add column {'.'.join(field_names)} with type {data_type}: {e}") from e
+
+
 def _handle_add_column(
     change: AddColumn,
     new_fields: List[DataField],
@@ -986,6 +1008,7 @@ def _handle_add_column(
             )
         data_type = converted.type
         comment = converted.comment
+    _validate_add_column_type(change.field_names, data_type)
 
     new_field = DataField(field_id, field_name, data_type, comment)
 
