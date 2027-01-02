@@ -18,7 +18,10 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const {convertMarkdown} = require('./sync-rust-docs');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const {convertMarkdown, syncRustDocs} = require('./sync-rust-docs');
 
 test('extracts the heading after the license and routes edits upstream', () => {
   const source = '<!-- license -->\r\n\r\n# Creating a Release\r\n';
@@ -55,4 +58,42 @@ test('uses the current site version and the Docusaurus SQL anchor', () => {
   assert.ok(page.includes('[Go](../go-binding.md)'));
   const sql = convertMarkdown('# SQL\n[DDL](#drop-temporary-table-drop-temporary-view)', 'sql.md');
   assert.ok(sql.includes('[DDL](#drop-temporary-table--drop-temporary-view)'));
+});
+
+test('imports the PyPaimon sidebar, MDX and images at their original public paths', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'paimon-docs-'));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const source = path.join(dir, 'source');
+  const site = path.join(dir, 'site');
+  const write = (name, contents) => {
+    const file = path.join(source, name);
+    fs.mkdirSync(path.dirname(file), {recursive: true});
+    fs.writeFileSync(file, contents);
+  };
+  const read = name => fs.readFileSync(path.join(site, name), 'utf8');
+  const mdx = 'title: Reading\n---\n\nimport Tabs from "@theme/Tabs";\n\n<Tabs />\n';
+  const sidebar = '{"type":"category","label":"PyPaimon","items":["pypaimon/reading"]}';
+  write('src/index.md', '# Rust\n');
+  write('pypaimon/pages/index.md', '# PyPaimon\n');
+  write('pypaimon/pages/reading.mdx', '---\n' + mdx);
+  write('pypaimon/sidebar.json', sidebar);
+  write('static/img/pypaimon/overview.svg', '<svg/>');
+  write('static/img/lerobot-data-model.svg', '<svg id="lerobot"/>');
+
+  syncRustDocs(source, site);
+  assert.equal(read('docs/pypaimon/sidebar.json'), sidebar);
+  assert.equal(read('docs/pypaimon/reading.mdx'),
+    '---\ncustom_edit_url: https://github.com/apache/paimon-rust/edit/main/docs/pypaimon/pages/reading.mdx\n' + mdx);
+  assert.ok(read('docs/pypaimon/index.md').endsWith('---\n# PyPaimon\n'));
+  assert.equal(read('static/img/pypaimon/overview.svg'), '<svg/>');
+  assert.equal(read('static/img/lerobot-data-model.svg'), '<svg id="lerobot"/>');
+
+  fs.unlinkSync(path.join(source, 'pypaimon/pages/reading.mdx'));
+  write('pypaimon/sidebar.json', '{"items":["pypaimon/index"]}');
+  syncRustDocs(source, site);
+  assert.ok(!fs.existsSync(path.join(site, 'docs/pypaimon/reading.mdx')));
+
+  fs.unlinkSync(path.join(site, 'docs/pypaimon/.generated'));
+  assert.throws(() => syncRustDocs(source, site), /Refusing to replace/);
+  assert.ok(read('docs/pypaimon/index.md').includes('# PyPaimon'));
 });

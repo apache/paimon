@@ -4,3 +4,6 @@ build/
 .cache-loader/
 package-lock.json
 /docs/rust/
+/docs/pypaimon/
+/static/img/pypaimon/
+/static/img/lerobot-data-model.svg

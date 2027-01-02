@@ -6,7 +6,7 @@ This directory contains the source for the Apache Paimon documentation site, bui
 
 - Node.js >= 18
 - Yarn (`npm install -g yarn`)
-- Git for the first download of the Paimon Rust guides
+- Git to fetch the Paimon Rust and PyPaimon guides
 
 ## Quick Start
 
@@ -33,30 +33,41 @@ yarn build
 yarn serve
 ```
 
-## Paimon Rust guides
+## PyPaimon and Paimon Rust guides
 
-`yarn start` and `yarn build` import `docs/src/` from the revision of
-[apache/paimon-rust](https://github.com/apache/paimon-rust) pinned in
-`scripts/sync-rust-docs.js`. The first run fetches the documentation with Git.
-Later runs reuse the copy in `node_modules/.cache/paimon-rust/`.
+Edit both sections in [apache/paimon-rust](https://github.com/apache/paimon-rust/tree/main/docs).
+`yarn start` and `yarn build` generate the site files from one checkout.
+The public paths stay under `/docs/<version>/pypaimon/` and `/docs/<version>/rust/`.
 
-Edit Rust guides in the Rust repository. To preview a local checkout, run
-the following from this directory.
+| Content | Source in paimon-rust |
+| --- | --- |
+| PyPaimon Markdown and MDX | `docs/pypaimon/pages/` |
+| PyPaimon navigation | `docs/pypaimon/sidebar.json` |
+| PyPaimon diagrams | `docs/static/img/` |
+| Rust guides | `docs/src/` |
+
+For a new PyPaimon page, update the page and the sidebar in the same Rust PR.
+For a new Rust guide, also update `sidebars.js` and the descriptions in
+`scripts/sync-rust-docs.js` here. The generated directories are ignored by Git.
+To preview an unpublished change, run these commands in this directory.
 
 ```bash
 PAIMON_RUST_DIR=/path/to/paimon-rust yarn start
-# After editing the Rust sources, refresh the generated files in another terminal.
+# After editing, refresh the generated files in another terminal.
 PAIMON_RUST_DIR=/path/to/paimon-rust yarn sync:rust
 ```
 
-To pick up upstream changes, update the documentation revision and run
-`yarn build`. For new pages, add a sidebar entry in `sidebars.js` and
-a description in the import script. Review the generated pages under
-`/docs/master/rust/`. Each branch keeps its own pin so rebuilding older
-releases uses the same Rust content.
+### Version selection
 
-The generated `docs/rust/` directory is ignored by Git. PyPaimon guides
-remain in `docs/pypaimon/` and are edited here as before.
+The master site resolves the Rust `main` branch on every build. Downloads are
+cached by commit under `node_modules/.cache/paimon-rust/`. A local checkout
+specified with `PAIMON_RUST_DIR` takes precedence and needs no network access
+for the import.
+
+When cutting a release, set `releaseRevision` in `scripts/sync-rust-docs.js`
+to the corresponding full Rust commit SHA. Release builds use that snapshot
+for both sections, even if Rust `main` changes. Run `yarn build` without
+`PAIMON_RUST_DIR` to verify the pin.
 
 ## Project Structure
 
