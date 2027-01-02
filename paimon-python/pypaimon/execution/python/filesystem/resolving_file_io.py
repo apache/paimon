@@ -16,6 +16,7 @@
 # under the License.
 
 from collections import defaultdict
+from shutil import SameFileError
 from typing import Dict, List
 from urllib.parse import urlparse
 
@@ -23,6 +24,7 @@ from pypaimon.common.file_io import FileIO
 from pypaimon.common.options import Options
 from pypaimon.execution.python.common.options import CatalogOptions
 from pypaimon.common.uri_reader import UriReaderFactory
+from pypaimon.common.uri_utils import local_path
 from pypaimon.execution.python.file_io import PythonFileIO
 
 
@@ -79,6 +81,36 @@ class ResolvingFileIO(PythonFileIO):
 
     def list_status(self, path: str):
         return self._get_fileio(path).list_status(path)
+
+    def copy_files(self, source_directory: str, target_directory: str, overwrite: bool = False):
+        if not self._try_copy_local_files_to_uri(source_directory, target_directory, overwrite, self.copy_file):
+            return super().copy_files(source_directory, target_directory, overwrite)
+
+    def _try_copy_local_files_to_uri(self, source_directory, target_directory, overwrite, copy_file) -> bool:
+        if not isinstance(target_directory, str) or not target_directory.lower().startswith("file:"):
+            return False
+
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
+        source = self._get_fileio(source_directory)
+        if not isinstance(source, LocalFileIO) or not source._is_plain_local:
+            return False
+
+        def copy_child(src, dst, overwrite):
+            target = local_path(dst)
+            # A path containing ".." may only refer to an existing file after mkdir.
+            if not target.parent.exists():
+                target.parent.mkdir(parents=True, exist_ok=True)
+            # Opening the output stream would truncate the input before it is read.
+            if overwrite:
+                try:
+                    if target.samefile(src):
+                        raise SameFileError(f"{src!r} and {dst!r} are the same file")
+                except FileNotFoundError:
+                    pass
+            copy_file(src, dst, overwrite)
+
+        source._copy_files_to_uri(source_directory, target_directory, overwrite, copy_child)
+        return True
 
     def exists(self, path: str) -> bool:
         return self._get_fileio(path).exists(path)
