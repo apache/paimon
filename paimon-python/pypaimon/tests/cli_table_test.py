@@ -2256,6 +2256,39 @@ class CliTableTest(unittest.TestCase):
         field_names = [f.name for f in table.table_schema.fields]
         self.assertIn('email', field_names)
 
+    def test_cli_table_alter_add_decimal_synonym_column(self):
+        from pypaimon.schema.data_types import AtomicType, PyarrowFieldParser
+        from pypaimon.schema.schema_change import SchemaChange
+
+        self._use_python_metadata()
+        name = 'test_db.alter_add_decimal_synonym'
+        id_schema = pa.schema([('id', pa.int32())])
+        self.catalog.create_table(name, Schema.from_pyarrow_schema(id_schema), False)
+
+        def write(data):
+            builder = self.catalog.get_table(name).new_batch_write_builder()
+            writer = builder.new_write()
+            writer.write_arrow(data)
+            builder.new_commit().commit(writer.prepare_commit())
+            writer.close()
+
+        write(pa.table({'id': [1]}, schema=id_schema))
+        self._run_table_command_success('alter', name, 'add-column', '-n', 'price', '-t', 'numeric(10,2)')
+        # A schema file can also contain the synonym itself.
+        self.catalog.alter_table(name, [SchemaChange.add_column('total', AtomicType('DEC(12, 3)'))], False)
+
+        table = self.catalog.get_table(name)
+        self.assertEqual(['INT', 'DECIMAL(10, 2)', 'DECIMAL(12, 3)'], [str(f.type) for f in table.fields])
+        write(pa.table({'id': [2], 'price': [Decimal('1.25')], 'total': [Decimal('2.125')]},
+                       schema=PyarrowFieldParser.from_paimon_schema(table.fields)))
+
+        read_builder = self.catalog.get_table(name).new_read_builder()
+        rows = read_builder.new_read().to_arrow(read_builder.new_scan().plan().splits()).to_pylist()
+        self.assertEqual([
+            {'id': 1, 'price': None, 'total': None},
+            {'id': 2, 'price': Decimal('1.25'), 'total': Decimal('2.125')},
+        ], sorted(rows, key=lambda row: row['id']))
+
     def test_cli_table_alter_drop_column(self):
         """Test table alter drop-column via CLI."""
         # Create test table
