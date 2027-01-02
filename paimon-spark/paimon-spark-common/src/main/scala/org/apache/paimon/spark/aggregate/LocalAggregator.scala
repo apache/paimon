@@ -30,7 +30,7 @@ import org.apache.paimon.utils.ProjectedRow
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.JoinedRow
 import org.apache.spark.sql.connector.expressions.NamedReference
-import org.apache.spark.sql.connector.expressions.aggregate.{Aggregation, CountStar, Max, Min}
+import org.apache.spark.sql.connector.expressions.aggregate.{Aggregation, Count, CountStar, Max, Min}
 import org.apache.spark.sql.execution.datasources.v2.V2ColumnUtils
 import org.apache.spark.sql.types.{DataType, StructField, StructType}
 
@@ -54,6 +54,12 @@ class LocalAggregator(table: FileStoreTable) {
     aggFuncEvaluatorGetter = () =>
       aggregation.aggregateExpressions().map {
         case _: CountStar => new CountStarEvaluator()
+        case count: Count
+            if !count.isDistinct && V2ColumnUtils.extractV2Column(count.column).isDefined =>
+          CountEvaluator(
+            V2ColumnUtils.extractV2Column(count.column).get,
+            rowType,
+            simpleStatsEvolutions)
         case min: Min if V2ColumnUtils.extractV2Column(min.column).isDefined =>
           val fieldName = V2ColumnUtils.extractV2Column(min.column).get
           MinEvaluator(

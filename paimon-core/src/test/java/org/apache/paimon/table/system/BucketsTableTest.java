@@ -18,6 +18,7 @@
 
 package org.apache.paimon.table.system;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
@@ -25,6 +26,7 @@ import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.options.ExpireConfig;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
@@ -54,6 +56,7 @@ import java.util.List;
 import static org.apache.paimon.catalog.Identifier.SYSTEM_TABLE_SPLITTER;
 import static org.apache.paimon.table.system.BucketsTable.BUCKETS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Unit tests for {@link BucketsTable}. */
 public class BucketsTableTest extends TableTestBase {
@@ -91,6 +94,49 @@ public class BucketsTableTest extends TableTestBase {
                 .containsExactlyInAnyOrder(
                         GenericRow.of(BinaryString.fromString("{1}"), 0, 2L, 2L),
                         GenericRow.of(BinaryString.fromString("{2}"), 0, 2L, 2L));
+    }
+
+    @Test
+    public void testBucketsAtSnapshot() throws Exception {
+        Table first =
+                bucketsTable.copy(
+                        Collections.singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key(), "1"));
+
+        assertThat(read(first, new int[] {0, 1, 2, 4}))
+                .containsExactlyInAnyOrder(
+                        GenericRow.of(BinaryString.fromString("{1}"), 0, 1L, 1L),
+                        GenericRow.of(BinaryString.fromString("{2}"), 0, 1L, 1L));
+    }
+
+    @Test
+    public void testBucketsAtTagWithFilter() throws Exception {
+        FileStoreTable table = getTable(identifier("MyTable"));
+        table.createTag("first", 1L);
+        table.newExpireSnapshots()
+                .config(ExpireConfig.builder().snapshotRetainMax(1).snapshotRetainMin(1).build())
+                .expire();
+        assertThat(table.snapshotManager().snapshotExists(1L)).isFalse();
+
+        Table tagged =
+                bucketsTable.copy(
+                        Collections.singletonMap(CoreOptions.SCAN_TAG_NAME.key(), "first"));
+        Predicate filter =
+                new PredicateBuilder(BucketsTable.TABLE_TYPE)
+                        .equal(0, BinaryString.fromString("{2}"));
+
+        assertThat(readWithFilter(tagged, filter, new int[] {2, 4}))
+                .containsExactly(GenericRow.of(1L, 1L));
+    }
+
+    @Test
+    public void testBucketsAtMissingSnapshot() {
+        Table missing =
+                bucketsTable.copy(
+                        Collections.singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key(), "99"));
+
+        assertThatThrownBy(() -> read(missing, new int[] {2}))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("snapshotId 99");
     }
 
     @Test

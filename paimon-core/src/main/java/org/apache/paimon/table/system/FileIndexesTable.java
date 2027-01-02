@@ -190,14 +190,9 @@ public class FileIndexesTable implements ReadonlyTable {
                 return Collections::emptyList;
             }
 
-            return () ->
-                    snapshotReader.partitions().stream()
-                            .map(
-                                    partition ->
-                                            // Keep file inventory planning aligned with FilesTable.
-                                            new FilesTable.FilesSplit(
-                                                    partition, bucketPredicate, null))
-                            .collect(Collectors.toList());
+            List<Split> splits =
+                    FilesTable.planFileMetadata(storeTable, snapshotReader, bucketPredicate, null);
+            return () -> splits;
         }
     }
 

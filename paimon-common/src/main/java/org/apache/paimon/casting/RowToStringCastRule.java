@@ -25,6 +25,7 @@ import org.apache.paimon.types.DataTypeFamily;
 import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VarCharType;
+import org.apache.paimon.utils.BinaryStringUtils;
 import org.apache.paimon.utils.InternalRowUtils;
 
 /** {@link DataTypeRoot#ROW} to {@link DataTypeFamily#CHARACTER_STRING} cast rule. */
@@ -42,6 +43,7 @@ public class RowToStringCastRule extends AbstractCastRule<InternalRow, BinaryStr
 
     @Override
     public CastExecutor<InternalRow, BinaryString> create(DataType inputType, DataType targetType) {
+        boolean padOrTrim = !targetType.equalsIgnoreNullable(VarCharType.STRING_TYPE);
         RowType rowType = (RowType) inputType;
         int fieldCount = rowType.getFieldCount();
         InternalRow.FieldGetter[] fieldGetters = new InternalRow.FieldGetter[fieldCount];
@@ -67,7 +69,8 @@ public class RowToStringCastRule extends AbstractCastRule<InternalRow, BinaryStr
                 }
             }
             sb.append("}");
-            return BinaryString.fromString(sb.toString());
+            BinaryString result = BinaryString.fromString(sb.toString());
+            return padOrTrim ? BinaryStringUtils.toCharacterString(result, targetType) : result;
         };
     }
 }

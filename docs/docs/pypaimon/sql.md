@@ -25,17 +25,13 @@ under the License.
 
 # SQL Query
 
-PyPaimon supports executing SQL queries on Paimon tables, powered by [pypaimon-rust](https://github.com/apache/paimon-rust/tree/main/bindings/python) and [DataFusion](https://datafusion.apache.org/).
+Query Paimon tables with `SQLContext` or the `paimon sql` command. Both use
+[Apache DataFusion](https://datafusion.apache.org/) through the Rust backend.
 
 ## Installation
 
-SQL queries require Python 3.10 or newer and the SQL extra:
-
-```shell
-pip install 'pypaimon[sql]'
-```
-
-This installs the Rust bindings and DataFusion dependencies used by SQL queries.
+Follow the [installation guide](./installation) for Python 3.10 or newer.
+The base PyPaimon package includes SQL support.
 
 ## Usage
 
@@ -44,7 +40,7 @@ Create a `SQLContext`, register one or more catalogs with their options, and run
 ### Basic Query
 
 ```python
-from pypaimon_rust.datafusion import SQLContext
+from pypaimon import SQLContext
 import pyarrow as pa
 
 ctx = SQLContext()
@@ -60,12 +56,6 @@ print(table)
 # Convert to Pandas DataFrame
 df = table.to_pandas()
 print(df)
-```
-
-`SQLContext` can also be imported from `pypaimon`:
-
-```python
-from pypaimon import SQLContext
 ```
 
 ### Table Reference Format
@@ -134,11 +124,8 @@ For the DataFusion query syntax (JOINs, aggregations, subqueries, CTEs, window f
 
 ## SQL Command
 
-Execute SQL queries on Paimon tables directly from the command line. This feature is powered by pypaimon-rust and DataFusion.
-
-Install the [SQL extra](#installation) and configure `paimon.yaml` as shown in
-[CLI basic usage](./cli#basic-usage). Use database-qualified table names unless
-you have explicitly selected a default database.
+Configure `paimon.yaml` as shown in [CLI basic usage](./cli#basic-usage).
+Use database-qualified table names unless you have selected a default database.
 
 ### One-Shot Query
 
@@ -196,7 +183,7 @@ Output:
  / ____/ /_/ / / / / / / / /_/ / / / /
 /_/    \__,_/_/_/ /_/ /_/\____/_/ /_/
 
-  Powered by pypaimon-rust + DataFusion
+  Powered by PyPaimon + DataFusion
   Type 'help' for usage, 'exit' to quit.
 
 paimon> SHOW DATABASES;

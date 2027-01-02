@@ -27,12 +27,16 @@ import org.apache.paimon.index.pk.PrimaryKeyIndexSourceFile;
 import org.apache.paimon.index.pk.PrimaryKeyIndexSourceMeta;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileSource;
+import org.apache.paimon.predicate.VectorDistanceRange;
 import org.apache.paimon.stats.SimpleStats;
 import org.apache.paimon.utils.Range;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -40,6 +44,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -49,6 +54,7 @@ import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /** Tests for {@link PrimaryKeyVectorBucketSearch}. */
@@ -208,16 +214,20 @@ class PrimaryKeyVectorBucketSearchTest {
     void testSeparatesAnnAndExactFallbackWithoutRescanningCoveredFiles() throws Exception {
         DataFileMeta data1 = dataFile("data-1");
         DataFileMeta data2 = dataFile("data-2");
+        DataFileMeta deleted = dataFile("deleted");
         IndexFileMeta ann = segment("ann", data1);
         PkVectorBucketIndexState state =
                 new PkVectorBucketIndexState(7, "test-vector-ann", Collections.singletonList(ann));
         PkVectorDataFileReader.Factory readerFactory = mock(PkVectorDataFileReader.Factory.class);
         PkVectorDataFileReader reader1 = reader(new float[][] {{5, 0}, {6, 0}});
         PkVectorDataFileReader reader2 = reader(new float[][] {{1, 0}, {3, 0}});
+        PkVectorDataFileReader deletedReader = reader(new float[][] {{0, 0}, {1, 0}});
         when(readerFactory.create(data1)).thenReturn(reader1);
         when(readerFactory.create(data2)).thenReturn(reader2);
+        when(readerFactory.create(deleted)).thenReturn(deletedReader);
         PkVectorAnnSegmentSearcher annSearcher = mock(PkVectorAnnSegmentSearcher.class);
-        Map<String, DeletionVector> deletionVectors = Collections.emptyMap();
+        Map<String, DeletionVector> deletionVectors =
+                Collections.singletonMap(deleted.fileName(), deletes(0, 1));
         Map<String, String> searchOptions = Collections.singletonMap("nprobes", "8");
         when(annSearcher.searchAsync(
                         org.mockito.ArgumentMatchers.eq(ann),
@@ -226,7 +236,8 @@ class PrimaryKeyVectorBucketSearchTest {
                         org.mockito.ArgumentMatchers.eq(2),
                         org.mockito.ArgumentMatchers.eq(deletionVectors),
                         org.mockito.ArgumentMatchers.eq(
-                                new java.util.HashSet<>(Arrays.asList("data-1", "data-2"))),
+                                new java.util.HashSet<>(
+                                        Arrays.asList("data-1", "data-2", "deleted"))),
                         org.mockito.ArgumentMatchers.eq(Collections.emptyMap()),
                         org.mockito.ArgumentMatchers.eq(searchOptions)))
                 .thenReturn(
@@ -243,7 +254,7 @@ class PrimaryKeyVectorBucketSearchTest {
                                 GlobalIndexSearchMode.FULL)
                         .search(
                                 state,
-                                Arrays.asList(data1, data2),
+                                Arrays.asList(data1, data2, deleted),
                                 deletionVectors,
                                 new float[] {0, 0},
                                 2,
@@ -264,6 +275,7 @@ class PrimaryKeyVectorBucketSearchTest {
                         org.assertj.core.groups.Tuple.tuple("data-2", 0L, 1F),
                         org.assertj.core.groups.Tuple.tuple("data-2", 1L, 9F));
         verify(readerFactory, never()).create(data1);
+        verify(readerFactory, never()).create(deleted);
     }
 
     @Test
@@ -318,10 +330,8 @@ class PrimaryKeyVectorBucketSearchTest {
         PkVectorDataFileReader reader2 = reader(new float[][] {{1, 0}, null});
         when(readerFactory.create(data1)).thenReturn(reader1);
         when(readerFactory.create(data2)).thenReturn(reader2);
-        BitmapDeletionVector data1Deletes = new BitmapDeletionVector();
-        data1Deletes.delete(0);
-        Map<String, DeletionVector> deletionVectors = new HashMap<>();
-        deletionVectors.put("data-1", data1Deletes);
+        Map<String, DeletionVector> deletionVectors =
+                Collections.singletonMap("data-1", deletes(0));
         Map<String, List<Range>> rowRangesByFile = new HashMap<>();
         rowRangesByFile.put("data-1", Collections.singletonList(new Range(1, 1)));
         rowRangesByFile.put("data-2", Collections.singletonList(new Range(1, 1)));
@@ -349,6 +359,84 @@ class PrimaryKeyVectorBucketSearchTest {
                         PkVectorSearchResult::rowPosition,
                         PkVectorSearchResult::distance)
                 .containsExactly(org.assertj.core.groups.Tuple.tuple("data-1", 1L, 4F));
+    }
+
+    @ParameterizedTest
+    @EnumSource(names = {"FULL", "DETAIL"})
+    void testSkipsFilesWithoutLiveRowsBeforeSchedulingExactSearch(GlobalIndexSearchMode mode)
+            throws Exception {
+        DataFileMeta deleted = dataFile("deleted");
+        DataFileMeta filtered = dataFile("filtered");
+        DataFileMeta selected = dataFile("selected", 4);
+        Map<String, DeletionVector> deletionVectors = new HashMap<>();
+        deletionVectors.put(deleted.fileName(), deletes(0, 1));
+        deletionVectors.put(selected.fileName(), deletes(0, 2, 3));
+        Map<String, List<Range>> ranges = new HashMap<>();
+        ranges.put(filtered.fileName(), Collections.emptyList());
+        ranges.put(selected.fileName(), Arrays.asList(new Range(0, 0), new Range(2, 3)));
+        PkVectorDataFileReader.Factory readerFactory = mock(PkVectorDataFileReader.Factory.class);
+        Executor executor = mock(Executor.class);
+        PrimaryKeyVectorBucketSearch search =
+                new PrimaryKeyVectorBucketSearch(
+                        readerFactory, null, Collections.emptyMap(), "l2", mode);
+
+        CompletableFuture<List<PrimaryKeyVectorBucketSearch.Result>> future =
+                search.searchBatchAsync(
+                        new PkVectorBucketIndexState(7, "test-vector-ann", Collections.emptyList()),
+                        Arrays.asList(deleted, filtered, selected),
+                        deletionVectors,
+                        ranges,
+                        new float[][] {{0, 0}, {3, 0}},
+                        1,
+                        1,
+                        executor);
+
+        verifyNoInteractions(executor, readerFactory);
+        assertThat(future.get(5, TimeUnit.SECONDS))
+                .hasSize(2)
+                .allSatisfy(result -> assertThat(result.exactCandidates()).isEmpty());
+    }
+
+    @Test
+    void testRangeSearchKeepsLiveRowsAtInclusiveEndpoints() throws Exception {
+        DataFileMeta deleted = dataFile("deleted");
+        DataFileMeta partial = dataFile("partial", 4);
+        Map<String, DeletionVector> deletionVectors = new HashMap<>();
+        deletionVectors.put(deleted.fileName(), deletes(0));
+        deletionVectors.put(partial.fileName(), deletes(0, 2));
+        Map<String, List<Range>> ranges = new HashMap<>();
+        ranges.put(deleted.fileName(), Collections.singletonList(new Range(0, 0)));
+        ranges.put(partial.fileName(), Arrays.asList(new Range(0, 0), new Range(2, 3)));
+        PkVectorDataFileReader.Factory readerFactory = mock(PkVectorDataFileReader.Factory.class);
+        PkVectorDataFileReader partialReader =
+                reader(new float[][] {{0, 0}, {1, 0}, {0, 0}, {2, 0}});
+        when(readerFactory.create(partial)).thenReturn(partialReader);
+        when(readerFactory.create(deleted))
+                .thenThrow(new AssertionError("Opened a file with no live rows in the selection"));
+        PrimaryKeyVectorBucketSearch search =
+                new PrimaryKeyVectorBucketSearch(
+                        readerFactory,
+                        null,
+                        Collections.emptyMap(),
+                        "l2",
+                        GlobalIndexSearchMode.FULL);
+        List<PkVectorSearchResult> hits = new ArrayList<>();
+
+        search.searchRange(
+                new PkVectorBucketIndexState(7, "test-vector-ann", Collections.emptyList()),
+                Arrays.asList(deleted, partial),
+                deletionVectors,
+                ranges,
+                new float[][] {{0, 0}},
+                VectorDistanceRange.atMost(4),
+                (query, batch) -> hits.addAll(batch));
+
+        assertThat(hits)
+                .extracting(
+                        PkVectorSearchResult::dataFileName,
+                        PkVectorSearchResult::rowPosition,
+                        PkVectorSearchResult::distance)
+                .containsExactly(org.assertj.core.groups.Tuple.tuple("partial", 3L, 4F));
     }
 
     @Test
@@ -421,11 +509,23 @@ class PrimaryKeyVectorBucketSearchTest {
         return reader;
     }
 
+    private static BitmapDeletionVector deletes(long... positions) {
+        BitmapDeletionVector dv = new BitmapDeletionVector();
+        for (long position : positions) {
+            dv.delete(position);
+        }
+        return dv;
+    }
+
     private static DataFileMeta dataFile(String fileName) {
+        return dataFile(fileName, 2);
+    }
+
+    private static DataFileMeta dataFile(String fileName, long rowCount) {
         return DataFileMeta.forAppend(
                 fileName,
                 100,
-                2,
+                rowCount,
                 SimpleStats.EMPTY_STATS,
                 0,
                 0,

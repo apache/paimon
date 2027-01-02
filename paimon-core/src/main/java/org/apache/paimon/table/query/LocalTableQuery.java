@@ -125,6 +125,12 @@ public class LocalTableQuery implements TableQuery {
                     "Local table query is not supported on a query-auth table: it returns raw "
                             + "values, outside row filters and column masks.");
         }
+        if (options.pkClusteringOverride()) {
+            // point queries locate a key by the primary key order of the files
+            throw new UnsupportedOperationException(
+                    "Local table query is not supported on a table with 'pk-clustering-override': "
+                            + "its data files are not sorted by the primary key.");
+        }
         this.tableView = new ConcurrentHashMap<>();
         FileStore<?> tableStore = table.store();
         if (!(tableStore instanceof KeyValueFileStore)) {

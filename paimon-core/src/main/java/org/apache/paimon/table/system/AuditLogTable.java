@@ -626,6 +626,12 @@ public class AuditLogTable implements DataTable, ReadonlyTable {
         }
 
         @Override
+        public InnerTableScan withBucket(int bucket) {
+            batchScan.withBucket(bucket);
+            return this;
+        }
+
+        @Override
         public InnerTableScan withBucketFilter(Filter<Integer> bucketFilter) {
             batchScan.withBucketFilter(bucketFilter);
             return this;
@@ -670,6 +676,18 @@ public class AuditLogTable implements DataTable, ReadonlyTable {
         @Override
         public StreamDataTableScan withFilter(Predicate predicate) {
             convert(predicate).ifPresent(streamScan::withFilter);
+            return this;
+        }
+
+        @Override
+        public StreamDataTableScan withBucket(int bucket) {
+            streamScan.withBucket(bucket);
+            return this;
+        }
+
+        @Override
+        public StreamDataTableScan withBucketFilter(Filter<Integer> bucketFilter) {
+            streamScan.withBucketFilter(bucketFilter);
             return this;
         }
 

@@ -76,9 +76,6 @@ def select(paths, full=False):
             selected.add("core")
             licensing = True
             continue
-        if path.startswith("paimon-python/") or path == ".github/workflows/ci-python.yml":
-            python = True
-            continue
         if re.search(r"/src/test/.*?/JavaPy[^/]*\.java$", path):
             python = True
             continue
@@ -97,7 +94,7 @@ def select(paths, full=False):
             continue
 
         licensing = True
-        if path == OPENAPI_V4_ACTIONS:
+        if path in (OPENAPI_V4_ACTIONS, "paimon-core/src/test/resources/compatibility/manifest-sidecar-v1"):
             python = True
         if path.startswith("paimon-spark/"):
             # Core includes spark-common tests and paimon-docs completeness tests.

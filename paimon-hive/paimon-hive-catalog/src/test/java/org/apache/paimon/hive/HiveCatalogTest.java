@@ -28,6 +28,8 @@ import org.apache.paimon.client.ClientPool;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.fs.local.LocalFileIOLoader;
 import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.Partition;
@@ -105,6 +107,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 /** Tests for {@link HiveCatalog}. */
 public class HiveCatalogTest extends CatalogTestBase {
@@ -774,6 +778,38 @@ public class HiveCatalogTest extends CatalogTestBase {
 
         // Clean up
         catalog.dropTable(identifier, false);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"managed,true", "managed,false", "external,true", "external,false"})
+    public void testTableLocalCache(String tableType, boolean enabled) throws Exception {
+        Options options = new Options();
+        options.set(CatalogOptions.WAREHOUSE, warehouse);
+        options.set(CatalogOptions.URI, "");
+        options.set(
+                METASTORECONNECTURLKEY.varname,
+                "jdbc:derby:memory:" + UUID.randomUUID() + ";create=true");
+        options.set(CatalogOptions.TABLE_TYPE.key(), tableType);
+        options.set(CatalogOptions.LOCAL_CACHE_ENABLED, enabled);
+
+        LocalFileIOLoader loader = spy(new LocalFileIOLoader());
+        CatalogContext context = CatalogContext.create(options, loader, null);
+        try (HiveCatalog hive = (HiveCatalog) HiveCatalog.createHiveCatalog(context)) {
+            Identifier identifier = Identifier.create("db", "cache_test");
+            hive.createDatabase("db", false);
+            hive.createTable(identifier, DEFAULT_TABLE_SCHEMA, false);
+            hive.alterTable(identifier, SchemaChange.addColumn("col3", DataTypes.INT()), false);
+
+            LocalFileIO io = spy(LocalFileIO.create());
+            doReturn(io).when(loader).load(hive.getTableLocation(identifier));
+            FileStoreTable table = (FileStoreTable) hive.getTable(identifier);
+            for (int i = 0; i < 3; i++) {
+                assertThat(table.schemaManager().schema(0).fieldNames())
+                        .containsExactly("pk", "col1", "col2");
+            }
+            verify(io, times(enabled ? 1 : 3))
+                    .newInputStream(table.schemaManager().toSchemaPath(0));
+        }
     }
 
     @Test

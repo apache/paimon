@@ -35,7 +35,12 @@ oversized files do not block the full CI run.
 
 Java changes retain the artifact licensing check. Changes to `docs/**` build the
 website; other Markdown-only changes skip expensive jobs. Changes to
-`paimon-python/**` and Java/Python `JavaPy*` test fixtures run Python checks.
+Java/Python `JavaPy*` fixtures, the manifest sidecar sample, the DLF action
+definitions and the REST specifications run the interoperability workflow.
+It checks out a pinned commit of `apache/paimon-rust` and builds the SDK
+and native wheel together, then runs the mixed tests with this Java revision.
+Update the Rust checkout SHA in `ci-python.yml` to test a newer SDK.
+Python-only CI and release jobs run in `apache/paimon-rust`.
 Root POM changes also run Python to validate its Java build. Mixed changes take
 the union of all required groups. Changes to CI routing or execution scripts
 validate every consumer, including Python and documentation.

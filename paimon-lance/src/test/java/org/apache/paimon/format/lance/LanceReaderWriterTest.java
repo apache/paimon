@@ -20,6 +20,7 @@ package org.apache.paimon.format.lance;
 
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.BinaryVector;
+import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
@@ -197,7 +198,8 @@ public class LanceReaderWriterTest {
 
         InternalRowSerializer internalRowSerializer = new InternalRowSerializer(rowType);
         // Read data and check
-        FormatReaderFactory readerFactory = format.createReaderFactory(rowType, rowType, null);
+        FormatReaderFactory readerFactory =
+                format.createReaderFactory(() -> rowType, rowType, null);
         try (RecordReader<InternalRow> reader =
                         readerFactory.createReader(
                                 new FormatReaderContext(
@@ -249,7 +251,8 @@ public class LanceReaderWriterTest {
 
         InternalRowSerializer internalRowSerializer = new InternalRowSerializer(rowType);
         // Read data and check
-        FormatReaderFactory readerFactory = format.createReaderFactory(rowType, rowType, null);
+        FormatReaderFactory readerFactory =
+                format.createReaderFactory(() -> rowType, rowType, null);
         try (RecordReader<InternalRow> reader =
                         readerFactory.createReader(
                                 new FormatReaderContext(
@@ -271,6 +274,57 @@ public class LanceReaderWriterTest {
             assertArrayEquals(values1, actualRows.get(0).getVector(1).toFloatArray(), 0.0f);
             assertEquals(expectedRows.get(1).getInt(0), actualRows.get(1).getInt(0));
             assertArrayEquals(values2, actualRows.get(1).getVector(1).toFloatArray(), 0.0f);
+        }
+    }
+
+    @Test
+    public void testWriteAndReadArraysWithoutElements(@TempDir java.nio.file.Path tempDir)
+            throws Exception {
+        RowType rowType =
+                RowType.of(
+                        DataTypes.ARRAY(DataTypes.STRING()),
+                        DataTypes.ARRAY(DataTypes.ARRAY(DataTypes.INT())));
+        LanceFileFormat format =
+                new LanceFileFormatFactory()
+                        .create(new FileFormatFactory.FormatContext(new Options(), 1024, 1024));
+
+        FileIO fileIO = new LocalFileIO();
+        Path testFile = new Path(tempDir.resolve("test_array_" + UUID.randomUUID()).toString());
+
+        List<InternalRow> expectedRows = new ArrayList<>();
+        expectedRows.add(
+                GenericRow.of(new GenericArray(new Object[0]), new GenericArray(new Object[0])));
+        expectedRows.add(GenericRow.of(null, null));
+        try (FormatWriter writer =
+                ((SupportsDirectWrite) format.createWriterFactory(rowType))
+                        .create(fileIO, testFile, "")) {
+            for (InternalRow row : expectedRows) {
+                writer.addElement(row);
+            }
+        }
+
+        InternalRowSerializer internalRowSerializer = new InternalRowSerializer(rowType);
+        FormatReaderFactory readerFactory =
+                format.createReaderFactory(() -> rowType, rowType, null);
+        try (RecordReader<InternalRow> reader =
+                        readerFactory.createReader(
+                                new FormatReaderContext(
+                                        fileIO,
+                                        testFile,
+                                        fileIO.getFileSize(testFile),
+                                        null,
+                                        null));
+                RecordReaderIterator<InternalRow> iterator = new RecordReaderIterator<>(reader)) {
+            List<InternalRow> actualRows = new ArrayList<>();
+            while (iterator.hasNext()) {
+                actualRows.add(internalRowSerializer.copy(iterator.next()));
+            }
+
+            assertEquals(expectedRows.size(), actualRows.size());
+            assertEquals(0, actualRows.get(0).getArray(0).size());
+            assertEquals(0, actualRows.get(0).getArray(1).size());
+            assertThat(actualRows.get(1).isNullAt(0)).isTrue();
+            assertThat(actualRows.get(1).isNullAt(1)).isTrue();
         }
     }
 }

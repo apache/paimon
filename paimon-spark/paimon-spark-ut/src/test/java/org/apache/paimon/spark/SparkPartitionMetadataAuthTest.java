@@ -230,6 +230,25 @@ public class SparkPartitionMetadataAuthTest {
         }
     }
 
+    @Test
+    public void testDisjunctionOnMaskedPartitionKey(@TempDir Path warehouse) throws IOException {
+        try (SparkSession spark = createSession(warehouse)) {
+            spark.sql(
+                    "CREATE TABLE T (id INT, payload STRING, attrs MAP<STRING, STRING>, dt STRING) "
+                            + "USING paimon PARTITIONED BY (dt) TBLPROPERTIES ('bucket'='-1')");
+            spark.sql(
+                    "INSERT INTO T VALUES (1,'new',map('tier','vip'),'20250810'),"
+                            + "(2,'new',map('tier','guest'),'20250811')");
+            setPolicy(spark, false, "field", "id,dt,attrs");
+
+            // The prefix must match the value of dt after masking it with payload.
+            assertRows(
+                    spark,
+                    "SELECT id FROM T WHERE (dt LIKE 'ne%' AND attrs['tier'] = 'vip') OR dt LIKE 'zz%'",
+                    Collections.singletonList(RowFactory.create(1)));
+        }
+    }
+
     @ParameterizedTest(name = "policy={0}")
     @ValueSource(strings = {"constant", "field"})
     public void testDynamicPruningOnMaskedPartitionKeyFailsClosed(

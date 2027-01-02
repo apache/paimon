@@ -53,11 +53,15 @@ import org.apache.paimon.predicate.YearTransform;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeChecks;
 import org.apache.paimon.types.DataTypeFamily;
 import org.apache.paimon.types.DataTypeJsonParser;
+import org.apache.paimon.types.DataTypeRoot;
+import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.MultisetType;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.types.VarCharType;
 
 import java.time.LocalDate;
 import java.util.ArrayList;
@@ -75,12 +79,14 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
 final class GeneratedExpression {
 
     private final int fieldCount;
+    private final DataType outputType;
     private final List<Transform> steps;
     private final List<FieldRef> references;
     private final String normalized;
 
-    private GeneratedExpression(Parser parser) {
+    private GeneratedExpression(Parser parser, DataType outputType) {
         this.fieldCount = parser.rowType.getFieldCount();
+        this.outputType = outputType;
         this.steps = parser.steps;
         this.references = new ArrayList<>(parser.references.values());
         this.normalized = parser.normalized.toString();
@@ -91,15 +97,16 @@ final class GeneratedExpression {
         Parser parser = new Parser(expression, rowType, resolver);
         Object root = parser.value();
         checkArgument(root instanceof FieldRef, "A generation expression must reference a column.");
-        if (((FieldRef) root).index() < rowType.getFieldCount()) {
-            parser.emit(new FieldTransform((FieldRef) root));
+        FieldRef result = (FieldRef) root;
+        if (result.index() < rowType.getFieldCount()) {
+            parser.emit(new FieldTransform(result));
         }
         checkArgument(parser.token == null, "Unsupported generation expression: %s", expression);
-        return new GeneratedExpression(parser);
+        return new GeneratedExpression(parser, result.type());
     }
 
     DataType outputType() {
-        return steps.get(steps.size() - 1).outputType();
+        return outputType;
     }
 
     List<FieldRef> references() {
@@ -232,7 +239,22 @@ final class GeneratedExpression {
                     checkArgument(
                             timeZoneIndependent(target),
                             "Generated expressions cannot use TIMESTAMP WITH LOCAL TIME ZONE.");
-                    return emit(new CastTransform((FieldRef) source, target));
+                    FieldRef input = (FieldRef) source;
+                    if (input.type().isAnyOf(DataTypeRoot.ARRAY, DataTypeRoot.MAP, DataTypeRoot.ROW)
+                            && target.is(DataTypeFamily.CHARACTER_STRING)
+                            && !target.equalsIgnoreNullable(VarCharType.STRING_TYPE)) {
+                        // Generated keys must keep the full text used by earlier writers. Preserve
+                        // the declared type for validation and for enclosing expressions.
+                        return emit(new CastTransform(input, VarCharType.STRING_TYPE), target);
+                    }
+                    if (input.type().is(DataTypeRoot.TIME_WITHOUT_TIME_ZONE)
+                            && target.is(DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE)
+                            && DataTypeChecks.getPrecision(target) < 3) {
+                        // Older writers kept milliseconds in generated keys. Preserve those values
+                        // while exposing the declared type to outer calls and schema validation.
+                        return emit(new CastTransform(input, DataTypes.TIMESTAMP_MILLIS()), target);
+                    }
+                    return emit(new CastTransform(input, target));
                 }
                 List<Object> inputs = new ArrayList<>();
                 if (!")".equals(token)) {
@@ -283,9 +305,11 @@ final class GeneratedExpression {
         }
 
         private FieldRef emit(Transform transform) {
-            FieldRef result =
-                    new FieldRef(
-                            rowType.getFieldCount() + steps.size(), "", transform.outputType());
+            return emit(transform, transform.outputType());
+        }
+
+        private FieldRef emit(Transform transform, DataType outputType) {
+            FieldRef result = new FieldRef(rowType.getFieldCount() + steps.size(), "", outputType);
             steps.add(transform);
             return result;
         }

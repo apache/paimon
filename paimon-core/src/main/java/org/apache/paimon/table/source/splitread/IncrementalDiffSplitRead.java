@@ -103,14 +103,14 @@ public class IncrementalDiffSplitRead implements SplitRead<InternalRow> {
         RecordReader<KeyValue> reader =
                 readDiff(
                         () ->
-                                mergeRead.createMergeReader(
+                                mergeRead.createKeyOrderedMergeReader(
                                         split.partition(),
                                         split.bucket(),
                                         split.beforeFiles(),
                                         split.beforeDeletionFiles(),
                                         forceKeepDelete),
                         () ->
-                                mergeRead.createMergeReader(
+                                mergeRead.createKeyOrderedMergeReader(
                                         split.partition(),
                                         split.bucket(),
                                         split.afterFiles(),
