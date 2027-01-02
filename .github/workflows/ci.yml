@@ -72,9 +72,10 @@ jobs:
     name: Python
     needs: plan
     if: needs.plan.outputs.python == 'true'
-    uses: apache/paimon-rust/.github/workflows/ci-python.yml@main
+    uses: apache/paimon-rust/.github/workflows/ci-python.yml@fa0fdc8f7aa339bf679e4456147d64e7e3961459
     with:
       java-ref: ${{ github.sha }}
+      sdk-ref: fa0fdc8f7aa339bf679e4456147d64e7e3961459
 
   docs:
     name: Documentation

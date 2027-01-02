@@ -38,6 +38,8 @@ website; other Markdown-only changes skip expensive jobs. Changes to
 Java/Python `JavaPy*` test fixtures run the PyPaimon checks in `apache/paimon-rust`.
 The reusable workflow tests this Java revision against the SDK and native wheel
 from the same Rust commit. It restores the SDK next to the Java fixtures.
+When updating PyPaimon, pin the workflow reference and `sdk-ref` in
+`ci.yml` to the same full commit SHA from `apache/paimon-rust`.
 Root POM changes also run Python to validate its Java build. Mixed changes take
 the union of all required groups. Changes to CI routing or execution scripts
 validate every consumer, including Python and documentation.
