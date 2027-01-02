@@ -46,6 +46,36 @@ public class FieldIgnoreRetractAgg extends FieldAggregator {
     }
 
     @Override
+    public Object emptyAccumulator() {
+        return aggregator.emptyAccumulator();
+    }
+
+    @Override
+    public FieldAggregator retractionFirstAggregator() {
+        FieldAggregator retractionFirst = aggregator.retractionFirstAggregator();
+        return retractionFirst == aggregator ? this : new FieldIgnoreRetractAgg(retractionFirst);
+    }
+
+    @Override
+    public Object mergedResult(Object accumulator) {
+        return aggregator.mergedResult(accumulator);
+    }
+
+    @Override
+    public Object retractionFirstAccumulator(Object accumulator, Object retractField) {
+        return aggregator.retractionFirstAccumulator(accumulator, retractField);
+    }
+
+    @Override
+    public Object retractionResult(Object accumulator) {
+        // retractions are ignored, so the accumulator only holds what the merge added
+        return aggregator.mergedResult(accumulator);
+    }
+
+    @Override
+    public void validateRetract(Object accumulator, Object retractField) {}
+
+    @Override
     public Object retract(Object accumulator, Object retractField) {
         return accumulator;
     }

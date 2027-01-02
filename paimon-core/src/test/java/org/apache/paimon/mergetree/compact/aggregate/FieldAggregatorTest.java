@@ -633,6 +633,9 @@ public class FieldAggregatorTest {
         assertThat(fieldSumAgg.agg(1, 10)).isEqualTo(11);
         assertThat(fieldSumAgg.retract(10, 5)).isEqualTo(5);
         assertThat(fieldSumAgg.retract(null, 5)).isEqualTo(-5);
+        assertThat(fieldSumAgg.emptyAccumulator()).isEqualTo(0);
+        assertThat(fieldSumAgg.retractionResult(-5)).isEqualTo(5);
+        assertThat(fieldSumAgg.retractionResult(null)).isNull();
     }
 
     @Test
@@ -642,6 +645,8 @@ public class FieldAggregatorTest {
         assertThat(fieldProductAgg.agg(1, 10)).isEqualTo(10);
         assertThat(fieldProductAgg.retract(10, 5)).isEqualTo(2);
         assertThat(fieldProductAgg.retract(null, 5)).isNull();
+        assertThat(fieldProductAgg.emptyAccumulator()).isNull();
+        assertThat(fieldProductAgg.retractionResult(2)).isEqualTo(2);
     }
 
     @Test
@@ -908,6 +913,71 @@ public class FieldAggregatorTest {
                 .isInstanceOf(ArithmeticException.class);
         assertThatThrownBy(() -> fieldSumAgg.retract(null, Long.MIN_VALUE))
                 .isInstanceOf(ArithmeticException.class);
+    }
+
+    @Test
+    public void testFieldSumRetractionFirstAggregator() {
+        // unchecked integer sums wrap around and keep the field type
+        FieldSumAgg unchecked = new FieldSumAggFactory().create(new TinyIntType());
+        assertThat(unchecked.retractionFirstAggregator()).isSameAs(unchecked);
+
+        // a subclass keeps its own methods
+        FieldSumAgg subclass = new FieldSumAgg("f", new DecimalType(2, 0), false) {};
+        assertThat(subclass.retractionFirstAggregator()).isSameAs(subclass);
+
+        // a merge of -U(-100), -U(-100), -U(-100): the exact sum starts from 0, the seeded sum
+        // from the first retraction, so they are 300 and the overflow of 100 - -100
+        FieldSumAgg checkedSum = createSumWithOverflowCheck(new TinyIntType());
+        FieldAggregator checked = checkedSum.retractionFirstAggregator();
+        Object acc = checked.retractionFirstAccumulator(checkedSum.emptyAccumulator(), (byte) -100);
+        acc = checked.retract(acc, (byte) -100);
+        acc = checked.retract(acc, (byte) -100);
+        // the exact sum 200 does not fit, so the seeded sum 100 is used
+        assertThat(checked.mergedResult(acc)).isEqualTo((byte) 100);
+        Object overflow = checked.retract(acc, (byte) -100);
+        assertThatThrownBy(() -> checked.mergedResult(overflow))
+                .isInstanceOf(ArithmeticException.class)
+                .hasMessage("byte overflow: 100 - -100 = 200");
+        // -U(60), -U(60) bring the exact sum back to 80
+        acc = checked.retract(checked.retract(acc, (byte) 60), (byte) 60);
+        assertThat(checked.mergedResult(acc)).isEqualTo((byte) 80);
+        assertThat(checked.retractionResult(acc)).isEqualTo((byte) -80);
+        assertThat(checked.mergedResult(checked.agg(acc, (byte) -100))).isEqualTo((byte) -20);
+        assertThat(checked.mergedResult(null)).isNull();
+
+        // decimal sums always keep the exact accumulator, as an overflow does not wrap around
+        for (boolean failOnOverflow : new boolean[] {false, true}) {
+            DecimalType type = new DecimalType(2, 0);
+            FieldSumAgg sum =
+                    failOnOverflow
+                            ? createSumWithOverflowCheck(type)
+                            : new FieldSumAggFactory().create(type);
+            FieldAggregator exact = sum.retractionFirstAggregator();
+            Object decimalSum =
+                    exact.retractionFirstAccumulator(sum.emptyAccumulator(), decimal(-80));
+            decimalSum = exact.retract(decimalSum, decimal(-80));
+            decimalSum = exact.retract(decimalSum, decimal(-80));
+            // the exact sum 160 does not fit, so the seeded sum 80 is used
+            assertThat(exact.mergedResult(decimalSum)).isEqualTo(decimal(80));
+            Object decimalOverflow = exact.retract(decimalSum, decimal(-80));
+            if (failOnOverflow) {
+                assertThatThrownBy(() -> exact.mergedResult(decimalOverflow))
+                        .isInstanceOf(ArithmeticException.class)
+                        .hasMessage("Decimal overflow: 80 - -80 (precision=2, scale=0)");
+            } else {
+                assertThat(exact.mergedResult(decimalOverflow)).isNull();
+            }
+            decimalSum = exact.retract(decimalSum, decimal(60));
+            decimalSum = exact.retract(decimalSum, decimal(60));
+            assertThat(exact.mergedResult(decimalSum)).isEqualTo(decimal(40));
+            assertThat(exact.retractionResult(decimalSum)).isEqualTo(decimal(-40));
+            assertThat(exact.mergedResult(exact.agg(decimalSum, decimal(-80))))
+                    .isEqualTo(decimal(-40));
+        }
+    }
+
+    private static Decimal decimal(long value) {
+        return Decimal.fromUnscaledLong(value, 2, 0);
     }
 
     private FieldSumAgg createSumWithOverflowCheck(DataType type) {

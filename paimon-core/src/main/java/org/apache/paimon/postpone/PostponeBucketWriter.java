@@ -65,7 +65,6 @@ public class PostponeBucketWriter implements RecordWriter<KeyValue>, MemoryOwner
 
     private SinkWriter<KeyValue> sinkWriter;
     private MemorySegmentPool memorySegmentPool;
-    private boolean retractValidated = false;
 
     public PostponeBucketWriter(
             FileIO fileIO,
@@ -131,13 +130,9 @@ public class PostponeBucketWriter implements RecordWriter<KeyValue>, MemoryOwner
 
     private void validateRetract(KeyValue kv) {
         if (kv.valueKind().isRetract()) {
-            if (retractValidated) {
-                return;
-            }
-            mergeFunction.reset();
-            mergeFunction.add(kv);
-            mergeFunction.getResult();
-            retractValidated = true;
+            // Whether a retraction is supported can depend on its values, such as the sequence
+            // groups it sets or a null nested key, so every retraction is validated.
+            mergeFunction.validateRetract(kv);
         }
     }
 

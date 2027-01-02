@@ -147,6 +147,25 @@ public class FieldNestedUpdateAgg extends FieldAggregator {
     }
 
     @Override
+    public void validateRetract(Object accumulator, Object retractField) {
+        // retract only rejects null nested keys, so apply the strategy to the keys without merging
+        if (accumulator == null || retractField == null || keyProjection == null) {
+            return;
+        }
+        checkNestedKeys((InternalArray) accumulator);
+        checkNestedKeys((InternalArray) retractField);
+    }
+
+    private void checkNestedKeys(InternalArray array) {
+        checkNotNull(keyProjection);
+        for (int i = 0; i < array.size(); i++) {
+            if (!array.isNullAt(i)) {
+                applyNestedKeyNullStrategy(keyProjection.apply(array.getRow(i, nestedFields)));
+            }
+        }
+    }
+
+    @Override
     public Object retract(Object accumulator, Object retractField) {
         if (accumulator == null || retractField == null) {
             return accumulator;
