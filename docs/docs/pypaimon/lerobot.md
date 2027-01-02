@@ -370,14 +370,12 @@ its original column types. For example, reading a `BIGINT` as an `INT` keeps
 only the low 32 bits. Reopen the table to read the full values, or use the
 original snapshot or a Tag to read the data as it was before the append.
 
-For nonempty groups on REST catalogs, the next append automatically recovers
-an interrupted append using temporary snapshot tags. Stop the previous writer
-first. Recovery stops if it cannot verify which changes belong to the append.
-Retry an interrupted first import into a precreated group with `append=True`.
-A dry run never performs recovery.
+On REST catalogs, the next append automatically recovers an interrupted
+append when safe. Stop the previous writer before retrying.
+Dry runs never perform recovery.
 
-After a timeout, check for new IDs in `_datasets` before retrying. A lost
-response can hide a successful append, and resubmitting it creates duplicates.
+After a timeout, check `_datasets` for new Dataset IDs before retrying
+to avoid duplicate imports.
 
 Nullable columns and widened physical types published before a failed append
 remain in the live schema and are reused on retry. Widening preserves existing
