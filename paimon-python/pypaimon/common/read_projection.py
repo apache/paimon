@@ -22,6 +22,7 @@ and order never change the reader type.
 """
 
 from copy import copy
+from dataclasses import replace
 from typing import Iterable, List, NamedTuple, Set
 
 import pyarrow as pa
@@ -69,6 +70,41 @@ class OutputProjection(NamedTuple):
     def predicate_paths(self):
         # Named aliases only describe results. List projections also name predicate leaves.
         return None if self.named else self.nested_name_paths()
+
+
+def bind_read_type(table, fields, projection):
+    """Keep physical names for planning and express explicit field renames as output aliases."""
+    if fields is None:
+        return None, projection
+    fields = tuple(fields)
+    if not fields:
+        return fields, projection
+    names = {f.id: f.name for f in table.fields}
+    sources = {}
+    columns = []
+    for field in fields:
+        name = names.get(field.id, field.name)
+        source = field if name == field.name else replace(field, name=name)
+        if sources.setdefault(field.id, source) != source:
+            raise ValueError("Conflicting read types for field %r" % name)
+        columns.append((field.name, [name]))
+    sources = tuple(sources.values())
+    if sources == fields:
+        return sources, projection
+    if projection is None:
+        return sources, OutputProjection(columns, named=True)
+    # Resolve only the root by field ID. Nested names and MAP keys are literal.
+    roots = {}
+    for alias, (name,) in columns:
+        if roots.setdefault(alias, name) != name:
+            roots[alias] = None
+    bound = []
+    for alias, (root, *tail) in projection.columns:
+        name = roots.get(root, root)
+        if name is None:
+            raise ValueError("Ambiguous source field %r in output projection" % root)
+        bound.append((alias, [name, *tail]))
+    return sources, projection._replace(columns=bound)
 
 
 def project_columns(fields, columns):

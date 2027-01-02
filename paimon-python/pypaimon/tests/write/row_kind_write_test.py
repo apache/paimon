@@ -18,6 +18,7 @@
 
 """InternalRow kinds survive the Arrow conversion used by both PK writers."""
 
+from pypaimon.common.read_support import copy_reader
 import pyarrow as pa
 import pytest
 from unittest.mock import patch
@@ -67,7 +68,7 @@ def _rows(table, changelog=False):
                             'incremental-between-timestamp': '0,9223372036854775807'})
     builder = table.new_read_builder()
     reader = builder.new_read()
-    reader.include_row_kind = changelog
+    reader = copy_reader(reader, include_row_kind=changelog)
     result = reader.to_arrow(builder.new_scan().plan().splits(), parallelism=1).to_pydict()
     return sorted(zip(*(result[name] for name in result)))
 

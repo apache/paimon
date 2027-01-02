@@ -91,7 +91,8 @@ def cmd_tag_get(args):
     response = catalog.get_tag(identifier, args.tag_name)
 
     if args.format == 'json':
-        print(response.to_json() if hasattr(response, "to_json") else JSON.to_json(response, indent=2))
+        data = json.loads(response.to_json()) if hasattr(response, 'to_json') else JSON.to_dict(response)
+        print(json.dumps(data, ensure_ascii=False, indent=2))
         return
 
     print("Tag: {}".format(response.tag_name))

@@ -304,7 +304,7 @@ class ReaderBasicTest(unittest.TestCase):
 
         # to test GenericRow ability
         latest_snapshot = table.snapshot_manager().get_latest_snapshot()
-        file_scanner = PythonTableScan(table_scan)._file_scanner()
+        file_scanner = PythonTableScan(table)._file_scanner()
         manifest_files = file_scanner.manifest_list_manager.read_all(latest_snapshot)
         manifest_entries = file_scanner.manifest_file_manager.read(
             manifest_files[0].file_name, lambda row: file_scanner._filter_manifest_entry(row), False)
@@ -655,10 +655,8 @@ class ReaderBasicTest(unittest.TestCase):
         pk_commit.commit(pk_commit_messages)
         pk_writer.close()
 
-        pk_read_builder = pk_table.new_read_builder()
-        pk_table_scan = pk_read_builder.new_scan()
         latest_snapshot = pk_table.snapshot_manager().get_latest_snapshot()
-        pk_file_scanner = PythonTableScan(pk_table_scan)._file_scanner()
+        pk_file_scanner = PythonTableScan(pk_table)._file_scanner()
         pk_manifest_files = pk_file_scanner.manifest_list_manager.read_all(latest_snapshot)
         pk_manifest_entries = pk_file_scanner.manifest_file_manager.read(
             pk_manifest_files[0].file_name,
@@ -731,10 +729,8 @@ class ReaderBasicTest(unittest.TestCase):
         commit.commit(commit_messages)
         writer.close()
 
-        read_builder = table.new_read_builder()
-        table_scan = read_builder.new_scan()
         latest_snapshot = table.snapshot_manager().get_latest_snapshot()
-        file_scanner = PythonTableScan(table_scan)._file_scanner()
+        file_scanner = PythonTableScan(table)._file_scanner()
         manifest_files = file_scanner.manifest_list_manager.read_all(latest_snapshot)
         manifest_entries = file_scanner.manifest_file_manager.read(
             manifest_files[0].file_name,
@@ -1249,7 +1245,7 @@ class ReaderBasicTest(unittest.TestCase):
         read_builder = table.new_read_builder()
         table_scan = read_builder.new_scan()
         latest_snapshot = table.snapshot_manager().get_latest_snapshot()
-        file_scanner = PythonTableScan(table_scan)._file_scanner()
+        file_scanner = PythonTableScan(table)._file_scanner()
         manifest_files = file_scanner.manifest_list_manager.read_all(latest_snapshot)
         manifest_entries = file_scanner.manifest_file_manager.read(
             manifest_files[0].file_name,
@@ -1524,7 +1520,8 @@ class ReaderBasicTest(unittest.TestCase):
         table_read = read_builder.new_read()
         splits = read_builder.new_scan().plan().splits()
 
-        with table_read._to_managed_arrow_batch_reader(splits) as reader:
+        from pypaimon.common.read_support import managed_arrow_reader
+        with managed_arrow_reader(table_read, splits) as reader:
             batch_sizes = [batch.num_rows for batch in reader]
         self.assertEqual(sum(batch_sizes), 50)
         self.assertGreater(len(batch_sizes), 1)

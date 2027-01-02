@@ -116,32 +116,52 @@ def test_default_reader_does_not_serialize_a_full_projection(table):
     from pypaimon.schema.data_types import DataField
     read = table.new_read_builder()
     with patch.object(DataField, 'to_dict', side_effect=AssertionError('serialized full projection')):
-        assert read.new_read().to_arrow(read.new_scan().plan()).to_pylist() == [{"id": 1}]
+        reader = read.new_read()
+        assert reader._read_options.read_type is None
+        assert reader.to_arrow(read.new_scan().plan()).to_pylist() == [{"id": 1}]
         stream = table.new_stream_read_builder()
         scan = stream.new_streaming_scan()
         try:
             assert stream.new_read().to_arrow(scan.plan()).to_pylist() == [{"id": 1}]
         finally:
             scan.close()
-    read.with_read_type(list(table.fields))
-    assert read.new_read().to_arrow(read.new_scan().plan()).to_pylist() == [{"id": 1}]
+    read.with_read_type(table.fields)
+    reader = read.new_read()
+    assert reader._read_options.read_type == table.fields
+    assert reader.to_arrow(read.new_scan().plan()).to_pylist() == [{"id": 1}]
 
 
 def test_native_plan_and_split_list_go_straight_to_rust(table):
-    from pypaimon.execution.native.read.split_adapter import read_splits
-
     snapshot = table.snapshot_manager().get_snapshot_by_id(1)
     view = table.copy_with_snapshot(snapshot)
     builder = view.new_read_builder().with_filter("id = 1").with_projection({"identifier": "id"})
     plan = builder.new_scan().plan()
     splits = plan.splits()[:1]
-    with patch('pypaimon.execution.native.read.split_adapter.read_split',
-               side_effect=AssertionError('adapted a native split')):
-        assert read_splits(view, plan) is plan
-        assert read_splits(view, splits) is splits
-        reader = builder.new_read()
-        assert reader.to_arrow(plan).to_pydict() == {"identifier": [1]}
+    reader = builder.new_read()
+    with patch.object(view._read, 'read_split', side_effect=AssertionError('adapted a native split')):
+        for source in (plan, splits, tuple(splits), iter(splits)):
+            assert reader.to_arrow(source).to_pydict() == {"identifier": [1]}
         assert reader.to_pandas(splits).to_dict('list') == {"identifier": [1]}
+        view._row_id_index(iter(splits))
+
+
+def test_native_reader_and_row_id_index_only_convert_selected_split(tmp_path):
+    from pypaimon.table.source.indexed_split import IndexedSplit
+    from pypaimon.utils.range import Range
+
+    table = _write_table(tmp_path, pa.table({"id": [1, 2, 3]}), options={
+        "row-tracking.enabled": "true", "data-evolution.enabled": "true"})
+    builder = table.new_read_builder()
+    split, = builder.new_scan().plan().splits()
+    selected = IndexedSplit(split, [Range(1, 1)])
+    reader = builder.new_read()
+    with patch.object(table._read, 'read_split', wraps=table._read.read_split) as adapt:
+        assert reader.to_arrow(iter([split, selected]))['id'].to_pylist() == [1, 2, 3, 2]
+        adapt.assert_called_once_with(table, selected)
+        adapt.reset_mock()
+        index = table._row_id_index(iter([selected]))
+        assert 1 in index and 0 not in index and 2 not in index
+        adapt.assert_called_once_with(table, selected)
 
 
 def test_split_preserves_readable_key_stats(tmp_path):
@@ -363,7 +383,7 @@ def test_format_explain_details_keep_unknown_row_counts(tmp_path):
 
 def test_torch_prefetch_uses_one_ordered_reader_with_a_shared_limit(tmp_path):
     pytest.importorskip('torch')
-    from pypaimon.execution.native.read import table_read as native_read_api
+    from pypaimon.tests.split_utils import observe_reads
     from pypaimon.execution.python.read import torch_prefetch
 
     table = _write_table(tmp_path, pa.table({"id": [10, 20, 30, 40], "pt": [1, 2, 3, 4]}),
@@ -373,12 +393,11 @@ def test_torch_prefetch_uses_one_ordered_reader_with_a_shared_limit(tmp_path):
     expected = builder.new_read().to_arrow(plan)["id"].to_pylist()[:2]
     reader = builder.with_limit(2).new_read()
     dataset = reader.to_torch(plan, streaming=True, prefetch_concurrency=3)
-    read_batches = native_read_api.read_batches
     with patch.object(torch_prefetch, 'prefetch_rows', side_effect=AssertionError("Python prefetch")), \
-            patch.object(native_read_api, 'read_batches', autospec=True, side_effect=read_batches) as read:
+            observe_reads() as read:
         assert [row['id'] for row in dataset] == expected
         read.assert_called_once()
-        assert read.call_args[1] == {'parallelism': 3, 'ordered': True, 'internal_rows': True}
+        assert read.call_args.args[-1] == 3
 
 
 def test_unsorted_and_overlapping_row_ranges_are_frozen_at_selection(tmp_path):

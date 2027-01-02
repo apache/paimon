@@ -116,7 +116,8 @@ def test_calendar_read_keeps_hidden_dependency_and_captured_rule(calendar_table,
         builder = (table.new_read_builder().with_projection(['id'])
                    .with_filter(PredicateBuilder(table.fields).equal('n', 2025)).with_limit(1))
     if mode == 'setup-failure':
-        with patch('pypaimon.execution.native.read.table_read.native_read', side_effect=RuntimeError('setup failed')):
+        with patch('pypaimon.execution.native.read.table_read.new_read_builder',
+                   side_effect=RuntimeError('setup failed')):
             with pytest.raises(RuntimeError, match='setup failed'):
                 builder.new_read().to_arrow(splits)
         return

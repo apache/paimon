@@ -91,9 +91,11 @@ def test_native_scan_validates_supplied_row_ranges(tmp_path, primary_key):
     table = catalog.get_table("default.t")
     if primary_key:
         table = table.copy({"data-evolution.enabled": "true"})
-    scan = table.new_read_builder().new_scan().with_global_index_result(GlobalIndexResult.from_range(Range(1, 1)))
+    scan = table.new_read_builder().new_scan()
     with pytest.raises(NotImplementedError, match="split-based" if primary_key else "Data Evolution"):
-        scan.plan()
+        scan.with_global_index_result(GlobalIndexResult.from_range(Range(1, 1)))
+    # Rejection by the SDK must leave the original scan usable.
+    assert scan.plan().splits() == []
 
 
 @pytest.mark.parametrize('hint', ['filter', 'limit', 'shard'])
@@ -243,7 +245,7 @@ def test_de_scored_results_align_scores_in_core(vector_table, selection):
     result = DictBasedScoredIndexResult({4: 0.2, 0: 0.9, 3: 0.7} if selection != 'empty' else {})
     scan = table.new_read_builder().new_scan().with_global_index_result(result)
     if selection == 'slice':
-        scan.with_slice(3, 5)
+        scan.with_row_position_slice(3, 5)
     elif selection == 'shard':
         scan.with_shard(1, 2)
     with patch.object(FileScanner, 'scan', side_effect=AssertionError('Python scan ran')):

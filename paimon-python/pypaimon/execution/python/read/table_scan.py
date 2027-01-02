@@ -15,12 +15,23 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Python file scanner construction for the public TableScan."""
+"""Python batch scan authorization and manifest planning."""
 
 from copy import copy
-from dataclasses import replace
+from dataclasses import dataclass, fields
+from typing import Any, Optional, Tuple, TYPE_CHECKING, Union
+
+import pyarrow as pa
 from functools import partial
 
+from pypaimon.common import cached_property
+from pypaimon.common.predicate import Predicate
+from pypaimon.schema.data_types import DataField
+from pypaimon.table import source
+from pypaimon.table.source.plan import ScanPlan
+from pypaimon.utils.range import row_id_bounds
+from pypaimon.utils.sharding import validate_shard, validate_slice
+from pypaimon.execution.python.read.scan_request import ScanRequest
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.execution.python.common.table_options import ChangelogProducer
@@ -46,50 +57,115 @@ def _resolve_creation_timestamp_snapshot(table, creation_time_millis):
         table.snapshot_manager(), creation_time_millis)
 
 
-class PythonTableScan:
-    """Plan with Python's file scanner and the public scan configuration."""
+if TYPE_CHECKING:
+    from pypaimon.table.table import Table
 
-    def __init__(self, scan, query_auth_fn=None):
-        self._scan = scan
-        self._query_auth_fn = query_auth_fn
-        self._file_scanner_cache = None
+
+@dataclass(eq=False, repr=False)
+class PythonTableScan(source.TableScan):
+    """Validate PyPaimon selectors before changing a batch scan."""
+
+    table: "Table"
+    read_predicate: Optional[Predicate] = None
+    read_limit: Optional[int] = None
+    partition_filter: Optional[Union[Predicate, dict]] = None
+    read_type: Optional[Tuple[DataField, ...]] = None
+    shard: Optional[Tuple[int, int]] = None
+    row_slice: Optional[Tuple[int, int]] = None
+    chunk_shuffle: Optional[Tuple[int, int]] = None
+    global_index_result: Any = None
+    row_ranges: Optional[Union[Tuple[Tuple[int, int], ...], pa.Int64Array, pa.ChunkedArray]] = None
 
     def __getstate__(self):
-        # Cached scanners close over local manifest loaders. Rebuild from the request.
-        return dict(vars(self), _file_scanner_cache=None)
+        return {f.name: getattr(self, f.name) for f in fields(self)}
+
+    def _configure(self, **options):
+        if (options.get("chunk_shuffle", self.chunk_shuffle) is not None and
+                any(options.get(key, getattr(self, key)) is not None
+                    for key in ("row_slice", "row_ranges", "global_index_result"))):
+            raise ValueError("chunk_shuffle cannot combine with row ranges, index results or positional selection")
+        vars(self).update(options)
+        return self
+
+    def with_shard(self, idx_of_this_subtask, number_of_para_subtasks):
+        validate_shard(idx_of_this_subtask, number_of_para_subtasks)
+        if self.row_slice is not None:
+            raise ValueError("with_shard and with_row_position_slice cannot be used simultaneously")
+        return self._configure(shard=(idx_of_this_subtask, number_of_para_subtasks))
+
+    def with_row_position_slice(self, start_pos, end_pos):
+        validate_slice(start_pos, end_pos)
+        if self.table.is_primary_key_table:
+            raise NotImplementedError("Primary key tables do not support positional slices; use with_shard instead")
+        if self.shard is not None:
+            raise ValueError("with_row_position_slice and with_shard cannot be used simultaneously")
+        return self._configure(row_slice=(start_pos, end_pos))
+
+    def with_global_index_result(self, result):
+        if self.row_ranges is not None:
+            raise ValueError("with_global_index_result and with_row_ranges are mutually exclusive")
+        return self._configure(global_index_result=result)
+
+    def with_row_ranges(self, row_ranges):
+        """Capture inclusive ranges or an Arrow int64 array of individual row IDs."""
+        if not self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
+            raise ValueError("Row ranges are only supported for data evolution tables")
+        if row_ranges is None:
+            raise ValueError("row_ranges cannot be None")
+        if self.global_index_result is not None:
+            raise ValueError("with_row_ranges and with_global_index_result are mutually exclusive")
+        if isinstance(row_ranges, (pa.Array, pa.ChunkedArray)):
+            if row_ranges.type != pa.int64():
+                raise TypeError("Expected int64 row IDs")
+            if row_ranges.null_count:
+                raise ValueError("Row IDs cannot contain nulls")
+        else:
+            row_ranges = tuple(map(row_id_bounds, row_ranges))
+        return self._configure(row_ranges=row_ranges)
+
+    def with_chunk_shuffle(self, seed: int, chunk_size: int):
+        if not isinstance(seed, int) or isinstance(seed, bool):
+            raise ValueError("chunk_shuffle seed must be an int")
+        if not isinstance(chunk_size, int) or not 0 < chunk_size < 2 ** 63:
+            raise ValueError("chunk_shuffle chunk_size must be a positive int within int64")
+        return self._configure(chunk_shuffle=(seed, chunk_size))
+
+    _file_scanner_cache = None
+
+    @cached_property
+    def _query_auth_fn(self):
+        from pypaimon.execution.python.read.auth_support import table_query_auth
+        return table_query_auth(self.table)
 
     def _request(self):
-        request = self._scan._request
-        # Bind textual partition specs before authorizing and planning the same request.
-        if isinstance(request.partition_filter, dict):
+        options = {field.name: getattr(self, field.name) for field in fields(ScanRequest)}
+        if isinstance(self.partition_filter, dict):
             from pypaimon.execution.python.partition_spec import partition_spec_filter
-            return replace(request, partition_filter=partition_spec_filter(self._scan.table, request.partition_filter))
-        return request
+            options['partition_filter'] = partition_spec_filter(self.table, self.partition_filter)
+        return ScanRequest(**options)
 
     def _authorize(self, all_columns=False, *, request=None):
-        scan = self._scan
         if request is None:
             request = self._request()
-        return authorize(scan.table, self._query_auth_fn, None if all_columns else request.read_type,
+        return authorize(self.table, self._query_auth_fn, None if all_columns else request.read_type,
                          request.read_predicate, request.partition_filter)
 
     def _create_file_scanner(self, request) -> FileScanner:
-        scan = self._scan
-        options = scan.table.options
-        snapshot_manager = scan.table.snapshot_manager()
-        manifest_list_manager = ManifestListManager(scan.table)
+        options = self.table.options
+        snapshot_manager = self.table.snapshot_manager()
+        manifest_list_manager = ManifestListManager(self.table)
 
         from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil, SCAN_KEYS
-        startup_mode = py_options.startup_mode(scan.table.options)
+        startup_mode = py_options.startup_mode(self.table.options)
         has_time_travel = any(options.contains_key(key) for key in SCAN_KEYS)
-        scanner = partial(FileScanner, scan.table, predicate=request.read_predicate,
+        scanner = partial(FileScanner, self.table, predicate=request.read_predicate,
                           limit=request.read_limit, partition_predicate=request.partition_filter)
 
         if startup_mode == StartupMode.LATEST_DELTA:
             # Java's IncrementalDeltaStartingScanner does not search backwards
             # for an APPEND snapshot: a latest COMPACT or OVERWRITE commit is
             # an empty delta.
-            latest_snapshot = TimeTravelUtil.resolve_snapshot(scan.table)
+            latest_snapshot = TimeTravelUtil.resolve_snapshot(self.table)
             if latest_snapshot is None or latest_snapshot.commit_kind != "APPEND":
                 return scanner(lambda: ([], latest_snapshot))
 
@@ -99,16 +175,16 @@ class PythonTableScan:
             return scanner(latest_delta_manifests, is_streaming=True)
 
         if startup_mode == StartupMode.INCREMENTAL:
-            snapshot_range = resolve_incremental_snapshot_range(scan.table)
+            snapshot_range = resolve_incremental_snapshot_range(self.table)
             if snapshot_range is None:
                 return scanner(lambda: ([], None))
             start_id, end_id = snapshot_range
-            mode = scan.table.options.get(py_options.INCREMENTAL_BETWEEN_SCAN_MODE)
+            mode = self.table.options.get(py_options.INCREMENTAL_BETWEEN_SCAN_MODE)
             if mode == IncrementalBetweenScanMode.DIFF:
                 raise NotImplementedError("incremental-between-scan-mode 'diff' is not supported in pypaimon.")
             changelog = (mode == IncrementalBetweenScanMode.CHANGELOG
                          or (mode == IncrementalBetweenScanMode.AUTO
-                             and scan.table.options.get(py_options.CHANGELOG_PRODUCER) != ChangelogProducer.NONE))
+                             and self.table.options.get(py_options.CHANGELOG_PRODUCER) != ChangelogProducer.NONE))
 
             def incremental_manifest():
                 snapshots_in_range = []
@@ -130,16 +206,16 @@ class PythonTableScan:
 
             return scanner(incremental_manifest, is_streaming=True)
 
-        skip_level0 = py_options.batch_scan_skip_level0(scan.table.options)
+        skip_level0 = py_options.batch_scan_skip_level0(self.table.options)
         if startup_mode in (StartupMode.FROM_FILE_CREATION_TIME,
                             StartupMode.FROM_CREATION_TIMESTAMP):
             starting_snapshot = None
             if startup_mode == StartupMode.FROM_FILE_CREATION_TIME:
-                creation_time_millis = scan.table.options.get(py_options.SCAN_FILE_CREATION_TIME_MILLIS)
+                creation_time_millis = self.table.options.get(py_options.SCAN_FILE_CREATION_TIME_MILLIS)
             else:
-                creation_time_millis = scan.table.options.get(py_options.SCAN_CREATION_TIME_MILLIS)
+                creation_time_millis = self.table.options.get(py_options.SCAN_CREATION_TIME_MILLIS)
                 starting_snapshot = _resolve_creation_timestamp_snapshot(
-                    scan.table, creation_time_millis)
+                    self.table, creation_time_millis)
 
             if starting_snapshot is not None:
                 def starting_snapshot_manifests():
@@ -148,7 +224,7 @@ class PythonTableScan:
                 return scanner(starting_snapshot_manifests, skip_level0=skip_level0)
 
             def latest_manifests_with_creation_filter():
-                snapshot = TimeTravelUtil.resolve_snapshot(scan.table)
+                snapshot = TimeTravelUtil.resolve_snapshot(self.table)
                 return manifest_list_manager.read_all(snapshot), snapshot
 
             return scanner(latest_manifests_with_creation_filter,
@@ -156,8 +232,8 @@ class PythonTableScan:
 
         if has_time_travel:
             def time_travel_manifest_scanner():
-                snapshot = TimeTravelUtil.resolve_snapshot(scan.table)
-                if snapshot is None and not scan.table.is_snapshot_pinned():
+                snapshot = TimeTravelUtil.resolve_snapshot(self.table)
+                if snapshot is None and not self.table.is_snapshot_pinned():
                     raise ValueError(
                         "Could not resolve time travel snapshot from scan options."
                     )
@@ -166,7 +242,7 @@ class PythonTableScan:
             return scanner(time_travel_manifest_scanner, skip_level0=skip_level0)
 
         def all_manifests():
-            snapshot = TimeTravelUtil.resolve_snapshot(scan.table)
+            snapshot = TimeTravelUtil.resolve_snapshot(self.table)
             return manifest_list_manager.read_all(snapshot), snapshot
 
         return scanner(all_manifests, skip_level0=skip_level0)
@@ -186,13 +262,13 @@ class PythonTableScan:
         request = self._request()
         auth = self._authorize(all_columns=unrestricted, request=request)
         if unrestricted and auth is not None:
-            raise TableNoPermissionException(self._scan.table.identifier)
+            raise TableNoPermissionException(self.table.identifier)
         scanner = self._file_scanner(request)
         if self._query_auth_fn is not None:
-            prune_scanner_by_auth(self._scan.table, scanner, auth)
+            prune_scanner_by_auth(self.table, scanner, auth)
         return scanner, auth
 
-    def plan(self, *, all_files=False):
+    def plan(self, *, all_files: bool = False) -> ScanPlan:
         if all_files:
             return self._metadata_scanner(include_level0=True).scan()
         scanner, auth = self._prepare()
@@ -215,7 +291,7 @@ class PythonTableScan:
         return self._metadata_scanner(include_level0=include_level0).plan_files()
 
     def group_by_bucket(self):
-        bucket_count = self._scan.table.options.get(CoreOptions.BUCKET)
+        bucket_count = self.table.options.get(CoreOptions.BUCKET)
         entries = self.plan_files()
         stale = {entry.total_buckets for entry in entries if entry.total_buckets != bucket_count}
         if stale:
@@ -227,15 +303,6 @@ class PythonTableScan:
             buckets.setdefault(split.bucket, []).append(split)
         return {bucket: plan._with_splits(splits) for bucket, splits in buckets.items()}
 
-    def group_by_range(self, other, key, other_key, count, maximum):
-        from pypaimon.execution.python.read.range_distribution import group_by_range
-        left, right = self.ranged_splits(key), other.ranged_splits(other_key)
-        return group_by_range(left, right, min(maximum, count or max(len(left), len(right))))
-
     def ranged_splits(self, column):
         from pypaimon.execution.python.read.split_min_max import split_min_max
-        return split_min_max(self._scan.table, self.plan(), column)
-
-    def explain(self):
-        from pypaimon.execution.python.read.explain import explain
-        return explain(self)
+        return split_min_max(self.table, self.plan(), column)

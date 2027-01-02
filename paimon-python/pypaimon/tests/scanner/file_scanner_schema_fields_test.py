@@ -117,7 +117,7 @@ def test_transported_query_auth_files_retain_snapshot_statistics(tmp_path, guard
     table = table.copy({'query-auth.enabled': str(guarded).lower()})
     snapshot = table.snapshot_manager().get_latest_snapshot()
     manifests = ManifestListManager(table).read_all(snapshot)
-    scanner = PythonTableScan(table.new_read_builder().new_scan())._file_scanner()
+    scanner = PythonTableScan(table)._file_scanner()
     entries = scanner.read_manifest_entries(manifests)
     assert len(entries) == 1
     # Core validates the complete transported metadata against the snapshot.

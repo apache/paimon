@@ -28,7 +28,7 @@ import pyarrow.compute as pc
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.native.read.table_read import (native_read as read_native_splits)
+from pypaimon.tests.split_utils import observe_reads
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
@@ -169,8 +169,7 @@ def test_shard_normal_updates_preserve_parquet_vector_and_blob_sidecars(tmp_path
     update.with_read_projection(['id', 'score'])
 
     with ExitStack() as stack:
-        native_calls = stack.enter_context(patch(
-            'pypaimon.execution.native.read.table_read.native_read', wraps=read_native_splits))
+        native_calls = stack.enter_context(observe_reads())
         if isinstance(table, RustTable):
             stack.enter_context(patch('pypaimon.execution.python.write.table_update.ShardTableUpdator.__init__',
                                       side_effect=AssertionError('Python shard fallback')))

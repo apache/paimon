@@ -52,7 +52,7 @@ class RejectExecution(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, RejectExecution())
 modules = [
-    'pypaimon.read.table_read', 'pypaimon.common.read_support',
+    'pypaimon.table.source.read_builder', 'pypaimon.common.read_support',
     'pypaimon.diagnostics.read_explain', 'pypaimon.table.source.vector_search_builder',
     'pypaimon.write.commit_callback',
     'pypaimon.table.data_evolution_merge_into',

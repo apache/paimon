@@ -105,7 +105,7 @@ class DataFilePathDirectoryTest(unittest.TestCase):
             "db.t_native", {"data-file.path-directory": "data"})
         scan = table.new_read_builder().new_scan()
         from pypaimon_rust import TableScan as RustTableScan
-        self.assertIsInstance(scan._execution, RustTableScan)
+        self.assertIsInstance(scan, RustTableScan)
 
     @pytest.mark.execution_defaults
     def test_write_dispatches_with_configured_directory(self):

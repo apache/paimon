@@ -17,6 +17,7 @@
 
 """Field references and index binding for public predicates."""
 
+from copy import copy
 from typing import Dict, List, Optional, Set, Union
 
 import pyarrow
@@ -48,16 +49,22 @@ def normalize_filter(predicate: Union[str, Predicate], fields: List[DataField]) 
 
 
 def normalize_scalar_literals(predicate: Optional[Predicate]) -> Optional[Predicate]:
-    """Prepare Arrow literals once for both scan planning and row filtering."""
-    if predicate is None or not predicate.literals or isinstance(predicate.literals, (TimeLiterals, TimestampLiterals)):
-        return predicate
+    """Capture the predicate tree once for both native handles and worker reconstruction."""
+    if predicate is None:
+        return None
+    predicate = copy(predicate)
+    predicate.field_path = copy(predicate.field_path)
     literals = predicate.literals
+    if not literals or isinstance(literals, (TimeLiterals, TimestampLiterals)):
+        predicate.literals = copy(literals)
+        return predicate
     if predicate.method in ('and', 'or'):
         values = [normalize_scalar_literals(child) for child in literals]
     else:
         # Keep valid timestamps in Arrow units; as_py() can lose precision
         # or turn the earliest valid nanosecond timestamp into pandas.NaT.
         if not any(isinstance(value, pyarrow.Scalar) for value in literals):
+            predicate.literals = copy(literals)
             return predicate
         values = []
         has_submicro_time = False
@@ -74,8 +81,6 @@ def normalize_scalar_literals(predicate: Optional[Predicate]) -> Optional[Predic
             return predicate.new_literals(TimeLiterals(values))
         if predicate.method not in ARRAY_METHODS and any(isinstance(v, pyarrow.TimestampScalar) for v in values):
             return predicate.new_literals(TimestampLiterals(values, predicate.method))
-    if all(value is original for value, original in zip(values, literals)):
-        return predicate
     return predicate.new_literals(values)
 
 

@@ -33,7 +33,6 @@ from pypaimon.multimodal.query import ScanQuery
 from pypaimon.multimodal.table import MultimodalTable
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.python.read.reader.format_pyarrow_reader import (FormatPyArrowReader)
-from pypaimon.read.table_scan import TableScan
 
 
 class ContiguousWindowPlanTest(unittest.TestCase):
@@ -82,7 +81,8 @@ class ContiguousWindowPlanTest(unittest.TestCase):
         table.add(self._rows("unrelated", range(8)))
         plans = []
         opened = []
-        original_plan = TableScan.plan
+        scan_type = type(table.raw_table.new_read_builder().new_scan())
+        original_plan = scan_type.plan
         original_reader = FormatPyArrowReader.__init__
 
         def record_plan(scan):
@@ -94,7 +94,7 @@ class ContiguousWindowPlanTest(unittest.TestCase):
             opened.append(args[2])
             original_reader(reader, *args, **kwargs)
 
-        with patch.object(TableScan, "plan", record_plan), \
+        with patch.object(scan_type, "plan", record_plan), \
                 patch.object(FormatPyArrowReader, "__init__", record_reader):
             dataset = self._windows(table.scan().where(
                 "episode = 'wanted' AND step >= 4"))
@@ -181,7 +181,8 @@ class ContiguousWindowPlanTest(unittest.TestCase):
 
         raw = table.raw_table
         native_plans = []
-        original_plan = TableScan.plan
+        scan_type = type(table.raw_table.new_read_builder().new_scan())
+        original_plan = scan_type.plan
 
         def record_native_plan(scan):
             from pypaimon.table.source.plan import is_native_plan
@@ -191,7 +192,7 @@ class ContiguousWindowPlanTest(unittest.TestCase):
             return plan
 
         from pypaimon.multimodal import window_dataset
-        with patch.object(TableScan, "plan", record_native_plan), \
+        with patch.object(scan_type, "plan", record_native_plan), \
                 patch.object(window_dataset, "row_id_input", wraps=window_dataset.row_id_input) as prepare:
             dataset = self._windows(ScanQuery(raw))
             prepare.assert_called_once()

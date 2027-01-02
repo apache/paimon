@@ -45,8 +45,7 @@ def test_bucket_execution_does_not_load_python_routing_or_hash_restoration(tmp_p
         writer.close()
         commit.close()
 
-    from pypaimon.common.options import CoreOptions
-    from pypaimon.execution.python.write.bucket_metadata import bucket_read_builder, resolve_bucket_snapshot
+    from pypaimon.execution.python.write.bucket_metadata import dynamic_bucket_data_buckets, resolve_bucket_snapshot
     from pypaimon.execution.python.write.dynamic_bucket import (
         MAX_DYNAMIC_BUCKETS, to_signed_int32, validate_bucket_id, validate_max_buckets,
     )
@@ -55,8 +54,8 @@ def test_bucket_execution_does_not_load_python_routing_or_hash_restoration(tmp_p
     assert to_signed_int32(0xffffffff) == -1
     snapshot = resolve_bucket_snapshot(table)
     assert resolve_bucket_snapshot(table, 0) is None
-    read_builder = bucket_read_builder(table, ('p',), snapshot)
-    assert read_builder.table.options.get(CoreOptions.SCAN_SNAPSHOT_ID) == snapshot.id
+    assert dynamic_bucket_data_buckets(table, ('p',), snapshot) == {0}
+    assert dynamic_bucket_data_buckets(table, ('other',), snapshot) == set()
 
     source = r'''
 import importlib.abc

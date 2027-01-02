@@ -17,6 +17,7 @@
 
 """Existing REST authorized stream and incremental reads through Rust core."""
 
+from pypaimon.common.read_support import copy_reader
 import json
 from contextlib import ExitStack
 from unittest.mock import patch
@@ -340,7 +341,7 @@ def test_selected_authorized_changelog_preserves_row_kind(source, selector, nati
     expected = [{'_row_kind': '-U', 'name': 'ALICE'}]
     assert reader.to_arrow([selected]).to_pylist() == expected
     with reader.to_arrow_batch_reader([selected]) as batches:
-        reader.include_row_kind = False
+        reader = copy_reader(reader, include_row_kind=False)
         assert batches.read_all().to_pylist() == expected
 
 

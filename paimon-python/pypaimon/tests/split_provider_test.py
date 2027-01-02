@@ -216,12 +216,7 @@ class SplitProviderTest(unittest.TestCase):
             catalog_options=self.catalog_options,
             snapshot_id=1,
         )
-        from pypaimon.read.table_read import TableRead
-        tr = TableRead(
-            provider.table(),
-            predicate=None,
-            read_type=provider.read_type(),
-        )
+        tr = provider.reader_factory(None)()
         rows = tr.to_arrow(provider.splits()).to_pylist()
         self.assertEqual([r['id'] for r in rows], [10])
 
@@ -250,12 +245,7 @@ class SplitProviderTest(unittest.TestCase):
             catalog_options=self.catalog_options,
             tag_name='v1',
         )
-        from pypaimon.read.table_read import TableRead
-        tr = TableRead(
-            provider.table(),
-            predicate=None,
-            read_type=provider.read_type(),
-        )
+        tr = provider.reader_factory(None)()
         rows = tr.to_arrow(provider.splits()).to_pylist()
         self.assertEqual([r['id'] for r in rows], [11])
 

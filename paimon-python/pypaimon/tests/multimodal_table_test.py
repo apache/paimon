@@ -1637,33 +1637,16 @@ class MultimodalTableTest(unittest.TestCase):
         table.add_video(
             Blob.from_local(video_path), [{"episode_id": 1}]
         )
-        sentinel = object()
-        captured = {}
+        with patch("pypaimon.torch.dataset", create=True) as datasets:
+            result = table.scan().select(["episode_id", "video"]).to_torch(
+                streaming=True, prefetch_concurrency=2, shuffle=False)
 
-        def fake_to_torch(table_read, splits, **kwargs):
-            captured["descriptor"] = table_read.table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR)
-            captured["splits"] = splits
-            captured["kwargs"] = kwargs
-            return sentinel
-
-        with patch(
-            "pypaimon.read.table_read.TableRead.to_torch",
-            autospec=True,
-            side_effect=fake_to_torch,
-        ):
-            result = table.scan().select(
-                ["episode_id", "video"]
-            ).to_torch(
-                streaming=True,
-                prefetch_concurrency=2,
-                shuffle=False,
-            )
-
-        self.assertIs(sentinel, result)
-        self.assertTrue(captured["descriptor"])
-        self.assertTrue(captured["splits"])
-        self.assertEqual(True, captured["kwargs"]["streaming"])
-        self.assertEqual(2, captured["kwargs"]["prefetch_concurrency"])
+        datasets.TorchIterDataset.assert_called_once()
+        self.assertIs(result, datasets.TorchIterDataset.return_value)
+        reader, splits, prefetch = datasets.TorchIterDataset.call_args.args
+        self.assertTrue(reader._read_options.table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR))
+        self.assertTrue(splits)
+        self.assertEqual(2, prefetch)
 
     def test_create_table_uses_options_and_partitioned(self):
         table = self.conn.create_table(
@@ -1930,7 +1913,7 @@ class MultimodalTableTest(unittest.TestCase):
 
     @pytest.mark.python_only
     def test_blob_store_list_reads_batches_and_stops_at_limit(self):
-        from pypaimon.read.table_read import TableRead
+        from pypaimon.execution.python.read.table_read import PythonReader as TableRead
 
         table = self.conn.create_table(
             "list_batches", schema=_schema({
@@ -2534,8 +2517,7 @@ class MultimodalTableTest(unittest.TestCase):
         users = self.conn.create_table(
             "serial_blob_users", data=[{"id": 1}],
             schema=_schema({"id": pa.int32()}), options=_PARQUET_OPTIONS)
-        from pypaimon.read.table_read import TableRead
-
+        TableRead = type(users.raw_table.new_read_builder().new_read())
         read = TableRead.to_arrow
         observed = []
 

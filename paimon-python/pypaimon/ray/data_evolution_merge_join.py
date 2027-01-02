@@ -21,6 +21,7 @@ from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 import pyarrow as pa
 
+from pypaimon.common.read_support import managed_arrow_reader
 from pypaimon.execution.common.row_id import capture_row_id_plan
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.ray.partitioning import (
@@ -145,9 +146,7 @@ def _delete_rows(ids):
 
 def _apply_self_merge_update_group(context, group_plan):
     """Read, transform, and stage one complete first-row-id file group."""
-    from pypaimon.read.table_read import TableRead
-
-    table_read = TableRead(
+    table_read = context.scan_table._read.reader_type(
         context.scan_table,
         context.predicate,
         context.read_type,
@@ -155,7 +154,7 @@ def _apply_self_merge_update_group(context, group_plan):
     )
     row_id_name, *update_columns = context.update_schema.names
     update_parts, delete_parts = [], []
-    with table_read._to_managed_arrow_batch_reader(group_plan.plan()) as batch_reader:
+    with managed_arrow_reader(table_read, group_plan.plan()) as batch_reader:
         for batch in batch_reader:
             if batch.num_rows == 0:
                 continue

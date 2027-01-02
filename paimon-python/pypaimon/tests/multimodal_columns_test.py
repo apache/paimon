@@ -743,6 +743,16 @@ def test_add_columns_keeps_published_schema_if_schema_response_is_lost(frames):
     assert "feature" in frames.catalog.get_table(frames.identifier).field_names
 
 
+def test_scan_accepts_inclusive_row_range_pairs(frames):
+    from pypaimon.utils.range import Range
+
+    read = frames.raw_table.new_read_builder().with_projection(["_ROW_ID"])
+    for ranges in ([(1, 3)], [Range(1, 3)]):
+        plan = read.new_scan().with_row_ranges(ranges).plan()
+        assert sorted(read.new_read().to_arrow(plan)["_ROW_ID"].to_pylist()) == [1, 2, 3]
+    assert not read.new_scan().with_row_ranges([]).plan().splits()
+
+
 def test_scan_accepts_flat_and_chunked_row_ids(frames):
     read = frames.raw_table.new_read_builder().with_projection(["_ROW_ID"])
     ids = pa.array([4, 0, 4], type=pa.int64())
@@ -754,7 +764,7 @@ def test_scan_accepts_flat_and_chunked_row_ids(frames):
     assert not read.new_scan().with_row_ranges(ids[:0]).plan(all_files=True).splits()
     with pytest.raises(ValueError, match="null"):
         read.new_scan().with_row_ranges(pa.array([1, None]))
-    with pytest.raises(TypeError, match="int64"):
+    with pytest.raises(TypeError, match="int64|Int64Array"):
         read.new_scan().with_row_ranges(ids.cast(pa.int32()))
 
 
@@ -1355,7 +1365,7 @@ def test_update_columns_by_row_id_late_write_failure_does_not_publish(frames):
 @pytest.mark.execution_defaults
 def test_update_columns_by_row_id_uses_native_update(frames):
     from pypaimon.execution.python.write.table_update import PythonTableUpdate
-    from pypaimon.read.table_read import TableRead
+    from pypaimon_rust import TableRead
 
     frames.delete("id = 4")
     table = frames
@@ -1381,7 +1391,7 @@ def test_update_columns_by_row_id_uses_native_update(frames):
 
 @pytest.mark.python_only
 def test_update_columns_by_row_id_validation_read_failure_never_writes(frames):
-    from pypaimon.read.table_read import TableRead
+    from pypaimon.execution.python.read.table_read import PythonReader as TableRead
     BatchTableUpdate = type(frames.raw_table.new_batch_write_builder().new_update())
 
     snapshot, files = _snapshot(frames), set(_files(frames))

@@ -273,7 +273,7 @@ class DataEvolutionTest(unittest.TestCase):
         finally:
             split_read_module.MergeAllBatchReader = original_merge_all
 
-    def test_with_slice(self):
+    def test_with_row_position_slice(self):
         pa_schema = pa.schema([
             ("id", pa.int64()),
             ("b", pa.int32()),
@@ -287,7 +287,7 @@ class DataEvolutionTest(unittest.TestCase):
                 "source.split.target-size": "512m",
             },
         )
-        table_name = "default.test_with_slice_data_evolution"
+        table_name = "default.test_with_row_position_slice_data_evolution"
         self.catalog.create_table(table_name, schema, ignore_if_exists=True)
         table = self.catalog.get_table(table_name)
 
@@ -318,43 +318,43 @@ class DataEvolutionTest(unittest.TestCase):
             "Full set ids mismatch",
         )
 
-        # with_slice(1, 4) -> row indices [1, 2, 3] -> 3 rows with id in (2, 1001, 2001)
-        scan = rb.new_scan().with_slice(1, 4)
+        # with_row_position_slice(1, 4) -> row indices [1, 2, 3] -> 3 rows with id in (2, 1001, 2001)
+        scan = rb.new_scan().with_row_position_slice(1, 4)
         splits = scan.plan().splits()
         result = rb.new_read().to_pandas(splits)
         self.assertEqual(
             len(result),
             3,
-            "with_slice(1, 4) should return 3 rows (indices 1,2,3). "
+            "with_row_position_slice(1, 4) should return 3 rows (indices 1,2,3). "
             "Bug: DataEvolutionSplitGenerator returns 2 when split has multiple data files.",
         )
         ids = result["id"].tolist()
         self.assertEqual(
             sorted(ids),
             [2, 1001, 2001],
-            "with_slice(1, 4) should return id in (2, 1001, 2001). Got ids=%s" % ids,
+            "with_row_position_slice(1, 4) should return id in (2, 1001, 2001). Got ids=%s" % ids,
         )
-        scan_oob = rb.new_scan().with_slice(10, 12)
+        scan_oob = rb.new_scan().with_row_position_slice(10, 12)
         splits_oob = scan_oob.plan().splits()
         result_oob = rb.new_read().to_pandas(splits_oob)
         self.assertEqual(
             len(result_oob),
             0,
-            "with_slice(10, 12) on 6 rows should return 0 rows (out of bounds), got %d" % len(result_oob),
+            "with_row_position_slice(10, 12) on 6 rows should return 0 rows (out of bounds), got %d" % len(result_oob),
         )
 
         # Out-of-bounds slice: 6 rows total, slice(10, 12) should return 0 rows
-        scan_oob = rb.new_scan().with_slice(10, 12)
+        scan_oob = rb.new_scan().with_row_position_slice(10, 12)
         splits_oob = scan_oob.plan().splits()
         result_oob = rb.new_read().to_pandas(splits_oob)
         self.assertEqual(
             len(result_oob),
             0,
-            "with_slice(10, 12) on 6 rows should return 0 rows (out of bounds), got %d"
+            "with_row_position_slice(10, 12) on 6 rows should return 0 rows (out of bounds), got %d"
             % len(result_oob),
         )
 
-    def test_with_slice_partitioned_table(self):
+    def test_with_row_position_slice_partitioned_table(self):
         pa_schema = pa.schema([
             ("pt", pa.int64()),
             ("b", pa.int32()),
@@ -369,7 +369,7 @@ class DataEvolutionTest(unittest.TestCase):
                 "source.split.target-size": "512m",
             },
         )
-        table_name = "default.test_with_slice_partitioned_table"
+        table_name = "default.test_with_row_position_slice_partitioned_table"
         self.catalog.create_table(table_name, schema, ignore_if_exists=True)
         table = self.catalog.get_table(table_name)
 
@@ -399,7 +399,7 @@ class DataEvolutionTest(unittest.TestCase):
         rb.with_filter(predicate_builder.equal("pt", 2))
 
         # 0 to 2
-        scan_oob = rb.new_scan().with_slice(0, 2)
+        scan_oob = rb.new_scan().with_row_position_slice(0, 2)
         splits_oob = scan_oob.plan().splits()
         result_oob = rb.new_read().to_pandas(splits_oob)
         self.assertEqual(
@@ -409,7 +409,7 @@ class DataEvolutionTest(unittest.TestCase):
         )
 
         # 2 to 4
-        scan_oob = rb.new_scan().with_slice(2, 4)
+        scan_oob = rb.new_scan().with_row_position_slice(2, 4)
         splits_oob = scan_oob.plan().splits()
         result_oob = rb.new_read().to_pandas(splits_oob)
         self.assertEqual(
@@ -820,7 +820,7 @@ class DataEvolutionTest(unittest.TestCase):
         )
         table_read = rb_non_projected.new_read()
         splits = rb_non_projected.new_scan().plan().splits()
-        expected_output_arity = len(table_read.read_type)
+        expected_output_arity = len(rb_non_projected.read_type())
         try:
             rows_from_iterator = list(table_read.to_iterator(splits))
         except ValueError as e:
@@ -1561,8 +1561,8 @@ class DataEvolutionTest(unittest.TestCase):
         self.assertEqual(sorted(range_result.column('f0').to_pylist()), [3, 4, 5, 6])
 
     @unittest.skipIf(sys.version_info < (3, 11), "vortex-data requires Python >= 3.11")
-    def test_vortex_with_slice(self):
-        """Test with_slice on Vortex data evolution table."""
+    def test_vortex_with_row_position_slice(self):
+        """Test with_row_position_slice on Vortex data evolution table."""
         pa_schema = pa.schema([
             ('id', pa.int64()),
             ('val', pa.int32()),
@@ -1576,8 +1576,8 @@ class DataEvolutionTest(unittest.TestCase):
                 'source.split.target-size': '512m',
             }
         )
-        self.catalog.create_table('default.test_vortex_with_slice', schema, False)
-        table = self.catalog.get_table('default.test_vortex_with_slice')
+        self.catalog.create_table('default.test_vortex_with_row_position_slice', schema, False)
+        table = self.catalog.get_table('default.test_vortex_with_row_position_slice')
 
         for batch in [
             {'id': [1, 2], 'val': [10, 20]},
@@ -1598,8 +1598,8 @@ class DataEvolutionTest(unittest.TestCase):
         full = rb.new_read().to_arrow(rb.new_scan().plan().splits())
         self.assertEqual(full.num_rows, 6)
 
-        # with_slice(1, 4) -> rows at index 1,2,3 -> id in (2,3,4)
-        scan = rb.new_scan().with_slice(1, 4)
+        # with_row_position_slice(1, 4) -> rows at index 1,2,3 -> id in (2,3,4)
+        scan = rb.new_scan().with_row_position_slice(1, 4)
         sliced = rb.new_read().to_arrow(scan.plan().splits())
         self.assertEqual(sliced.num_rows, 3)
         self.assertEqual(sorted(sliced.column('id').to_pylist()), [2, 3, 4])

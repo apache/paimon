@@ -16,6 +16,7 @@
 
 """Native cross-partition writes use the Java global-key routing contract."""
 
+from pypaimon.common.read_support import copy_reader
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -219,7 +220,7 @@ def test_cross_partition_internal_row_kinds_and_migration_deletes(tmp_path):
         }).new_read_builder()
         plan = builder.new_scan().plan()
         read = builder.new_read()
-        read.include_row_kind = True
+        read = copy_reader(read, include_row_kind=True)
         if view is table:
             with patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',

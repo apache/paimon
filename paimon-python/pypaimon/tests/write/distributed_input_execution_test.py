@@ -143,7 +143,7 @@ def test_daft_dynamic_assignment_dispatches_pinned_snapshot_and_arrow_hashes(tmp
         factory = stack.enter_context(patch.object(
             table._write, 'create_dynamic_bucket_assigner', return_value=execution))
         native_scan = stack.enter_context(patch(
-            'pypaimon.execution.native.read.create_scan', side_effect=AssertionError('Read authorization')))
+            'pypaimon_rust.TableScan.plan', side_effect=AssertionError('Read authorization')))
         udf = make_dynamic_bucket_assignment_udf(
             table, 1, 1, 'bucket', 'hash', 'base_snapshot',
             ignore_existing=ignore_existing, base_snapshot_id=snapshot.id)
@@ -167,7 +167,7 @@ def test_selected_python_dynamic_assigner_validates_real_live_buckets(tmp_path):
     # selected Python assigner obtains complete live metadata from its own
     # scanner even though the original table requests Native writes.
     with patch.object(IndexManifestFile, 'read_snapshot') as indexes, \
-            patch('pypaimon.execution.native.read.create_scan',
+            patch('pypaimon_rust.TableScan.plan',
                   side_effect=AssertionError('Selected Python assigner entered Native')) as native_scan:
         indexes.return_value = []
         assigner = DynamicBucketAssigner(table, 1, 1, 0, 1, -1, snapshot=snapshot)

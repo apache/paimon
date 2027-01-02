@@ -25,7 +25,7 @@ from pypaimon.execution.python.read.reader.format_blob_reader import FormatBlobR
 from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.common.read_support import MAX_TOTAL_BLOB_WORKERS
 from pypaimon.table.source.split import DataSplit
-from pypaimon.read.table_read import TableRead
+from pypaimon.execution.python.read.table_read import PythonReader
 from pypaimon.schema.data_types import ArrayType, AtomicType
 from pypaimon.table.row.blob import Blob
 from pypaimon.table.special_fields import SpecialFields
@@ -212,7 +212,7 @@ def try_read_blob_batch(dataset, splits, row_ids):
     key = SpecialFields.ROW_ID.name
     if all(field.name != key for field in scalar):
         scalar.append(SpecialFields.ROW_ID)
-    id_read = TableRead(read.table, None, scalar)
+    id_read = PythonReader(read.table, None, scalar)
     # Keep the Python scalar reader responsible for partition values, types
     # and physical row IDs. Neither side needs the other's result to start.
     session = _range_session(dataset)
@@ -261,7 +261,7 @@ def preload_torch_descriptors(dataset, max_bytes):
     key = SpecialFields.ROW_ID.name
     if key not in names:
         fields.append(SpecialFields.ROW_ID)
-    descriptors = TableRead(read.table.copy({'blob-as-descriptor': 'true'}), None, fields)
+    descriptors = PythonReader(read.table.copy({'blob-as-descriptor': 'true'}), None, fields)
     paths = {}
     pieces = []
     start = size = 0

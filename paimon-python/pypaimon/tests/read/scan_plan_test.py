@@ -23,14 +23,11 @@ from unittest.mock import Mock, patch
 
 import pyarrow
 import pytest
-from pypaimon.execution.python.common import table_options as py_options
-from pypaimon.read.scan_request import ScanRequest
-from pypaimon.execution.native import read as native_builder
+from pypaimon.tests.split_utils import scan_with_stats
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalogLoader, _options_to_native
-from pypaimon.execution.python.catalog.jdbc_catalog_loader import JdbcCatalogLoader
-from pypaimon.common.options.core_options import CoreOptions, StartupMode
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
@@ -38,7 +35,7 @@ from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.globalindex.vector_search_result import ScoredGlobalIndexResult
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.native.table import _native_table, _resolved_schema_json, new_read_builder
-from pypaimon.read.table_scan import TableScan
+from pypaimon.execution.native.read import NativeReadBuilder
 from pypaimon.schema.variant_read_type import with_variant_extractions
 from pypaimon.schema.data_types import AtomicType, DataField, MapType, MultisetType, RowType
 from pypaimon.schema.table_schema import TableSchema
@@ -49,14 +46,6 @@ from pypaimon.utils.range import Range
 def _variant_read_type_json(read_type, options):
     return json.dumps(RowType(True, with_variant_extractions(
         read_type, options)).to_dict())
-
-
-def _mock_plan(splits, snapshot_id=None):
-    return SimpleNamespace(splits=lambda: splits, snapshot_id=lambda: snapshot_id)
-
-
-def _mock_scan(splits, snapshot_id=None):
-    return Mock(plan=Mock(return_value=_mock_plan(splits, snapshot_id)))
 
 
 def _rust_loader(options=None):
@@ -71,11 +60,10 @@ def _rust_plan_table():
     return table
 
 
-def _scan(planner=None, predicate=None, limit=None, **kwargs):
-    table = Mock()
-    table.is_snapshot_pinned.return_value = False
-    table._read = native_builder if planner is None else SimpleNamespace(create_scan=planner)
-    scan = TableScan(table, ScanRequest(read_predicate=predicate, read_limit=limit, **kwargs))
+def _scan(scan_type=PythonTableScan, predicate=None, limit=None, **kwargs):
+    scan = scan_type(Mock(), read_predicate=predicate, read_limit=limit, **kwargs)
+    scan.table.is_snapshot_pinned.return_value = False
+    scan.table.catalog_environment.table_query_auth.return_value = None
     scan.table.options.contains_key.return_value = False   # no time-travel
     scan.table.options.contains.return_value = False       # no incremental
     scan.table.options.merge_engine.return_value = None            # not first-row
@@ -95,17 +83,13 @@ def _scan(planner=None, predicate=None, limit=None, **kwargs):
 
 class PlanTest(unittest.TestCase):
 
-    def test_native_planning_returns_sdk_plan_without_converting_stats(self):
-        scan = _scan()
-        with patch('pypaimon.execution.native.read.create_scan') as plan:
-            self.assertIs(scan.plan(), plan.return_value.plan.return_value)
-            plan.return_value.plan.assert_called_once_with(all_files=False)
-            self.assertIs(scan.plan(all_files=True), plan.return_value.plan.return_value)
-            plan.return_value.plan.assert_called_with(all_files=True)
-            with self.assertRaises(TypeError):
-                scan.plan(True)
-            plan.return_value.plan.return_value.stats.assert_not_called()
-            plan.return_value.plan.return_value.splits.assert_not_called()
+    def test_native_planning_returns_sdk_scan_without_converting_splits_or_stats(self):
+        table = _scan().table
+        sdk = table._native_table.return_value.new_read_builder.return_value
+        scan = NativeReadBuilder(table).with_limit(5).new_scan()
+        self.assertIs(scan, sdk.new_scan.return_value)
+        sdk.with_limit.assert_called_once_with(5)
+        scan.plan.assert_not_called()
 
     def test_variant_read_type_matches_java_interop_fixture(self):
         actual = _variant_read_type_json(
@@ -177,10 +161,10 @@ class PlanTest(unittest.TestCase):
         scan = _scan()
         scan.table._native_table.return_value.new_read_builder.return_value = builder
         projection = with_variant_extractions(read_type, variant_fields)
-        from pypaimon.read.table_read import TableRead
-        read = TableRead(scan.table, None, projection)
+        from pypaimon.execution.native.read.table_read import new_reader
+        read = new_reader(scan.table, None, projection)
         builder.with_include_row_kind.return_value = builder
-        self.assertIs(read._execution, builder.new_read.return_value)
+        self.assertIs(read, builder.new_read.return_value)
         builder.with_read_type.assert_called_once_with(projection)
         fields = [field.to_dict() for field in projection]
         self.assertEqual([field['name'] for field in fields], ['id', 'payload'])
@@ -199,7 +183,9 @@ class PlanTest(unittest.TestCase):
         fake_df.Split = type('Split', (), {'serialize': lambda self: b''})
         fake_df.TableScan = type('TableScan', (), {'with_global_index_result': lambda self, result: self})
         fake_mod = ModuleType('pypaimon_rust')
-        from pypaimon_rust import TableSchema as NativeTableSchema, TableType
+        from pypaimon_rust import TableRead, TableScan, TableSchema as NativeTableSchema, TableType
+        fake_mod.TableRead = TableRead
+        fake_mod.TableScan = TableScan
         fake_mod.TableSchema = NativeTableSchema
         fake_mod.TableType = TableType
         fake_mod.GlobalIndexResult = type("GlobalIndexResult", (), {})
@@ -267,227 +253,36 @@ class PlanTest(unittest.TestCase):
         sentinel = object()
         fs.scan.return_value = sentinel
         scan = _scan(PythonTableScan)
-        scan._execution._file_scanner = Mock(return_value=fs)
+        scan._file_scanner = Mock(return_value=fs)
         self.assertIs(scan.plan(), sentinel)
         fs.scan.assert_called_once_with()
 
-    def test_plan_forwards_partition_filter_without_rechecking_splits(self):
-        keep = Mock(partition=Mock(values=[2026, 7]))
-        pred = Predicate('alwaysFalse', None, None)
-        scan = _scan(partition_filter=pred)
-
-        with patch('pypaimon.execution.native.read.create_scan', return_value=_mock_scan([keep], 1)) as np:
-            plan = scan.plan()
-
-        np.assert_called_once_with(scan)
-        self.assertEqual(plan.splits(), [keep])
-
-    def test_plan_native_no_partition_predicate_keeps_all(self):
-        splits = [Mock(partition=Mock(values=[1])), Mock(partition=Mock(values=[2]))]
-        scan = _scan()
-        with patch('pypaimon.execution.native.read.create_scan', return_value=_mock_scan(splits, 1)):
-            self.assertEqual(scan.plan().splits(), splits)
-
     def test_plan_forwards_filter_limit_partition_and_time_travel(self):
-        predicate = PredicateBuilder.and_predicates([
-            Predicate('equal', 0, 'k', [7]),
-            Predicate('equal', 1, 'dt', ['2026-08-02']),
-        ])
-        fields = [DataField(0, 'k', AtomicType('INT')), DataField(1, 'dt', AtomicType('STRING'))]
-        scan = _scan(limit=5, read_type=fields, predicate=predicate)
-        scan.table.partition_keys = ['dt']
-        scan.table._applied_dynamic_options = {'scan.snapshot-id': '3'}
-        scan.table.options.contains_key.side_effect = (
-            lambda key: key == 'scan.snapshot-id')
-        scan.table.table_schema.id = 2
-        scan.table.schema_manager.latest.return_value.id = 3
-        split = Mock(partition=Mock(values=['2026-08-02']), snapshot_id=3)
-
-        with patch('pypaimon.execution.native.read.create_scan', return_value=_mock_scan([split], 3)) as np:
-            plan = scan.plan()
-
-        self.assertEqual(plan.snapshot_id(), 3)
-        np.assert_called_once_with(scan)
-
-    def test_plan_forwards_global_index_result(self):
-        scan = _scan()
-        scan.with_global_index_result(GlobalIndexResult.from_ranges([Range(1, 2), Range(5, 5)]))
-        split = Mock(partition=Mock(values=[]), snapshot_id=3)
-
-        with patch('pypaimon.execution.native.read.create_scan', return_value=_mock_scan([split], 3)) as np:
-            plan = scan.plan()
-
-        np.assert_called_once_with(scan)
-        self.assertEqual(plan.splits(), [split])
-
-    def test_empty_global_index_result_does_not_fall_back(self):
-        scan = _scan()
-        scan.with_global_index_result(GlobalIndexResult.create_empty())
-
-        with patch('pypaimon.execution.native.read.create_scan', return_value=_mock_scan([], 1)) as np:
-            plan = scan.plan()
-
-        np.assert_called_once_with(scan)
-        self.assertEqual(plan.splits(), [])
-
-    def test_scored_global_index_result_retains_core_scores(self):
-        from pypaimon.table.source.indexed_split import IndexedSplit
-        from pypaimon.table.source.split import DataSplit
-
-        scan = _scan()
-        bitmap = GlobalIndexResult.from_range(Range(1, 1)).results()
-        result = ScoredGlobalIndexResult.create(bitmap, lambda _: 0.75)
-        scan.with_global_index_result(result)
-        split = IndexedSplit(DataSplit([], None, 0), [Range(1, 1)], [0.75])
-        with patch('pypaimon.execution.native.read.create_scan', return_value=_mock_scan([split], 9)) as np:
-            plan = scan.plan()
-        self.assertIs(np.call_args[0][0]._request.global_index_result, result)
-        self.assertIsNone(np.call_args[0][0]._request.row_ranges)
-        self.assertEqual(plan.splits()[0].scores(), [0.75])
-        self.assertEqual(plan.snapshot_id(), 9)
+        table = _scan().table
+        sdk = table._native_table.return_value.new_read_builder.return_value
+        table.is_snapshot_pinned.return_value = True
+        table.resolve_snapshot.return_value = snapshot = Mock()
+        fields = table.fields = [DataField(0, 'k', AtomicType('INT'))]
+        spec = {'dt': '2026-08-02'}
+        builder = NativeReadBuilder(table).with_limit(5).with_read_type(fields)
+        builder.with_partition_filter(spec).new_scan()
+        sdk.with_snapshot.assert_called_once_with(snapshot)
+        sdk.with_limit.assert_called_once_with(5)
+        sdk.with_read_type.assert_called_once_with(tuple(fields))
+        sdk.with_partition_filter.assert_called_once_with(spec=spec)
 
     def test_plan_rejects_unknown_index_result_at_conversion(self):
         from pypaimon.execution.native.read.search_result import to_native_index_result
         with self.assertRaisesRegex(TypeError, "global-index result"):
             to_native_index_result(Mock(), object())
 
-    def _assert_native_scan(self, scan):
-        builder = scan.table._native_table.return_value.new_read_builder.return_value
-        self.assertIs(scan._execution, builder.new_scan.return_value)
-
-    def test_native_scan_does_not_load_catalog_context(self):
-        scan = _scan()
-        with patch.object(scan.table.catalog_loader, 'context', side_effect=AssertionError('loaded context')):
-            self._assert_native_scan(scan)
-
-    def test_planning_supports_creation_time_scans(self):
-        for key in (py_options.SCAN_FILE_CREATION_TIME_MILLIS.key(),
-                    py_options.SCAN_CREATION_TIME_MILLIS.key()):
-            with self.subTest(key=key):
-                scan = _scan()
-                scan.table.options.contains_key.side_effect = (
-                    lambda candidate, key=key: candidate == key)
-
-                self._assert_native_scan(scan)
-
-    def test_latest_delta_supports_native_planning(self):
-        scan = _scan()
-        scan.table.options.startup_mode.return_value = StartupMode.LATEST_DELTA
-
-        self._assert_native_scan(scan)
-
-    def test_plan_native_empty_preserves_snapshot_without_fallback(self):
-        for snapshot_id in (None, 7):
-            with self.subTest(snapshot_id=snapshot_id):
-                scan = _scan()
-                with patch('pypaimon.execution.native.read.create_scan',
-                           return_value=_mock_scan([], snapshot_id)):
-                    result = scan.plan()
-                self.assertEqual(result.splits(), [])
-                self.assertEqual(result.snapshot_id(), snapshot_id)
-
-    def test_family_search_modes_use_native_plan(self):
-        scan = _scan()
-        scan.table.options.contains_key.side_effect = (
-            lambda key: key == 'scalar-index.search-mode')
-        scan.table._applied_dynamic_options = {
-            'scalar-index.search-mode': 'full',
-        }
-        split = Mock(partition=Mock(values=[]), snapshot_id=1)
-
-        with patch('pypaimon.execution.native.read.create_scan',
-                   return_value=_mock_scan([split], 1)) as native:
-            self.assertEqual(scan.plan().splits(), [split])
-
-        native.assert_called_once()
-
-    def test_removing_search_mode_uses_native_plan(self):
-        scan = _scan()
-        scan.table._applied_dynamic_options = {
-            'scalar-index.search-mode': None,
-        }
-
-        with patch('pypaimon.execution.native.read.create_scan',
-                   return_value=_mock_scan([], 1)) as native:
-            self.assertEqual(scan.plan().snapshot_id(), 1)
-
-        native.assert_called_once()
-
-    def test_dynamic_read_option_uses_native_plan(self):
-        scan = _scan()
-        scan.table._applied_dynamic_options = {
-            'blob-as-descriptor': 'true',
-            'read.batch-size': '2048',
-            'read.parallelism': '2',
-        }
-        split = Mock(partition=Mock(values=[]), snapshot_id=1)
-
-        with patch(
-                'pypaimon.execution.native.read.create_scan',
-                return_value=_mock_scan([split], 1)) as native:
-            self.assertEqual(scan.plan().splits(), [split])
-
-        native.assert_called_once()
-
-    def test_unknown_dynamic_option_uses_native_plan(self):
-        scan = _scan()
-        scan.table._applied_dynamic_options = {
-            'future.scan-option': 'value',
-        }
-
-        with patch('pypaimon.execution.native.read.create_scan',
-                   return_value=_mock_scan([], 1)) as native:
-            self.assertEqual(scan.plan().snapshot_id(), 1)
-
-        native.assert_called_once()
-
-    def test_plan_error_does_not_restart_python_scan(self):
-        scan = _scan()
-        with patch('pypaimon.execution.native.read.create_scan',
-                   side_effect=RuntimeError('unsupported scheme viewfs://')):
-            with self.assertRaisesRegex(RuntimeError, 'unsupported scheme'):
-                scan.plan()
-
-    def test_plan_propagates_native_fork_safety_error(self):
-        class ForkSafetyError(RuntimeError):
-            pass
-
-        module = ModuleType('pypaimon_rust')
-        module.ForkSafetyError = ForkSafetyError
-        scan = _scan()
-        self._modules.setitem(sys.modules, 'pypaimon_rust', module)
-        with patch(
-                'pypaimon.execution.native.read.create_scan',
-                side_effect=ForkSafetyError('cannot reuse Jindo after fork')):
-            with self.assertRaises(ForkSafetyError):
-                scan.plan()
-
-    def test_python_jdbc_catalog_keeps_python_planning(self):
-        fs = Mock()
-        scan = _scan(PythonTableScan)
-        scan._execution._file_scanner = Mock(return_value=fs)
-        scan.table.catalog_loader = JdbcCatalogLoader(
-            CatalogContext.create_from_options(Options({})))
-        with patch('pypaimon.execution.native.read.create_scan') as native:
-            self.assertIs(scan.plan(), fs.scan.return_value)
-        native.assert_not_called()
-
-    def test_scan_with_stats_preserves_native_empty_snapshot(self):
-        from pypaimon.diagnostics.scan_stats import ScanStats
-        scan = _scan()
-        native = Mock()
-        native.snapshot_id.return_value = 7
-        native.stats.return_value.to_dict.return_value = dict(
-            manifest_files_before_partition_pruning=0, manifest_files_after_partition_pruning=0,
-            manifest_entries_read=0, final_splits=0)
-        with patch('pypaimon.execution.native.read.create_scan',
-                   return_value=Mock(plan=Mock(return_value=native))) as np:
-            plan, stats = scan.scan_with_stats()
-        self.assertIs(plan, native)
-        self.assertEqual(plan.snapshot_id(), 7)
-        self.assertIsInstance(stats, ScanStats)
-        self.assertEqual(stats.planning_counters['final_splits'], 0)
-        np.assert_called_once_with(scan)
+    def test_sdk_setup_failure_never_restarts_python_planning(self):
+        table = _scan().table
+        sdk = table._native_table.return_value.new_read_builder.return_value
+        sdk.new_scan.side_effect = OSError("plan failed")
+        with patch.object(PythonTableScan, 'plan', side_effect=AssertionError):
+            with self.assertRaisesRegex(OSError, 'plan failed'):
+                NativeReadBuilder(table).new_scan()
 
     def test_catalog_options_are_normalized_for_rust(self):
         self.assertEqual(_options_to_native({
@@ -537,9 +332,9 @@ class PlanTest(unittest.TestCase):
             Predicate('greaterOrEqual', 0, 'k', [10]),
             Predicate('in', 1, 'v', ['a', 'b']),
         ])
-        scan = _scan(predicate=predicate)
-        scan.plan()
-        builder = scan.table._native_table.return_value.new_read_builder.return_value
+        table = _scan().table
+        NativeReadBuilder(table).with_filter(predicate).new_scan()
+        builder = table._native_table.return_value.new_read_builder.return_value
         builder.with_filter.assert_called_once_with(predicate)
 
     def test_resolved_schema_preserves_options_and_stringifies_values(self):
@@ -652,47 +447,6 @@ class PlanTest(unittest.TestCase):
             builder.with_snapshot.assert_not_called()
         native._with_catalog.assert_not_called()
 
-    def test_plan_keeps_split_and_delays_file_conversion(self):
-        table = Mock()
-        table.current_branch.return_value = 'main'
-        split = Mock()
-        split.partition_bytes.return_value = b''
-        split.deletion_files.return_value = split.row_ranges.return_value = split.auth_result.return_value = None
-        split.data_files.return_value = [object()]
-        builder = Mock()
-        builder.with_row_ranges.return_value = builder
-        builder.new_scan.return_value.plan.return_value.splits.return_value = [split]
-        builder.new_scan.return_value.plan.return_value.snapshot_id.return_value = 3
-
-        table._native_table.return_value.new_read_builder.return_value = builder
-        result = native_builder.create_scan(TableScan(table, ScanRequest(row_ranges=((1, 2),)))).plan()
-
-        decoded, = result.splits()
-        self.assertIs(decoded, split)
-        self.assertEqual(result.snapshot_id(), 3)
-        builder.with_row_ranges.assert_called_once_with(((1, 2),))
-        split.serialize.assert_not_called()
-        split.data_files.assert_not_called()
-        split.partition_fields.assert_not_called()
-        split.auth_result.assert_not_called()
-        split.row_ranges.assert_not_called()
-
-    def test_plan_empty_snapshot_reports_snapshot_id(self):
-        for snapshot_id in (None, 7):
-            with self.subTest(snapshot_id=snapshot_id):
-                table = _scan().table
-                table.table_schema = Mock(fields=[], partition_keys=[])
-                rust_plan = SimpleNamespace(
-                    splits=lambda: [], stats=lambda: None, snapshot_id=lambda: snapshot_id)
-                scan = SimpleNamespace(plan=lambda: rust_plan)
-                builder = Mock()
-                builder.new_scan.return_value = scan
-                table._native_table.return_value.new_read_builder.return_value = builder
-                plan = native_builder.create_scan(TableScan(table, ScanRequest())).plan()
-                self.assertIs(plan, rust_plan)
-                self.assertEqual(plan.snapshot_id(), snapshot_id)
-                self.assertEqual(plan.splits(), [])
-
     def test_plan_branch_resolution(self):
         table = _rust_plan_table()
         table.table_path = '/native/branch-table'
@@ -729,123 +483,6 @@ class PlanTest(unittest.TestCase):
                     new_read_builder(table)
                 incomplete_table.new_read_builder.assert_not_called()
 
-    def test_explicit_row_ranges_are_forwarded(self):
-        for ranges in ([], [Range(1, 2), Range(5, 8)]):
-            with self.subTest(ranges=ranges):
-                scan = _scan()
-                scan.table.options = CoreOptions.from_dict({'data-evolution.enabled': 'true'})
-                scan.with_row_ranges(ranges)
-                with patch('pypaimon.execution.native.read.create_scan',
-                           return_value=_mock_scan([], 3)) as native:
-                    result = scan.plan()
-                self.assertEqual(result.snapshot_id(), 3)
-                self.assertEqual(native.call_args[0][0]._request.row_ranges,
-                                 tuple((r.from_, r.to) for r in ranges))
-
-    def test_append_distribution_uses_native_order(self):
-        for selection in ('with_shard', 'with_slice'):
-            with self.subTest(selection=selection):
-                scan = _scan()
-                getattr(scan, selection)(0, 2)
-                with patch('pypaimon.execution.native.read.create_scan',
-                           return_value=_mock_scan([], 3)) as native:
-                    self.assertEqual(scan.plan().snapshot_id(), 3)
-                native.assert_called_once()
-
-    def test_watermark_forwarding_uses_native_plan(self):
-        scan = _scan()
-        scan.table.options = Options({'scan.watermark': '200'})
-        scan.table._applied_dynamic_options = {'scan.watermark': '200'}
-        scan.table.schema_manager.latest.return_value.id = 2
-        with patch('pypaimon.execution.native.read.create_scan',
-                   return_value=_mock_scan([], 1)) as native:
-            self.assertEqual(scan.plan().snapshot_id(), 1)
-        native.assert_called_once()
-
-    def test_deletion_vectors_use_native_plan_for_bucket_layouts(self):
-        for bucket_local in (False, True):
-            for merge_on_read in (False, True):
-                with self.subTest(bucket_local=bucket_local,
-                                  merge_on_read=merge_on_read):
-                    scan = _scan()
-                    scan.table.options = Options({
-                        'index-file-in-data-file-dir': str(bucket_local).lower(),
-                        'deletion-vectors.merge-on-read': str(merge_on_read).lower(),
-                    })
-                    with patch('pypaimon.execution.native.read.create_scan',
-                               return_value=_mock_scan([], 1)) as native:
-                        self.assertEqual(scan.plan().snapshot_id(), 1)
-                    native.assert_called_once()
-
-    def test_incremental_timestamp_options_are_resolved_in_core(self):
-        scan = _scan()
-        scan.table.options = Options({'incremental-between-timestamp': '100,200'})
-        scan.table._applied_dynamic_options = {'incremental-between-timestamp': '100,200'}
-        with patch('pypaimon.execution.native.read.create_scan',
-                   return_value=_mock_scan([], 4)) as native:
-            self.assertEqual(scan.plan().snapshot_id(), 4)
-        self.assertNotIn('incremental_range', native.call_args[1])
-
-    def test_incremental_event_windows_use_native_planning(self):
-        for options in ({'incremental-between': '1,2'},
-                        {'incremental-between': 'a,b', 'incremental-between-tag-to-snapshot': 'true'},
-                        {'incremental-between-timestamp': '100,200', 'incremental-between-scan-mode': 'changelog'}):
-            with self.subTest(options=options):
-                scan = _scan()
-                scan.table.options = Options(options)
-                with patch('pypaimon.execution.native.read.create_scan',
-                           return_value=_mock_scan([], 2)) as native:
-                    self.assertEqual(scan.plan().snapshot_id(), 2)
-                native.assert_called_once()
-
-    def test_native_calls_capture_each_configuration(self):
-        scan = _scan()
-        with patch('pypaimon.execution.native.read.create_scan', return_value=_mock_scan([], 4)) as native:
-            scan.plan()
-            first = native.call_args.args[0]._request
-            scan.with_slice(1, 2).plan()
-        self.assertEqual(native.call_count, 2)
-        self.assertIsNone(first.row_slice)
-        self.assertEqual(native.call_args.args[0]._request.row_slice, (1, 2))
-
-    def test_empty_incremental_window_still_runs_core_planning(self):
-        scan = _scan()
-        scan.table.options = Options({'incremental-between-timestamp': '100,200'})
-        with patch('pypaimon.execution.native.read.create_scan', return_value=_mock_scan([])) as native:
-            plan = scan.plan()
-        self.assertEqual(plan.splits(), [])
-        self.assertIsNone(plan.snapshot_id())
-        native.assert_called_once()
-
-    def test_primary_key_shard_and_limit_are_planned_in_rust(self):
-        scan = _scan(limit=1)
-        scan.table.is_primary_key_table = True
-        scan.table.options = CoreOptions.from_dict({'global-index.enabled': 'false'})
-        scan.with_shard(1, 2)
-        # A file-name shard may own files from any bucket; never filter the
-        # already-selected Rust splits again using a Python bucket rule.
-        splits = [Mock(bucket=0)]
-        with patch('pypaimon.execution.native.read.create_scan', return_value=_mock_scan(splits, 3)) as native:
-            self.assertEqual(scan.plan().splits(), splits)
-        request = native.call_args[0][0]._request
-        self.assertEqual(request.shard, (1, 2))
-        self.assertEqual(native.call_args[0][0]._request.read_limit, 1)
-
-    def test_primary_key_shard_uses_native_index_refinement(self):
-        predicate = Mock()
-        scan = _scan(limit=1, predicate=predicate)
-        scan.table.is_primary_key_table = True
-        scan.table.options = CoreOptions.from_dict({'global-index.enabled': 'true'})
-        scan.with_shard(1, 2)
-        splits = [Mock(bucket=0), Mock(bucket=0)]
-        # Rust receives the predicate and owns refinement before LIMIT.
-        with patch('pypaimon.execution.native.read.create_scan', return_value=_mock_scan(splits[1:], 3)) as native:
-            self.assertEqual(scan.plan().splits(), splits[1:])
-        request = native.call_args[0][0]._request
-        self.assertEqual(request.shard, (1, 2))
-        self.assertEqual(native.call_args[0][0]._request.read_limit, 1)
-        self.assertIs(native.call_args[0][0]._request.read_predicate, predicate)
-
     def test_runtime_availability_handles_uninstalled_extension(self):
         with patch('pypaimon.execution.native.runtime.import_module', side_effect=ImportError('not installed')):
             self.assertFalse(native_runtime_available())
@@ -861,3 +498,46 @@ class PlanTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+@pytest.mark.parametrize('ranges, expected', [([], []), ([(0, 0), (2, 2)], [1, 3])])
+def test_sdk_selection_preserves_snapshot_stats_and_split_identity(tmp_path, ranges, expected):
+    from pypaimon.tests.read_execution_protocol_test import _table
+    from pypaimon_rust import Plan, Split, TableScan
+    table = _table(tmp_path, True, options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'})
+    builder = table.new_read_builder()
+    scan = builder.new_scan().with_row_ranges(ranges)
+    assert type(scan) is TableScan
+    plan, stats = scan_with_stats(scan)
+    assert type(plan) is Plan
+    assert plan.snapshot_id() == 1
+    assert stats is not None
+    assert all(type(split) is Split for split in plan.splits())
+    assert builder.new_read().to_arrow(plan)['id'].to_pylist() == expected
+    with pytest.raises(TypeError):
+        scan.plan(True)
+
+
+@pytest.mark.parametrize('indexed', [False, True])
+def test_native_primary_key_shards_apply_filter_and_limit_in_core(tmp_path, indexed):
+    from pypaimon.tests.read_execution_protocol_test import _table
+    table = _table(tmp_path, True, primary_keys=['id'], options={
+        'bucket': '1', 'global-index.enabled': str(indexed).lower()})
+    builder = table.new_read_builder().with_filter('id > 1').with_limit(1)
+    reader = builder.new_read()
+    rows = [v for i in range(2) for v in reader.to_arrow(
+        builder.new_scan().with_shard(i, 2).plan())['id'].to_pylist()]
+    assert rows == [2]
+
+
+def test_global_index_selection_is_applied_in_rust(tmp_path):
+    from pypaimon.tests.read_execution_protocol_test import _table
+    table = _table(tmp_path, True, options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'})
+    builder = table.new_read_builder()
+    scan = builder.new_scan().with_global_index_result(GlobalIndexResult.create_empty())
+    assert scan.plan().splits() == []
+    bitmap = GlobalIndexResult.from_range(Range(1, 1)).results()
+    scan.with_global_index_result(ScoredGlobalIndexResult.create(bitmap, lambda _: 0.75))
+    plan = scan.plan()
+    assert builder.new_read().to_arrow(plan).to_pydict() == {'id': [2]}
+    assert plan.splits()[0].scores() == [0.75]

@@ -19,21 +19,32 @@
 """Python views of a Rust table and its versioned metadata."""
 
 from copy import copy
+from functools import lru_cache, partial
 
-from pypaimon.execution.native.read.split_adapter import read_splits
 from pypaimon.execution.native.table import new_read_builder
-from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.execution.common.schema_table import SchemaTable
+
+
+@lru_cache(maxsize=1)
+def _register_read_types():
+    from pypaimon_rust import TableRead, TableScan
+    from pypaimon.table import source
+    source.TableScan.register(TableScan)
+    source.TableRead.register(TableRead)
 
 
 class RustTable(SchemaTable):
     """Keep PyPaimon's builders and return types over the catalog's native table."""
 
+    def __new__(cls, *args, **kwargs):
+        # Pickle allocates a table without running __init__.
+        _register_read_types()
+        return super().__new__(cls)
+
     def __init__(self, file_io, identifier, table_path, table_schema, *,
                  catalog_loader=None, table_type=None, native=None):
         from pypaimon_rust import TableType
-
         self.catalog_loader = catalog_loader
         self.table_type = table_type or TableType(table_schema.options.get('type', TableType.TABLE))
         if native is not None and table_schema.options.get('query-auth.enabled', 'false') not in ('true', 'false'):
@@ -178,13 +189,17 @@ class RustTable(SchemaTable):
 
     def _row_id_index(self, splits):
         from pypaimon_rust import RowIdReadIndex
-        return RowIdReadIndex(read_splits(self, splits))
+        return RowIdReadIndex(splits, _convert_split=partial(self._read.read_split, self))
 
     def new_read_builder(self):
         from pypaimon_rust import TableType
         if self.table_type is TableType.ICEBERG_TABLE:
             raise self._unsupported("read")
-        return ReadBuilder(self)
+        return self._read.NativeReadBuilder(self)
+
+    def new_stream_read_builder(self):
+        self._require_file_store("stream read")
+        return self._read.NativeStreamReadBuilder(self)
 
     @property
     def _search(self):

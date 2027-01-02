@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from pypaimon.common.read_support import copy_reader
 import os
 import shutil
 import tempfile
@@ -467,7 +468,7 @@ class ParallelReaderPrimaryKeyTest(unittest.TestCase):
         rb = self.table.new_read_builder()
         splits = rb.new_scan().plan().splits()
         read = rb.new_read()
-        read.include_row_kind = True
+        read = copy_reader(read, include_row_kind=True)
         serial = read.to_arrow(splits)
         parallel = read.to_arrow(splits, parallelism=4)
         self.assertEqual(serial.schema, parallel.schema)
@@ -483,7 +484,7 @@ class ParallelReaderPrimaryKeyTest(unittest.TestCase):
             ['user_id', 'dt']).with_filter(predicate)
         splits = rb.new_scan().plan().splits()
         read = rb.new_read()
-        read.include_row_kind = True
+        read = copy_reader(read, include_row_kind=True)
 
         result = read.to_arrow(splits, parallelism=4)
 
