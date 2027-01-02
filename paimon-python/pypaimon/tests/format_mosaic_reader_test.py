@@ -17,6 +17,7 @@
 
 import struct
 from datetime import datetime
+from decimal import Decimal, localcontext
 
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.python.read.predicate import matches_stats
@@ -24,6 +25,21 @@ from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.execution.python.read.reader.format_mosaic_reader import (_convert_stats_value)
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.generic_row import GenericRow
+
+
+def test_decimal_statistics_keep_matching_row_group():
+    fields = [DataField(0, "amount", AtomicType("DECIMAL(38, 8)"))]
+    unscaled = 12345678901234567890123456789012345678
+    literal = Decimal("123456789012345678901234567890.12345678")
+    for sign in (1, -1):
+        value = literal if sign == 1 else literal.copy_negate()
+        raw = (sign * unscaled).to_bytes(16, "big", signed=True)
+        with localcontext() as ctx:
+            ctx.prec = 28
+            bound = _convert_stats_value(raw, fields[0].type)
+        stats = SimpleStats(GenericRow([bound], fields), GenericRow([bound], fields), [0])
+        assert matches_stats(PredicateBuilder(fields).equal("amount", value), stats, 1)
+        assert bound == value
 
 
 def test_timestamp9_stats_rounds_max_up_for_row_group_skipping():
