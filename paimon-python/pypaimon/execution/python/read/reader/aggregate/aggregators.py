@@ -554,7 +554,8 @@ class FieldSumAgg(FieldAggregator):
             return None
 
         if self._base_type in _DECIMAL_TYPES:
-            return -value
+            # Unary minus rounds to the active decimal context before the next add.
+            return value.copy_abs() if value.is_zero() else value.copy_negate()
 
         elif self._base_type == "TINYINT":
             result = -value
