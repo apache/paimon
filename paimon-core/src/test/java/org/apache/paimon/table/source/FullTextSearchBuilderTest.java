@@ -86,6 +86,8 @@ import java.util.Collections;
 import java.util.List;
 
 import static org.apache.paimon.table.source.DeletionVectorTestUtils.commitDeletionVectors;
+import static org.apache.paimon.table.source.VectorSearchRowFilterExactnessTest.checkCandidateStringMatches;
+import static org.apache.paimon.table.source.VectorSearchRowFilterExactnessTest.checkExactEsHits;
 import static org.apache.paimon.table.source.VectorSearchRowFilterExactnessTest.withMixedOrFilter;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -1636,6 +1638,65 @@ public class FullTextSearchBuilderTest extends TableTestBase {
                                             read.read(plan.splits()).results()))
                             .allSatisfy(rows -> assertThat(rows).containsExactly(0L));
                 });
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "fast,false",
+        "fast,true",
+        "full,false",
+        "full,true",
+        "detail,false",
+        "detail,true"
+    })
+    void testFullTextWithCandidateStringMatches(String mode, boolean refine) throws Exception {
+        Options options = new Options();
+        options.set(CoreOptions.SCALAR_INDEX_PREFILTER_SEARCH_MODE.key(), mode);
+        options.set(CoreOptions.GLOBAL_INDEX_FILTER_REFINE_FROM_DATA, refine);
+        FileStoreTable table = createMultiTextTable(options, "category");
+        String[] bodies = {"paimon paimon", "paimon two", "paimon three", "paimon four"};
+        String[] categories = {"air", "air", "air", "land"};
+        String[][] documents = new String[4][];
+        for (int i = 0; i < documents.length; i++) {
+            documents[i] = new String[] {i == 0 ? "lake" : "sea", bodies[i], categories[i]};
+        }
+        writeMultiTextDocuments(table, documents);
+        buildAndCommitIndexForColumn(table, "body", bodies);
+        buildAndCommitTextColumnIndex(table, "category", categories, 0, "bitmap", null);
+        checkCandidateStringMatches(
+                table,
+                (filter, limit) ->
+                        table.newFullTextSearchBuilder()
+                                .withQuery("body", matchQuery("paimon"))
+                                .withFilter(filter)
+                                .withLimit(limit)
+                                .executeLocal()
+                                .results());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testFullTextKeepsExactEsHits(boolean mixedShards) throws Exception {
+        FileStoreTable table = createMultiTextTable(new Options());
+        String[] bodies = {
+            "paimon", "paimon two", "paimon three", "paimon four", "paimon five", "paimon six"
+        };
+        String[][] documents = new String[bodies.length][];
+        for (int i = 0; i < documents.length; i++) {
+            documents[i] = new String[] {i == 0 ? "lake" : "sea", bodies[i]};
+        }
+        writeMultiTextDocuments(table, documents);
+        buildAndCommitIndexForColumn(table, "body", bodies);
+        checkExactEsHits(
+                table,
+                mixedShards,
+                (view, filter) ->
+                        view.newFullTextSearchBuilder()
+                                .withQuery("body", matchQuery("paimon"))
+                                .withFilter(filter)
+                                .withLimit(6)
+                                .executeLocal()
+                                .results());
     }
 
     @ParameterizedTest

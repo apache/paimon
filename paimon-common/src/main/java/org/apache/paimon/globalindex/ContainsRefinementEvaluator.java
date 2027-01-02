@@ -298,7 +298,9 @@ final class ContainsRefinementEvaluator {
                                 result =
                                         Optional.of(
                                                 result.isPresent()
-                                                        ? result.get().and(current.get())
+                                                        ? BitmapGlobalIndexResult
+                                                                .intersectSamePredicate(
+                                                                        result.get(), current.get())
                                                         : current.get());
                                 if (result.get().results().isEmpty()) {
                                     break;

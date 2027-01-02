@@ -23,6 +23,10 @@ import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import javax.annotation.Nullable;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
 /** A plain bitmap with no additional scoring or ordering semantics. */
 interface BitmapGlobalIndexResult extends GlobalIndexResult {
 
@@ -48,18 +52,26 @@ interface BitmapGlobalIndexResult extends GlobalIndexResult {
             return offset(offset);
         }
         long end = last + offset;
-        return deferredRange(new Range(end - rows.getLongCardinality() + 1, end));
+        Range shifted = new Range(end - rows.getLongCardinality() + 1, end);
+        return isExact()
+                ? deferredRange(shifted, Collections.emptyList())
+                : deferredRange(shifted, shiftCandidateRanges(rows, candidateRanges(), offset));
     }
 
     // A contiguous result can still occupy dense bitmap containers. Capture only the range
     // so the shard bitmap can be reclaimed while other lookups are still running.
-    static BitmapGlobalIndexResult deferredRange(Range range) {
+    static BitmapGlobalIndexResult deferredRange(Range range, List<Range> candidateRanges) {
         return new BitmapGlobalIndexResult() {
             @Nullable private RoaringNavigableMap64 shifted;
 
             @Override
             public void addTo(RoaringNavigableMap64 union) {
                 union.addRange(range);
+            }
+
+            @Override
+            public List<Range> candidateRanges() {
+                return candidateRanges;
             }
 
             @Override
@@ -72,5 +84,48 @@ interface BitmapGlobalIndexResult extends GlobalIndexResult {
                 return shifted;
             }
         };
+    }
+
+    static List<Range> shiftCandidateRanges(
+            RoaringNavigableMap64 rows, List<Range> candidateRanges, long offset) {
+        if (rows.isEmpty() || candidateRanges.isEmpty()) {
+            return Collections.emptyList();
+        }
+        long first = rows.toArray(1)[0];
+        long last = rows.last();
+        boolean clipToRows = first >= 0 && last >= first;
+        List<Range> shifted = new ArrayList<>(candidateRanges.size());
+        for (Range range : candidateRanges) {
+            long from = clipToRows ? Math.max(range.from, first) : range.from;
+            long to = clipToRows ? Math.min(range.to, last) : range.to;
+            if (from > to) {
+                continue;
+            }
+            shifted.add(new Range(Math.addExact(from, offset), Math.addExact(to, offset)));
+        }
+        return Collections.unmodifiableList(shifted);
+    }
+
+    static List<Range> mergeCandidateRanges(GlobalIndexResult left, GlobalIndexResult right) {
+        List<Range> ranges = new ArrayList<>(left.candidateRanges());
+        ranges.addAll(right.candidateRanges());
+        return ranges;
+    }
+
+    /** Intersects readers of the same predicate, where either reader can prove a surviving hit. */
+    static GlobalIndexResult intersectSamePredicate(
+            GlobalIndexResult left, GlobalIndexResult right) {
+        if (left.isExact() && right.isExact()) {
+            return left.and(right);
+        }
+        RoaringNavigableMap64 intersected =
+                RoaringNavigableMap64.and(left.results(), right.results());
+        return intersected.isEmpty() || left.isExact() || right.isExact()
+                ? GlobalIndexResult.create(intersected)
+                : GlobalIndexResult.createWithCandidates(
+                        intersected,
+                        Range.and(
+                                Range.sortAndMergeOverlap(left.candidateRanges(), true),
+                                Range.sortAndMergeOverlap(right.candidateRanges(), true)));
     }
 }

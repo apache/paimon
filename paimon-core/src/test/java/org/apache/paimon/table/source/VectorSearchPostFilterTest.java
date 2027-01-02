@@ -98,19 +98,26 @@ class VectorSearchPostFilterTest {
     }
 
     @Test
-    void skipsEsBranchButKeepsBTreeMatches() {
+    void keepsExactEsAndBTreeMatchesAlongsideEsCandidates() {
         GlobalIndexReader reader = Mockito.mock(GlobalIndexReader.class, CALLS_REAL_METHODS);
+        Mockito.when(reader.visitGreaterThan(Mockito.any(), Mockito.any()))
+                .thenReturn(
+                        CompletableFuture.completedFuture(
+                                Optional.of(GlobalIndexResult.createCandidates(ids(0, 1, 2)))));
         PredicateBuilder builder = new PredicateBuilder(FILTER_TYPE);
         Predicate filter =
                 PredicateBuilder.or(
                         builder.greaterThan(1, BinaryString.fromString("a")), builder.isNull(0));
         assertThat(exactMatches(reader, "es-index", 1, filter)).isEmpty();
-        Mockito.verifyNoInteractions(reader);
 
         Mockito.when(reader.visitIsNull(Mockito.any())).thenReturn(rows(2));
         assertThat(exactMatches(reader, "es-index", 1, filter, indexFile("btree", 0)))
                 .containsExactly(2L);
-        Mockito.verify(reader, Mockito.never()).visitGreaterThan(Mockito.any(), Mockito.any());
+        Mockito.when(reader.visitEqual(Mockito.any(), Mockito.any())).thenReturn(rows(1));
+        Predicate withEquality =
+                PredicateBuilder.or(filter, builder.equal(1, BinaryString.fromString("a")));
+        assertThat(exactMatches(reader, "es-index", 1, withEquality, indexFile("btree", 0)))
+                .containsExactly(1L, 2L);
     }
 
     @Test

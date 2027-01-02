@@ -74,6 +74,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static org.apache.paimon.predicate.CompareUtils.compareLiteral;
@@ -1450,7 +1451,7 @@ public class ESIndexGlobalIndexReader implements GlobalIndexReader {
             for (long id : searcher.allRowIds()) {
                 bitmap.add(id);
             }
-            return Optional.of(GlobalIndexResult.create(bitmap));
+            return Optional.of(GlobalIndexResult.createCandidates(bitmap));
         } catch (IOException e) {
             throw new RuntimeException(
                     "Failed to read conservative ES index rows for field: " + logicalField, e);
@@ -1534,6 +1535,107 @@ public class ESIndexGlobalIndexReader implements GlobalIndexReader {
                 && ((LocalZonedTimestampType) type).getPrecision() > 3;
     }
 
+    private boolean canEvaluateExactMillisTimestamp(FieldRef fieldRef) {
+        if (fieldRef.type() == null || losesTimestampPrecision(fieldRef.type())) {
+            return false;
+        }
+        DataTypeRoot root = fieldRef.type().getTypeRoot();
+        if (root != DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE
+                && root != DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE) {
+            return false;
+        }
+        FieldIndexConfig config = logicalFieldConfig(fieldRef.name());
+        return config != null
+                && (config.indexType() == FieldIndexConfig.IndexType.SCALAR
+                        || config.indexType() == FieldIndexConfig.IndexType.DATE);
+    }
+
+    private static boolean hasSubMillisecond(FieldRef fieldRef, Object literal) {
+        if (literal == null || fieldRef.type() == null) {
+            return false;
+        }
+        DataTypeRoot root = fieldRef.type().getTypeRoot();
+        if (root != DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE
+                && root != DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE) {
+            return false;
+        }
+        if (literal instanceof Timestamp) {
+            return ((Timestamp) literal).getNanoOfMillisecond() != 0;
+        }
+        if (literal instanceof java.sql.Timestamp) {
+            return ((java.sql.Timestamp) literal).getNanos() % 1_000_000 != 0;
+        }
+        return false;
+    }
+
+    private static boolean hasSubMillisecond(FieldRef fieldRef, List<Object> literals) {
+        if (literals == null) {
+            return false;
+        }
+        for (Object literal : literals) {
+            if (hasSubMillisecond(fieldRef, literal)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static List<Object> exactMillisLiterals(FieldRef fieldRef, List<Object> literals) {
+        List<Object> exact = new ArrayList<>(literals.size());
+        for (Object literal : literals) {
+            if (!hasSubMillisecond(fieldRef, literal)) {
+                exact.add(literal);
+            }
+        }
+        return exact;
+    }
+
+    private Optional<GlobalIndexResult> dispatchScalarComparison(
+            FieldRef fieldRef,
+            Object literal,
+            Function<Object, ScalarPredicate> exactPredicate,
+            Function<Object, ScalarPredicate> subMsPredicate) {
+        Function<Object, ScalarPredicate> predicate = exactPredicate;
+        if (hasSubMillisecond(fieldRef, literal)) {
+            if (!canEvaluateExactMillisTimestamp(fieldRef)) {
+                return conservativeAllRows(fieldRef.name());
+            }
+            predicate = subMsPredicate;
+        }
+        return dispatchFilter(
+                fieldRef,
+                IndexFilter.scalar(predicate.apply(indexedScalarLiteral(fieldRef, literal))));
+    }
+
+    private Optional<GlobalIndexResult> dispatchRange(
+            FieldRef fieldRef, Object from, Object to, boolean negated) {
+        Object indexedFrom = indexedScalarLiteral(fieldRef, from);
+        Object indexedTo = indexedScalarLiteral(fieldRef, to);
+        boolean fromSubMs = hasSubMillisecond(fieldRef, from);
+        boolean toSubMs = hasSubMillisecond(fieldRef, to);
+        if (fromSubMs || toSubMs) {
+            if (!canEvaluateExactMillisTimestamp(fieldRef)
+                    || !(indexedFrom instanceof Long)
+                    || !(indexedTo instanceof Long)) {
+                return conservativeAllRows(fieldRef.name());
+            }
+            long fromMs = (Long) indexedFrom;
+            long toMs = (Long) indexedTo;
+            if (fromSubMs) {
+                if (fromMs == Long.MAX_VALUE || fromMs + 1 > toMs) {
+                    return negated
+                            ? dispatchFilter(fieldRef, IndexFilter.exists())
+                            : Optional.of(GlobalIndexResult.createEmpty());
+                }
+                indexedFrom = fromMs + 1;
+            }
+        }
+        IndexFilter range = IndexFilter.scalar(ScalarPredicate.range(indexedFrom, indexedTo));
+        return negated
+                ? dispatchExistingRowsNotMatching(fieldRef, range)
+                : dispatchFilter(fieldRef, range);
+    }
+
     private static boolean isKeywordRangeFilter(IndexFilter filter) {
         if (filter.filterType() != IndexFilter.FilterType.SCALAR) {
             return false;
@@ -1563,6 +1665,9 @@ public class ESIndexGlobalIndexReader implements GlobalIndexReader {
         Optional<GlobalIndexResult> matching = dispatchFilter(fieldRef, matchingFilter);
         if (matching.isEmpty()) {
             return Optional.empty();
+        }
+        if (!existing.get().isExact() || !matching.get().isExact()) {
+            return conservativeAllRows(fieldRef.name());
         }
 
         RoaringNavigableMap64 result = new RoaringNavigableMap64();
@@ -1654,6 +1759,11 @@ public class ESIndexGlobalIndexReader implements GlobalIndexReader {
                                 fieldRef,
                                 IndexFilter.text(IndexFilter.TextFilter.TextOp.TERM, str(literal)));
                     }
+                    if (hasSubMillisecond(fieldRef, literal)) {
+                        return canEvaluateExactMillisTimestamp(fieldRef)
+                                ? Optional.of(GlobalIndexResult.createEmpty())
+                                : conservativeAllRows(fieldRef.name());
+                    }
                     return dispatchFilter(
                             fieldRef,
                             IndexFilter.scalar(
@@ -1668,9 +1778,15 @@ public class ESIndexGlobalIndexReader implements GlobalIndexReader {
             return emptyFilterFuture();
         }
         return async(
-                () ->
-                        dispatchExistingRowsNotMatching(
-                                fieldRef, exactValueFilter(fieldRef, literal)));
+                () -> {
+                    if (hasSubMillisecond(fieldRef, literal)) {
+                        return canEvaluateExactMillisTimestamp(fieldRef)
+                                ? dispatchFilter(fieldRef, IndexFilter.exists())
+                                : conservativeAllRows(fieldRef.name());
+                    }
+                    return dispatchExistingRowsNotMatching(
+                            fieldRef, exactValueFilter(fieldRef, literal));
+                });
     }
 
     @Override
@@ -1681,11 +1797,8 @@ public class ESIndexGlobalIndexReader implements GlobalIndexReader {
         }
         return async(
                 () ->
-                        dispatchFilter(
-                                fieldRef,
-                                IndexFilter.scalar(
-                                        ScalarPredicate.lt(
-                                                indexedScalarLiteral(fieldRef, literal)))));
+                        dispatchScalarComparison(
+                                fieldRef, literal, ScalarPredicate::lt, ScalarPredicate::lte));
     }
 
     @Override
@@ -1696,11 +1809,8 @@ public class ESIndexGlobalIndexReader implements GlobalIndexReader {
         }
         return async(
                 () ->
-                        dispatchFilter(
-                                fieldRef,
-                                IndexFilter.scalar(
-                                        ScalarPredicate.lte(
-                                                indexedScalarLiteral(fieldRef, literal)))));
+                        dispatchScalarComparison(
+                                fieldRef, literal, ScalarPredicate::lte, ScalarPredicate::lte));
     }
 
     @Override
@@ -1711,11 +1821,8 @@ public class ESIndexGlobalIndexReader implements GlobalIndexReader {
         }
         return async(
                 () ->
-                        dispatchFilter(
-                                fieldRef,
-                                IndexFilter.scalar(
-                                        ScalarPredicate.gt(
-                                                indexedScalarLiteral(fieldRef, literal)))));
+                        dispatchScalarComparison(
+                                fieldRef, literal, ScalarPredicate::gt, ScalarPredicate::gt));
     }
 
     @Override
@@ -1726,11 +1833,8 @@ public class ESIndexGlobalIndexReader implements GlobalIndexReader {
         }
         return async(
                 () ->
-                        dispatchFilter(
-                                fieldRef,
-                                IndexFilter.scalar(
-                                        ScalarPredicate.gte(
-                                                indexedScalarLiteral(fieldRef, literal)))));
+                        dispatchScalarComparison(
+                                fieldRef, literal, ScalarPredicate::gte, ScalarPredicate::gt));
     }
 
     @Override
@@ -1739,14 +1843,7 @@ public class ESIndexGlobalIndexReader implements GlobalIndexReader {
         if (from == null || to == null || isReversedRange(fieldRef, from, to)) {
             return emptyFilterFuture();
         }
-        return async(
-                () ->
-                        dispatchFilter(
-                                fieldRef,
-                                IndexFilter.scalar(
-                                        ScalarPredicate.range(
-                                                indexedScalarLiteral(fieldRef, from),
-                                                indexedScalarLiteral(fieldRef, to)))));
+        return async(() -> dispatchRange(fieldRef, from, to, false));
     }
 
     @Override
@@ -1756,17 +1853,10 @@ public class ESIndexGlobalIndexReader implements GlobalIndexReader {
             return emptyFilterFuture();
         }
         return async(
-                () -> {
-                    if (isReversedRange(fieldRef, from, to)) {
-                        return dispatchFilter(fieldRef, IndexFilter.exists());
-                    }
-                    return dispatchExistingRowsNotMatching(
-                            fieldRef,
-                            IndexFilter.scalar(
-                                    ScalarPredicate.range(
-                                            indexedScalarLiteral(fieldRef, from),
-                                            indexedScalarLiteral(fieldRef, to))));
-                });
+                () ->
+                        isReversedRange(fieldRef, from, to)
+                                ? dispatchFilter(fieldRef, IndexFilter.exists())
+                                : dispatchRange(fieldRef, from, to, true));
     }
 
     @Override
@@ -1777,28 +1867,47 @@ public class ESIndexGlobalIndexReader implements GlobalIndexReader {
             return emptyFilterFuture();
         }
         return async(
-                () ->
-                        dispatchFilter(
-                                fieldRef,
-                                IndexFilter.scalar(
-                                        ScalarPredicate.in(
-                                                indexedScalarLiterals(
-                                                        fieldRef, nonNullLiterals)))));
+                () -> {
+                    List<Object> targets = nonNullLiterals;
+                    if (hasSubMillisecond(fieldRef, nonNullLiterals)) {
+                        if (!canEvaluateExactMillisTimestamp(fieldRef)) {
+                            return conservativeAllRows(fieldRef.name());
+                        }
+                        targets = exactMillisLiterals(fieldRef, nonNullLiterals);
+                        if (targets.isEmpty()) {
+                            return Optional.of(GlobalIndexResult.createEmpty());
+                        }
+                    }
+                    return dispatchFilter(
+                            fieldRef,
+                            IndexFilter.scalar(
+                                    ScalarPredicate.in(indexedScalarLiterals(fieldRef, targets))));
+                });
     }
 
     @Override
     public CompletableFuture<Optional<GlobalIndexResult>> visitNotIn(
             FieldRef fieldRef, List<Object> literals) {
-        if (literals == null || literals.contains(null)) {
+        if (literals == null || literals.stream().anyMatch(Objects::isNull)) {
             return emptyFilterFuture();
         }
         return async(
-                () ->
-                        dispatchExistingRowsNotMatching(
-                                fieldRef,
-                                IndexFilter.scalar(
-                                        ScalarPredicate.in(
-                                                indexedScalarLiterals(fieldRef, literals)))));
+                () -> {
+                    List<Object> targets = literals;
+                    if (hasSubMillisecond(fieldRef, literals)) {
+                        if (!canEvaluateExactMillisTimestamp(fieldRef)) {
+                            return conservativeAllRows(fieldRef.name());
+                        }
+                        targets = exactMillisLiterals(fieldRef, literals);
+                        if (targets.isEmpty()) {
+                            return dispatchFilter(fieldRef, IndexFilter.exists());
+                        }
+                    }
+                    return dispatchExistingRowsNotMatching(
+                            fieldRef,
+                            IndexFilter.scalar(
+                                    ScalarPredicate.in(indexedScalarLiterals(fieldRef, targets))));
+                });
     }
 
     // =================== text pattern visitors (keyword / fulltext) =====================
@@ -1853,13 +1962,17 @@ public class ESIndexGlobalIndexReader implements GlobalIndexReader {
         if (literal == null) {
             return emptyFilterFuture();
         }
+        // Lucene's empty wildcard pattern does not match the empty term.
+        String pattern = str(literal);
         return async(
                 () ->
                         dispatchFilter(
                                 fieldRef,
-                                IndexFilter.text(
-                                        IndexFilter.TextFilter.TextOp.WILDCARD,
-                                        sqlLikeToWildcard(str(literal)))));
+                                pattern.isEmpty()
+                                        ? IndexFilter.text(IndexFilter.TextFilter.TextOp.TERM, "")
+                                        : IndexFilter.text(
+                                                IndexFilter.TextFilter.TextOp.WILDCARD,
+                                                sqlLikeToWildcard(pattern))));
     }
 
     /**

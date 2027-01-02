@@ -722,6 +722,7 @@ class GlobalIndexQuery {
         RoaringNavigableMap64 result = new RoaringNavigableMap64();
         Set<Integer> fields = new HashSet<>();
         List<Range> coverage = new ArrayList<>();
+        List<Range> candidateRanges = null;
         boolean evaluated = false;
         boolean declined = false;
         boolean complete = this.complete;
@@ -790,7 +791,20 @@ class GlobalIndexQuery {
                 fields.addAll(collectFieldIds(new RowType(group.indexFields()), predicate));
                 coverage.add(group.range);
                 // Clip in index-local coordinates and add the shifted rows to the shared bitmap.
-                result.orWithOffset(splitRows.and(matches.get()).results(), group.range.from);
+                GlobalIndexResult clipped = splitRows.and(matches.get());
+                result.orWithOffset(clipped.results(), group.range.from);
+                if (!clipped.isExact()) {
+                    Range local = new Range(0, group.range.to - group.range.from);
+                    for (Range range : clipped.candidateRanges()) {
+                        Range overlap = Range.intersection(range, local);
+                        if (overlap != null) {
+                            if (candidateRanges == null) {
+                                candidateRanges = new ArrayList<>();
+                            }
+                            candidateRanges.add(overlap.addOffset(group.range.from));
+                        }
+                    }
+                }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new IOException("Interrupted while evaluating index query split", e);
@@ -802,10 +816,14 @@ class GlobalIndexQuery {
         if (eligibleRows != null && (!evaluated || declined)) {
             return Optional.empty();
         }
+        GlobalIndexResult indexResult =
+                candidateRanges == null
+                        ? GlobalIndexResult.create(result)
+                        : GlobalIndexResult.createWithCandidates(result, candidateRanges);
         return evaluated || !declined
                 ? Optional.of(
                         new Evaluation(
-                                GlobalIndexResult.create(result),
+                                indexResult,
                                 fields,
                                 ranges == null
                                         ? Range.sortAndMergeOverlap(coverage, true)

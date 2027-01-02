@@ -29,11 +29,26 @@ import java.util.HashMap;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link GlobalIndexResultSerializer}. */
 public class GlobalIndexSerDeUtilsTest {
 
     private static final int VERSION_1 = 1;
+
+    @Test
+    void testRejectsUnverifiedCandidates() {
+        GlobalIndexResultSerializer serializer = new GlobalIndexResultSerializer();
+        GlobalIndexResult candidates =
+                GlobalIndexResult.createCandidates(RoaringNavigableMap64.bitmapOf(1, 2));
+        DataOutputSerializer out = new DataOutputSerializer(64);
+        assertThatThrownBy(() -> serializer.serialize(candidates, out))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("unverified candidate ranges");
+        assertThat(out.getCopyOfBuffer()).isEmpty();
+        assertThatThrownBy(() -> serializer.copy(candidates))
+                .isInstanceOf(UnsupportedOperationException.class);
+    }
 
     @Test
     public void testSerializeAndDeserializeGlobalIndexResult() throws IOException {
@@ -44,6 +59,7 @@ public class GlobalIndexSerDeUtilsTest {
         GlobalIndexResult deserialized = deserialize(serialized);
 
         assertThat(deserialized).isNotInstanceOf(ScoredGlobalIndexResult.class);
+        assertThat(deserialized.isExact()).isTrue();
         assertThat(deserialized.results()).isEqualTo(bitmap);
     }
 
@@ -99,6 +115,7 @@ public class GlobalIndexSerDeUtilsTest {
         GlobalIndexResult deserialized = deserialize(serialized);
 
         assertThat(deserialized).isInstanceOf(ScoredGlobalIndexResult.class);
+        assertThat(deserialized.isExact()).isTrue();
         assertThat(deserialized.results()).isEqualTo(bitmap);
 
         ScoredGlobalIndexResult topkResult = (ScoredGlobalIndexResult) deserialized;

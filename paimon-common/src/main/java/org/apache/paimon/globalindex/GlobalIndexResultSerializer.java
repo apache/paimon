@@ -63,6 +63,10 @@ public class GlobalIndexResultSerializer implements Serializer<GlobalIndexResult
     @Override
     public void serialize(GlobalIndexResult globalIndexResult, DataOutputView dataOutput)
             throws IOException {
+        if (!globalIndexResult.isExact()) {
+            throw new UnsupportedOperationException(
+                    "Cannot serialize GlobalIndexResult with unverified candidate ranges.");
+        }
         boolean isScored = globalIndexResult instanceof ScoredGlobalIndexResult;
         dataOutput.writeInt(VERSION_2);
         dataOutput.writeByte(isScored ? SCORED_RESULT_KIND : UNSCORED_RESULT_KIND);

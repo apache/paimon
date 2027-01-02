@@ -26,7 +26,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.PriorityQueue;
 
-/** Vector search global index result for scored index. */
+/**
+ * Vector search global index result for scored index. Scored results must be exact and do not
+ * support unverified {@link #candidateRanges()}.
+ */
 public interface ScoredGlobalIndexResult extends GlobalIndexResult {
 
     ScoreGetter scoreGetter();
@@ -36,6 +39,10 @@ public interface ScoredGlobalIndexResult extends GlobalIndexResult {
     }
 
     default ScoredGlobalIndexResult offset(long offset) {
+        if (!isExact()) {
+            throw new UnsupportedOperationException(
+                    "ScoredGlobalIndexResult does not support unverified candidate ranges.");
+        }
         if (offset == 0) {
             return this;
         }
@@ -50,6 +57,10 @@ public interface ScoredGlobalIndexResult extends GlobalIndexResult {
         if (!(other instanceof ScoredGlobalIndexResult)) {
             throw new UnsupportedOperationException(
                     "Only work for scored global index result, but is: " + other.getClass());
+        }
+        if (!isExact() || !other.isExact()) {
+            throw new UnsupportedOperationException(
+                    "ScoredGlobalIndexResult does not support unverified candidate ranges.");
         }
         RoaringNavigableMap64 thisRowIds = results();
         ScoreGetter thisScoreGetter = scoreGetter();
@@ -77,6 +88,10 @@ public interface ScoredGlobalIndexResult extends GlobalIndexResult {
     }
 
     default ScoredGlobalIndexResult topK(int k) {
+        if (!isExact()) {
+            throw new UnsupportedOperationException(
+                    "ScoredGlobalIndexResult does not support unverified candidate ranges.");
+        }
         if (k < 0) {
             throw new IllegalArgumentException("k must be non-negative");
         }
@@ -130,6 +145,12 @@ public interface ScoredGlobalIndexResult extends GlobalIndexResult {
     static ScoredGlobalIndexResult merge(List<ScoredGlobalIndexResult> results) {
         if (results.isEmpty()) {
             return createEmpty();
+        }
+        for (ScoredGlobalIndexResult result : results) {
+            if (!result.isExact()) {
+                throw new UnsupportedOperationException(
+                        "ScoredGlobalIndexResult does not support unverified candidate ranges.");
+            }
         }
         if (results.size() == 1) {
             return results.get(0);
