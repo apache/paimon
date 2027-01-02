@@ -27,6 +27,33 @@ class ReplaceTableWithRestCatalogTest extends PaimonSparkTestWithRestCatalogBase
 
   import testImplicits._
 
+  test("REPLACE TABLE respects wildcard database branch settings for dotted table names") {
+    assume(gteqSpark3_4)
+    withTable("`cn.orders`") {
+      sql("CREATE TABLE `cn.orders` (id INT) USING paimon")
+      sql("CALL sys.create_branch(table => 'test.`cn.orders`', branch => 'dev')")
+      withSQLConf("spark.paimon.paimon.*.cn.orders.branch" -> "dev") {
+        val error = intercept[IllegalArgumentException] {
+          sql("REPLACE TABLE `cn.orders` (other INT) USING paimon")
+        }
+        assert(error.getMessage.contains("Cannot 'replaceTable' for branch table"))
+      }
+      assert(spark.table("`cn.orders`").schema.fieldNames.toList == List("id"))
+    }
+  }
+
+  test("snapshot settings keep dots in the branch suffix") {
+    withTable("daily") {
+      sql("CREATE TABLE daily (id INT) USING paimon TBLPROPERTIES ('bucket'='-1')")
+      sql("CALL sys.create_branch(table => 'test.daily', branch => 'release.v1')")
+      sql("INSERT INTO `daily$branch_release.v1` VALUES (1)")
+      sql("INSERT INTO `daily$branch_release.v1` VALUES (2)")
+      withSQLConf("spark.paimon.paimon.test.daily$branch_release.v1.scan.snapshot-id" -> "1") {
+        checkAnswer(sql("SELECT id FROM `daily$branch_release.v1`"), Row(1))
+      }
+    }
+  }
+
   test("Replace table with REST catalog: REPLACE TABLE preserves snapshots") {
     assume(gteqSpark3_4)
     withTable("t") {
