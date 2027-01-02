@@ -151,6 +151,13 @@ deletion vectors and authorization wrappers raise `ValueError`.
 For an Arrow table or an explicit snapshot or tag, use
 [`MultimodalTable.take_batch`](./multimodal-reading#row-ids).
 
+When sampling an unfiltered Data Evolution table with one Parquet file
+and one aligned managed BLOB file per split, the Python backend can reuse
+integer array labels across batches. Each worker caches up to 8 MiB of
+decoded projected columns per Dataset, only for requested Parquet row
+groups. Groups larger than the budget are read without retaining them.
+Image payloads are still fetched on demand.
+
 ### Reusing BLOB descriptors for repeated sampling
 
 A map-style Dataset normally looks up the requested rows on demand. If you
