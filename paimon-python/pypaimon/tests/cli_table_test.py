@@ -2043,6 +2043,52 @@ class CliTableTest(unittest.TestCase):
                 self.assertIn('Ivy', output)
                 self.assertIn('Jack', output)
 
+    def _import_rows(self, filename, contents, fields):
+        identifier = 'test_db.' + self._testMethodName
+        schema = Schema.from_pyarrow_schema(pa.schema(fields))
+        self.catalog.create_table(identifier, schema, False)
+        source = Path(self.tempdir) / filename
+        source.write_text(contents, encoding='utf-8')
+        self._run_table_command_success('import', identifier, '-i', str(source))
+        reader = self.catalog.get_table(identifier).new_read_builder()
+        return reader.new_read().to_arrow(reader.new_scan().plan()).to_pylist()
+
+    def test_cli_table_import_csv_preserves_ids_and_strings(self):
+        rows = self._import_rows(
+            'ids.csv', 'code,reply_to\n00123,1412494765889401333\nNA,\n',
+            [('reply_to', pa.int64()), ('code', pa.string())])
+        self.assertCountEqual(rows, [{'reply_to': 1412494765889401333, 'code': '00123'},
+                                     {'reply_to': None, 'code': 'NA'}])
+
+    def test_cli_table_import_csv_typed_values(self):
+        rows = self._import_rows(
+            'typed.csv', 'day,ts,amount\n2024-01-02,2024-01-02 03:04:05.123456,12.34\n',
+            [('day', pa.date32()), ('ts', pa.timestamp('us')), ('amount', pa.decimal128(10, 2))])
+        self.assertEqual(rows, [{'day': date(2024, 1, 2), 'ts': datetime(2024, 1, 2, 3, 4, 5, 123456),
+                                 'amount': Decimal('12.34')}])
+
+    def test_cli_table_import_json_preserves_integers(self):
+        rows = self._import_rows(
+            'records.json', '[{"created_at":1700000000,"reply_to":1412494765889401333},'
+                            '{"created_at":1700000001,"reply_to":null}]',
+            [('created_at', pa.int64()), ('reply_to', pa.int64())])
+        self.assertCountEqual(rows, [{'created_at': 1700000000, 'reply_to': 1412494765889401333},
+                                     {'created_at': 1700000001, 'reply_to': None}])
+
+    def test_cli_table_import_column_oriented_json(self):
+        rows = self._import_rows(
+            'columns.json', '{"id":{"0":1412494765889401333,"1":null},'
+                            '"price":{"1":0.05,"0":12345678901234567.89}}',
+            [('id', pa.int64()), ('price', pa.decimal128(20, 2))])
+        self.assertCountEqual(rows, [{'id': 1412494765889401333, 'price': Decimal('12345678901234567.89')},
+                                     {'id': None, 'price': Decimal('0.05')}])
+
+    def test_cli_table_import_json_retains_map_type(self):
+        rows = self._import_rows(
+            'map.json', '[{"scores":{"a":1.9},"weight":1.9}]',
+            [('scores', pa.map_(pa.string(), pa.float64())), ('weight', pa.float64())])
+        self.assertEqual(rows, [{'scores': [('a', 1.9)], 'weight': 1.9}])
+
     def test_cli_table_import_empty_file(self):
         """Test table import warns with formatted input file path when file has no rows."""
         empty_csv = os.path.join(self.tempdir, 'empty_import.csv')

@@ -15,6 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from decimal import Decimal
+
 import pyarrow as pa
 import pyarrow.compute as pc
 
@@ -127,6 +129,28 @@ def cast_arrow(data, target, safe: bool = True):
     if isinstance(data, pa.ChunkedArray):
         return pa.chunked_array([cast_arrow(chunk, target, safe=safe) for chunk in data.chunks], type=target)
     return _prepare_array(data).cast(target, safe=safe)
+
+
+def json_value_for_arrow(value, data_type: pa.DataType, parse_string=None):
+    """Convert JSON values that Arrow cannot directly build with the declared type."""
+    if value is None:
+        return None
+    if pa.types.is_floating(data_type):
+        return float(value)
+    if isinstance(value, Decimal) and pa.types.is_integer(data_type):
+        # A safe cast rejects fractional JSON numbers instead of truncating them.
+        return pa.array([value]).cast(data_type)[0].as_py()
+    if isinstance(value, str):
+        return parse_string(value, data_type) if parse_string else value
+    if pa.types.is_list(data_type) or pa.types.is_fixed_size_list(data_type):
+        return [json_value_for_arrow(item, data_type.value_type, parse_string) for item in value]
+    if pa.types.is_struct(data_type):
+        return {f.name: json_value_for_arrow(value.get(f.name), f.type, parse_string) for f in data_type}
+    if pa.types.is_map(data_type):
+        items = value.items() if isinstance(value, dict) else value
+        return [(json_value_for_arrow(k, data_type.key_type, parse_string),
+                 json_value_for_arrow(v, data_type.item_type, parse_string)) for k, v in items]
+    return value
 
 
 def convert_rows_to_arrow_batch(row_tuples: list, schema: pa.Schema) -> pa.RecordBatch:
