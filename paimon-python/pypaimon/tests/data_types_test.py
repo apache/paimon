@@ -118,6 +118,31 @@ class DataTypesTest(unittest.TestCase):
         self.assertFalse(parsed_decimal.nullable)
 
     @parameterized.expand([
+        ("NUMERIC", "DECIMAL(10, 0)"),
+        ("dec", "DECIMAL(10, 0)"),
+        ("NUMERIC(12)", "DECIMAL(12, 0)"),
+        ("NUMERIC(10,2)", "DECIMAL(10, 2)"),
+        ("dec(10, 2)", "DECIMAL(10, 2)"),
+        ("Numeric ( 40 , 2 )", "DECIMAL(40, 2)"),
+    ])
+    def test_parse_decimal_synonyms(self, type_string, expected):
+        for suffix, nullable in (("", True), (" NULL", True), (" not null", False)):
+            parsed = DataTypeParser.parse_atomic_type_sql_string(type_string + suffix)
+            self.assertEqual(parsed, AtomicType(expected, nullable))
+            self.assertEqual(PyarrowFieldParser.from_paimon_type(parsed),
+                             PyarrowFieldParser.from_paimon_type(AtomicType(expected)))
+
+    def test_parse_nested_decimal_synonyms(self):
+        parsed = DataTypeParser.parse_data_type({"type": "ROW", "fields": [
+            {"id": 0, "name": "a", "type": {"type": "ARRAY", "element": "NUMERIC(10,2) NOT NULL"}},
+            {"id": 1, "name": "m", "type": {"type": "MAP", "key": "INT NOT NULL", "value": "DEC"}},
+        ]})
+        self.assertEqual(parsed, RowType(True, [
+            DataField(0, "a", ArrayType(True, AtomicType("DECIMAL(10, 2)", False))),
+            DataField(1, "m", MapType(True, AtomicType("INT", False), AtomicType("DECIMAL(10, 0)"))),
+        ]))
+
+    @parameterized.expand([
         (ArrayType, AtomicType("TIMESTAMP(6)"), "ARRAY<TIMESTAMP(6)>", "ARRAY<ARRAY<TIMESTAMP(6)>>"),
         (MultisetType, AtomicType("TIMESTAMP(6)"), "MULTISET<TIMESTAMP(6)>", "MULTISET<MULTISET<TIMESTAMP(6)>>")
     ])

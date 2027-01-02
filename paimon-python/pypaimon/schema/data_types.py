@@ -31,6 +31,7 @@ from pyarrow import types
 SYSTEM_FIELD_ID_START = 2147483647 // 2
 MAX_DECIMAL128_PRECISION = 38
 _DECIMAL_TYPE = re.compile(r'DECIMAL\((\d+)(?:,\s*(\d+))?\)')
+_DECIMAL_SYNONYM = re.compile(r'(?:NUMERIC|DEC)\s*(?:\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\))?')
 
 
 def decimal_arrow_type(precision: int, scale: int) -> pyarrow.DataType:
@@ -525,6 +526,11 @@ class DataTypeParser:
         # Keep the zone qualifier when the precision is omitted.
         if " ".join(type_upper.split()) == "TIMESTAMP WITH LOCAL TIME ZONE":
             return AtomicType("TIMESTAMP WITH LOCAL TIME ZONE", nullable)
+
+        # Like Java, treat NUMERIC and DEC as DECIMAL. The default is DECIMAL(10, 0).
+        match = _DECIMAL_SYNONYM.fullmatch(type_upper)
+        if match:
+            return AtomicType("DECIMAL({}, {})".format(match.group(1) or 10, match.group(2) or 0), nullable)
 
         if "(" in type_upper:
             base_type = type_upper.split("(")[0]
