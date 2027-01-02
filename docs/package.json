@@ -4,11 +4,13 @@
   "private": true,
   "scripts": {
     "docusaurus": "docusaurus",
-    "start": "docusaurus start",
-    "build": "yarn test:rest-openapi && docusaurus build",
+    "sync:rust": "node scripts/sync-rust-docs.js",
+    "start": "yarn sync:rust && docusaurus start",
+    "build": "yarn test:rest-openapi && yarn test:rust-docs && yarn sync:rust && docusaurus build",
+    "test:rust-docs": "node --test scripts/sync-rust-docs.test.js",
     "test:rest-openapi": "node scripts/validate-rest-openapi.js",
     "swizzle": "docusaurus swizzle",
-    "deploy": "docusaurus deploy",
+    "deploy": "yarn sync:rust && docusaurus deploy",
     "clear": "docusaurus clear",
     "serve": "docusaurus serve"
   },

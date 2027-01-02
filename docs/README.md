@@ -6,6 +6,7 @@ This directory contains the source for the Apache Paimon documentation site, bui
 
 - Node.js >= 18
 - Yarn (`npm install -g yarn`)
+- Git for the first download of the Paimon Rust guides
 
 ## Quick Start
 
@@ -31,6 +32,31 @@ yarn build
 # Preview the production build locally
 yarn serve
 ```
+
+## Paimon Rust guides
+
+`yarn start` and `yarn build` import `docs/src/` from the revision of
+[apache/paimon-rust](https://github.com/apache/paimon-rust) pinned in
+`scripts/sync-rust-docs.js`. The first run fetches the documentation with Git.
+Later runs reuse the copy in `node_modules/.cache/paimon-rust/`.
+
+Edit Rust guides in the Rust repository. To preview a local checkout, run
+the following from this directory.
+
+```bash
+PAIMON_RUST_DIR=/path/to/paimon-rust yarn start
+# After editing the Rust sources, refresh the generated files in another terminal.
+PAIMON_RUST_DIR=/path/to/paimon-rust yarn sync:rust
+```
+
+To pick up upstream changes, update the documentation revision and run
+`yarn build`. For new pages, add a sidebar entry in `sidebars.js` and
+a description in the import script. Review the generated pages under
+`/docs/master/rust/`. Each branch keeps its own pin so rebuilding older
+releases uses the same Rust content.
+
+The generated `docs/rust/` directory is ignored by Git. PyPaimon guides
+remain in `docs/pypaimon/` and are edited here as before.
 
 ## Project Structure
 

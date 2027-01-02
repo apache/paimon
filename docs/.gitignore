@@ -3,3 +3,4 @@ build/
 .docusaurus/
 .cache-loader/
 package-lock.json
+/docs/rust/

@@ -25,11 +25,12 @@ under the License.
 # Rust API
 
 [Paimon Rust](https://github.com/apache/paimon-rust) provides native access to the Paimon table format
-from Rust applications. It has its own release cycle and dependency configuration.
+from Rust applications. The [Paimon Rust guide](../rust/index.md) covers the library, DataFusion SQL,
+and the C, Go, and Python bindings.
 
 ## Get started
 
-Follow the [Rust getting-started guide](https://paimon.apache.org/docs/rust/getting-started/) to add
+Follow the [Rust getting-started guide](../rust/getting-started.md) to add
 the crate, select storage features, create a catalog, and read a table. Use the crate version and
 feature flags from that guide for your chosen release.
 
@@ -37,9 +38,11 @@ feature flags from that guide for your chosen release.
 
 | Task | Documentation |
 | --- | --- |
-| Install the crate and read a table | [Getting Started](https://paimon.apache.org/docs/rust/getting-started/) |
-| Explore supported features and integrations | [Rust Documentation](https://paimon.apache.org/docs/rust/) |
-| Build from source or contribute | [Paimon Rust Repository](https://github.com/apache/paimon-rust) |
+| Install the crate and read a table | [Getting Started](../rust/getting-started.md) |
+| Read changes between snapshots | [Batch incremental reading](../rust/incremental-reading.md) |
+| Query tables with DataFusion | [SQL integration](../rust/sql.md) |
+| Call the native APIs | [C](../rust/c-binding.md), [Go](../rust/go-binding.md), [Python](../rust/python-binding.md) |
+| Build from source or contribute | [Contributing](../rust/contributing.md) |
 
 Catalog and table concepts are shared across implementations. See [Catalogs](../concepts/catalog)
 and the [Storage Specification](../concepts/spec/) for the format, then check the Rust documentation
