@@ -1431,16 +1431,13 @@ abstract class RowTrackingTestBase extends PaimonSparkTestBase with AdaptiveSpar
             override def onFailure(name: String, qe: QueryExecution, error: Exception): Unit = ()
 
             override def onSuccess(name: String, qe: QueryExecution, duration: Long): Unit = {
-              collect(qe.executedPlan) {
-                case batch: BatchScanExec
-                    if batch.scan.isInstanceOf[BaseScan] &&
-                      batch.scan.description().contains("[target]") =>
-                  val scan = batch.scan.asInstanceOf[BaseScan]
+              targetScans(qe).foreach {
+                scan =>
                   val partitions = scan.inputSplits.collect {
                     case split: DataSplit => split.partition()
                   }.toSet
-                  (scan.isInstanceOf[PaimonSplitScan], partitions.size)
-              }.foreach(scans.add)
+                  scans.add((scan.isInstanceOf[PaimonSplitScan], partitions.size))
+              }
             }
           }
 
@@ -1768,6 +1765,12 @@ abstract class RowTrackingTestBase extends PaimonSparkTestBase with AdaptiveSpar
     )
   }
 
+  private def targetScans(qe: QueryExecution): Seq[BaseScan] = {
+    collect(qe.executedPlan) { case batch: BatchScanExec => batch.scan }.collect {
+      case scan: BaseScan if scan.table.name() == "target" => scan
+    }
+  }
+
   private def executeMergeIntoAndCollectPlans(
       mergeSql: String,
       onAnalyzedPlan: LogicalPlan => Unit = _ => ()): (Seq[LogicalPlan], Seq[Long]) = {
@@ -1788,14 +1791,11 @@ abstract class RowTrackingTestBase extends PaimonSparkTestBase with AdaptiveSpar
         if (qe.analyzed.collectFirst { case _: MergeRows => true }.nonEmpty) {
           mergeRowsPlans.add(qe.analyzed)
         }
-        collect(qe.executedPlan) {
-          case scanExec: BatchScanExec
-              if scanExec.scan.isInstanceOf[PaimonSplitScan] &&
-                scanExec.scan.description().startsWith("PaimonSplitScan: [target]") =>
-            metric(
-              scanExec.scan.asInstanceOf[PaimonSplitScan].reportDriverMetrics(),
-              RESULTED_TABLE_FILES)
-        }.foreach(resultedTableFiles.add)
+        targetScans(qe)
+          .collect {
+            case scan: PaimonSplitScan => metric(scan.reportDriverMetrics(), RESULTED_TABLE_FILES)
+          }
+          .foreach(resultedTableFiles.add)
       }
     }
 
