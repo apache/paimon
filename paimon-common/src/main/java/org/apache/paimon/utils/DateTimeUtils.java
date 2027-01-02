@@ -584,7 +584,8 @@ public class DateTimeUtils {
         if (dateStr.contains("T24:") || dateStr.contains(" 24:")) {
             // SMART accepts 24:00 but also clamps invalid dates to the end of the month.
             // Resolve just the date strictly before allowing the clock to roll over.
-            DEFAULT_TIMESTAMP_FORMATTER.withResolverFields(YEAR, MONTH_OF_YEAR, DAY_OF_MONTH)
+            DEFAULT_TIMESTAMP_FORMATTER
+                    .withResolverFields(YEAR, MONTH_OF_YEAR, DAY_OF_MONTH)
                     .parse(dateStr);
             accessor = END_OF_DAY_FORMATTER.parse(dateStr);
         } else {
