@@ -100,6 +100,92 @@ def test_existing_scalar_evolution_uses_native_rest_reader(rest_catalog, mode, s
     assert result.column('v').combine_chunks().equals(pa.array(expected, type=target_arrow))
 
 
+_LENGTH_CASES = [
+    ('STRING', 'CHAR(3)', ['abcdef', 'a', 'é🙂中x', '中', '', None], ['abc', 'a  ', 'é🙂中', '中  ', '   ', None]),
+    ('STRING', 'VARCHAR(2)', ['abcdef', 'a', 'é🙂中x', '中', '', None], ['ab', 'a', 'é🙂', '中', '', None]),
+    ('CHAR(2)', 'CHAR(4)', ['ab', None], ['ab  ', None]),
+    ('VARCHAR(4)', 'CHAR(4)', ['ab', None], ['ab  ', None]),
+    ('VARCHAR(4)', 'VARCHAR(2147483647)', ['ab', None], ['ab', None]),
+    ('INT', 'CHAR(4)', [12345, 7, -7, None], ['1234', '7   ', '-7  ', None]),
+    ('INT', 'VARCHAR(2)', [12345, 7, None], ['12', '7', None]),
+    ('DECIMAL(5,2)', 'CHAR(5)', [Decimal('123.45'), Decimal('1.50'), None], ['123.4', '1.50 ', None]),
+    ('BOOLEAN', 'CHAR(5)', [True, False, None], ['true ', 'false', None]),
+    ('BOOLEAN', 'VARCHAR(2)', [True, False, None], ['tr', 'fa', None]),
+    ('DATE', 'CHAR(12)', [0, None], ['1970-01-01  ', None]),
+    ('DATE', 'VARCHAR(4)', [0, None], ['1970', None]),
+    ('STRING', 'BINARY(3)', ['ab', 'abcd', '中x', None], [b'ab\x00', b'abc', '中'.encode(), None]),
+    ('BYTES', 'BINARY(3)', [b'ab', b'abcd', None], [b'ab\x00', b'abc', None]),
+    ('BYTES', 'VARBINARY(3)', [b'ab', b'abcd', None], [b'ab', b'abc', None]),
+]
+
+
+@pytest.mark.parametrize('mode', ['append', 'pk', 'de'])
+@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
+@pytest.mark.parametrize('source,target,values,expected', _LENGTH_CASES,
+                         ids=lambda value: value if isinstance(value, str) else None)
+def test_type_change_applies_declared_length(rest_catalog, mode, native, source, target, values, expected):
+    from pypaimon.schema.schema_change import SchemaChange
+
+    catalog, _ = rest_catalog
+    source_type, source_arrow = _type(source)
+    schema_evolution_cast_test._table(catalog, mode, source_arrow, values, source_type)
+    catalog.alter_table('default.t', [SchemaChange.update_column_type('v', AtomicType(target))], False)
+    table = catalog.get_table('default.t')
+    assert schema_evolution_cast_test._read(table, native).column('v').to_pylist() == expected
+    # The old file's statistics must not hide rows that match after the cast.
+    for index, value in enumerate(expected[:-1]):
+        predicate = table.new_read_builder().new_predicate_builder().equal('v', value)
+        result = schema_evolution_cast_test._read(table, native, predicate, ['id'])
+        assert result.column('id').to_pylist() == [index]
+
+
+def test_binary_to_char_applies_declared_length(rest_catalog):
+    from pypaimon.schema.schema_change import SchemaChange
+
+    catalog, _ = rest_catalog
+    schema_evolution_cast_test._table(
+        catalog, 'append', pa.binary(), ['中'.encode(), b'abcd', None], AtomicType('BYTES'))
+    catalog.alter_table('default.t', [SchemaChange.update_column_type('v', AtomicType('CHAR(3)'))], False)
+    # Java also pads and trims here; the native reader currently keeps the text as it is.
+    result = schema_evolution_cast_test._read(catalog.get_table('default.t'), False)
+    assert result.column('v').to_pylist() == ['中  ', 'abc', None]
+
+
+@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
+@pytest.mark.parametrize('type_name,values', [('CHAR(3)', ['a', None]), ('BINARY(3)', [b'a', None])])
+def test_type_change_leaves_other_columns_alone(rest_catalog, native, type_name, values):
+    from pypaimon.schema.schema_change import SchemaChange
+
+    catalog, _ = rest_catalog
+    logical, arrow = _type(type_name)
+    schema_evolution_cast_test._table(catalog, 'append', arrow, values, logical)
+    catalog.alter_table('default.t', [SchemaChange.update_column_type('id', AtomicType('STRING'))], False)
+    result = schema_evolution_cast_test._read(catalog.get_table('default.t'), native)
+    assert result.column('id').to_pylist() == ['0', '1']
+    assert result.column('v').to_pylist() == values
+
+
+@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
+def test_nested_type_change_applies_declared_length(rest_catalog, native):
+    from pypaimon.schema.schema_change import SchemaChange
+
+    catalog, _ = rest_catalog
+    text = AtomicType('STRING')
+    logical = RowType(True, [DataField(2, 's', text), DataField(3, 'a', ArrayType(True, text))])
+    values = [{'s': 'abcdef', 'a': ['a', None, 'abcd']}, None]
+    schema_evolution_cast_test._table(
+        catalog, 'append', PyarrowFieldParser.from_paimon_type(logical), values, logical)
+    catalog.alter_table('default.t', [
+        SchemaChange.update_column_type(['v', 's'], AtomicType('VARCHAR(2)')),
+        SchemaChange.update_column_type(['v', 'a', 'element'], AtomicType('CHAR(3)')),
+    ], False)
+    table = catalog.get_table('default.t')
+    result = schema_evolution_cast_test._read(table, native)
+    assert result.column('v').to_pylist() == [{'s': 'ab', 'a': ['a  ', None, 'abc']}, None]
+    leaf = schema_evolution_cast_test._read(table, native, projection=['id', 'v.s'])
+    assert leaf.column('v_s').to_pylist() == ['ab', None]
+
+
 @pytest.mark.parametrize('target', ['INT', 'FLOAT', 'DOUBLE', 'DATE', 'TIMESTAMP(3)'])
 def test_invalid_scalar_text_is_an_error_instead_of_null(target):
     logical, _ = _type(target)

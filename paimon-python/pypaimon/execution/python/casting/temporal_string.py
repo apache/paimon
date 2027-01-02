@@ -24,11 +24,11 @@ from pypaimon.utils.temporal_string import format_time
 from pypaimon.table.row.generic_row import _parse_type_precision_scale
 
 
-def temporal_to_string(array, source_type=None, target_type=None):
+def temporal_to_string(array, source_type=None):
     """Return None for non-temporal input; preserve NULLs, slices and nanos.
 
     LTZ uses the process local zone, as Java TimeZone.getDefault() does.
-    Character length is applied after formatting, using the target Paimon type.
+    Character length is applied after formatting by the caller.
     """
     timestamp = pa.types.is_timestamp(array.type)
     if not timestamp and not pa.types.is_time(array.type):
@@ -44,8 +44,6 @@ def temporal_to_string(array, source_type=None, target_type=None):
                       source_name.startswith('TIMESTAMP_LTZ') or 'WITH LOCAL TIME ZONE' in source_name)
     else:
         raw = array.cast(pa.time32('ms'), safe=False).cast(pa.int32()).to_pylist()
-    name = str(target_type).upper() if target_type is not None else 'STRING'
-    length = (_parse_type_precision_scale(target_type)[0] or 1) if name.startswith(('CHAR', 'VARCHAR')) else None
     values = []
     for value in raw:
         if value is None:
@@ -61,9 +59,5 @@ def temporal_to_string(array, source_type=None, target_type=None):
             text = format_timestamp_millis(millis, sub_milli, precision)
         else:
             text = format_time(value, precision)
-        if length is not None:
-            text = text[:length]
-            if name.startswith('CHAR'):
-                text = text.ljust(length)
         values.append(text)
     return pa.array(values, type=pa.string())
