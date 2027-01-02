@@ -28,6 +28,39 @@ from pypaimon.table.row.generic_row import _parse_type_precision_scale
 from pypaimon.utils.arrow_utils import cast_arrow
 
 
+_MAX_LENGTH = (1 << 31) - 1
+
+
+def _declared_length(paimon_type):
+    """Return the kind and length of a CHAR, VARCHAR, BINARY or VARBINARY type, otherwise None."""
+    name = str(paimon_type).upper()
+    for kind in ('CHAR', 'VARCHAR', 'BINARY', 'VARBINARY'):
+        if name.startswith(kind):
+            return kind, _parse_type_precision_scale(paimon_type)[0] or 1
+    return None
+
+
+def _apply_declared_length(array, source_paimon_type, target_paimon_type):
+    """Trim to the target's length and pad CHAR with spaces and BINARY with zero bytes.
+
+    Strings count characters, binaries count bytes. Like Java, values are left
+    alone when the declared type did not change.
+    """
+    target = _declared_length(target_paimon_type)
+    if target is None or target[1] == _MAX_LENGTH or target == _declared_length(source_paimon_type):
+        return array
+    kind, length = target
+    padding = {'CHAR': ' ', 'BINARY': b'\0'}.get(kind)
+    values = []
+    for value in array.to_pylist():
+        if value is not None:
+            value = value[:length]
+            if padding is not None:
+                value = value.ljust(length, padding)
+        values.append(value)
+    return pa.array(values, type=array.type)
+
+
 def _narrow_integer(value, bits):
     half = 1 << (bits - 1)
     return (value + half) % (half * 2) - half
@@ -133,9 +166,15 @@ def cast_array_for_schema_evolution(array, target_type, source_paimon_type=None,
     DECIMAL conversion uses Java decimal text and HALF_UP, returning NULL on
     precision overflow after rounding.
     LTZ conversions use the process local zone, including Java gap/overlap rules.
+    CHAR/VARCHAR and BINARY/VARBINARY targets apply their declared length last.
     """
+    converted = _cast_array(array, target_type, source_paimon_type, target_paimon_type)
+    return _apply_declared_length(converted, source_paimon_type, target_paimon_type)
+
+
+def _cast_array(array, target_type, source_paimon_type, target_paimon_type):
     if pa.types.is_string(target_type):
-        strings = temporal_to_string(array, source_paimon_type, target_paimon_type)
+        strings = temporal_to_string(array, source_paimon_type)
         if strings is not None:
             return strings
     converted = cast_temporal(array, target_type, source_paimon_type, target_paimon_type)
