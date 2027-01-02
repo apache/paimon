@@ -24,6 +24,7 @@ import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.options.FallbackKey;
 import org.apache.paimon.options.VectorIndexOptions;
 import org.apache.paimon.schema.ColumnDirectiveUtils.ConvertedColumn;
 import org.apache.paimon.schema.SchemaChange.AddColumn;
@@ -114,6 +115,16 @@ import static org.apache.paimon.utils.Preconditions.checkState;
 /** Utilities shared by schema manager implementations. */
 final class SchemaManagerUtils {
 
+    /** Keys of the options whose value is a comma-separated list of top-level columns. */
+    private static final List<String> FIELD_LIST_OPTION_KEYS =
+            ImmutableList.<String>builder()
+                    .add(CHANGELOG_PRODUCER_ROW_DEDUPLICATE_IGNORE_FIELDS.key())
+                    .add(CLUSTERING_COLUMNS.key())
+                    .addAll(
+                            Iterables.transform(
+                                    CLUSTERING_COLUMNS.fallbackKeys(), FallbackKey::getKey))
+                    .build();
+
     private SchemaManagerUtils() {}
 
     static TableSchema generateTableSchema(
@@ -165,7 +176,11 @@ final class SchemaManagerUtils {
         for (SchemaChange change : changes) {
             if (change instanceof SetOption) {
                 SetOption setOption = (SetOption) change;
-                String oldValue = oldOptions.get(setOption.key());
+                // an earlier rename may have changed the field list options, compare with the
+                // current value of those
+                Map<String, String> currentOptions =
+                        FIELD_LIST_OPTION_KEYS.contains(setOption.key()) ? newOptions : oldOptions;
+                String oldValue = currentOptions.get(setOption.key());
                 String newValue = setOption.value();
                 boolean unchanged =
                         Objects.equals(oldValue, newValue)
@@ -179,12 +194,8 @@ final class SchemaManagerUtils {
                 if (hasSnapshots.get() && !unchanged) {
                     checkAlterTableOption(oldOptions, setOption.key(), oldValue, newValue);
                 }
-                // an earlier rename may have changed these options, so set an equal value again
-                if (!unchanged
-                        || renamedStatsKeys.contains(setOption.key())
-                        || CHANGELOG_PRODUCER_ROW_DEDUPLICATE_IGNORE_FIELDS
-                                .key()
-                                .equals(setOption.key())) {
+                // an earlier rename may have changed the stats mode, so set an equal value again
+                if (!unchanged || renamedStatsKeys.contains(setOption.key())) {
                     newOptions.put(setOption.key(), setOption.value());
                     statsModeSources.remove(setOption.key());
                 }
@@ -333,7 +344,7 @@ final class SchemaManagerUtils {
                         }
                     }
                 }.updateIntermediateColumn(newFields, 0);
-                applyRenameToRowDeduplicateIgnoreFields(newOptions, rename);
+                applyRenameToFieldListOptions(newOptions, rename);
             } else if (change instanceof DropColumn) {
                 DropColumn drop = (DropColumn) change;
                 dropColumnValidation(oldTableSchema, drop);
@@ -710,37 +721,40 @@ final class SchemaManagerUtils {
     }
 
     /**
-     * Renames the column in the current ignore list. This runs for each rename in order, so that a
-     * later SET or RESET of the option in the same schema change takes effect.
+     * Renames the column in the options that list top-level columns. This runs for each rename in
+     * order, so that a later SET or RESET of the option in the same schema change takes effect.
      */
-    private static void applyRenameToRowDeduplicateIgnoreFields(
+    private static void applyRenameToFieldListOptions(
             Map<String, String> options, RenameColumn rename) {
-        String key = CHANGELOG_PRODUCER_ROW_DEDUPLICATE_IGNORE_FIELDS.key();
-        String ignoreFields = options.get(key);
-        if (rename.fieldNames().length != 1 || StringUtils.isNullOrWhitespaceOnly(ignoreFields)) {
+        if (rename.fieldNames().length != 1) {
             return;
         }
 
-        // reading this option splits at commas and trims the names
-        List<String> fields =
-                Arrays.stream(ignoreFields.split(","))
-                        .map(String::trim)
-                        .collect(Collectors.toList());
         String oldName = rename.fieldNames()[0];
         String newName = rename.newName();
-        if (!fields.contains(oldName)) {
-            return;
+        for (String key : FIELD_LIST_OPTION_KEYS) {
+            String value = options.get(key);
+            if (StringUtils.isNullOrWhitespaceOnly(value)) {
+                continue;
+            }
+
+            // reading these options splits at commas and trims the names
+            List<String> fields =
+                    Arrays.stream(value.split(",")).map(String::trim).collect(Collectors.toList());
+            if (!fields.contains(oldName)) {
+                continue;
+            }
+            if (newName.isEmpty() || newName.contains(",") || !newName.equals(newName.trim())) {
+                throw new UnsupportedOperationException(
+                        String.format(
+                                "Cannot rename column '%s' to '%s', because it is listed in '%s', "
+                                        + "which does not support names that are empty, contain a "
+                                        + "comma, or start or end with whitespace.",
+                                oldName, newName, key));
+            }
+            Collections.replaceAll(fields, oldName, newName);
+            options.put(key, String.join(",", fields));
         }
-        if (newName.isEmpty() || newName.contains(",") || !newName.equals(newName.trim())) {
-            throw new UnsupportedOperationException(
-                    String.format(
-                            "Cannot rename column '%s' to '%s', because it is listed in '%s', which "
-                                    + "does not support names that are empty, contain a comma, or "
-                                    + "start or end with whitespace.",
-                            oldName, newName, key));
-        }
-        Collections.replaceAll(fields, oldName, newName);
-        options.put(key, String.join(",", fields));
     }
 
     static Map<String, String> applyRenameColumnsToOptions(

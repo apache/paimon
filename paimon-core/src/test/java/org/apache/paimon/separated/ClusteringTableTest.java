@@ -38,6 +38,7 @@ import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.PrimaryKeyFileStoreTable;
 import org.apache.paimon.table.Table;
@@ -92,6 +93,7 @@ import static org.apache.paimon.CoreOptions.MergeEngine.DEDUPLICATE;
 import static org.apache.paimon.CoreOptions.PAGE_SIZE;
 import static org.apache.paimon.CoreOptions.PK_CLUSTERING_OVERRIDE;
 import static org.apache.paimon.CoreOptions.PRIMARY_KEY_NULLABLE;
+import static org.apache.paimon.CoreOptions.SCAN_SNAPSHOT_ID;
 import static org.apache.paimon.CoreOptions.SORT_SPILL_BUFFER_SIZE;
 import static org.apache.paimon.CoreOptions.SORT_SPILL_THRESHOLD;
 import static org.apache.paimon.CoreOptions.WRITE_BUFFER_SPILLABLE;
@@ -500,6 +502,84 @@ class ClusteringTableTest {
         input = Arrays.asList(GenericRow.of(1, 1111), GenericRow.of(2, 2222));
         writeRows(input);
         assertThat(readRows()).containsExactlyInAnyOrderElementsOf(input);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"clustering.columns", "sink.clustering.by-columns"})
+    public void testRenameClusteringColumn(String clusteringKey) throws Exception {
+        Identifier identifier = Identifier.create("default", "renamed");
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("a", DataTypes.INT())
+                        .column("b", DataTypes.INT())
+                        .primaryKey("a")
+                        .option(DELETION_VECTORS_ENABLED.key(), "true")
+                        .option(BUCKET.key(), "1")
+                        .option(clusteringKey, "b")
+                        .option(PK_CLUSTERING_OVERRIDE.key(), "true")
+                        .build(),
+                false);
+        writeRows(
+                catalog.getTable(identifier),
+                Arrays.asList(GenericRow.of(1, 20), GenericRow.of(2, 10)));
+        long firstSnapshot = catalog.getTable(identifier).latestSnapshot().get().id();
+
+        // the name is free again after the rename, but the option follows the column
+        catalog.alterTable(
+                identifier,
+                Arrays.asList(
+                        SchemaChange.renameColumn("b", "c"),
+                        SchemaChange.addColumn("b", DataTypes.INT())),
+                false);
+
+        Table renamed = catalog.getTable(identifier);
+        assertThat(renamed.options()).containsEntry(clusteringKey, "c");
+        writeRows(renamed, Arrays.asList(GenericRow.of(1, 5, 0), GenericRow.of(3, 1, 0)));
+        // the new file is sorted by the renamed column
+        assertThat(readRows(renamed))
+                .containsSubsequence(GenericRow.of(3, 1), GenericRow.of(1, 5))
+                .containsExactlyInAnyOrder(
+                        GenericRow.of(3, 1), GenericRow.of(1, 5), GenericRow.of(2, 10));
+        assertThat(
+                        readRows(
+                                renamed.copy(
+                                        singletonMap(
+                                                SCAN_SNAPSHOT_ID.key(),
+                                                String.valueOf(firstSnapshot)))))
+                .containsExactlyInAnyOrder(GenericRow.of(1, 20), GenericRow.of(2, 10));
+    }
+
+    @Test
+    public void testSetClusteringColumnsAfterRename() throws Exception {
+        writeRows(singletonList(GenericRow.of(1, 1)));
+        Identifier identifier = Identifier.create("default", "t");
+
+        assertThatThrownBy(
+                        () ->
+                                catalog.alterTable(
+                                        identifier,
+                                        Arrays.asList(
+                                                SchemaChange.renameColumn("b", "c"),
+                                                SchemaChange.addColumn("b", DataTypes.INT()),
+                                                SchemaChange.setOption(
+                                                        CLUSTERING_COLUMNS.key(), "b")),
+                                        false))
+                .hasMessageContaining("Cannot change clustering.columns");
+        assertThatThrownBy(
+                        () ->
+                                catalog.alterTable(
+                                        identifier, SchemaChange.renameColumn("b", "c,d"), false))
+                .hasMessageContaining("it is listed in 'clustering.columns'");
+
+        catalog.alterTable(
+                identifier,
+                Arrays.asList(
+                        SchemaChange.renameColumn("b", "c"),
+                        SchemaChange.setOption(CLUSTERING_COLUMNS.key(), "c")),
+                false);
+        assertThat(catalog.getTable(identifier).options())
+                .containsEntry(CLUSTERING_COLUMNS.key(), "c");
     }
 
     @Test
