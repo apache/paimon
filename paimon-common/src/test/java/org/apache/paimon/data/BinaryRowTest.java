@@ -37,6 +37,9 @@ import org.apache.paimon.types.VarCharType;
 import org.apache.paimon.utils.InstantiationUtil;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.EOFException;
 import java.io.IOException;
@@ -52,6 +55,7 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.stream.Stream;
 
 import static org.apache.paimon.data.BinaryString.fromBytes;
 import static org.apache.paimon.data.BinaryString.fromString;
@@ -107,6 +111,40 @@ public class BinaryRowTest {
 
         // test serializable
         assertConsumer.accept(InstantiationUtil.clone(row));
+    }
+
+    @ParameterizedTest
+    @MethodSource("nullableFieldValues")
+    public void testSetNullableField(DataType type, Object value) {
+        InternalRowSerializer serializer = new InternalRowSerializer(DataTypes.INT(), type);
+        GenericRow values = GenericRow.ofKind(RowKind.DELETE, 42, value);
+        BinaryRow row = serializer.toBinaryRow(values).copy();
+        InternalRow.FieldSetter setter = InternalRow.createFieldSetter(type, 1);
+
+        setter.setFieldFrom(new GenericRow(2), row);
+        assertThat(row.isNullAt(1)).isTrue();
+        assertThat(row.getRowKind()).isEqualTo(RowKind.DELETE);
+        assertThat(row.getInt(0)).isEqualTo(42);
+        assertThat(row)
+                .isEqualTo(serializer.toBinaryRow(GenericRow.ofKind(RowKind.DELETE, 42, null)));
+
+        setter.setFieldFrom(values, row);
+        assertThat(row).isEqualTo(serializer.toBinaryRow(values));
+    }
+
+    private static Stream<Arguments> nullableFieldValues() {
+        Timestamp timestamp = Timestamp.fromEpochMillis(123L, 456000);
+        return Stream.of(
+                Arguments.of(DataTypes.DECIMAL(18, 2), Decimal.fromUnscaledLong(125, 18, 2)),
+                Arguments.of(
+                        DataTypes.DECIMAL(22, 2),
+                        Decimal.fromBigDecimal(new BigDecimal("1.25"), 22, 2)),
+                Arguments.of(
+                        DataTypes.DECIMAL(76, 2),
+                        Decimal.fromBigDecimal(BigDecimal.TEN.pow(60), 76, 2)),
+                Arguments.of(DataTypes.TIMESTAMP(3), Timestamp.fromEpochMillis(123L)),
+                Arguments.of(DataTypes.TIMESTAMP(6), timestamp),
+                Arguments.of(DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(6), timestamp));
     }
 
     @Test
