@@ -374,9 +374,10 @@ For nonempty groups, PyPaimon reads only Dataset IDs published in `_datasets`.
 An interrupted append can leave unpublished rows in `_frames` and `_episodes`.
 These rows still occupy storage and appear in direct table scans.
 After a timeout, stop the previous writer and check a snapshot of `_datasets`.
-If the source was published, do not retry. Otherwise, pass that snapshot's UUID
-as `expected_datasets_snapshot_uuid` on retry. If the snapshot changes, check
-the published IDs again.
+If the source was published, do not retry. Otherwise, pass the snapshot UUID
+as `expected_datasets_snapshot_uuid` when available. This detects changes
+between your check and the retry. REST catalogs also reject delayed publication
+requests by advancing the snapshot UUID when unpublished rows remain.
 
 Nullable columns and widened physical types published before a failed append
 remain in the live schema and are reused on retry. Widening preserves existing

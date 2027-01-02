@@ -85,7 +85,9 @@ def test_append_only_published_sources(tmp_path, rest_client, stop):
 
 
 @pytest.mark.python_only
-@pytest.mark.parametrize("timing", ["before_retry", "preflight", "before_fence", "after_fence"])
+@pytest.mark.parametrize("timing", [
+    "before_retry", "preflight", "before_fence", "during_fence", "after_fence",
+])
 def test_delayed_dataset_commit(tmp_path, rest_client, timing):
     conn = pm.MultimodalConnection(rest_client)
     first = source(tmp_path / "a")
@@ -108,6 +110,7 @@ def test_delayed_dataset_commit(tmp_path, rest_client, timing):
     assert blocked
     snapshot = conn.catalog.get_table(name).latest_snapshot()
     assert snapshot.next_row_id == 1
+    fence_dataset = aggregate._fence_dataset_commit
     commit_messages = aggregate._commit_messages
     load = aggregate._load_source_plan
     replayed = []
@@ -120,16 +123,22 @@ def test_delayed_dataset_commit(tmp_path, rest_client, timing):
         replay("preflight")
         return load(*args, **kwargs)
 
-    def fence(commit, messages, **kwargs):
+    def fence(*args):
+        replay("before_fence")
+        return fence_dataset(*args)
+
+    def commit_with_replay(commit, messages, **kwargs):
         if not messages:
-            replay("before_fence")
+            replay("during_fence")
         result = commit_messages(commit, messages, **kwargs)
         if not messages:
             replay("after_fence")
         return result
 
     replay("before_retry")
-    with patch.object(aggregate, "_load_source_plan", preflight), patch.object(aggregate, "_commit_messages", fence):
+    with patch.object(aggregate, "_load_source_plan", preflight), \
+            patch.object(aggregate, "_fence_dataset_commit", fence), \
+            patch.object(aggregate, "_commit_messages", commit_with_replay):
         if timing == "after_fence":
             conn.append_to_lerobot("robot", failed, expected_datasets_snapshot_uuid=snapshot.uuid)
         elif timing == "before_retry":
@@ -139,6 +148,8 @@ def test_delayed_dataset_commit(tmp_path, rest_client, timing):
             with pytest.raises(RuntimeError, match="Check Dataset IDs"):
                 conn.append_to_lerobot("robot", failed)
     assert replayed == [timing != "after_fence"]
+    if timing in ("before_retry", "preflight", "before_fence"):
+        assert conn.catalog.get_table(name).latest_snapshot().id == snapshot.id + 1
     published = rows(conn, "robot_datasets")
     assert published.num_rows == 2
     frames = rows(conn, "robot_frames")

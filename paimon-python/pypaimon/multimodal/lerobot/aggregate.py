@@ -67,6 +67,7 @@ _STATS = ("min", "max", "mean", "std", "count")
 _QUANTILES = {"q01", "q10", "q50", "q90", "q99"}
 _DATASET_ID_COLUMN = "dataset_id"
 _INITIAL_APPEND_PROPERTY = "pypaimon.lerobot.initial-append"
+_PUBLICATION_CHANGED = "Dataset publication changed. Check Dataset IDs before retrying."
 _READ_CONTROL_STATS_COLUMN = "__paimon_lerobot_read_control_stats"
 _READ_CONTROL_STATS_DESCRIPTION = "pypaimon.lerobot.read-control-stats"
 _EPISODE_VARIANT_GROUPS = ("meta", "data", "videos", "stats")
@@ -671,7 +672,7 @@ def _read_append_target(connection, table, options, tag_name, *, dry_run, datase
         raise ValueError("LeRobot append requires a source-local table group.")
     # A timed-out publication may have completed during source preflight.
     if tables["datasets"].latest_snapshot() != dataset_snapshot:
-        raise RuntimeError("Dataset publication changed. Check Dataset IDs before retrying.")
+        raise RuntimeError(_PUBLICATION_CHANGED)
     if dataset_snapshot is None or dataset_snapshot.next_row_id == 0:
         source_rows = []
     else:
@@ -707,13 +708,15 @@ def _read_append_target(connection, table, options, tag_name, *, dry_run, datase
 
 
 def _fence_dataset_commit(datasets, previous):
+    if datasets.latest_snapshot() != previous:
+        raise RuntimeError(_PUBLICATION_CHANGED)
     # Advance the REST snapshot UUID to reject a delayed publication from the previous writer.
     target = datasets.copy({"snapshot.ignore-empty-commit": "false", "commit.max-retries": "0"})
     with closing(target.new_batch_write_builder().new_commit()) as commit:
         snapshot_id = _commit_messages(commit, [])
     latest = target.latest_snapshot()
     if snapshot_id != previous.id + 1 or latest.id != snapshot_id or latest.next_row_id != previous.next_row_id:
-        raise RuntimeError("Dataset publication changed. Check Dataset IDs before retrying.")
+        raise RuntimeError(_PUBLICATION_CHANGED)
 
 
 def _plan_append_changes(components, target_schema, metadata, plans, ranges, schema_evolution):
@@ -823,7 +826,7 @@ def _import_sources(connection, table_name, sources, batch_size, options,
     table, dataset_snapshot = _resolve_import_target(connection, table_name, append)
     if expected_datasets_snapshot_uuid is not None and (
             dataset_snapshot is None or dataset_snapshot.uuid != expected_datasets_snapshot_uuid):
-        raise RuntimeError("Dataset publication changed. Check Dataset IDs before retrying.")
+        raise RuntimeError(_PUBLICATION_CHANGED)
     with ExitStack() as stack:
         resources = [stack.enter_context(ExitStack()) for _ in sources]
         open_source = partial(connection.catalog._source_file_io, source_options)
