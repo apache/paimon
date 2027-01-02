@@ -60,8 +60,8 @@ Migrate hive table to a paimon table.
 - `source_type` (`STRING`, required): the origin table's type to be migrated, such as hive.
 - `table` (`STRING`, required): name of the origin table to be migrated.
 - `options` (`STRING`, optional): the table options of the paimon table to migrate.
-- `target_table` (`STRING`, optional): name of the target paimon table to migrate. If not set would keep the same name with origin table
 - `delete_origin` (`BOOLEAN`, optional): If had set target_table, can set delete_origin to decide whether delete the origin table metadata from hms after migrate. Default is true
+- `target_table` (`STRING`, optional): name of the target paimon table to migrate. If not set would keep the same name with origin table
 - `options_map` (`MAP<STRING, STRING>`, optional): Options map for adding key-value options which is a map.
 - `parallelism` (`INT`, optional): the parallelism for migrate process, default is core numbers of machine.
 
