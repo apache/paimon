@@ -39,6 +39,13 @@ from typing import Optional
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.file_io import FileIO, supports_pread, pread
 from pypaimon.execution.python.file_io import PythonFileIO
+from pypaimon.execution.python.filesystem.priority_lru import (
+    DEFAULT_HIGH_PRIORITY_POOL_RATIO,
+    PriorityLru,
+    is_high_priority_path,
+    protected_limit,
+    validate_high_priority_pool_ratio,
+)
 from pypaimon.execution.python.filesystem.shared_disk_cache import SharedLocalDiskCacheManager
 from pypaimon.execution.python.utils.file_type import FileType
 
@@ -99,21 +106,25 @@ def _restore_cache_manager(identity, cache_type, args):
 
 
 class LocalMemoryCacheManager:
-    """Block-level in-memory cache with LRU eviction."""
+    """Block-level in-memory cache with two-pool priority LRU eviction."""
 
-    def __init__(self, max_size_bytes: int, block_size: int = 1 * 1024 * 1024):
+    def __init__(self, max_size_bytes: int, block_size: int = 1 * 1024 * 1024,
+                 high_priority_pool_ratio: float = DEFAULT_HIGH_PRIORITY_POOL_RATIO):
+        ratio = validate_high_priority_pool_ratio(high_priority_pool_ratio)
         self._identity = uuid.uuid4().hex
         self._max_size_bytes = max_size_bytes
         self._block_size = block_size
+        self._high_priority_pool_ratio = ratio
         self._lock = threading.Lock()
         self._current_size = 0
-        self._cache: OrderedDict = OrderedDict()
+        self._cache = PriorityLru(protected_limit(max_size_bytes, ratio))
         self._file_size_cache: dict = {}
 
     def __reduce__(self):
         # Rebuild process-local state without serializing cached blocks or locks.
         return (_restore_cache_manager,
-                (self._identity, type(self), (self._max_size_bytes, self._block_size)))
+                (self._identity, type(self),
+                 (self._max_size_bytes, self._block_size, self._high_priority_pool_ratio)))
 
     @property
     def block_size(self) -> int:
@@ -121,24 +132,25 @@ class LocalMemoryCacheManager:
 
     def get_block(self, file_path: str, block_index: int) -> Optional[bytes]:
         key = (file_path, block_index)
+        high_priority = is_high_priority_path(file_path)
         with self._lock:
-            data = self._cache.get(key)
-            if data is not None:
-                self._cache.move_to_end(key)
-            return data
+            return self._cache.get(key, high_priority=high_priority)
 
     def put_block(self, file_path: str, block_index: int, data: bytes) -> None:
         key = (file_path, block_index)
+        high_priority = is_high_priority_path(file_path)
         with self._lock:
             if key in self._cache:
                 return
             self._current_size += len(data)
-            self._cache[key] = data
+            self._cache.put(key, data, len(data), high_priority=high_priority)
             while (self._max_size_bytes < (2 ** 63 - 1)
                    and self._current_size > self._max_size_bytes
                    and self._cache):
-                _, evicted = self._cache.popitem(last=False)
-                self._current_size -= len(evicted)
+                evicted = self._cache.pop_lru()
+                if evicted is None:
+                    break
+                self._current_size -= evicted[2]
 
     def get_file_size(self, file_path: str) -> int:
         return self._file_size_cache.get(file_path, -1)
@@ -148,33 +160,39 @@ class LocalMemoryCacheManager:
 
     def invalidate(self, file_path: str) -> None:
         with self._lock:
-            keys = [key for key in self._cache if key[0] == file_path]
+            keys = [key for key in self._cache.keys() if key[0] == file_path]
             for key in keys:
-                self._current_size -= len(self._cache.pop(key))
+                removed = self._cache.pop(key)
+                if removed is not None:
+                    self._current_size -= removed[1]
             self._file_size_cache.pop(file_path, None)
 
 
 class LocalDiskCacheManager:
-    """Block-level local disk cache with LRU eviction."""
+    """Block-level local disk cache with two-pool priority LRU eviction."""
 
     def __init__(self, cache_dir: str, max_size_bytes: int,
-                 block_size: int = 1 * 1024 * 1024):
+                 block_size: int = 1 * 1024 * 1024,
+                 high_priority_pool_ratio: float = DEFAULT_HIGH_PRIORITY_POOL_RATIO):
+        ratio = validate_high_priority_pool_ratio(high_priority_pool_ratio)
         self._identity = uuid.uuid4().hex
         self._cache_dir = cache_dir
         self._max_size_bytes = max_size_bytes
         self._block_size = block_size
+        self._high_priority_pool_ratio = ratio
         self._lock = threading.Lock()
         self._current_size = 0
         self._file_size_cache: dict = {}
-        # LRU-ordered index: cache_path -> size. OrderedDict with move_to_end for access order.
-        self._entry_index: OrderedDict = OrderedDict()
+        # Priority LRU index: cache_path -> (high_priority, size).
+        self._entry_index = PriorityLru(protected_limit(max_size_bytes, ratio))
         os.makedirs(cache_dir, exist_ok=True)
         self._current_size = self._scan_and_populate_index()
 
     def __reduce__(self):
         return (_restore_cache_manager,
                 (self._identity, type(self),
-                 (self._cache_dir, self._max_size_bytes, self._block_size)))
+                 (self._cache_dir, self._max_size_bytes, self._block_size,
+                  self._high_priority_pool_ratio)))
 
     @property
     def block_size(self) -> int:
@@ -187,18 +205,18 @@ class LocalDiskCacheManager:
 
     def get_block(self, file_path: str, block_index: int) -> Optional[bytes]:
         path = self._cache_path(file_path, block_index)
+        high_priority = is_high_priority_path(file_path)
         with self._lock:
-            if path not in self._entry_index:
+            if self._entry_index.get(path, high_priority=high_priority) is None:
                 return None
-            self._entry_index.move_to_end(path)
         try:
             with open(path, 'rb') as f:
                 return f.read()
         except (FileNotFoundError, OSError):
             with self._lock:
-                size = self._entry_index.pop(path, None)
-                if size is not None:
-                    self._current_size -= size
+                removed = self._entry_index.pop(path)
+                if removed is not None:
+                    self._current_size -= removed[1]
             return None
 
     def put_block(self, file_path: str, block_index: int, data: bytes) -> None:
@@ -223,11 +241,13 @@ class LocalDiskCacheManager:
                 pass
             return
 
+        high_priority = is_high_priority_path(file_path)
         need_evict = False
         with self._lock:
             # Another reader may have filled this block while we wrote the temporary file.
-            self._current_size += len(data) - self._entry_index.get(path, 0)
-            self._entry_index[path] = len(data)
+            previous = self._entry_index.put(
+                path, high_priority, len(data), high_priority=high_priority)
+            self._current_size += len(data) - (previous[1] if previous is not None else 0)
             need_evict = (self._max_size_bytes < (2 ** 63 - 1)
                           and self._current_size > self._max_size_bytes)
         if need_evict:
@@ -239,11 +259,14 @@ class LocalDiskCacheManager:
             if self._current_size <= self._max_size_bytes:
                 return
             while self._entry_index and self._current_size > self._max_size_bytes:
-                path, size = self._entry_index.popitem(last=False)
+                evicted = self._entry_index.pop_lru()
+                if evicted is None:
+                    break
+                path, high_priority, size = evicted
                 self._current_size -= size
-                to_delete.append((path, size))
+                to_delete.append((path, high_priority, size))
 
-        for path, size in to_delete:
+        for path, high_priority, size in to_delete:
             try:
                 os.unlink(path)
             except FileNotFoundError:
@@ -251,8 +274,9 @@ class LocalDiskCacheManager:
                 pass
             except OSError:
                 with self._lock:
-                    self._entry_index[path] = size
-                    self._current_size += size
+                    previous = self._entry_index.put(
+                        path, high_priority, size, high_priority=bool(high_priority))
+                    self._current_size += size - (previous[1] if previous is not None else 0)
 
     def _scan_and_populate_index(self) -> int:
         total = 0
@@ -269,7 +293,7 @@ class LocalDiskCacheManager:
                 fp = os.path.join(dirpath, fn)
                 try:
                     size = os.path.getsize(fp)
-                    self._entry_index[fp] = size
+                    self._entry_index.put(fp, False, size, high_priority=False)
                     total += size
                 except OSError:
                     pass
@@ -298,7 +322,9 @@ class LocalDiskCacheManager:
                 except FileNotFoundError:
                     pass
                 # Other errors must abort the caller before it replaces the source file.
-                self._current_size -= self._entry_index.pop(path, 0)
+                removed = self._entry_index.pop(path)
+                if removed is not None:
+                    self._current_size -= removed[1]
             self._file_size_cache.pop(file_path, None)
 
 
@@ -502,20 +528,23 @@ class CachingFileIO(PythonFileIO):
         cache_dir = opts.get(py_options.LOCAL_CACHE_DIR)
         max_size_opt = opts.get(py_options.LOCAL_CACHE_MAX_SIZE)
         block_size = opts.get(py_options.LOCAL_CACHE_BLOCK_SIZE).get_bytes()
+        ratio = validate_high_priority_pool_ratio(
+            opts.get(py_options.LOCAL_CACHE_HIGH_PRIORITY_POOL_RATIO))
         if opts.get(py_options.LOCAL_CACHE_SHARED):
             if cache_dir is None:
                 raise ValueError("Shared local cache requires local-cache.dir")
             if max_size_opt is None:
                 raise ValueError("Shared local cache requires local-cache.max-size")
-            return SharedLocalDiskCacheManager(cache_dir, max_size_opt.get_bytes(), block_size)
+            return SharedLocalDiskCacheManager(
+                cache_dir, max_size_opt.get_bytes(), block_size, ratio)
         if cache_dir is not None:
             max_size = (max_size_opt.get_bytes() if max_size_opt is not None
                         else CachingFileIO._DEFAULT_DISK_CACHE_MAX_SIZE)
-            return LocalDiskCacheManager(cache_dir, max_size, block_size)
+            return LocalDiskCacheManager(cache_dir, max_size, block_size, ratio)
         else:
             max_size = (max_size_opt.get_bytes() if max_size_opt is not None
                         else CachingFileIO._DEFAULT_MEMORY_CACHE_MAX_SIZE)
-            return LocalMemoryCacheManager(max_size, block_size)
+            return LocalMemoryCacheManager(max_size, block_size, ratio)
 
     @staticmethod
     def wrap_with_caching_if_needed(file_io, options, cache=None):

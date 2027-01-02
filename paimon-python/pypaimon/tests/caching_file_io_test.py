@@ -258,6 +258,88 @@ class LocalDiskCacheManagerTest(unittest.TestCase):
         for i in range(50):
             self.assertIsNotNone(cache.get_block("f", i))
 
+    def test_high_priority_pool_protection_and_idle_capacity(self):
+        for disk in (False, True):
+            with self.subTest(disk=disk, case="protect_meta_and_global_index"):
+                cache_dir = tempfile.mkdtemp()
+                try:
+                    cache = (
+                        LocalDiskCacheManager(
+                            cache_dir, max_size_bytes=40, block_size=10,
+                            high_priority_pool_ratio=0.5)
+                        if disk else LocalMemoryCacheManager(
+                            max_size_bytes=40, block_size=10,
+                            high_priority_pool_ratio=0.5)
+                    )
+                    cache.put_block("snapshot-1", 0, b"m" * 10)
+                    cache.put_block("global-index-1.index", 0, b"g" * 10)
+                    for i in range(4):
+                        cache.put_block(f"data-{i}.parquet", 0, bytes([i]) * 10)
+
+                    self.assertEqual(b"m" * 10, cache.get_block("snapshot-1", 0))
+                    self.assertEqual(b"g" * 10, cache.get_block("global-index-1.index", 0))
+                    self.assertIsNone(cache.get_block("data-0.parquet", 0))
+                    self.assertIsNone(cache.get_block("data-1.parquet", 0))
+                    self.assertEqual(bytes([2]) * 10, cache.get_block("data-2.parquet", 0))
+                    self.assertEqual(bytes([3]) * 10, cache.get_block("data-3.parquet", 0))
+                finally:
+                    shutil.rmtree(cache_dir, ignore_errors=True)
+
+            with self.subTest(disk=disk, case="data_uses_idle_capacity"):
+                cache_dir = tempfile.mkdtemp()
+                try:
+                    cache = (
+                        LocalDiskCacheManager(
+                            cache_dir, max_size_bytes=40, block_size=10,
+                            high_priority_pool_ratio=0.5)
+                        if disk else LocalMemoryCacheManager(
+                            max_size_bytes=40, block_size=10,
+                            high_priority_pool_ratio=0.5)
+                    )
+                    for i in range(4):
+                        cache.put_block(f"data-{i}.parquet", 0, bytes([i]) * 10)
+                    for i in range(4):
+                        self.assertEqual(bytes([i]) * 10, cache.get_block(f"data-{i}.parquet", 0))
+                finally:
+                    shutil.rmtree(cache_dir, ignore_errors=True)
+
+            with self.subTest(disk=disk, case="zero_ratio_single_lru"):
+                cache_dir = tempfile.mkdtemp()
+                try:
+                    cache = (
+                        LocalDiskCacheManager(
+                            cache_dir, max_size_bytes=30, block_size=10,
+                            high_priority_pool_ratio=0.0)
+                        if disk else LocalMemoryCacheManager(
+                            max_size_bytes=30, block_size=10,
+                            high_priority_pool_ratio=0.0)
+                    )
+                    cache.put_block("snapshot-1", 0, b"m" * 10)
+                    for i in range(3):
+                        cache.put_block(f"data-{i}.parquet", 0, bytes([i]) * 10)
+
+                    self.assertIsNone(cache.get_block("snapshot-1", 0))
+                    for i in range(3):
+                        self.assertEqual(bytes([i]) * 10, cache.get_block(f"data-{i}.parquet", 0))
+                finally:
+                    shutil.rmtree(cache_dir, ignore_errors=True)
+
+    def test_disk_restart_promotes_meta_on_get(self):
+        first = LocalDiskCacheManager(
+            self.cache_dir, max_size_bytes=30, block_size=10, high_priority_pool_ratio=0.5)
+        first.put_block("snapshot-1", 0, b"m" * 10)
+
+        reopened = LocalDiskCacheManager(
+            self.cache_dir, max_size_bytes=30, block_size=10, high_priority_pool_ratio=0.5)
+        self.assertEqual(b"m" * 10, reopened.get_block("snapshot-1", 0))
+        for i in range(3):
+            reopened.put_block(f"data-{i}.parquet", 0, bytes([i]) * 10)
+
+        self.assertEqual(b"m" * 10, reopened.get_block("snapshot-1", 0))
+        self.assertIsNone(reopened.get_block("data-0.parquet", 0))
+        self.assertEqual(bytes([1]) * 10, reopened.get_block("data-1.parquet", 0))
+        self.assertEqual(bytes([2]) * 10, reopened.get_block("data-2.parquet", 0))
+
 
 class CachingInputStreamTest(unittest.TestCase):
 
@@ -789,7 +871,7 @@ class CachingFileIOTest(unittest.TestCase):
     def test_pickle_preserves_memory_cache_configuration(self):
         from pypaimon.execution.python.utils.file_type import FileType
 
-        cache = LocalMemoryCacheManager(128, block_size=64)
+        cache = LocalMemoryCacheManager(128, block_size=64, high_priority_pool_ratio=0.4)
         cache.put_block("snapshot-1", 0, b"parent data")
         cache.put_file_size("snapshot-1", 11)
         caching_io = CachingFileIO(
@@ -799,6 +881,7 @@ class CachingFileIOTest(unittest.TestCase):
         self.assertIsInstance(restored._cache, LocalMemoryCacheManager)
         self.assertEqual(128, restored._cache._max_size_bytes)
         self.assertEqual(64, restored._cache.block_size)
+        self.assertEqual(0.4, restored._cache._high_priority_pool_ratio)
         self.assertIsNone(restored._cache.get_block("snapshot-1", 0))
         self.assertEqual(-1, restored._cache.get_file_size("snapshot-1"))
         self.assertEqual({FileType.META}, restored._whitelist)
@@ -806,7 +889,8 @@ class CachingFileIOTest(unittest.TestCase):
         self.assertIsNot(cache._lock, restored._cache._lock)
 
     def test_pickle_preserves_disk_cache_configuration(self):
-        cache = LocalDiskCacheManager(self.cache_dir, 128, block_size=64)
+        cache = LocalDiskCacheManager(
+            self.cache_dir, 128, block_size=64, high_priority_pool_ratio=0.4)
         cache.put_block("snapshot-1", 0, b"persisted block")
         restored = pickle.loads(pickle.dumps(
             CachingFileIO(_CountingLocalFileIO(), cache)))
@@ -814,6 +898,7 @@ class CachingFileIOTest(unittest.TestCase):
         self.assertEqual(self.cache_dir, restored._cache._cache_dir)
         self.assertEqual(128, restored._cache._max_size_bytes)
         self.assertEqual(64, restored._cache.block_size)
+        self.assertEqual(0.4, restored._cache._high_priority_pool_ratio)
         self.assertEqual(b"persisted block",
                          restored._cache.get_block("snapshot-1", 0))
         self.assertIsNot(cache._lock, restored._cache._lock)
@@ -1109,6 +1194,7 @@ class ConfigOptionsTest(unittest.TestCase):
         self.assertEqual(1 * 1024 * 1024, opts.get(py_options.LOCAL_CACHE_BLOCK_SIZE).get_bytes())
         self.assertEqual("meta,global-index", opts.get(py_options.LOCAL_CACHE_WHITELIST))
         self.assertFalse(opts.get(py_options.LOCAL_CACHE_SHARED))
+        self.assertEqual(0.25, opts.get(py_options.LOCAL_CACHE_HIGH_PRIORITY_POOL_RATIO))
 
     def test_local_cache_options_custom(self):
         from pypaimon.common.options import Options
@@ -1121,6 +1207,7 @@ class ConfigOptionsTest(unittest.TestCase):
             "local-cache.block-size": "4mb",
             "local-cache.whitelist": "meta,global-index,bucket-index",
             "local-cache.shared": "true",
+            "local-cache.high-priority-pool-ratio": "0.4",
         }))
         self.assertTrue(opts.get(py_options.LOCAL_CACHE_ENABLED))
         self.assertEqual("/custom/cache", opts.get(py_options.LOCAL_CACHE_DIR))
@@ -1128,6 +1215,23 @@ class ConfigOptionsTest(unittest.TestCase):
         self.assertEqual(4 * 1024 * 1024, opts.get(py_options.LOCAL_CACHE_BLOCK_SIZE).get_bytes())
         self.assertEqual("meta,global-index,bucket-index", opts.get(py_options.LOCAL_CACHE_WHITELIST))
         self.assertTrue(opts.get(py_options.LOCAL_CACHE_SHARED))
+        self.assertEqual(0.4, opts.get(py_options.LOCAL_CACHE_HIGH_PRIORITY_POOL_RATIO))
+
+    def test_local_cache_high_priority_pool_ratio_invalid(self):
+        from pypaimon.common.options import Options
+
+        for bad in ("-0.1", "1.0", "NaN", "inf", "-inf"):
+            with self.subTest(value=bad):
+                with self.assertRaises(ValueError):
+                    CachingFileIO.create_cache_manager(Options({
+                        "local-cache.enabled": "true",
+                        "local-cache.high-priority-pool-ratio": bad,
+                    }))
+
+        for bad_direct in (True, False, -0.1, 1.0, float("nan"), float("inf")):
+            with self.subTest(direct=bad_direct):
+                with self.assertRaises(ValueError):
+                    LocalMemoryCacheManager(128, block_size=64, high_priority_pool_ratio=bad_direct)
 
 
 if __name__ == '__main__':

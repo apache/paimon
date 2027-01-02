@@ -131,6 +131,7 @@ The Java snippet is a method-body fragment; declare or handle the catalog except
 | `local-cache.block-size` | MemorySize | 1 mb | Block size for caching. Files are logically divided into fixed-size blocks and cached independently. |
 | `local-cache.whitelist` | String | meta,global-index | File types to cache (see [Cached File Types](#cached-file-types)); `*` selects all. |
 | `local-cache.shared` | Boolean | false | Whether to share the local disk block cache across processes on one node (PyPaimon). Requires `local-cache.dir` and `local-cache.max-size`, and is intended for same-UID sharing. |
+| `local-cache.high-priority-pool-ratio` | Double | 0.25 | Fraction of a finite local cache budget protected for `meta` and `global-index` blocks (PyPaimon/Rust). Use `0` for a single LRU. |
 
 When `local-cache.max-size` is omitted, Java has no configured size limit. PyPaimon uses a 256 MiB
 memory limit or a 10 GiB disk limit. Set the option explicitly when you want the same limit across

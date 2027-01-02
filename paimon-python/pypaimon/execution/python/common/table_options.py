@@ -552,6 +552,12 @@ LOCAL_CACHE_SHARED = ConfigOption(
         "Whether to share local disk block cache across processes on one node; "
         "requires local-cache.dir and local-cache.max-size."))
 
+LOCAL_CACHE_HIGH_PRIORITY_POOL_RATIO = ConfigOption(
+    "local-cache.high-priority-pool-ratio", float, default_value=0.25,
+    description=(
+        "Fraction of a finite local cache budget protected for meta and global-index blocks. "
+        "Use 0 for a single LRU."))
+
 READ_BATCH_SIZE = ConfigOption(
     "read.batch-size", int, default_value=1024,
     description="Read batch size for any file format if it supports.")

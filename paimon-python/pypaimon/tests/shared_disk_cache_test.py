@@ -112,7 +112,21 @@ def _worker_unpickle_read(payload, file_path, conn):
     file_io = pickle.loads(payload)
     with file_io.new_input_stream(file_path) as stream:
         data = stream.read()
-    conn.send((data, file_io._delegate.opens, isinstance(file_io._cache, SharedLocalDiskCacheManager)))
+    conn.send((
+        data,
+        file_io._delegate.opens,
+        isinstance(file_io._cache, SharedLocalDiskCacheManager),
+        file_io._cache._high_priority_pool_ratio,
+    ))
+    conn.close()
+
+
+def _worker_put_data_blocks(cache_dir, max_size, block_size, ratio, count, payload_len, conn):
+    cache = SharedLocalDiskCacheManager(
+        cache_dir, max_size, block_size=block_size, high_priority_pool_ratio=ratio)
+    for i in range(count):
+        cache.put_block(f"data-{i}.parquet", 0, bytes([i]) * payload_len)
+    conn.send(True)
     conn.close()
 
 
@@ -359,17 +373,59 @@ class SharedLocalDiskCacheManagerTest(unittest.TestCase):
         with open(data_path, "wb") as f:
             f.write(b"pickled shared data")
 
-        cache = SharedLocalDiskCacheManager(self.cache_dir, 1024 * 1024, block_size=64)
+        cache = SharedLocalDiskCacheManager(
+            self.cache_dir, 1024 * 1024, block_size=64, high_priority_pool_ratio=0.4)
         file_io = CachingFileIO(_CountingLocalFileIO(), cache)
         with file_io.new_input_stream(data_path) as stream:
             self.assertEqual(b"pickled shared data", stream.read())
         self.assertEqual(1, file_io._delegate.opens)
 
         payload = pickle.dumps(CachingFileIO(_CountingLocalFileIO(), cache))
-        data, opens, is_shared = _run_in_spawn(_worker_unpickle_read, (payload, data_path))
+        data, opens, is_shared, ratio = _run_in_spawn(_worker_unpickle_read, (payload, data_path))
         self.assertTrue(is_shared)
+        self.assertEqual(0.4, ratio)
         self.assertEqual(b"pickled shared data", data)
         self.assertEqual(0, opens)
+
+    def test_high_priority_pool_ratio_mismatch_rejected(self):
+        SharedLocalDiskCacheManager(
+            self.cache_dir, max_size_bytes=4096, block_size=64, high_priority_pool_ratio=0.25)
+        with self.assertRaises(ValueError):
+            SharedLocalDiskCacheManager(
+                self.cache_dir, max_size_bytes=4096, block_size=64, high_priority_pool_ratio=0.5)
+
+    def test_high_priority_pool_eviction_cross_process(self):
+        payload_len = 64
+        encoded_len = HEADER_SIZE + payload_len
+        max_size = encoded_len * 6
+        for ratio, expect_meta_kept in ((0.5, True), (0.0, False)):
+            with self.subTest(ratio=ratio):
+                cache_dir = os.path.join(self.base_dir, f"ratio-{ratio}")
+                cache = SharedLocalDiskCacheManager(
+                    cache_dir, max_size, block_size=64, high_priority_pool_ratio=ratio)
+                cache.put_block("snapshot-1", 0, b"m" * payload_len)
+                cache.put_block("global-index-1.index", 0, b"g" * payload_len)
+                # Ensure high-priority blocks are older than incoming data blocks.
+                gen = cache._read_generation()
+                for key in ("snapshot-1", "global-index-1.index"):
+                    os.utime(cache._block_path(gen, key, 0), (1000, 1000))
+
+                _run_in_spawn(
+                    _worker_put_data_blocks,
+                    (cache_dir, max_size, 64, ratio, 6, payload_len),
+                )
+
+                self.assertLessEqual(_disk_block_bytes(cache_dir), max_size)
+                if expect_meta_kept:
+                    self.assertEqual(b"m" * payload_len, cache.get_block("snapshot-1", 0))
+                    self.assertEqual(
+                        b"g" * payload_len, cache.get_block("global-index-1.index", 0))
+                    self.assertIsNone(cache.get_block("data-0.parquet", 0))
+                    self.assertIsNone(cache.get_block("data-1.parquet", 0))
+                else:
+                    self.assertIsNone(cache.get_block("snapshot-1", 0))
+                    self.assertIsNone(cache.get_block("global-index-1.index", 0))
+                    self.assertEqual(bytes([5]) * payload_len, cache.get_block("data-5.parquet", 0))
 
     def test_mutation_pending_causes_miss_and_noop(self):
         cache = SharedLocalDiskCacheManager(self.cache_dir, 4096, block_size=64)

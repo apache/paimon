@@ -35,12 +35,23 @@ if os.name == "posix":
 else:
     import msvcrt
 
+from pypaimon.execution.python.filesystem.priority_lru import (
+    DEFAULT_HIGH_PRIORITY_POOL_RATIO,
+    PriorityLru,
+    is_high_priority_path,
+    protected_limit,
+    validate_high_priority_pool_ratio,
+)
+
 
 SHARED_CACHE_SUBDIR = "paimon-py-shared-local-cache-v1"
 MAGIC = b"PAIMONPC"
 FORMAT_VERSION = 1
-_HEADER_STRUCT = struct.Struct(">8sBI")
+_FLAG_HIGH_PRIORITY = 0x01
+_HEADER_STRUCT = struct.Struct(">8sBBI")
+_HEADER_PREFIX_STRUCT = struct.Struct(">8sBB")
 HEADER_SIZE = _HEADER_STRUCT.size
+_HEADER_PREFIX_SIZE = _HEADER_PREFIX_STRUCT.size
 
 _LOCK_TIMEOUT_SECONDS = 2.0
 _LOCK_POLL_INTERVAL_SECONDS = 0.005
@@ -55,21 +66,44 @@ _O_BINARY = getattr(os, "O_BINARY", 0)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
-def _encode_block(payload: bytes) -> bytes:
+def _encode_block(payload: bytes, high_priority: bool = False) -> bytes:
+    flags = _FLAG_HIGH_PRIORITY if high_priority else 0
     crc = zlib.crc32(payload) & 0xFFFFFFFF
-    return _HEADER_STRUCT.pack(MAGIC, FORMAT_VERSION, crc) + payload
+    return _HEADER_STRUCT.pack(MAGIC, FORMAT_VERSION, flags, crc) + payload
 
 
 def _decode_block(raw: bytes) -> Optional[bytes]:
     if len(raw) < HEADER_SIZE:
         return None
-    magic, version, expected_crc = _HEADER_STRUCT.unpack_from(raw, 0)
-    if magic != MAGIC or version != FORMAT_VERSION:
+    magic, version, flags, expected_crc = _HEADER_STRUCT.unpack_from(raw, 0)
+    if (magic != MAGIC or version != FORMAT_VERSION
+            or (flags & ~_FLAG_HIGH_PRIORITY) != 0):
         return None
     payload = raw[HEADER_SIZE:]
     if (zlib.crc32(payload) & 0xFFFFFFFF) != expected_crc:
         return None
     return payload
+
+
+def _read_block_high_priority(path: str) -> bool:
+    flags = os.O_RDONLY | _O_BINARY | _O_NOFOLLOW
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return False
+    try:
+        prefix = os.read(fd, _HEADER_PREFIX_SIZE)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    if len(prefix) != _HEADER_PREFIX_SIZE:
+        return False
+    magic, version, header_flags = _HEADER_PREFIX_STRUCT.unpack(prefix)
+    if (magic != MAGIC or version != FORMAT_VERSION
+            or (header_flags & ~_FLAG_HIGH_PRIORITY) != 0):
+        return False
+    return bool(header_flags & _FLAG_HIGH_PRIORITY)
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -265,22 +299,27 @@ class SharedLocalDiskCacheManager:
     """
 
     def __init__(self, cache_dir: str, max_size_bytes: int,
-                 block_size: int = 1 * 1024 * 1024):
+                 block_size: int = 1 * 1024 * 1024,
+                 high_priority_pool_ratio: float = DEFAULT_HIGH_PRIORITY_POOL_RATIO):
         if max_size_bytes <= 0:
             raise ValueError(f"Shared cache max_size_bytes must be positive, got {max_size_bytes}")
         if block_size <= 0:
             raise ValueError(f"Shared cache block_size must be positive, got {block_size}")
+        ratio = validate_high_priority_pool_ratio(high_priority_pool_ratio)
 
         self._identity = uuid.uuid4().hex
         self._cache_dir = os.fspath(cache_dir)
         self._max_size_bytes = max_size_bytes
         self._block_size = block_size
+        self._high_priority_pool_ratio = ratio
         self._file_size_cache: dict = {}
         self._staging_semaphore = threading.Semaphore(_STAGING_CONCURRENCY)
 
         self._root = os.path.join(self._cache_dir, SHARED_CACHE_SUBDIR)
         self._lock_path = os.path.join(self._root, "directory.lock")
         self._capacity_path = os.path.join(self._root, "capacity")
+        self._high_priority_pool_ratio_path = os.path.join(
+            self._root, "high-priority-pool-ratio")
         self._generation_path = os.path.join(self._root, "generation")
         self._mutation_pending_path = os.path.join(self._root, "mutation-pending")
         self._usage_path = os.path.join(self._root, "usage")
@@ -306,6 +345,18 @@ class SharedLocalDiskCacheManager:
             else:
                 _write_atomic(self._capacity_path, str(self._max_size_bytes).encode("ascii"))
 
+            encoded_ratio = struct.pack(">d", self._high_priority_pool_ratio).hex()
+            if os.path.lexists(self._high_priority_pool_ratio_path):
+                existing_ratio = _read_text_file(self._high_priority_pool_ratio_path)
+                if existing_ratio is None or existing_ratio != encoded_ratio:
+                    raise ValueError(
+                        f"Shared cache high-priority pool ratio mismatch in {self._root}: "
+                        f"existing={existing_ratio}, requested={encoded_ratio} "
+                        f"({self._high_priority_pool_ratio})")
+            else:
+                _write_atomic(
+                    self._high_priority_pool_ratio_path, encoded_ratio.encode("ascii"))
+
             generation = _read_text_file(self._generation_path)
             if not _is_valid_uuid(generation):
                 self._mark_dirty()
@@ -328,7 +379,8 @@ class SharedLocalDiskCacheManager:
         return (
             _restore_cache_manager,
             (self._identity, type(self),
-             (self._cache_dir, self._max_size_bytes, self._block_size)),
+             (self._cache_dir, self._max_size_bytes, self._block_size,
+              self._high_priority_pool_ratio)),
         )
 
     @property
@@ -361,8 +413,8 @@ class SharedLocalDiskCacheManager:
         digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
         return os.path.join(self._root, digest[:2], digest)
 
-    def _scan_blocks(self) -> List[Tuple[int, int, str]]:
-        entries: List[Tuple[int, int, str]] = []
+    def _scan_blocks(self) -> List[Tuple[int, int, str, bool]]:
+        entries: List[Tuple[int, int, str, bool]] = []
         try:
             root_entries = list(os.scandir(self._root))
         except FileNotFoundError:
@@ -385,19 +437,25 @@ class SharedLocalDiskCacheManager:
                     st = item.stat(follow_symlinks=False)
                 except OSError:
                     continue
-                entries.append((st.st_mtime_ns, st.st_size, item.path))
+                high_priority = _read_block_high_priority(item.path)
+                entries.append((st.st_mtime_ns, st.st_size, item.path, high_priority))
         return entries
 
     def _recover_usage(self, budget: int) -> int:
         self._cleanup_staging()
         entries = self._scan_blocks()
-        total = sum(size for _, size, _ in entries)
+        total = sum(size for _, size, _, _ in entries)
         if total > budget:
             self._mark_dirty()
             entries.sort(key=lambda item: (item[0], item[2]))
-            for _, size, path in entries:
-                if total <= budget:
+            lru = PriorityLru(protected_limit(budget, self._high_priority_pool_ratio))
+            for _, size, path, high_priority in entries:
+                lru.put(path, None, size, high_priority=high_priority)
+            while total > budget:
+                evicted = lru.pop_lru()
+                if evicted is None:
                     break
+                path, _, size = evicted
                 try:
                     os.unlink(path)
                 except FileNotFoundError:
@@ -512,7 +570,7 @@ class SharedLocalDiskCacheManager:
         if gen_before is None:
             return
 
-        encoded = _encode_block(data)
+        encoded = _encode_block(data, high_priority=is_high_priority_path(file_path))
         staged_len = len(encoded)
         if staged_len > self._max_size_bytes:
             return
@@ -642,7 +700,7 @@ class SharedLocalDiskCacheManager:
             _write_atomic(self._generation_path, str(uuid.uuid4()).encode("ascii"))
             self._delete_all_blocks()
             self._cleanup_staging()
-            remaining_usage = sum(size for _, size, _ in self._scan_blocks())
+            remaining_usage = sum(size for _, size, _, _ in self._scan_blocks())
             _write_atomic(self._usage_path, str(remaining_usage).encode("ascii"))
             self._clear_dirty()
             if created_marker:
