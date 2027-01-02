@@ -42,6 +42,7 @@ import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.MapType;
+import org.apache.paimon.types.MultisetType;
 import org.apache.paimon.types.RowType;
 
 import javax.annotation.Nullable;
@@ -597,7 +598,7 @@ public class FormatReaderMapping {
 
         @Nullable
         private DataType pruneDataType(
-                DataType readType, DataType dataType, boolean nestedFieldEnabled) {
+                DataType readType, DataType dataType, boolean preserveRowStructure) {
             switch (readType.getTypeRoot()) {
                 case ROW:
                     RowType r = (RowType) readType;
@@ -610,7 +611,7 @@ public class FormatReaderMapping {
                         if (d.containsField(rf.id())) {
                             DataField df = d.getField(rf.id());
                             DataType newType =
-                                    pruneDataType(rf.type(), df.type(), nestedFieldEnabled);
+                                    pruneDataType(rf.type(), df.type(), preserveRowStructure);
                             if (newType == null) {
                                 continue;
                             }
@@ -622,7 +623,7 @@ public class FormatReaderMapping {
                         // Keep one physical child as a hidden anchor so the format reader can
                         // preserve the ROW's nullness and row count; the schema-evolution cast
                         // projects it away and null-fills the requested children.
-                        return !nestedFieldEnabled || d.getFields().isEmpty()
+                        return !preserveRowStructure || d.getFields().isEmpty()
                                 ? null
                                 : d.copy(Collections.singletonList(d.getFields().get(0)));
                     }
@@ -632,22 +633,31 @@ public class FormatReaderMapping {
                             pruneDataType(
                                     ((MapType) readType).getKeyType(),
                                     ((MapType) dataType).getKeyType(),
-                                    nestedFieldEnabled);
+                                    preserveRowStructure);
                     DataType valueType =
                             pruneDataType(
                                     ((MapType) readType).getValueType(),
                                     ((MapType) dataType).getValueType(),
-                                    nestedFieldEnabled);
+                                    preserveRowStructure);
                     if (keyType == null || valueType == null) {
                         return null;
                     }
                     return ((MapType) dataType).newKeyValueType(keyType, valueType);
+                case MULTISET:
+                    DataType child =
+                            pruneDataType(
+                                    ((MultisetType) readType).getElementType(),
+                                    ((MultisetType) dataType).getElementType(),
+                                    preserveRowStructure);
+                    return child == null ? null : new MultisetType(dataType.isNullable(), child);
                 case ARRAY:
+                    // Read a physical child even when all requested fields are new. Otherwise
+                    // an existing array of rows would be indistinguishable from a null array.
                     DataType elementType =
                             pruneDataType(
                                     ((ArrayType) readType).getElementType(),
                                     ((ArrayType) dataType).getElementType(),
-                                    nestedFieldEnabled);
+                                    true);
                     if (elementType == null) {
                         return null;
                     }

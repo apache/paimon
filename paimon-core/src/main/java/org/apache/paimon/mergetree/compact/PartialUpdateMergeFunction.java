@@ -23,6 +23,7 @@ import org.apache.paimon.CoreOptions.SortOrder;
 import org.apache.paimon.KeyValue;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.mergetree.compact.aggregate.AggregateReadType;
 import org.apache.paimon.mergetree.compact.aggregate.FieldAggregator;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldAggregatorFactory;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldLastNonNullValueAggFactory;
@@ -470,7 +471,8 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
 
         private final Map<Integer, Supplier<FieldsComparator>> fieldSeqComparators;
 
-        private final Map<Integer, Supplier<FieldAggregator>> fieldAggregators;
+        private final CoreOptions options;
+        private final Map<String, String> aggregateFunctions;
 
         private final boolean removeRecordOnDelete;
 
@@ -555,13 +557,20 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                     }
                 }
             }
-            this.fieldAggregators =
-                    createFieldAggregators(
-                            rowType,
-                            primaryKeys,
-                            allSequenceFields,
-                            fieldsProtectedBySequenceGroup,
-                            new CoreOptions(options));
+            this.options = new CoreOptions(options);
+            this.aggregateFunctions = new HashMap<>();
+            for (String field : fieldNames) {
+                String function =
+                        getAggFuncName(
+                                field,
+                                this.options,
+                                primaryKeys,
+                                allSequenceFields,
+                                fieldsProtectedBySequenceGroup);
+                if (function != null) {
+                    aggregateFunctions.put(field, function);
+                }
+            }
 
             // check if partial-update.remove-record-on-delete and ignore-delete are enabled at the
             Preconditions.checkState(
@@ -656,14 +665,6 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                             }
                         });
 
-                // Remap field aggregators
-                for (int oldIndex : indexMap.keySet()) {
-                    if (fieldAggregators.containsKey(oldIndex)) {
-                        int newIndex = indexMap.get(oldIndex);
-                        projectedAggregators.put(newIndex, fieldAggregators.get(oldIndex).get());
-                    }
-                }
-
                 projectedSequenceGroupPartialDelete =
                         sequenceGroupPartialDelete.stream()
                                 .filter(indexMap::containsKey)
@@ -673,11 +674,20 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                 // Use original mappings
                 this.fieldSeqComparators.forEach(
                         (f, supplier) -> projectedSeqComparators.put(f, supplier.get()));
-                this.fieldAggregators.forEach(
-                        (f, supplier) -> projectedAggregators.put(f, supplier.get()));
             }
 
+            // Resolve positions and element getters against the actual merge input layout.
             List<DataType> fieldTypes = targetType.getFieldTypes();
+            for (int i = 0; i < targetType.getFieldCount(); i++) {
+                String field = targetType.getFields().get(i).name();
+                String function = aggregateFunctions.get(field);
+                if (function != null) {
+                    projectedAggregators.put(
+                            i,
+                            FieldAggregatorFactory.create(
+                                    fieldTypes.get(i), field, function, options));
+                }
+            }
             return new PartialUpdateMergeFunction(
                     createFieldGetters(fieldTypes),
                     ignoreDelete,
@@ -696,6 +706,8 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                 return readType;
             }
 
+            readType =
+                    AggregateReadType.adjust(readType, rowType, options, aggregateFunctions::get);
             LinkedHashSet<DataField> extraFields = new LinkedHashSet<>();
             List<String> readFieldNames = readType.getFieldNames();
             LinkedHashSet<Integer> requiredFields =
@@ -736,43 +748,6 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
             }
 
             return field;
-        }
-
-        /**
-         * Creating aggregation function for the columns.
-         *
-         * @return The aggregators for each column.
-         */
-        private Map<Integer, Supplier<FieldAggregator>> createFieldAggregators(
-                RowType rowType,
-                List<String> primaryKeys,
-                List<String> allSequenceFields,
-                List<String> fieldsProtectedBySequenceGroup,
-                CoreOptions options) {
-
-            List<String> fieldNames = rowType.getFieldNames();
-            List<DataType> fieldTypes = rowType.getFieldTypes();
-            Map<Integer, Supplier<FieldAggregator>> fieldAggregators = new HashMap<>();
-            for (int i = 0; i < fieldNames.size(); i++) {
-                String fieldName = fieldNames.get(i);
-                DataType fieldType = fieldTypes.get(i);
-
-                String aggFuncName =
-                        getAggFuncName(
-                                fieldName,
-                                options,
-                                primaryKeys,
-                                allSequenceFields,
-                                fieldsProtectedBySequenceGroup);
-                if (aggFuncName != null) {
-                    fieldAggregators.put(
-                            i,
-                            () ->
-                                    FieldAggregatorFactory.create(
-                                            fieldType, fieldName, aggFuncName, options));
-                }
-            }
-            return fieldAggregators;
         }
     }
 

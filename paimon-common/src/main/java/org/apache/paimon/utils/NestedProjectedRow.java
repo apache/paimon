@@ -77,6 +77,17 @@ public class NestedProjectedRow implements InternalRow {
         this.variantProjections = variantProjections;
     }
 
+    // Collection consumers may retain multiple rows. Share the mapping, never the row binding.
+    private NestedProjectedRow bind(InternalRow inner) {
+        return new NestedProjectedRow(
+                        indexMapping,
+                        nestedProjections,
+                        nestedArity,
+                        elementProjections,
+                        variantProjections)
+                .replaceRow(inner);
+    }
+
     public NestedProjectedRow replaceRow(InternalRow row) {
         this.row = row;
         return this;
@@ -206,7 +217,7 @@ public class NestedProjectedRow implements InternalRow {
         if (keyProj == null && valueProj == null) {
             return null;
         }
-        return new ElementProjection(null, 0, keyProj, valueProj);
+        return new ElementProjection(null, 0, keyProj, valueProj, null);
     }
 
     @Nullable
@@ -216,18 +227,23 @@ public class NestedProjectedRow implements InternalRow {
             return null;
         }
         if (projectedType.getTypeRoot() == DataTypeRoot.ROW) {
+            if (dataType.is(DataTypeRoot.VARIANT)
+                    && VariantMetadataUtils.isVariantRowType(projectedType)) {
+                return new ElementProjection(
+                        null, 0, null, null, new VariantProjection((RowType) projectedType));
+            }
             RowType dataRow = (RowType) dataType;
             RowType projRow = (RowType) projectedType;
             NestedProjectedRow sub = create(dataRow, projRow);
             if (sub != null) {
-                return new ElementProjection(sub, dataRow.getFieldCount(), null, null);
+                return new ElementProjection(sub, dataRow.getFieldCount(), null, null, null);
             }
             return null;
         }
         // Element is a collection type (ARRAY, MAP, MULTISET) — wrap one level deeper
         ElementProjection inner = createElementProjection(dataType, projectedType);
         if (inner != null) {
-            return new ElementProjection(null, 0, inner, null);
+            return new ElementProjection(null, 0, inner, null, null);
         }
         return null;
     }
@@ -349,7 +365,7 @@ public class NestedProjectedRow implements InternalRow {
         }
         if (nestedProjections != null && nestedProjections[pos] != null) {
             InternalRow inner = row.getRow(indexMapping[pos], nestedArity[pos]);
-            return nestedProjections[pos].replaceRow(inner);
+            return nestedProjections[pos].bind(inner);
         }
         return row.getRow(indexMapping[pos], numFields);
     }
@@ -387,6 +403,7 @@ public class NestedProjectedRow implements InternalRow {
      */
     static class ElementProjection {
         @Nullable final NestedProjectedRow rowProjection;
+        @Nullable final VariantProjection variantProjection;
         final int rowArity;
         @Nullable final ElementProjection keyOrElementProjection;
         @Nullable final ElementProjection valueProjection;
@@ -395,7 +412,9 @@ public class NestedProjectedRow implements InternalRow {
                 @Nullable NestedProjectedRow rowProjection,
                 int rowArity,
                 @Nullable ElementProjection keyOrElementProjection,
-                @Nullable ElementProjection valueProjection) {
+                @Nullable ElementProjection valueProjection,
+                @Nullable VariantProjection variantProjection) {
+            this.variantProjection = variantProjection;
             this.rowProjection = rowProjection;
             this.rowArity = rowArity;
             this.keyOrElementProjection = keyOrElementProjection;
@@ -446,9 +465,14 @@ public class NestedProjectedRow implements InternalRow {
 
         @Override
         public InternalRow getRow(int pos, int numFields) {
+            if (projection.variantProjection != null) {
+                return array.isNullAt(pos)
+                        ? null
+                        : projection.variantProjection.project(array.getVariant(pos));
+            }
             if (projection.rowProjection != null) {
                 InternalRow inner = array.getRow(pos, projection.rowArity);
-                return projection.rowProjection.replaceRow(inner);
+                return projection.rowProjection.bind(inner);
             }
             return array.getRow(pos, numFields);
         }
