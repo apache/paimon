@@ -324,6 +324,28 @@ class FieldSumAggTest(unittest.TestCase):
         self.assertEqual(agg.retract(BigDecimal("10.00"), BigDecimal("5.00")), BigDecimal("5.00"))
         self.assertEqual(agg.retract(None, BigDecimal("5.00")), BigDecimal("-5.00"))
 
+    def test_decimal_sum_fail_on_overflow(self):
+        default = _make("sum", "DECIMAL(4,2)")
+        strict = _make("sum", "DECIMAL(4,2)", _fail_on_overflow("sum"))
+        left, right = BigDecimal("99.99"), BigDecimal("0.01")
+
+        self.assertIsNone(default.agg(left, right))
+        with self.assertRaises(ArithmeticError) as error:
+            strict.agg(left, right)
+        self.assertIn("99.99 + 0.01 (precision=4, scale=2)", str(error.exception))
+        self.assertEqual(strict.agg(BigDecimal("99.98"), right), BigDecimal("99.99"))
+
+    def test_decimal_sum_retract_fail_on_overflow(self):
+        default = _make("sum", "DECIMAL(4,2)")
+        strict = _make("sum", "DECIMAL(4,2)", _fail_on_overflow("sum"))
+        left, right = BigDecimal("-99.99"), BigDecimal("0.01")
+
+        self.assertIsNone(default.retract(left, right))
+        with self.assertRaises(ArithmeticError) as error:
+            strict.retract(left, right)
+        self.assertIn("-99.99 - 0.01 (precision=4, scale=2)", str(error.exception))
+        self.assertEqual(strict.retract(BigDecimal("-99.98"), right), BigDecimal("-99.99"))
+
     def test_decimal_high_precision_sum(self):
         agg = _make("sum", "DECIMAL(38,0)")
 
@@ -542,6 +564,28 @@ class FieldProductAggTest(unittest.TestCase):
             _make("product", "VARCHAR")
 
         self.assertIn("numeric", str(ctx.exception))
+
+    def test_decimal_product_fail_on_overflow(self):
+        default = _make("product", "DECIMAL(4,2)")
+        strict = _make("product", "DECIMAL(4,2)", _fail_on_overflow("product"))
+        left, right = BigDecimal("50.00"), BigDecimal("2.00")
+
+        self.assertIsNone(default.agg(left, right))
+        with self.assertRaises(ArithmeticError) as error:
+            strict.agg(left, right)
+        self.assertIn("50.00 * 2.00 (precision=4, scale=2)", str(error.exception))
+        self.assertEqual(strict.agg(BigDecimal("49.99"), right), BigDecimal("99.98"))
+
+    def test_decimal_product_retract_fail_on_overflow(self):
+        default = _make("product", "DECIMAL(4,2)")
+        strict = _make("product", "DECIMAL(4,2)", _fail_on_overflow("product"))
+        left, right = BigDecimal("50.00"), BigDecimal("0.50")
+
+        self.assertIsNone(default.retract(left, right))
+        with self.assertRaises(ArithmeticError) as error:
+            strict.retract(left, right)
+        self.assertIn("50.00 / 0.50 (precision=4, scale=2)", str(error.exception))
+        self.assertEqual(strict.retract(BigDecimal("49.99"), right), BigDecimal("99.98"))
 
     def test_decimal_high_precision_product(self):
         agg = _make("product", "DECIMAL(38,0)")
