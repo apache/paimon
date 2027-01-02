@@ -273,14 +273,12 @@ def replace_stored_subtasks(conn, identifiers, vocabulary, indices):
                 row["dataset_from_index"]:row["dataset_to_index"]]
             summary = _batch_stats([value for value in values if value is not None]) \
                 if any(value is not None for value in values) else None
-            for field in (("stats", "__paimon_lerobot_read_control_stats")
-                          if component == "datasets" else ("stats",)):
-                stats = json.loads(row[field]) if component == "datasets" else variant_value(row[field])
-                if summary is None:
-                    stats.pop("subtask_index", None)
-                else:
-                    stats["subtask_index"] = summary
-                row[field] = json.dumps(stats) if component == "datasets" else _variant_value(stats)
+            stats = json.loads(row["stats"]) if component == "datasets" else variant_value(row["stats"])
+            if summary is None:
+                stats.pop("subtask_index", None)
+            else:
+                stats["subtask_index"] = summary
+            row["stats"] = json.dumps(stats) if component == "datasets" else _variant_value(stats)
             if component == "datasets":
                 row["subtasks"] = vocabulary
                 info = json.loads(row["info"])
@@ -314,13 +312,13 @@ def test_merge_missing_subtask_vocabulary(tmp_path, selection, reverse):
     dataset = rows(conn, "merged_datasets").to_pylist()[0]
     assert dataset["subtasks"] is None
     assert "total_subtasks" not in json.loads(dataset["info"])
-    for column in ("stats", "__paimon_lerobot_read_control_stats"):
-        stats = json.loads(dataset[column])
-        if selection == "single":
-            for name, value in _batch_stats([value for value in expected if value is not None]).items():
-                np.testing.assert_allclose(stats["subtask_index"][name], value)
-        else:
-            assert "subtask_index" not in stats
+    assert "__paimon_lerobot_read_control_stats" not in dataset
+    stats = json.loads(dataset["stats"])
+    if selection == "single":
+        for name, value in _batch_stats([value for value in expected if value is not None]).items():
+            np.testing.assert_allclose(stats["subtask_index"][name], value)
+    else:
+        assert "subtask_index" not in stats
     for episode in rows(conn, "merged_episodes").to_pylist():
         values = expected[episode["dataset_from_index"]:episode["dataset_to_index"]]
         summary = variant_value(episode["stats"])["subtask_index"]
@@ -943,10 +941,13 @@ def test_merge_existing_output_keeps_source_and_output(tmp_path):
     assert rows(conn, "stored_frames").num_rows == 10
 
 
-def test_merge_rejects_unowned_control_stats_column(tmp_path):
+def test_merge_rejects_unowned_control_stats_column(tmp_path, monkeypatch):
+    from pypaimon.multimodal.lerobot import aggregate
     from pypaimon.schema.schema_change import SchemaChange
     from pypaimon.multimodal.lerobot.aggregate import _READ_CONTROL_STATS_COLUMN
 
+    monkeypatch.setattr(aggregate, "_DATASETS_SCHEMA", aggregate._DATASETS_SCHEMA.append(
+        pa.field(_READ_CONTROL_STATS_COLUMN, pa.string())))
     conn, _, _ = stored(tmp_path)
     conn.catalog.alter_table("default.stored_datasets", [SchemaChange.update_column_comment(
         _READ_CONTROL_STATS_COLUMN, "business extension")])
@@ -1204,7 +1205,7 @@ def test_merge_without_source_stats_allows_later_append(tmp_path):
     conn.merge_lerobot_datasets("merged", "stored")
     dataset = rows(conn, "merged_datasets").to_pylist()[0]
     assert dataset["stats"] is None
-    assert json.loads(dataset[_READ_CONTROL_STATS_COLUMN])["index"]["mean"] == [4.5]
+    assert _READ_CONTROL_STATS_COLUMN not in dataset
     conn.append_to_lerobot("merged", sources[2])
     assert rows(conn, "merged_datasets")["stats"].to_pylist() == [None, None]
     assert rows(conn, "merged_frames").num_rows == 15

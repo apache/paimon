@@ -27,7 +27,6 @@ from functools import partial
 
 import numpy as np
 import pyarrow as pa
-import pyarrow.compute as pc
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.identifier import Identifier
@@ -90,8 +89,6 @@ _DATASETS_SCHEMA = pa.schema([
     pa.field("tasks", _SOURCE_TASKS_TYPE, nullable=False),
     pa.field("subtasks", _SOURCE_SUBTASKS_TYPE),
     pa.field("stats", pa.string()),
-    pa.field(_READ_CONTROL_STATS_COLUMN, pa.string(),
-             metadata={b"description": _READ_CONTROL_STATS_DESCRIPTION.encode("utf-8")}),
 ])
 
 
@@ -345,7 +342,7 @@ def _batch_stats(values):
             "count": [len(values)]}
 
 
-def _vocabulary(plans, kind, existing_sources=None):
+def _validate_vocabulary(plans, kind):
     key = kind + "_table"
     tables = [plan["metadata"][key] for plan in plans]
     if all(table is None for table in tables):
@@ -354,32 +351,21 @@ def _vocabulary(plans, kind, existing_sources=None):
     index_name = singular + "_index"
     first_table = next(table for table in tables if table is not None)
     index_type = first_table.schema.field(index_name).type
-    by_text = {}
-    for source in existing_sources or ():
-        for entry in sorted(source.get(kind) or (), key=lambda row: row[index_name]):
-            text = entry[singular]
-            by_text.setdefault(text, len(by_text))
     for ordinal, (plan, table) in enumerate(zip(plans, tables)):
         if table is None:
-            plan[index_name] = {}
             continue
         source_label = _pandas_index_column(table.schema, singular)
         if (table.schema.field(index_name).type != index_type
                 or not (pa.types.is_string(table.schema.field(source_label).type)
                         or pa.types.is_large_string(table.schema.field(source_label).type))):
             raise ValueError("LeRobot source %d has incompatible %s schema." % (ordinal, kind))
-        mapping = {}
         source_texts = set()
-        for row in sorted(table.select([index_name, source_label]).to_pylist(),
-                          key=lambda row: row[index_name]):
-            text = row[source_label]
+        for text in table[source_label].to_pylist():
             if text in source_texts:
                 raise ValueError("LeRobot source %d has duplicate %s text %r; "
                                  "original frame IDs would be ambiguous."
                                  % (ordinal, singular, text))
             source_texts.add(text)
-            mapping[row[index_name]] = by_text.setdefault(text, len(by_text))
-        plan[index_name] = mapping
 
 
 def _check_video_fields(shared_names, video_fields, other_video_fields):
@@ -446,7 +432,7 @@ def _validate_import_episodes(plan, ordinal, mixed_fps):
 
 
 def _plan_merge(plans, extra_dataset_fields=None, schema_evolution=True,
-                existing_sources=None, *, widen_numeric=False):
+                *, widen_numeric=False):
     first = plans[0]
     mixed_fps = len({plan["metadata"]["fps"] for plan in plans}) > 1
     frame_names = set()
@@ -461,16 +447,10 @@ def _plan_merge(plans, extra_dataset_fields=None, schema_evolution=True,
     frame_schema = _merge_schemas([plan["schema"] for plan in plans], schema_evolution,
                                   _V3_REQUIRED_FEATURE_DTYPES, widen_numeric=widen_numeric)
     metadata = {"frame_schema": frame_schema, "video_fields": tuple(video_fields)}
-    frame_offset = episode_offset = 0
     for ordinal, plan in enumerate(plans):
         if first["info"].get("codebase_version") != plan["info"].get("codebase_version"):
             raise ValueError("LeRobot source %d has incompatible info.codebase_version." % ordinal)
         _validate_import_episodes(plan, ordinal, mixed_fps)
-        plan["frame_offset"] = frame_offset
-        plan["episode_offset"] = episode_offset
-        plan["control_stats"] = {}
-        frame_offset += plan["info"]["total_frames"]
-        episode_offset += plan["info"]["total_episodes"]
 
     # Keep ungrouped fields typed and turn each slash prefix into one VARIANT column.
     groups = tuple(dict.fromkeys(group for plan in plans
@@ -496,8 +476,8 @@ def _plan_merge(plans, extra_dataset_fields=None, schema_evolution=True,
                                   _EPISODE_EXTRA_VARIANT_GROUP_DESCRIPTION.encode("utf-8")})
                for group in source_groups if group not in _EPISODE_VARIANT_GROUPS]))
     metadata["episodes_schema"] = _merge_schemas(schemas, schema_evolution, _EPISODE_CONTROL_COLUMNS)
-    _vocabulary(plans, "tasks", existing_sources)
-    _vocabulary(plans, "subtasks", existing_sources)
+    _validate_vocabulary(plans, "tasks")
+    _validate_vocabulary(plans, "subtasks")
     for field in (
             pa.field(_DATASET_ID_COLUMN, pa.string(), nullable=False),
             pa.field("meta", _VARIANT_TYPE, nullable=False),
@@ -519,7 +499,6 @@ def _plan_merge(plans, extra_dataset_fields=None, schema_evolution=True,
             "tasks": _vocabulary_rows(plan["metadata"]["source_tasks_table"], "task"),
             "subtasks": _vocabulary_rows(plan["metadata"]["source_subtasks_table"], "subtask"),
             "stats": _source_stats_json(plan["metadata"]["stats"]),
-            _READ_CONTROL_STATS_COLUMN: None,
             **plan.get("extra_dataset_fields", {}),
         }
         for plan in plans
@@ -527,38 +506,10 @@ def _plan_merge(plans, extra_dataset_fields=None, schema_evolution=True,
     return metadata
 
 
-def _transform_frames(plan, batch, episode):
-    # Store source IDs and compute statistics in the coordinates used by the reader.
-    batch = batch.append_column(
+def _transform_frames(dataset_id, batch, episode):
+    return batch.append_column(
         pa.field(_DATASET_ID_COLUMN, pa.string(), nullable=False),
-        pa.array([plan[_DATASET_ID_COLUMN]] * batch.num_rows, type=pa.string()))
-    for name in _CONTROLS:
-        if name not in batch.column_names:
-            continue
-        column = batch[name]
-        if name == "index":
-            stat_column = pc.add_checked(
-                column, pa.scalar(plan["frame_offset"], type=column.type))
-        elif name == "episode_index":
-            stat_column = pc.add_checked(
-                column, pa.scalar(plan["episode_offset"], type=column.type))
-        else:
-            mapping = plan.get(name)
-            stat_column = column if name == "subtask_index" and not mapping else pa.array([
-                None if name == "subtask_index" and value is None
-                else mapping[value]
-                for value in column.to_pylist()
-            ], type=column.type)
-        stat_values = ([value for value in stat_column.to_pylist()
-                        if value is not None]
-                       if stat_column.null_count else stat_column.to_numpy())
-        if len(stat_values) == 0:
-            continue
-        stats = _batch_stats(stat_values)
-        episode_stats = plan["control_stats"].setdefault(episode, {})
-        episode_stats[name] = (_merge_stats([episode_stats[name], stats])
-                               if name in episode_stats else stats)
-    return batch
+        pa.array([dataset_id] * batch.num_rows, type=pa.string()))
 
 
 def _merged_episodes(plans, schema):
@@ -608,21 +559,6 @@ def _merged_episodes(plans, schema):
             yield pa.Table.from_pylist(records, schema=schema)
         if episode_offset != len(validated):
             raise ValueError("LeRobot Episode metadata changed after validation.")
-
-
-def _store_read_control_stats(metadata, plans):
-    rows = metadata["datasets_table"].to_pylist()
-    for plan, row in zip(plans, rows):
-        stats = {}
-        for name in _CONTROLS:
-            parts = [values[name] for values in plan["control_stats"].values()
-                     if name in values]
-            if parts:
-                stats[name] = _merge_stats(parts)
-        row[_READ_CONTROL_STATS_COLUMN] = json.dumps(
-            _json_value(stats), ensure_ascii=False, separators=(",", ":"))
-    metadata["datasets_table"] = pa.Table.from_pylist(
-        rows, schema=metadata["datasets_table"].schema)
 
 
 def _resolve_import_target(connection, table_name, append):
@@ -693,9 +629,7 @@ def _read_append_target(connection, table, options, tag_name):
     if dataset_snapshot is None or dataset_snapshot.next_row_id == 0:
         source_rows = []
     else:
-        source_rows = _read_arrow(tables["datasets"], [
-            "id", "info", "tasks", "subtasks", "stats",
-        ]).sort_by("id").to_pylist()
+        source_rows = _read_arrow(tables["datasets"], ["id", "info"]).sort_by("id").to_pylist()
     ranges = _source_dataset_ranges(source_rows) if source_rows else []
     expected_counts = {"frames": ranges[-1][4] if ranges else 0,
                        "episodes": ranges[-1][2] if ranges else 0,
@@ -839,7 +773,7 @@ def _import_sources(connection, table_name, sources, batch_size, options,
             plan[_DATASET_ID_COLUMN] = previous
         metadata = _plan_merge(
             plans, extra_dataset_fields, schema_evolution or append,
-            source_rows, widen_numeric=schema_evolution)
+            widen_numeric=schema_evolution)
         target_schema = metadata["frame_schema"].append(
             pa.field(_DATASET_ID_COLUMN, pa.string(), nullable=False))
         if append:
@@ -886,11 +820,6 @@ def _import_sources(connection, table_name, sources, batch_size, options,
             table = connection.get_table(table.identifier)
             tables = {name: connection.catalog.get_table(components[name].identifier)
                       for name in ("episodes", "datasets")}
-            frame_offset = ranges[-1][4] if ranges else 0
-            episode_offset = ranges[-1][2] if ranges else 0
-            for plan in plans:
-                plan["frame_offset"] += frame_offset
-                plan["episode_offset"] += episode_offset
             metadata["datasets_table"] = pa.Table.from_pylist(
                 metadata["datasets_table"].to_pylist(), schema=_target_schema(tables["datasets"]))
             stack.enter_context(_recover_failed_append(connection, table_name))
@@ -926,10 +855,9 @@ def _import_sources(connection, table_name, sources, batch_size, options,
                         messages.extend(_prepare_dataset(
                             table.raw_table, plan["dataset"], plan["info"], plan["source"],
                             plan["schema"], batch_size, plan["metadata"], plan["videos"],
-                            transform=partial(_transform_frames, plan)))
+                            transform=partial(_transform_frames, plan[_DATASET_ID_COLUMN])))
                     plan["dataset_resources"].close()
                     plan["dataset"] = None
-                _store_read_control_stats(metadata, plans)
                 for episodes in _merged_episodes(plans, episode_schema):
                     strict_arrow_table(episodes, episode_schema,
                                        "merged Episodes", 0, "LeRobot")

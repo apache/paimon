@@ -208,12 +208,10 @@ Binary, temporal, decimal, map, and extension types in these source groups are
 rejected before any target table is created. Episode fields without `/` retain
 their original names and Paimon-supported Arrow types as columns in `_episodes`;
 unsupported types are rejected before table creation.
-Training metadata reads only Episode controls; query `_episodes` for extensions.
+Query `_episodes` for Episode extensions.
 Episode statistics retain the original source values, including quantiles.
-Combined training reads use the derived control statistics when available and fall back
-to Episode statistics for older tables. Episode `tasks` retains its order and
-duplicates; frames may use a subset of those tasks. Repeated task/subtask text
-in a source vocabulary is rejected to avoid ambiguous frame IDs.
+Episode `tasks` preserves order and duplicates. Frames may use a subset of those
+tasks. Task and subtask names must be unique within each source vocabulary.
 
 Sources may use different robot types and frame rates. Each source retains its
 original feature definitions in `_datasets.info`. See
@@ -829,7 +827,9 @@ Single-source `meta.stats` uses source-local statistics; it is `None` if the
 source has no Dataset statistics. On LeRobot 0.7, Multi exposes `stats`, aggregated
 by LeRobot from source-local summaries on first access. Missing source statistics
 raise on access; if all sources lack statistics, the result is `None`.
-Frame reads remain available. For a held-out split, see
+Frame reads remain available. On LeRobot 0.4, the combined reader scans only
+index columns whose statistics cannot be derived from source summaries.
+For a held-out split, see
 [Normalize using training Episodes only](#normalize-using-training-episodes-only).
 For training with quantiles, see
 [Keep normalization consistent after a merge](#keep-normalization-consistent-after-a-merge).

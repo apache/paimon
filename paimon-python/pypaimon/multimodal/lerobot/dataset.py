@@ -47,7 +47,7 @@ from pypaimon.multimodal import video_options
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.multimodal._video_decoder import iter_indexed_frames
 from pypaimon.multimodal.lerobot.aggregate import (
-    _CONTROLS, _READ_CONTROL_STATS_COLUMN, _READ_CONTROL_STATS_DESCRIPTION,
+    _CONTROLS, _STATS,
     _append_stats_arrays, _batch_stats, _merge_stats, _merge_stats_arrays,
 )
 from pypaimon.common.options.core_options import CoreOptions
@@ -824,6 +824,45 @@ class _SourceFrameReader:
             self._reader.close()
 
 
+def _vocabulary_lookup(sources):
+    if any(isinstance(source, dict) for source in sources):
+        return [
+            source if isinstance(source, dict) else dict(enumerate(source))
+            for source in sources]
+    offsets, counts, values = [], [], []
+    for source in sources:
+        offsets.append(len(values))
+        counts.append(len(source))
+        values.extend(source)
+    return (
+        pa.array(offsets, type=pa.int64()),
+        pa.array(counts, type=pa.int64()),
+        pa.array(values, type=pa.int64()))
+
+
+def _translate_ids(name, local_ids, source_ids, vocabulary):
+    try:
+        if isinstance(vocabulary, list):
+            translated = pa.array([vocabulary[source_id][task_id]
+                                   for source_id, task_id in zip(
+                                       source_ids.to_pylist(), local_ids.to_pylist())],
+                                  type=pa.int64())
+        else:
+            offsets, counts, values = vocabulary
+            if name != "subtask_index" and local_ids.null_count:
+                raise ValueError("LeRobot frame has an invalid source %s." % name)
+            valid = pc.and_(pc.greater_equal(local_ids, 0),
+                            pc.less(local_ids, pc.take(counts, source_ids)))
+            if not pc.all(pc.fill_null(valid, True)).as_py():
+                raise ValueError("LeRobot frame has an invalid source %s." % name)
+            translated = pc.add_checked(pc.take(offsets, source_ids), local_ids)
+            if values is not None:
+                translated = pc.take(values, translated)
+    except (KeyError, pa.ArrowInvalid, pa.ArrowIndexError, TypeError) as error:
+        raise ValueError("LeRobot frame has an invalid source %s." % name) from error
+    return translated
+
+
 class _SourceEpisodeFrameReader:
     """Present source-local Episode IDs as ordinals to the training reader."""
 
@@ -840,22 +879,8 @@ class _SourceEpisodeFrameReader:
             type=pa.int64())
         self._episode_counts = pa.array(
             [source[2] - source[1] for source in ranges], type=pa.int64())
-        self._vocabulary = {}
-        for name, sources in (vocabulary_maps or {}).items():
-            if any(isinstance(source, dict) for source in sources):
-                self._vocabulary[name] = [
-                    source if isinstance(source, dict) else dict(enumerate(source))
-                    for source in sources]
-                continue
-            offsets, counts, values = [], [], []
-            for source in sources:
-                offsets.append(len(values))
-                counts.append(len(source))
-                values.extend(source)
-            self._vocabulary[name] = (
-                pa.array(offsets, type=pa.int64()),
-                pa.array(counts, type=pa.int64()),
-                pa.array(values, type=pa.int64()))
+        self._vocabulary = {name: _vocabulary_lookup(maps)
+                            for name, maps in (vocabulary_maps or {}).items()}
         self.num_rows = reader.num_rows
         self.file_io = reader.file_io
         self.snapshot_id = reader.snapshot_id
@@ -907,26 +932,7 @@ class _SourceEpisodeFrameReader:
                 data.schema.get_field_index("episode_index"),
                 data.schema.field("episode_index"), ordinals)
         for name in mapped:
-            vocabulary = self._vocabulary[name]
-            try:
-                if isinstance(vocabulary, list):
-                    translated = pa.array([vocabulary[source_id][task_id]
-                                           for source_id, task_id in zip(
-                                               source_ids.to_pylist(), data[name].to_pylist())],
-                                          type=pa.int64())
-                else:
-                    offsets, counts, values = vocabulary
-                    local_ids = data[name]
-                    if name == "task_index" and local_ids.null_count:
-                        raise ValueError("LeRobot frame has an invalid source task_index.")
-                    valid = pc.and_(pc.greater_equal(local_ids, 0),
-                                    pc.less(local_ids, pc.take(counts, source_ids)))
-                    if not pc.all(pc.fill_null(valid, True)).as_py():
-                        raise ValueError("LeRobot frame has an invalid source %s." % name)
-                    translated = pc.take(
-                        values, pc.add_checked(pc.take(offsets, source_ids), local_ids))
-            except (KeyError, pa.ArrowInvalid, pa.ArrowIndexError, TypeError) as error:
-                raise ValueError("LeRobot frame has an invalid source %s." % name) from error
+            translated = _translate_ids(name, data[name], source_ids, self._vocabulary[name])
             data = data.set_column(data.schema.get_field_index(name),
                                    data.schema.field(name), translated)
         return data.select(columns)
@@ -1295,45 +1301,21 @@ def _reader_metadata(metadata):
     )
 
 
-def _source_metadata_columns(datasets_table):
-    columns = ["id", "name", "info", "tasks", "subtasks", "stats"]
-    schema = _target_schema(datasets_table)
-    if _READ_CONTROL_STATS_COLUMN in schema.names:
-        field = schema.field(_READ_CONTROL_STATS_COLUMN)
-        if (field.metadata or {}).get(b"description") == \
-                _READ_CONTROL_STATS_DESCRIPTION.encode("utf-8"):
-            columns.append(_READ_CONTROL_STATS_COLUMN)
-    return columns
+_SOURCE_COLUMNS = ["id", "name", "info", "tasks", "subtasks", "stats"]
 
 
-def _load_dataset(table, tag_name, dataset_index=None):
+def _load_dataset(table, tag_name):
     raw_table = getattr(table, "raw_table", None)
     if raw_table is None:
         raise TypeError("table must be a MultimodalTable.")
     if tag_name is not None:
         _validate_tag_name(tag_name)
-    identifiers = _companion_table_identifiers(raw_table)
-    catalog = table.catalog
-    frames = _component_table(catalog, raw_table, tag_name)
-    episodes_table = _component_table(
-        catalog, catalog.get_table(identifiers["episodes"]), tag_name)
+    frames, episodes_table, datasets_table = _resolve_group_tables(table.catalog, raw_table, tag_name)
     source_local_layout = "dataset_id" in _target_schema(episodes_table).names
-    datasets_table = _component_table(
-        catalog, catalog.get_table(identifiers["datasets"]), tag_name)
-    source_columns = _source_metadata_columns(datasets_table)
-    source_rows = _read_arrow(datasets_table, source_columns).sort_by("id").to_pylist()
+    source_rows = _read_arrow(datasets_table, _SOURCE_COLUMNS).sort_by("id").to_pylist()
     datasets = ([{key: value for key, value in row.items()
-                  if key not in ("tasks", "subtasks", "stats", _READ_CONTROL_STATS_COLUMN)}
+                  if key not in ("tasks", "subtasks", "stats")}
                  for row in source_rows] if source_local_layout else None)
-    if dataset_index is not None and (datasets is None or dataset_index >= len(datasets)):
-        raise ValueError("LeRobot source dataset_index %d does not exist." % dataset_index)
-    if source_local_layout and tag_name is None and any(
-            row["stats"] is not None and not row.get(_READ_CONTROL_STATS_COLUMN)
-            for row in source_rows):
-        # Legacy control statistics are read from Episodes on demand.
-        snapshot = episodes_table.latest_snapshot()
-        if snapshot is not None:
-            episodes_table = _time_travel_table(episodes_table, snapshot_id=snapshot.id)
     episodes = _episode_dataset(episodes_table, datasets)
     tasks, task_maps = _source_vocabulary(source_rows, "task")
     source_vocabulary_maps = ({"task_index": task_maps}
@@ -1342,27 +1324,11 @@ def _load_dataset(table, tag_name, dataset_index=None):
     if source_vocabulary_maps is not None and subtask_maps is not None:
         source_vocabulary_maps["subtask_index"] = subtask_maps
 
+    info = (_merged_source_info(source_rows, tasks, subtasks, _target_schema(frames))
+            if source_local_layout else json.loads(source_rows[0]["info"]))
+    merge_stats = source_local_layout and (len(source_rows) > 1 or _vocabulary_offset(task_maps[0]) != 0)
     stats = None
-    if dataset_index is not None:
-        ranges = _source_dataset_ranges(datasets)
-        info = ranges[dataset_index][0]
-        for field in _target_schema(frames):
-            feature = info["features"].get(field.name)
-            if feature is not None:
-                _widen_frame_feature(feature, field)
-        # Use the selected Dataset's features in the group's index space.
-        info.update(total_episodes=ranges[-1][2], total_frames=ranges[-1][4],
-                    total_tasks=len(tasks), splits={"train": "0:%d" % ranges[-1][2]})
-        if any(item[0].get("fps") != info.get("fps") for item in ranges):
-            info["fps"] = None
-        if "subtask_index" not in info["features"]:
-            subtasks = None
-        elif subtasks is not None:
-            info["total_subtasks"] = len(subtasks)
-    elif source_local_layout:
-        info = _merged_source_info(source_rows, tasks, subtasks, _target_schema(frames))
-    else:
-        info = json.loads(source_rows[0]["info"])
+    if not merge_stats:
         value = source_rows[0]["stats"]
         stats = _numpy_stats(json.loads(value)) if value is not None else None
     for feature in info.get("features", {}).values():
@@ -1370,10 +1336,11 @@ def _load_dataset(table, tag_name, dataset_index=None):
     metadata = _PaimonLeRobotMetadata(
         str(table.identifier), tag_name, info, stats, episodes, tasks,
         subtasks, datasets)
-    if source_local_layout:
-        metadata._stats_loader = partial(
-            _merged_source_stats, source_rows, episodes_table, dataset_index=dataset_index)
     metadata._source_vocabulary_maps = source_vocabulary_maps
+    if merge_stats:
+        metadata._stats_loader = partial(_merged_source_stats, source_rows, frames, source_vocabulary_maps)
+    elif source_local_layout and stats is not None and _missing_control_stats(info, stats):
+        metadata._stats_loader = partial(_local_source_stats, source_rows[0], episodes_table, frames)
     metadata._compress_episodes = True
     return frames, metadata
 
@@ -1415,7 +1382,7 @@ def _load_source_group(table, tag_name):
     if raw_table is None:
         raise TypeError("table must be a MultimodalTable.")
     frames, episodes_table, datasets_table = _resolve_group_tables(table.catalog, raw_table, tag_name)
-    source_rows = _read_arrow(datasets_table, _source_metadata_columns(datasets_table)).sort_by("id").to_pylist()
+    source_rows = _read_arrow(datasets_table, _SOURCE_COLUMNS).sort_by("id").to_pylist()
     if not source_rows:
         raise ValueError("LeRobot Dataset metadata is required.")
     ranges = _source_dataset_ranges(source_rows)
@@ -1427,8 +1394,6 @@ def _load_source_dataset(table, tag_name, dataset_index, dataset_id, _group=None
         _load_source_group(table, tag_name) if _group is None else _group)
     table_total_frames = ranges[-1][4]
     source = _select_source(source_rows, dataset_index, dataset_id)
-    source_ordinal = dataset_index if dataset_index is not None else source_rows.index(source)
-    _, episode_offset, _, frame_offset, _ = ranges[source_ordinal]
     source_local_layout = "dataset_id" in _target_schema(episodes_table).names
     datasets = [{key: source[key] for key in ("id", "name", "info")}] if source_local_layout else None
     episodes = _episode_dataset(
@@ -1446,61 +1411,45 @@ def _load_source_dataset(table, tag_name, dataset_index, dataset_id, _group=None
             _widen_frame_feature(feature, field)
     for feature in info.get("features", {}).values():
         feature["shape"] = tuple(feature["shape"])
-    stats = json.loads(source["stats"]) if source["stats"] is not None else None
-    control_offsets = {"index": frame_offset, "episode_index": episode_offset}
-    if stats is not None and source.get(_READ_CONTROL_STATS_COLUMN):
-        for singular in ("task", "subtask"):
-            name, kind = singular + "_index", singular + "s"
-            if name in stats or not source.get(kind):
-                continue
-            by_text = {}
-            for previous in source_rows[:source_ordinal + 1]:
-                for entry in sorted(previous.get(kind) or (), key=lambda row: row[name]):
-                    by_text.setdefault(entry[singular], len(by_text))
-            offsets = {by_text[entry[singular]] - entry[name] for entry in source[kind]}
-            if len(offsets) == 1:
-                control_offsets[name] = offsets.pop()
     metadata = _PaimonLeRobotMetadata(
         str(table.identifier), tag_name, info, None, episodes, tasks, subtasks, datasets)
     metadata.dataset_id = source["id"]
-    metadata._stats_loader = partial(
-        _local_source_stats, source, episodes_table,
-        control_offsets=control_offsets)
+    metadata._stats_loader = partial(_local_source_stats, source, episodes_table)
     metadata._table_total_frames = table_total_frames
     metadata._compress_episodes = True
     return frames, metadata
 
 
-def _local_source_stats(source, episodes_table, control_offsets=None, frames_table=None):
+def _missing_control_stats(info, stats):
+    return [name for name in _CONTROLS if name in info["features"] and name not in stats]
+
+
+def _local_source_stats(source, episodes_table, frames_table=None):
     if source["stats"] is None:
         return None
     stats = json.loads(source["stats"])
-    features = json.loads(source["info"])["features"]
-    missing = [name for name in _CONTROLS if name in features and name not in stats]
-    summaries = json.loads(source.get(_READ_CONTROL_STATS_COLUMN) or "{}")
-    for name, offset in (control_offsets or {}).items():
-        if name in missing and name in summaries:
-            # Only constant ID shifts can be undone from summary statistics.
-            summary = dict(summaries[name])
-            for metric in ("min", "max", "mean", "q01", "q10", "q50", "q90", "q99"):
-                if summary.get(metric) is not None:
-                    summary[metric] = [value - offset for value in summary[metric]]
-            stats[name] = summary
-            missing.remove(name)
-    if "subtask_index" in missing and source.get("subtasks") is None:
-        # Unresolved subtask summaries already use the source's original IDs.
-        summary = summaries.get("subtask_index")
-        if summary is not None:
-            stats["subtask_index"] = summary
-            missing.remove("subtask_index")
-    if missing:
-        original = dict(source)
-        original.pop(_READ_CONTROL_STATS_COLUMN, None)
-        selected = 0 if "dataset_id" in _target_schema(episodes_table).names else None
-        derived = _merged_source_stats([original], episodes_table, dataset_index=selected)
-        for name in missing:
-            if name in derived:
-                stats[name] = derived[name]
+    info = json.loads(source["info"])
+    missing = _missing_control_stats(info, stats)
+    # Without a subtask vocabulary only Frames reliably carry the raw IDs.
+    episode_fields = [name for name in missing if name != "subtask_index" or source.get("subtasks")]
+    if episode_fields and {"dataset_id", "length", "stats"}.issubset(_target_schema(episodes_table).names):
+        builder = episodes_table.new_read_builder().with_projection(["dataset_id", "length", "stats"])
+        builder.with_filter(builder.new_predicate_builder().equal("dataset_id", source["id"]))
+        parts = {name: [] for name in episode_fields}
+        for row in builder.new_read().to_arrow(builder.new_scan().plan()).to_pylist():
+            raw = row["stats"]
+            if row["dataset_id"] != source["id"] or not raw:
+                continue
+            summary = (GenericVariant.from_arrow_struct(raw).to_python()
+                       if isinstance(raw, dict) else json.loads(raw))
+            for name in episode_fields:
+                part = summary.get(name)
+                if (isinstance(part, dict) and part.get("count") == [row["length"]]
+                        and all(part.get(key) is not None for key in _STATS)):
+                    parts[name].append({key: part[key] for key in _STATS})
+        for name, values in parts.items():
+            if len(values) == info["total_episodes"] and sum(v["count"][0] for v in values) == info["total_frames"]:
+                stats[name] = _merge_stats(values)
         missing = [name for name in missing if name not in stats]
     if missing and frames_table is not None:
         stats.update(_local_frame_control_stats(frames_table, source["id"], missing))
@@ -1706,105 +1655,91 @@ def _merge_dataset_feature_stats(sources, summaries):
     return merged
 
 
-def _merged_source_stats(sources, episodes_table, *, dataset_index=None):
-    selected = sources if dataset_index is None else [sources[dataset_index]]
-    controls = tuple(name for name in _CONTROLS if name != "subtask_index"
-                     or all(source.get("subtasks") is not None
-                            or name not in json.loads(source["info"])["features"]
-                            for source in sources))
-    values = [source.get("stats") for source in selected]
+def _merged_source_stats(sources, frames_table, vocabulary_maps):
+    values = [source.get("stats") for source in sources]
     if all(value is None for value in values):
         return None
-    for index, (source, value) in enumerate(zip(selected, values)):
+    for index, (source, value) in enumerate(zip(sources, values)):
         if value is None:
             raise ValueError(
                 "%s is missing statistics. Use dataset_index to read one Dataset "
                 "or read a group tag with complete statistics."
                 % _dataset_stats_label(source, index))
     decoded = [json.loads(value) for value in values]
-    merged = ({name: summary for name, summary in decoded[0].items() if name not in _CONTROLS}
-              if len(decoded) == 1 else _merge_dataset_feature_stats(selected, decoded))
-    raw_subtask_id = None
-    if len(selected) == 1 and "subtask_index" not in controls:
-        if "subtask_index" in decoded[0]:
-            merged["subtask_index"] = decoded[0]["subtask_index"]
-        elif selected[0].get("subtasks") is None:
-            # Sources imported without a vocabulary already have raw control IDs.
-            controls = _CONTROLS
+    merged = decoded[0] if len(decoded) == 1 else _merge_dataset_feature_stats(sources, decoded)
+    ranges = _source_dataset_ranges(sources)
+    offsets = {"index": [r[3] for r in ranges], "episode_index": [r[1] for r in ranges]}
+    for name, maps in vocabulary_maps.items():
+        offsets[name] = [_vocabulary_offset(mapping) for mapping in maps]
+
+    scan = {}
+    # Raw subtask IDs are comparable only within one source.
+    if (len(sources) == 1 and "subtask_index" not in vocabulary_maps
+            and "subtask_index" in _missing_control_stats(ranges[0][0], merged)):
+        scan["subtask_index"] = None
+    for name, shifts in offsets.items():
+        if shifts == [0] and name in merged:
+            continue
+        parts = []
+        for stats, shift, (info, *_) in zip(decoded, shifts, ranges):
+            if name not in info["features"]:
+                continue
+            summary = stats.get(name)
+            if (shift is None or not isinstance(summary, dict)
+                    or any(summary.get(key) is None for key in _STATS)
+                    or summary["count"] != [info["total_frames"]]):
+                if name in vocabulary_maps:
+                    scan[name] = _vocabulary_lookup(vocabulary_maps[name])
+                else:
+                    key = "total_frames" if name == "index" else "total_episodes"
+                    scan[name] = (pa.array(shifts), pa.array([r[0][key] for r in ranges]), None)
+                break
+            part = {key: summary[key] for key in _STATS}
+            for key in ("min", "max", "mean"):
+                part[key] = [value + shift for value in summary[key]]
+            parts.append(part)
         else:
-            raw_subtask_id = selected[0]["id"]
-    columns = _target_schema(episodes_table).names
-    if "stats" in columns:
-        decoded_rows = []
-        legacy_ids = {source["id"] for source in selected
-                      if not source.get(_READ_CONTROL_STATS_COLUMN)}
-        if raw_subtask_id is not None:
-            legacy_ids.add(raw_subtask_id)
-        legacy_stats = {}
-        if legacy_ids:
-            builder = episodes_table.new_read_builder().with_projection(["dataset_id", "stats"])
-            builder.with_filter(builder.new_predicate_builder().is_in("dataset_id", sorted(legacy_ids)))
-            legacy_rows = builder.new_read().to_arrow(builder.new_scan().plan()).to_pylist()
-            for row in legacy_rows:
-                if row["dataset_id"] not in legacy_ids or not row["stats"]:
-                    continue
-                raw = row["stats"]
-                stats = (GenericVariant.from_arrow_struct(raw).to_python()
-                         if isinstance(raw, dict) else json.loads(raw))
-                legacy_stats.setdefault(row["dataset_id"], []).append(stats)
-        ranges = _source_dataset_ranges(sources)
-        if dataset_index is not None:
-            ranges = [ranges[dataset_index]]
-        for source, (_, episode_offset, _, _, _) in zip(selected, ranges):
-            raw = source.get(_READ_CONTROL_STATS_COLUMN)
-            if raw:
-                decoded_rows.append(json.loads(raw))
-            else:
-                for stats in legacy_stats.get(source["id"], []):
-                    episode = stats.get("episode_index")
-                    if episode:
-                        for name in ("min", "max", "mean"):
-                            if episode.get(name) is not None:
-                                episode[name] = [value + episode_offset
-                                                 for value in episode[name]]
-                    decoded_rows.append(stats)
-        if raw_subtask_id is not None:
-            parts = [row["subtask_index"] for row in legacy_stats.get(raw_subtask_id, [])
-                     if row.get("subtask_index", {}).get("count") is not None]
-            if parts:
-                merged["subtask_index"] = _merge_stats(parts)
-        for name in controls:
-            parts = [row[name] for row in decoded_rows if name in row
-                     and row[name].get("count") is not None]
             if parts:
                 merged[name] = _merge_stats(parts)
-        return _numpy_stats(merged)
-    fields_by_name = {}
-    for name in controls + (("subtask_index",) if raw_subtask_id is not None else ()):
-        fields = ["stats/%s/%s" % (name, stat)
-                  for stat in ("min", "max", "mean", "std", "count")]
-        if all(field in columns for field in fields):
-            fields_by_name[name] = fields
-    projection = [field for fields in fields_by_name.values() for field in fields]
-    predicate = None
-    if projection and dataset_index is not None:
-        projection.append("dataset_id")
-        predicate = episodes_table.new_read_builder().new_predicate_builder().equal(
-            "dataset_id", selected[0]["id"])
-    episode_stats = _read_arrow(episodes_table, projection, predicate) if projection else None
-    if episode_stats is not None and dataset_index is not None:
-        episode_stats = episode_stats.filter(
-            pc.equal(episode_stats["dataset_id"], selected[0]["id"]))
-    for name, fields in fields_by_name.items():
-        parts = []
-        for row in episode_stats.select(fields).to_pylist():
-            if row[fields[-1]] is None:
-                continue
-            parts.append({stat: row[field]
-                          for stat, field in zip(("min", "max", "mean", "std", "count"), fields)})
-        if parts:
-            merged[name] = _merge_stats(parts)
+    if scan:
+        merged.update(_frame_control_stats(sources, frames_table, scan, [r[0]["total_frames"] for r in ranges]))
     return _numpy_stats(merged)
+
+
+def _vocabulary_offset(mapping):
+    pairs = mapping.items() if isinstance(mapping, dict) else enumerate(mapping)
+    shifts = {target - local for local, target in pairs}
+    return shifts.pop() if len(shifts) == 1 else None
+
+
+def _frame_control_stats(sources, frames_table, mappings, expected_counts):
+    """Scan only controls whose statistics cannot be translated by a constant offset."""
+    source_keys = pa.array([source["id"] for source in sources])
+    builder = frames_table.new_read_builder().with_projection(["dataset_id"] + list(mappings))
+    plan = builder.new_scan().plan()
+    merged = {}
+    counts = [0] * len(sources)
+    with builder.new_read().to_arrow_batch_reader(plan) as batches:
+        for batch in batches:
+            ordinals = pc.index_in(batch.column("dataset_id"), value_set=source_keys)
+            selected = pc.is_valid(ordinals)
+            batch, ordinals = batch.filter(selected), pc.filter(ordinals, selected)
+            if not batch.num_rows:
+                continue
+            for item in pc.value_counts(ordinals).to_pylist():
+                counts[item["values"]] += item["counts"]
+            for name, mapping in mappings.items():
+                logical = batch.column(name)
+                if mapping is not None:
+                    logical = _translate_ids(name, logical, ordinals, mapping)
+                logical = pc.drop_null(logical)
+                if len(logical):
+                    stats = _batch_stats(logical.to_numpy(zero_copy_only=False))
+                    merged[name] = (_merge_stats([merged[name], stats])
+                                    if name in merged else stats)
+    if counts != expected_counts:
+        raise ValueError("LeRobot frame counts disagree with Dataset metadata.")
+    return merged
 
 
 def _component_table(catalog, table, tag_name):

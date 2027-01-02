@@ -146,11 +146,7 @@ def test_partial_vocabularies_do_not_remap_unresolved_ids(tmp_path, append, miss
         assert reader.meta.subtasks is None
         datasets = rows(conn, "robot_datasets")
         assert sum(value is None for value in datasets["subtasks"].to_pylist()) == 1
-        for row in datasets.to_pylist():
-            if row["subtasks"] is None:
-                saved_stats = json.loads(row["__paimon_lerobot_read_control_stats"])["subtask_index"]
-                for name, value in _batch_stats([17, 42, 17, 42]).items():
-                    np.testing.assert_allclose(saved_stats[name], value)
+        assert "__paimon_lerobot_read_control_stats" not in datasets.column_names
         assert "subtask_index" not in reader.meta.stats
     finally:
         reader.close()
@@ -205,9 +201,7 @@ def test_selected_known_dataset_retains_local_ids_in_unresolved_group(
         conn.append_to_lerobot("robot", unknown, parallelism=parallelism)
     else:
         conn.load_from_lerobot("robot", [first, second, unknown], parallelism=parallelism)
-    selected = rows(conn, "robot_datasets").sort_by("id").to_pylist()[1]
-    stored = json.loads(selected["__paimon_lerobot_read_control_stats"])["subtask_index"]
-    assert stored["mean"] == [2.4]
+    assert "__paimon_lerobot_read_control_stats" not in rows(conn, "robot_datasets").column_names
     reader = pm.PaimonLeRobotDataset(conn.get_table("robot_frames"), dataset_index=1)
     try:
         values = [reader[index]["subtask_index"].item() for index in range(len(reader))]

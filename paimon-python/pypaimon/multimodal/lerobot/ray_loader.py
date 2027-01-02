@@ -270,15 +270,12 @@ def _prepare_group(table, source_path, open_source, info, schema,
 
 
 def _prepare_merged_source(table, source_path, open_source, info, schema,
-                           batch_size, metadata, video_fields, mapping, episode_indices):
-    from functools import partial
+                           batch_size, metadata, video_fields, dataset_id, episode_indices):
     from pypaimon.multimodal.lerobot.aggregate import _transform_frames
 
-    mapping = dict(mapping, control_stats={})
-    messages = _prepare_group(
+    return _prepare_group(
         table, source_path, open_source, info, schema, batch_size,
-        metadata, video_fields, episode_indices, partial(_transform_frames, mapping))
-    return messages, mapping["control_stats"]
+        metadata, video_fields, episode_indices, partial(_transform_frames, dataset_id))
 
 
 def _prepare_sources_ray(table, plans, open_source, batch_size, parallelism, max_parallelism=None):
@@ -313,13 +310,10 @@ def _prepare_sources_ray(table, plans, open_source, batch_size, parallelism, max
                 "_prepared_files": owner,
                 "_source_ordinal": ordinal,
             })
-            mapping_ref = ray.put({key: plan[key] for key in (
-                "dataset_id", "frame_offset", "episode_offset",
-                "task_index", "subtask_index") if key in plan})
             for group in groups:
                 args = (table_ref, plan["source"].path, open_source,
                         info_ref, plan["schema"], batch_size, metadata_ref,
-                        videos, mapping_ref, group)
+                        videos, plan["dataset_id"], group)
                 yield (ordinal, group[0]), args
 
     tasks = iter(arguments())
@@ -340,10 +334,7 @@ def _prepare_sources_ray(table, plans, open_source, batch_size, parallelism, max
             ready, _ = ray.wait(list(pending), num_returns=1)
             task = ready[0]
             key = pending.pop(task)
-            prepared, stats = ray.get(task)
-            messages.extend(prepared)
-            ordinal = key[0]
-            plans[ordinal]["control_stats"].update(stats)
+            messages.extend(ray.get(task))
             ray.get(owner.acknowledge.remote(key))
         return messages
     except BaseException:
