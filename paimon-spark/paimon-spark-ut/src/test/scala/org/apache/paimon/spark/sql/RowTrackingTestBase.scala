@@ -3110,6 +3110,26 @@ abstract class RowTrackingTestBase extends PaimonSparkTestBase with AdaptiveSpar
     }
   }
 
+  test("Data Evolution: query row_tracking system table with filter pushdown") {
+    withTable("t") {
+      sql("""
+            |CREATE TABLE t (a INT, b INT, pt INT) PARTITIONED BY (pt) TBLPROPERTIES (
+            |  'row-tracking.enabled' = 'true',
+            |  'data-evolution.enabled' = 'true')
+            |""".stripMargin)
+      sql("INSERT INTO t VALUES (1, 10, 1)")
+      sql("INSERT INTO t VALUES (2, 20, 1)")
+      sql("INSERT INTO t VALUES (3, 30, 2)")
+
+      def query(condition: String): String =
+        s"SELECT a, b, _ROW_ID FROM `t$$row_tracking` WHERE $condition ORDER BY a"
+
+      checkAnswer(sql(query("a > 1")), Seq(Row(2, 20, 1), Row(3, 30, 2)))
+      checkAnswer(sql(query("pt = 2")), Seq(Row(3, 30, 2)))
+      checkAnswer(sql(query("_ROW_ID = 1")), Seq(Row(2, 20, 1)))
+    }
+  }
+
   test("Data Evolution: compact fields action") {
     withTable("s", "t") {
       sql("CREATE TABLE s (id INT, b INT)")

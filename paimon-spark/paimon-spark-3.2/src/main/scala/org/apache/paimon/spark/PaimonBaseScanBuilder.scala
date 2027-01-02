@@ -24,8 +24,7 @@ import org.apache.paimon.partition.PartitionPredicate.splitPartitionPredicatesAn
 import org.apache.paimon.predicate.{PartitionPredicateVisitor, Predicate, TopN, VectorSearch}
 import org.apache.paimon.predicate.FullTextSearch
 import org.apache.paimon.spark.schema.PaimonMetadataColumn.BUCKET_COLUMN
-import org.apache.paimon.table.SpecialFields.rowTypeWithRowTracking
-import org.apache.paimon.table.Table
+import org.apache.paimon.table.{SpecialFields, Table}
 import org.apache.paimon.types.RowType
 
 import org.apache.spark.sql.connector.read.{SupportsPushDownFilters, SupportsPushDownRequiredColumns}
@@ -78,8 +77,11 @@ abstract class PaimonBaseScanBuilder
     val bucketConverter = new SparkFilterConverter(PhysicalBucketFilter.rowType)
 
     var newRowType = rowType
-    if (coreOptions.rowTrackingEnabled() && coreOptions.dataEvolutionEnabled()) {
-      newRowType = rowTypeWithRowTracking(newRowType);
+    if (
+      coreOptions.rowTrackingEnabled() && coreOptions
+        .dataEvolutionEnabled() && !rowType.containsField(SpecialFields.ROW_ID.name())
+    ) {
+      newRowType = SpecialFields.rowTypeWithRowTracking(newRowType);
     }
     val converter = new SparkFilterConverter(newRowType)
     val partitionPredicateVisitor = new PartitionPredicateVisitor(partitionKeys)
