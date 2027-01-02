@@ -1942,6 +1942,65 @@ public class HiveCatalogTest extends CatalogTestBase {
         assertThat(params).containsEntry("lastUpdateTime", String.valueOf(fileCreationTime / 1000));
     }
 
+    @Test
+    public void testReplaceTableValidatesHmsTableBeforeTruncating() throws Exception {
+        String databaseName = "replace_hms_db";
+        catalog.createDatabase(databaseName, true);
+        Identifier identifier = Identifier.create(databaseName, "t");
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("pt", DataTypes.STRING())
+                        .partitionKeys("pt")
+                        .build(),
+                false);
+        BatchWriteBuilder writeBuilder = catalog.getTable(identifier).newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            write.write(GenericRow.of(1, BinaryString.fromString("p")));
+            commit.commit(write.prepareCommit());
+        }
+        assertHiveTableUntouched(identifier);
+
+        // the Hive table cannot use a tag partition when the Paimon table is partitioned
+        Schema tagToPartition =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("pt", DataTypes.STRING())
+                        .partitionKeys("pt")
+                        .option(METASTORE_PARTITIONED_TABLE.key(), "false")
+                        .option(METASTORE_TAG_TO_PARTITION.key(), "snapshot_day")
+                        .build();
+        assertThatThrownBy(() -> catalog.replaceTable(identifier, tagToPartition, false))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Partition table can not use timeTravelToPartitionField.");
+        assertHiveTableUntouched(identifier);
+
+        // the metastore refuses to change the partition keys of an existing Hive table
+        Schema metastorePartitioned =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("pt", DataTypes.STRING())
+                        .partitionKeys("pt")
+                        .option(METASTORE_PARTITIONED_TABLE.key(), "true")
+                        .build();
+        assertThatThrownBy(() -> catalog.replaceTable(identifier, metastorePartitioned, false))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .isNotInstanceOf(Catalog.ReplaceTableNotSupportedException.class)
+                .hasMessageContaining("partition keys");
+        assertHiveTableUntouched(identifier);
+    }
+
+    private void assertHiveTableUntouched(Identifier identifier) throws Exception {
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(table.schema().id()).isEqualTo(0L);
+        assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(1L);
+        assertThat(read(table, null, null, null, null))
+                .extracting(row -> row.getInt(0) + ":" + row.getString(1))
+                .containsExactly("1:p");
+    }
+
     @Override
     protected boolean supportsAlterDatabase() {
         return true;

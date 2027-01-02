@@ -595,6 +595,62 @@ abstract class DDLTestBase extends PaimonSparkTestBase {
     }
   }
 
+  test("Paimon DDL: REPLACE TABLE with invalid schema keeps the table and its snapshots") {
+    withTable("src", "t") {
+      sql("CREATE TABLE src (id INT) USING paimon")
+      sql("INSERT INTO src VALUES (1), (2)")
+      sql("CREATE TABLE t (id INT) USING paimon")
+      sql("INSERT INTO t VALUES (7), (8)")
+      val oldSnapshotId = loadTable("t").snapshotManager().latestSnapshotId()
+
+      def assertUntouched(): Unit = {
+        checkAnswer(sql("SELECT * FROM t ORDER BY id"), Seq(Row(7), Row(8)))
+        Assertions.assertEquals(oldSnapshotId, loadTable("t").snapshotManager().latestSnapshotId())
+        Assertions.assertEquals(0L, loadTable("t").schema().id())
+      }
+
+      // changelog-producer requires primary keys
+      val rtasError = intercept[UnsupportedOperationException] {
+        sql("REPLACE TABLE t TBLPROPERTIES ('changelog-producer' = 'input') AS SELECT * FROM src")
+      }
+      Assertions.assertTrue(rtasError.getMessage.contains("changelog-producer"))
+      assertUntouched()
+
+      if (gteqSpark3_4) {
+        val replaceError = intercept[UnsupportedOperationException] {
+          sql("REPLACE TABLE t (id INT) TBLPROPERTIES ('changelog-producer' = 'input')")
+        }
+        Assertions.assertTrue(replaceError.getMessage.contains("changelog-producer"))
+        assertUntouched()
+      }
+    }
+  }
+
+  test("Paimon DDL: REPLACE TABLE still drops and creates when in-place replace is unsupported") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT, pt STRING) USING paimon")
+      sql("INSERT INTO t VALUES (7, 'a')")
+
+      // changing partition keys is not supported in place, so staging falls back to drop+create
+      val stagingCatalog = spark.sessionState.catalogManager
+        .catalog("paimon")
+        .asInstanceOf[org.apache.spark.sql.connector.catalog.StagingTableCatalog]
+      stagingCatalog.stageReplace(
+        org.apache.spark.sql.connector.catalog.Identifier.of(Array("test"), "t"),
+        new org.apache.spark.sql.types.StructType()
+          .add("id", org.apache.spark.sql.types.IntegerType)
+          .add("pt", org.apache.spark.sql.types.StringType),
+        Array[org.apache.spark.sql.connector.expressions.Transform](
+          org.apache.spark.sql.connector.expressions.Expressions.identity("pt")),
+        java.util.Collections.emptyMap[String, String]()
+      )
+
+      val replaced = loadTable("t")
+      Assertions.assertEquals(Seq("pt"), replaced.partitionKeys().asScala.toSeq)
+      checkAnswer(sql("SELECT * FROM t"), Seq.empty[Row])
+    }
+  }
+
   test("Paimon DDL: REPLACE TABLE supports incompatible schema and preserves old snapshots") {
     assume(gteqSpark3_4)
     withTable("t") {

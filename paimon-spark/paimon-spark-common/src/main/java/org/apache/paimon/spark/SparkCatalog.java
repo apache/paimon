@@ -577,11 +577,11 @@ public class SparkCatalog extends SparkBaseCatalog
 
         try {
             catalog.replaceTable(tableIdent, targetSchema, false);
-            return new RollbackStagedTable(loadTable(ident), () -> {});
         } catch (Catalog.TableNotExistException e) {
             throw new NoSuchTableException(ident);
-        } catch (UnsupportedOperationException e) {
+        } catch (Catalog.ReplaceTableNotSupportedException e) {
             // Catalog cannot replace in-place; fall back to drop+create, losing snapshot history.
+            // Other failures, such as an invalid target schema, must not drop the table.
             LOG.warn(
                     "Catalog {} does not support replaceTable, falling back to drop+create for {}.",
                     catalog.getClass().getName(),
@@ -589,6 +589,7 @@ public class SparkCatalog extends SparkBaseCatalog
                     e);
             return stageReplaceByDropAndCreate(ident, tableIdent, targetSchema);
         }
+        return new RollbackStagedTable(loadTable(ident), () -> {});
     }
 
     private StagedTable stageReplaceByDropAndCreate(

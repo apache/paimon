@@ -776,7 +776,7 @@ public class RESTCatalog implements Catalog {
                 throw new TableNotExistException(identifier);
             }
         } catch (NotImplementedException e) {
-            throw new UnsupportedOperationException(e.getMessage());
+            throw new ReplaceTableNotSupportedException(e.getMessage());
         } catch (ForbiddenException e) {
             throw new TableNoPermissionException(identifier, e);
         } catch (BadRequestException e) {

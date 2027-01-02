@@ -1552,10 +1552,7 @@ public class HiveCatalog extends AbstractCatalog {
     private void alterTableToHms(
             Table table, Identifier identifier, TableSchema newSchema, Set<String> removedOptions)
             throws TException, InterruptedException {
-        updateHmsTablePars(table, newSchema, removedOptions);
-        Path location = getTableLocation(identifier, table);
-        // file format is null, because only data table support alter table.
-        updateHmsTable(table, identifier, newSchema, null, location);
+        prepareHmsTableForAlter(table, identifier, newSchema, removedOptions);
         boolean skipUpdateStats = options.get(HIVE_SKIP_UPDATE_STATS);
         clients()
                 .execute(
@@ -1568,6 +1565,21 @@ public class HiveCatalog extends AbstractCatalog {
                                         options.get(ALTER_TABLE_CASCADE)));
     }
 
+    private void prepareHmsTableForAlter(
+            Table table, Identifier identifier, TableSchema newSchema, Set<String> removedOptions) {
+        updateHmsTablePars(table, newSchema, removedOptions);
+        Path location = getTableLocation(identifier, table);
+        // file format is null, because only data table support alter table.
+        updateHmsTable(table, identifier, newSchema, null, location);
+    }
+
+    private static List<String> partitionKeyNames(Table table) {
+        List<FieldSchema> keys = table.getPartitionKeys();
+        return keys == null
+                ? Collections.emptyList()
+                : keys.stream().map(FieldSchema::getName).collect(Collectors.toList());
+    }
+
     @Override
     protected void replaceTableImpl(
             Identifier identifier, FileStoreTable existingTable, Schema newSchema)
@@ -1575,6 +1587,29 @@ public class HiveCatalog extends AbstractCatalog {
         Table hmsTable = getHmsTable(identifier);
         if (!isPaimonTable(hmsTable)) {
             throw new UnsupportedOperationException("Only data table support replaceTable.");
+        }
+
+        // currently only changes to main branch affect metastore
+        boolean isMainBranch = DEFAULT_MAIN_BRANCH.equals(identifier.getBranchNameOrDefault());
+        if (isMainBranch) {
+            // Build the new Hive table on a copy before truncating, so that a replacement the
+            // metastore would reject leaves the existing data untouched.
+            Table preview = hmsTable.deepCopy();
+            prepareHmsTableForAlter(
+                    preview,
+                    identifier,
+                    TableSchema.create(existingTable.schema().id() + 1, newSchema),
+                    Collections.emptySet());
+            List<String> oldKeys = partitionKeyNames(hmsTable);
+            List<String> newKeys = partitionKeyNames(preview);
+            if (!oldKeys.equals(newKeys)) {
+                throw new UnsupportedOperationException(
+                        "HiveCatalog replaceTable does not support changing metastore partition keys (old="
+                                + oldKeys
+                                + ", new="
+                                + newKeys
+                                + ").");
+            }
         }
 
         truncateTable(existingTable);
@@ -1590,7 +1625,7 @@ public class HiveCatalog extends AbstractCatalog {
         }
 
         // currently only changes to main branch affect metastore
-        if (!DEFAULT_MAIN_BRANCH.equals(identifier.getBranchNameOrDefault())) {
+        if (!isMainBranch) {
             return;
         }
 
