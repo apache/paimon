@@ -21,6 +21,9 @@ package org.apache.paimon.spark.catalyst.optimizer
 import org.apache.paimon.CoreOptions
 import org.apache.paimon.predicate.{Predicate, PredicateBuilder, TextMatch}
 import org.apache.paimon.spark.SparkTable
+import org.apache.paimon.spark.catalyst.plans.logical.{LateralVectorSearch, VectorRangeSearch}
+import org.apache.paimon.spark.schema.PaimonMetadataColumn
+import org.apache.paimon.table.InnerTable
 
 import org.apache.spark.sql.SparkSessionExtensions
 import org.apache.spark.sql.catalyst.FunctionIdentifier
@@ -79,10 +82,23 @@ private[spark] object BindTextMatch extends Rule[LogicalPlan] {
       case definition: CTERelationDef => definition.id -> definition
     }.toMap
 
+    def innerTableSource(table: InnerTable, output: Seq[Attribute], id: ExprId): Option[Source] =
+      output
+        .find(
+          attr =>
+            attr.exprId == id &&
+              !PaimonMetadataColumn.VECTOR_SEARCH_META_COLUMN_NAMES.contains(attr.name))
+        .map(attr => (CoreOptions.fromMap(table.options()), attr.name))
+
     def inputSource(node: LogicalPlan, id: ExprId, outer: SourceLookup): Option[Source] =
       node.children
         .find(_.output.exists(_.exprId == id))
         .flatMap(outputSource(_, id, outer))
+        .orElse(node match {
+          case lvs: LateralVectorSearch =>
+            innerTableSource(lvs.innerTable, lvs.vectorSearchOutput, id)
+          case _ => None
+        })
 
     def expressionSource(
         node: LogicalPlan,
@@ -98,6 +114,20 @@ private[spark] object BindTextMatch extends Rule[LogicalPlan] {
         case relation: DataSourceV2Relation if relation.table.isInstanceOf[SparkTable] =>
           val options = relation.table.asInstanceOf[SparkTable].coreOptions
           relation.output.find(_.exprId == id).map(attr => (options, attr.name))
+        case search: VectorRangeSearch =>
+          innerTableSource(search.innerTable, search.output, id)
+        case lvs: LateralVectorSearch =>
+          if (lvs.left.output.exists(_.exprId == id)) {
+            outputSource(lvs.left, id, outer)
+          } else {
+            lvs.projectList
+              .zip(lvs.projectOutput)
+              .collectFirst {
+                case (Alias(child, _), attr) if attr.exprId == id => child
+                case (expr, attr) if attr.exprId == id => expr
+              }
+              .flatMap(expressionSource(lvs, _, outer))
+          }
         case ref: CTERelationRef =>
           // A CTE reference can use fresh expression IDs for its output.
           val ordinal = ref.output.indexWhere(_.exprId == id)

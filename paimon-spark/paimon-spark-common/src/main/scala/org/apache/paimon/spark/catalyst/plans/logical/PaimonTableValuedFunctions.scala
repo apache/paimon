@@ -20,13 +20,15 @@ package org.apache.paimon.spark.catalyst.plans.logical
 
 import org.apache.paimon.CoreOptions
 import org.apache.paimon.globalindex.HybridSearchRanker
-import org.apache.paimon.predicate.{FullTextSearch, HybridSearch, HybridSearchRoute, Predicate, VectorDistanceRange, VectorSearch}
+import org.apache.paimon.predicate.{FullTextSearch, HybridSearch, HybridSearchRoute, Predicate, PredicateBuilder, TextMatch, VectorDistanceRange, VectorSearch}
 import org.apache.paimon.spark.{SparkTable, SparkTypeUtils}
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionUtils.{convertConditionToPaimonPredicate, normalizeVectorSearchFilters}
+import org.apache.paimon.spark.catalyst.optimizer.TextMatchExpression
 import org.apache.paimon.spark.catalyst.plans.logical.PaimonTableValuedFunctions._
 import org.apache.paimon.spark.schema.PaimonMetadataColumn
 import org.apache.paimon.table.{DataTable, FileStoreTable, FullTextSearchTable, HybridSearchTable, InnerTable, VectorSearchTable}
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil.InconsistentTagBucketException
+import org.apache.paimon.types.RowType
 
 import org.apache.spark.SPARK_VERSION
 import org.apache.spark.sql.PaimonUtils.{createDataset, toAttributes}
@@ -34,7 +36,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, FunctionRegistryBase, MultiInstanceRelation}
 import org.apache.spark.sql.catalyst.analysis.TableFunctionRegistry.TableFunctionBuilder
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeSet, CreateArray, CreateMap, CreateNamedStruct, Expression, ExpressionInfo, ExprId, Literal, OuterReference, RuntimeReplaceable, Unevaluable}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeSet, CreateArray, CreateMap, CreateNamedStruct, Expression, ExpressionInfo, ExprId, Literal, Or, OuterReference, RuntimeReplaceable, Unevaluable}
 import org.apache.spark.sql.catalyst.plans.{Inner, JoinType}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LeafNode, LogicalPlan, Project, Statistics, UnaryNode}
 import org.apache.spark.sql.catalyst.util.{ArrayData, MapData}
@@ -277,6 +279,7 @@ object PaimonTableValuedFunctions {
             DynamicVectorSearchExtraction(relation, projectList, projectOutput, searchFilters)) =>
         val stripOuterRef: Expression => Expression =
           _.transform { case OuterReference(a) => a.toAttribute }
+        // Resolution runs before BindTextMatch. Later stages must preserve the bound options.
         if (relation.limit > 0) {
           val vectorSearchOutput =
             vectorSearchOutputForProject(relation, projectList, searchFilters)
@@ -286,7 +289,8 @@ object PaimonTableValuedFunctions {
               vectorSearchOutput,
               projectList,
               projectOutput,
-              searchFilters).isEmpty
+              searchFilters,
+              bindTextMatchOptions = true).isEmpty
           ) {
             throw new UnsupportedOperationException(
               "LATERAL vector_search only supports deterministic subquery predicates " +
@@ -309,7 +313,11 @@ object PaimonTableValuedFunctions {
           Some(condition.map(Filter(_, lateralVectorSearch)).getOrElse(lateralVectorSearch))
         } else {
           val (rangePredicates, residualRaw) =
-            partitionRangeFilters(relation.innerTable, relation.output, searchFilters)
+            partitionRangeFilters(
+              relation.innerTable,
+              relation.output,
+              searchFilters,
+              bindTextMatchOptions = true)
           val strippedProjectList = projectList.map(stripOuterRef)
           val residuals = residualRaw.map(stripOuterRef)
           val vectorSearchOutput =
@@ -363,7 +371,8 @@ object PaimonTableValuedFunctions {
   private[spark] def partitionRangeFilters(
       innerTable: InnerTable,
       relationOutput: Seq[Attribute],
-      filters: Seq[Expression]): (Seq[Predicate], Seq[Expression]) = {
+      filters: Seq[Expression],
+      bindTextMatchOptions: Boolean = false): (Seq[Predicate], Seq[Expression]) = {
     val pushed = ArrayBuffer[Predicate]()
     val residual = ArrayBuffer[Expression]()
     val tableOutputSet = AttributeSet(
@@ -383,7 +392,8 @@ object PaimonTableValuedFunctions {
               relationOutput,
               relationOutput,
               relationOutput,
-              Seq(conjunct))
+              Seq(conjunct),
+              bindTextMatchOptions)
           } else {
             None
           }
@@ -400,8 +410,10 @@ object PaimonTableValuedFunctions {
       vectorSearchOutput: Seq[Attribute],
       projectList: Seq[Expression],
       projectOutput: Seq[Attribute],
-      filters: Seq[Expression]): Option[Seq[Predicate]] = {
+      filters: Seq[Expression],
+      bindTextMatchOptions: Boolean = false): Option[Seq[Predicate]] = {
     val rowType = innerTable.rowType()
+    val coreOptions = CoreOptions.fromMap(innerTable.options())
     val projectionByExprId = projectList
       .zip(projectOutput)
       .map { case (project, outputAttr) => outputAttr.exprId -> stripAlias(project) }
@@ -413,21 +425,72 @@ object PaimonTableValuedFunctions {
         .flatMap(splitConjunctivePredicatesForFilter)
         .foreach {
           filter =>
-            convertConditionToPaimonPredicate(
+            convertSearchFilterExpression(
               filter,
               vectorSearchOutput,
+              coreOptions,
               rowType,
-              ignorePartialFailure = false) match {
+              bindTextMatchOptions) match {
               case Some(predicate) => predicates += predicate
               case None => return None
             }
         }
-      Some(
-        normalizeVectorSearchFilters(
-          predicates.toSeq,
-          CoreOptions.fromMap(innerTable.options()).dataEvolutionEnabled()))
+      Some(normalizeVectorSearchFilters(predicates.toSeq, coreOptions.dataEvolutionEnabled()))
     } catch {
       case NonFatal(_) => None
+    }
+  }
+
+  private def convertSearchFilterExpression(
+      filter: Expression,
+      vectorSearchOutput: Seq[Attribute],
+      coreOptions: CoreOptions,
+      rowType: RowType,
+      bindTextMatchOptions: Boolean = false): Option[Predicate] = {
+    def convert(child: Expression): Option[Predicate] =
+      convertSearchFilterExpression(
+        child,
+        vectorSearchOutput,
+        coreOptions,
+        rowType,
+        bindTextMatchOptions)
+
+    filter match {
+      case And(left, right) =>
+        for {
+          leftPred <- convert(left)
+          rightPred <- convert(right)
+        } yield PredicateBuilder.and(leftPred, rightPred)
+      case Or(left, right) =>
+        for {
+          leftPred <- convert(left)
+          rightPred <- convert(right)
+        } yield PredicateBuilder.or(leftPred, rightPred)
+      case TextMatchExpression(attr: Attribute, lit: Literal, all, boundOptions)
+          if coreOptions.dataEvolutionEnabled() && lit.value != null =>
+        vectorSearchOutput
+          .find(_.exprId == attr.exprId)
+          .map(_.name)
+          .flatMap {
+            name =>
+              val index = rowType.getFieldIndex(name)
+              if (index < 0) {
+                None
+              } else {
+                val options =
+                  if (bindTextMatchOptions) TextMatch.options(coreOptions, name) else boundOptions
+                Some(
+                  new PredicateBuilder(rowType).textMatch(index, lit.value.toString, all, options))
+              }
+          }
+      case _: TextMatchExpression =>
+        None
+      case other =>
+        convertConditionToPaimonPredicate(
+          other,
+          vectorSearchOutput,
+          rowType,
+          ignorePartialFailure = false)
     }
   }
 
