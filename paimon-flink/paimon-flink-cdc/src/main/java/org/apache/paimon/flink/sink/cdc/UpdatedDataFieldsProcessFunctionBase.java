@@ -86,6 +86,9 @@ public abstract class UpdatedDataFieldsProcessFunctionBase<I, O> extends Process
     private static final List<DataTypeRoot> TIMESTAMP_TYPES =
             Arrays.asList(DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE);
 
+    private static final List<DataTypeRoot> LOCAL_ZONED_TIMESTAMP_TYPES =
+            Arrays.asList(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE);
+
     private static final List<DataTypeRoot> TIME_TYPES =
             Arrays.asList(DataTypeRoot.TIME_WITHOUT_TIME_ZONE);
 
@@ -296,6 +299,16 @@ public abstract class UpdatedDataFieldsProcessFunctionBase<I, O> extends Process
         oldIdx = TIMESTAMP_TYPES.indexOf(oldType.getTypeRoot());
         newIdx = TIMESTAMP_TYPES.indexOf(newType.getTypeRoot());
         if (oldIdx >= 0 && newIdx >= 0) {
+            return DataTypeChecks.getPrecision(oldType) <= DataTypeChecks.getPrecision(newType)
+                    ? ConvertAction.CONVERT
+                    : ConvertAction.IGNORE;
+        }
+
+        oldIdx = LOCAL_ZONED_TIMESTAMP_TYPES.indexOf(oldType.getTypeRoot());
+        newIdx = LOCAL_ZONED_TIMESTAMP_TYPES.indexOf(newType.getTypeRoot());
+        if (oldIdx >= 0 && newIdx >= 0) {
+            // Debezium encodes every PostgreSQL timestamptz(n) column as a string without its
+            // precision (TIMESTAMP_LTZ(6)), while the JDBC schema path keeps TIMESTAMP_LTZ(n).
             return DataTypeChecks.getPrecision(oldType) <= DataTypeChecks.getPrecision(newType)
                     ? ConvertAction.CONVERT
                     : ConvertAction.IGNORE;

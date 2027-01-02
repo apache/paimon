@@ -185,6 +185,10 @@ public class PostgresRecordParser
             case "boolean":
                 return DataTypes.BOOLEAN();
             case "string":
+                if (ZonedTimestamp.SCHEMA_NAME.equals(field.name())
+                        && !typeMapping.containsMode(TO_STRING)) {
+                    return DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(6);
+                }
                 return DataTypes.STRING();
             case "bytes":
                 if (field.name() != null && field.name().endsWith(decimalLogicalName())) {
@@ -255,6 +259,7 @@ public class PostgresRecordParser
         Map<String, DebeziumEvent.Field> fields = schema.beforeAndAfterFields();
 
         LinkedHashMap<String, String> resultMap = new LinkedHashMap<>();
+        Map<String, String> instants = new HashMap<>();
         for (Map.Entry<String, DebeziumEvent.Field> field : fields.entrySet()) {
             String fieldName = field.getKey();
             String postgresSqlType = field.getValue().type();
@@ -329,6 +334,9 @@ public class PostgresRecordParser
                 LocalDateTime localDateTime =
                         Instant.parse(oldValue).atZone(serverTimeZone).toLocalDateTime();
                 newValue = DateTimeUtils.formatLocalDateTime(localDateTime, 6);
+                if (!typeMapping.containsMode(TO_STRING)) {
+                    instants.put(fieldName, oldValue);
+                }
             } else if (MicroTime.SCHEMA_NAME.equals(className)) {
                 long microseconds = Long.parseLong(oldValue);
                 long microsecondsPerSecond = 1_000_000;
@@ -378,6 +386,10 @@ public class PostgresRecordParser
                     computedColumn.evalFromRecord(resultMap, base64EncodedFields, metadataValues));
             base64EncodedFields.remove(computedColumn.columnName());
         }
+
+        // Computed columns use timestamptz as local time of the server, but the sink needs the
+        // instant: a local time is ambiguous in the hour that is repeated when DST ends.
+        resultMap.putAll(instants);
 
         resultMap.putAll(metadataValues);
 

@@ -26,6 +26,7 @@ import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.IntType;
+import org.apache.paimon.types.LocalZonedTimestampType;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.MultisetType;
 import org.apache.paimon.types.RowType;
@@ -133,6 +134,27 @@ public class UpdatedDataFieldsProcessFunctionBaseTest {
                         oldType, smallerLengthTimestamp, TypeMapping.defaultMapping());
 
         assertEquals(UpdatedDataFieldsProcessFunctionBase.ConvertAction.IGNORE, convertAction);
+    }
+
+    @Test
+    public void testCanConvertLocalZonedTimestamp() {
+        // Debezium does not keep the precision of PostgreSQL timestamptz(n), while the JDBC schema
+        // path maps it to TIMESTAMP_LTZ(n); widening TIMESTAMP_LTZ(3) must convert.
+        LocalZonedTimestampType millis = new LocalZonedTimestampType(true, 3);
+        LocalZonedTimestampType micros = new LocalZonedTimestampType(true, 6);
+
+        assertEquals(
+                UpdatedDataFieldsProcessFunctionBase.ConvertAction.CONVERT,
+                UpdatedDataFieldsProcessFunctionBase.canConvert(
+                        millis, micros, TypeMapping.defaultMapping()));
+        assertEquals(
+                UpdatedDataFieldsProcessFunctionBase.ConvertAction.IGNORE,
+                UpdatedDataFieldsProcessFunctionBase.canConvert(
+                        micros, millis, TypeMapping.defaultMapping()));
+        assertEquals(
+                UpdatedDataFieldsProcessFunctionBase.ConvertAction.EXCEPTION,
+                UpdatedDataFieldsProcessFunctionBase.canConvert(
+                        new TimestampType(true, 3), micros, TypeMapping.defaultMapping()));
     }
 
     @Test

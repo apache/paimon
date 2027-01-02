@@ -212,6 +212,20 @@ CREATE TABLE incompatible_pk_2 (
 ALTER TABLE incompatible_pk_2
     REPLICA IDENTITY FULL;
 
+CREATE TABLE timestamptz_table (
+    pk INT,
+    _timestamptz TIMESTAMPTZ,
+    _timestamptz3 TIMESTAMPTZ(3),
+    PRIMARY KEY (pk)
+);
+
+ALTER TABLE timestamptz_table
+    REPLICA IDENTITY FULL;
+
+INSERT INTO timestamptz_table VALUES
+    (1, '2023-03-23 14:30:05.123456+08', '2023-03-23 14:30:05.123+08'),
+    (2, NULL, NULL);
+
 CREATE TABLE test_computed_column (
     pk INT,
     _date DATE,

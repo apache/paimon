@@ -19,17 +19,20 @@
 package org.apache.paimon.flink.sink.cdc;
 
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeChecks;
 import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.RowKind;
+import org.apache.paimon.utils.DateTimeUtils;
 import org.apache.paimon.utils.TypeUtils;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.nio.charset.Charset;
+import java.time.Instant;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
@@ -136,6 +139,12 @@ public class CdcRecordUtils {
             }
             // Preserve the previous text conversion when an existing target column is not binary.
             value = new String(bytes, Charset.defaultCharset());
+        }
+        if (type.getTypeRoot() == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE
+                && value.endsWith("Z")) {
+            // an instant like 2023-03-23T06:30:05.123456Z, other values are in the JVM time zone
+            return DateTimeUtils.truncate(
+                    Timestamp.fromInstant(Instant.parse(value)), DataTypeChecks.getPrecision(type));
         }
         return TypeUtils.castFromCdcValueString(value, type);
     }
