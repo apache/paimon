@@ -105,6 +105,20 @@ def _finish_integer(value, base_type, fail_on_overflow, message):
     return value
 
 
+def _finish_decimal(value, precision, scale, fail_on_overflow, left, operator, right):
+    """Round to the field scale before checking precision, as in Java."""
+    result = Decimal.from_big_decimal(value, precision, scale)
+    if result is None:
+        if fail_on_overflow:
+            raise ArithmeticError(
+                "Decimal overflow: {} {} {} (precision={}, scale={})".format(
+                    left, operator, right, precision, scale
+                )
+            )
+        return None
+    return result.to_big_decimal()
+
+
 def _div_toward_zero(left, right):
     """Integer division that truncates toward zero, like Java ``/``."""
     if (left >= 0) == (right >= 0):
@@ -439,7 +453,7 @@ class FieldSumAgg(FieldAggregator):
     Returns the non-null operand if either side is ``None``. Integral
     overflow follows ``fields.<field>.sum.fail-on-overflow``: the default
     wraps in two's complement, and ``true`` raises ``ArithmeticError``.
-    DECIMAL keeps its precision and scale.
+    DECIMAL overflow returns None by default and raises when enabled.
     """
     def __init__(self, name: str, field_type: DataType, fail_on_overflow: bool = False):
         super().__init__(name, field_type)
@@ -457,13 +471,10 @@ class FieldSumAgg(FieldAggregator):
 
         if self._base_type in _DECIMAL_TYPES:
             result = Decimal.add(accumulator, input_field, self._precision)
-
-            value = Decimal.from_big_decimal(
-                result,
-                self._precision,
-                self._scale
+            return _finish_decimal(
+                result, self._precision, self._scale, self._fail_on_overflow,
+                accumulator, "+", input_field,
             )
-            return None if value is None else value.to_big_decimal()
 
         elif self._base_type == "TINYINT":
             value = accumulator + input_field
@@ -506,13 +517,10 @@ class FieldSumAgg(FieldAggregator):
 
         if self._base_type in _DECIMAL_TYPES:
             result = Decimal.subtract(accumulator, retract_field, self._precision)
-
-            value = Decimal.from_big_decimal(
-                result,
-                self._precision,
-                self._scale,
+            return _finish_decimal(
+                result, self._precision, self._scale, self._fail_on_overflow,
+                accumulator, "-", retract_field,
             )
-            return None if value is None else value.to_big_decimal()
 
         elif self._base_type == "TINYINT":
             value = accumulator - retract_field
@@ -598,7 +606,8 @@ class FieldProductAgg(FieldAggregator):
 
     Null values are ignored and the non-null operand is returned.
     Otherwise, returns the product of accumulator and input value.
-    Integral overflow follows ``fields.<field>.product.fail-on-overflow``.
+    Integral and DECIMAL overflow follow ``fields.<field>.product.fail-on-overflow``.
+    By default integers wrap and DECIMAL overflow returns None.
     """
     def __init__(self, name: str, field_type: DataType, fail_on_overflow: bool = False):
         super().__init__(name, field_type)
@@ -615,14 +624,11 @@ class FieldProductAgg(FieldAggregator):
             return accumulator if input_field is None else input_field
 
         if self._base_type in _DECIMAL_TYPES:
-            mul = Decimal.multiply(accumulator, input_field, self._precision)
-
-            value = Decimal.from_big_decimal(
-                mul,
-                self._precision,
-                self._scale,
+            result = Decimal.multiply(accumulator, input_field, self._precision)
+            return _finish_decimal(
+                result, self._precision, self._scale, self._fail_on_overflow,
+                accumulator, "*", input_field,
             )
-            return None if value is None else value.to_big_decimal()
 
         elif self._base_type == "TINYINT":
             value = accumulator * input_field
@@ -664,14 +670,11 @@ class FieldProductAgg(FieldAggregator):
             return accumulator
 
         if self._base_type in _DECIMAL_TYPES:
-            div = Decimal.divide(accumulator, retract_field, self._precision)
-
-            value = Decimal.from_big_decimal(
-                div,
-                self._precision,
-                self._scale,
+            result = Decimal.divide(accumulator, retract_field, self._precision)
+            return _finish_decimal(
+                result, self._precision, self._scale, self._fail_on_overflow,
+                accumulator, "/", retract_field,
             )
-            return None if value is None else value.to_big_decimal()
 
         elif self._base_type == "TINYINT":
             value = _div_toward_zero(accumulator, retract_field)
