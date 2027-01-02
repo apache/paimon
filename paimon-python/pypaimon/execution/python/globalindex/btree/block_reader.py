@@ -55,11 +55,23 @@ class BlockReader:
 
     def values_for_keys(self, keys: Set[bytes]) -> Iterator[bytes]:
         """Scan for exact byte matches without decoding unrelated values."""
+        data = self.block
         stream = self.block_input()
         for i in range(self.record_count):
-            stream.set_position(self.seek_to(i))
-            key = stream.read_slice(stream.read_var_len_int())
+            offset = self.seek_to(i)
+            # INT and BIGINT keys have a one-byte length. Compare directly at
+            # the record offset so a miss does not touch the input cursor.
+            length = data[offset]
+            end = offset + 1 + length
+            if length < 128 and end <= len(data):
+                key = data[offset + 1:end]
+            else:
+                # Preserve the varint and bounds checks for long or truncated keys.
+                stream.set_position(offset)
+                key = stream.read_slice(stream.read_var_len_int())
+                end = stream.position()
             if key in keys:
+                stream.set_position(end)
                 yield stream.read_slice(stream.read_var_len_int())
 
     def seek_to(self, record_position: int) -> int:
