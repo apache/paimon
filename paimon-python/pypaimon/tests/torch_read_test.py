@@ -25,7 +25,7 @@ import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pyarrow as pa
@@ -870,6 +870,28 @@ class TorchReadTest(unittest.TestCase):
         with self.assertRaisesRegex(MemoryError, 'descriptor_cache_max_bytes'):
             read.to_torch(splits, cache_blob_descriptors=True,
                           descriptor_cache_max_bytes=dataset.descriptor_cache_bytes - 1)
+
+    def test_native_cached_blob_parallelism(self):
+        from pypaimon.execution.native.read.torch_read import read_cached_blobs
+
+        for location, size, cpus, requested, expected in (
+                ('oss://bucket/table', 64, 2, None, 16),
+                ('oss://bucket/table', 128, 16, None, 64),
+                ('oss://bucket/table', 3, 2, None, 3),
+                ('oss://bucket/table', 64, 2, 1, 1),
+                ('oss://bucket/table', 64, 2, 32, 32),
+                ('oss://bucket/table', 128, 2, 128, 64),
+                ('file:///table', 64, 2, None, 1),
+                ('s3://bucket/table', 64, 2, None, 1)):
+            with self.subTest(location=location, size=size, cpus=cpus, requested=requested), \
+                    patch('os.sched_getaffinity', return_value=set(range(cpus)), create=True):
+                dataset = Mock(_blob_parallelism=requested)
+                table = dataset.table_read.table
+                table.location.return_value = location
+                io = table._native_table.return_value.file_io.return_value
+                refs = pa.nulls(size)
+                read_cached_blobs(dataset, refs)
+                io.read_blobs.assert_called_once_with(refs, parallelism=expected)
 
     def test_map_descriptor_cache_blob_only(self):
         table, _, _ = self._map_blob_source('default.test_map_descriptor_cache_blob_only')

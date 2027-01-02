@@ -23,6 +23,8 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 
+from pypaimon.common.read_support import auto_oss_blob_parallelism
+
 
 _MAX_IDLE_STREAMS = 64
 
@@ -125,12 +127,7 @@ class RangeReadSession:
         self._limit = _idle_limit(capacity)
         self.auto_oss = auto_oss
         if auto_oss:
-            # Overlap object-store latency without exceeding the reader budget.
-            try:
-                cpus = len(os.sched_getaffinity(0))
-            except (AttributeError, OSError):
-                cpus = os.cpu_count() or 1
-            capacity = min(capacity, 8 * max(1, cpus))
+            capacity = auto_oss_blob_parallelism(capacity)
         self.executor = ThreadPoolExecutor(max_workers=capacity)
         self._idle = OrderedDict()
         self.capacity = capacity

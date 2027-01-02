@@ -171,6 +171,11 @@ The dataset caches the projected scalar columns and BLOB locations at
 construction and reads payloads on demand. Row ID lookups still use the
 regular snapshot reader.
 
+For cached descriptors on OSS, native execution selects up to eight concurrent
+range reads per available CPU, capped at 64 and the batch size. This budget
+applies to each DataLoader worker independently. Set `blob_parallelism=1`
+to read ranges serially or choose a smaller limit for throttled storage.
+
 This option requires unfiltered Data Evolution splits with disjoint row IDs,
 one managed BLOB column and optional scalar columns.
 It rejects deletions, query authorization, limits and streaming reads.
