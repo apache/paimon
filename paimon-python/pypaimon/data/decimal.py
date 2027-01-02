@@ -441,7 +441,12 @@ class Decimal:
         ), f"'rhs' must be a decimal.Decimal, got {type(rhs).__name__}"
 
         with localcontext() as ctx:
-            ctx.prec = max(precision, 38)
+            # A terminating quotient may need more digits than the column before
+            # rounding to its scale. Use the same upper bound as BigDecimal.divide:
+            # each divisor digit can require up to log2(10) < 10/3 extra digits.
+            dividend_digits = len(lhs.as_tuple().digits)
+            divisor_digits = len(rhs.as_tuple().digits)
+            ctx.prec = max(precision, 38, dividend_digits + (10 * divisor_digits + 2) // 3)
             ctx.traps[Inexact] = True
 
             try:
