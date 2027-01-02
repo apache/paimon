@@ -1,0 +1,188 @@
+################################################################################
+#  Licensed to the Apache Software Foundation (ASF) under one
+#  or more contributor license agreements.  See the NOTICE file
+#  distributed with this work for additional information
+#  regarding copyright ownership.  The ASF licenses this file
+#  to you under the Apache License, Version 2.0 (the
+#  "License"); you may not use this file except in compliance
+#  with the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+# limitations under the License.
+################################################################################
+
+name: CI / Java and PyPaimon interoperability
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  JDK_VERSION: 8
+  MAVEN_OPTS: -Dmaven.wagon.httpconnectionManager.ttlSeconds=30 -Dmaven.wagon.http.retryHandler.requestSentEnabled=true
+
+jobs:
+  rust-backend:
+    name: Build PyPaimon with native bindings
+    runs-on: ubuntu-latest
+    container: rust:1.98.0-bookworm
+    timeout-minutes: 50
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '3'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: apache/paimon-rust
+          ref: fa0fdc8f7aa339bf679e4456147d64e7e3961459
+          persist-credentials: false
+      - name: Build an ABI3 wheel for the Python matrix
+        shell: bash
+        run: |
+          # The container user differs from the owner of the runner's checkout.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          apt-get update
+          apt-get install -y --no-install-recommends python3-venv python3-dev cmake clang pkg-config libssl-dev libclang-dev
+          python3 -m venv /tmp/packaging
+          source /tmp/packaging/bin/activate
+          python -m pip install 'maturin>=1.9.4,<2' tomli-w==1.2.0
+          python scripts/python_release_version.py --output target/pypaimon
+          maturin build --locked --strip --compatibility linux -m target/pypaimon/bindings/python/Cargo.toml -i python --out wheels
+          sha256sum wheels/*.whl
+          # Share the exact SDK sources used for this wheel with the Java test jobs.
+          tar -czf wheels/sdk.tar.gz paimon-python
+      - uses: actions/upload-artifact@v6
+        with:
+          name: rust-backend
+          path: wheels/
+          retention-days: 3
+          if-no-files-found: error
+
+  interoperability:
+    needs: rust-backend
+    name: ${{ (matrix.python-version == '3.6.15' || matrix.python-version == '3.7') && 'Legacy Python' || 'Java/Python interoperability' }} / Python ${{ matrix.python-version }}
+    env:
+      PYPAIMON_TEST_EXECUTION: ${{ (matrix.python-version == '3.6.15' || matrix.python-version == '3.7') && 'python' || 'native' }}
+      LEGACY_PYTHON: ${{ matrix.python-version == '3.6.15' || matrix.python-version == '3.7' }}
+      PYTEST_ADDOPTS: '--durations=20'
+      DAFT_RUNNER: 'native'
+    timeout-minutes: 90
+    runs-on: ubuntu-latest
+    container: "python:${{ matrix.python-version }}-slim"
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: [ '3.6.15', '3.7', '3.10', '3.11', '3.12', '3.13' ]
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: rust-backend
+          path: ${{ runner.temp }}/rust-backend
+      - name: Place PyPaimon next to the Java interoperability fixtures
+        run: tar -xzf "$RUNNER_TEMP/rust-backend/sdk.tar.gz"
+      - name: Select the native wheel for Python 3.10+
+        if: env.LEGACY_PYTHON != 'true'
+        shell: bash
+        run: |
+          wheel=( "$RUNNER_TEMP"/rust-backend/*.whl )
+          sha256sum "${wheel[0]}"
+          echo "PYPAIMON_WHEEL=${wheel[0]}" >> "$GITHUB_ENV"
+          echo "RUST_MIN_STACK=16777216" >> "$GITHUB_ENV"
+
+      - name: Set up JDK ${{ env.JDK_VERSION }}
+        uses: actions/setup-java@v5
+        with:
+          java-version: ${{ env.JDK_VERSION }}
+          distribution: 'zulu'
+
+      - name: Cache Maven dependencies
+        uses: actions/cache@v5
+        with:
+          path: ~/.m2/repository
+          key: ci-maven-python-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            ci-maven-python-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install system dependencies
+        shell: bash
+        run: |
+          if [[ "${{ matrix.python-version }}" == "3.6.15" ]]; then
+            # The Python 3.6 image uses EOL Debian Bullseye.
+            sed -i '/security.debian.org\/debian-security/d' /etc/apt/sources.list
+            sed -i 's|deb.debian.org/debian|archive.debian.org/debian|g' /etc/apt/sources.list
+            echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99archive
+          fi
+          apt-get update && apt-get install -y \
+            build-essential \
+            git \
+            curl \
+            pkg-config \
+            libssl-dev \
+            libclang-dev \
+            && apt-get clean \
+            && rm -rf /var/lib/apt/lists/*
+
+      - name: Set up Maven
+        shell: bash
+        env:
+          MAVEN_VERSION: '3.8.8'
+        run: |
+          maven_archive="${RUNNER_TEMP}/apache-maven-${MAVEN_VERSION}-bin.tar.gz"
+          # Central can return transient 404s even for an existing release.
+          curl --fail --location --retry 3 --retry-all-errors --retry-delay 2 \
+            --output "$maven_archive" \
+            "https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/${MAVEN_VERSION}/apache-maven-${MAVEN_VERSION}-bin.tar.gz" \
+            || curl --fail --location --retry 3 --retry-all-errors --retry-delay 2 \
+              --output "$maven_archive" \
+              "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz"
+          tar -xzf "$maven_archive" -C "$RUNNER_TEMP"
+          echo "${RUNNER_TEMP}/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+
+      - name: Build Java
+        run: |
+          mvn -T 2C -B -ntp install -DskipTests \
+            -pl "$MODULES" -am
+        env:
+          MODULES: paimon-core,paimon-lance,paimon-vortex/paimon-vortex-format,paimon-full-text,paimon-lumina,paimon-vector
+
+      - name: Install Python dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          if python -c "import sys; sys.exit(0 if sys.version_info < (3, 8) else 1)"; then
+            # Old pip has no --group; read the same TOML with the compatibility bridge.
+            python -m pip install tomli
+            python paimon-python/dev/install.py legacy
+          else
+            python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+            dependency_group=dev
+            if [[ "${{ matrix.python-version }}" == "3.10" ]]; then
+              dependency_group=torch
+            fi
+            python -m pip install "$PYPAIMON_WHEEL" --group "./paimon-python/pyproject.toml:${dependency_group}"
+          fi
+          python -m pip check
+
+      - name: Check the Java REST definitions and compatibility fixtures
+        if: matrix.python-version == '3.11'
+        working-directory: paimon-python
+        run: |
+          python -m pytest -q \
+            pypaimon/tests/manifest/manifest_block_index_test.py \
+            pypaimon/tests/rest/dlf_signer_test.py \
+            pypaimon/tests/rest/rest_api_coverage_test.py
+
+      - name: Run Java/Python interoperability tests
+        run: bash paimon-python/dev/lint-python.sh -i mixed
