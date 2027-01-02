@@ -43,7 +43,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: apache/paimon-rust
-          ref: fa12df6795c9d50842c2e4ac84544ea9f11ca153  # paimon-rust #2123
+          ref: ea1d4b4dcf2a8da0c1df1ff187b378e95d035697  # paimon-rust #2123
           persist-credentials: false
       - name: Build an ABI3 wheel for the Python matrix
         shell: bash

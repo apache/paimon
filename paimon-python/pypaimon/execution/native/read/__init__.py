@@ -17,6 +17,7 @@
 
 """Native read operations used by the shared PyPaimon read API."""
 
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Optional, Tuple, TYPE_CHECKING, Union
 
@@ -53,7 +54,7 @@ class _ScanContext:
     limit: Optional[int]
     update_read: bool
 
-    def __call__(self, ranges=None, result=None, shuffle=None, shard=None, row_slice=None):
+    def __call__(self, ranges=None):
         builder = new_read_builder(self.table, predicate=self.predicate, limit=self.limit, update_read=self.update_read)
         if self.read_type is not None:
             builder.with_read_type(self.read_type)
@@ -64,16 +65,7 @@ class _ScanContext:
         # Internal point lookups also support row-tracked append tables.
         if ranges is not None:
             builder.with_row_ranges(ranges)
-        scan = builder.new_scan(context=self, balanced_shards=True)
-        if result is not None:
-            scan.with_global_index_result(result)
-        if shuffle is not None:
-            scan.with_chunk_shuffle(*shuffle)
-        if shard is not None:
-            scan.with_shard(*shard[:2], balanced=shard[2])
-        if row_slice is not None:
-            scan.with_row_position_slice(*row_slice)
-        return scan
+        return builder.new_scan(context=self, balanced_shards=True)
 
     def index_result(self, result):
         from pypaimon.execution.native.read.search_result import to_native_index_result
@@ -89,7 +81,7 @@ class NativeReadBuilder(ReadBuilder):
     def with_filter(self, predicate):
         # Ray can send an already translated SDK filter for a self-MERGE.
         if self._update_read and isinstance(predicate, dict):
-            self._predicate = predicate
+            self._predicate = deepcopy(predicate)
             return self
         return super().with_filter(predicate)
 

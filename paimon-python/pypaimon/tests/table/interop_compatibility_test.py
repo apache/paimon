@@ -26,11 +26,10 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.tests.commit_utils import is_native_writer, message_files
-from pypaimon.tests.split_utils import mock_native_split
 from pypaimon.execution.python.schema.map_shared_shredding import is_shared_shredding
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.tests.split_utils import observe_reads
-from pypaimon.execution.native import read as native_read_api
+from pypaimon.execution.native.read import split_adapter
 from pypaimon.execution.native.runtime import native_runtime_available
 
 
@@ -158,7 +157,7 @@ def test_orc_native_read_propagates_errors(tmp_path, kind):
     from pypaimon_rust import ForkSafetyError
 
     table = _table(tmp_path, 'default', **{'file.format': 'orc'})
-    split = mock_native_split('data.orc')
+    split = object()
     error = OSError('native read failed')
     if kind != 'ordinary':
         fork = ForkSafetyError('Native runtime cannot be reused after fork')
@@ -168,7 +167,7 @@ def test_orc_native_read_propagates_errors(tmp_path, kind):
             error.__cause__ = fork
         else:
             error.__context__ = fork
-    with patch.object(native_read_api, 'read_split', side_effect=error) as native:
+    with patch.object(split_adapter, '_adapt_split', side_effect=error) as native:
         read = table.new_read_builder().new_read()
         if kind == 'ordinary':
             with pytest.raises(OSError, match='native read failed'):

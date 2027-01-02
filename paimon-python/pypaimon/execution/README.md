@@ -671,8 +671,11 @@ index rows to Rust, avoiding a round trip through a version 14 message body.
 The batch scan forwards `plan(all_files=True)` to the selected backend for
 that call only. Ordinary reads on the same scan keep their projection.
 Each backend obtains the authorization for its own scan. Both readers expose
-`to_iterator(splits)`, `to_arrow(splits, parallelism=None, blob_parallelism=None)`
-and `to_arrow_batch_reader(splits, blob_parallelism=None, parallelism=None)`.
+`to_iterator(splits)`, `to_arrow(splits)` and `to_arrow_batch_reader(splits)`.
+Both Arrow methods accept `parallelism` and `blob_parallelism` as keyword arguments.
+Worker factories rebuild the native scan or reader from the captured request.
+The SDK restores scan selectors and binds the framework methods supplied by
+each PyPaimon reader context.
 Restoring or closing either stream scan invalidates any
 in-flight plan. A closed scan cannot be reopened.
 

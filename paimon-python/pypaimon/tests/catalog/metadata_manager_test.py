@@ -116,15 +116,19 @@ def test_default_reader_does_not_serialize_a_full_projection(table):
     from pypaimon.schema.data_types import DataField
     read = table.new_read_builder()
     with patch.object(DataField, 'to_dict', side_effect=AssertionError('serialized full projection')):
-        assert read.new_read().to_arrow(read.new_scan().plan()).to_pylist() == [{"id": 1}]
+        reader = read.new_read()
+        assert reader._read_options.read_type is None
+        assert reader.to_arrow(read.new_scan().plan()).to_pylist() == [{"id": 1}]
         stream = table.new_stream_read_builder()
         scan = stream.new_streaming_scan()
         try:
             assert stream.new_read().to_arrow(scan.plan()).to_pylist() == [{"id": 1}]
         finally:
             scan.close()
-    read.with_read_type(list(table.fields))
-    assert read.new_read().to_arrow(read.new_scan().plan()).to_pylist() == [{"id": 1}]
+    read.with_read_type(table.fields)
+    reader = read.new_read()
+    assert reader._read_options.read_type == table.fields
+    assert reader.to_arrow(read.new_scan().plan()).to_pylist() == [{"id": 1}]
 
 
 def test_native_plan_and_split_list_go_straight_to_rust(table):
@@ -134,7 +138,7 @@ def test_native_plan_and_split_list_go_straight_to_rust(table):
     plan = builder.new_scan().plan()
     splits = plan.splits()[:1]
     reader = builder.new_read()
-    with patch.object(type(view), 'read_split', side_effect=AssertionError('adapted a native split')):
+    with patch.object(view._read, 'read_split', side_effect=AssertionError('adapted a native split')):
         for source in (plan, splits, tuple(splits), iter(splits)):
             assert reader.to_arrow(source).to_pydict() == {"identifier": [1]}
         assert reader.to_pandas(splits).to_dict('list') == {"identifier": [1]}
@@ -151,13 +155,13 @@ def test_native_reader_and_row_id_index_only_convert_selected_split(tmp_path):
     split, = builder.new_scan().plan().splits()
     selected = IndexedSplit(split, [Range(1, 1)])
     reader = builder.new_read()
-    with patch.object(table, 'read_split', wraps=table.read_split) as adapt:
+    with patch.object(table._read, 'read_split', wraps=table._read.read_split) as adapt:
         assert reader.to_arrow(iter([split, selected]))['id'].to_pylist() == [1, 2, 3, 2]
-        adapt.assert_called_once_with(selected)
+        adapt.assert_called_once_with(table, selected)
         adapt.reset_mock()
         index = table._row_id_index(iter([selected]))
         assert 1 in index and 0 not in index and 2 not in index
-        adapt.assert_called_once_with(selected)
+        adapt.assert_called_once_with(table, selected)
 
 
 def test_split_preserves_readable_key_stats(tmp_path):

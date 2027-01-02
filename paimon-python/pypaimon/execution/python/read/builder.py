@@ -24,10 +24,13 @@ from pypaimon.execution.python.read.split_adapter import read_split as adapt_spl
 from pypaimon.execution.python.read.table_read import PythonReader, PythonTableRead
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 
-reader_type = PythonReader
 schema_for_fields = ReadBuilder.schema_for_fields
 torch = PythonTableRead
 blob_as_descriptor = True
+
+
+def reader_type(table, predicate, read_type, *args, **kwargs):
+    return PythonReader(table, predicate, table.fields if read_type is None else read_type, *args, **kwargs)
 
 
 class PythonReadBuilder(ReadBuilder):

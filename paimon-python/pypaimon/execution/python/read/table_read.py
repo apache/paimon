@@ -1200,8 +1200,9 @@ class PythonReader(ReadOptions, TorchReadMixin, source.TableRead):
     def to_arrow_batch_reader(
             self,
             splits: Union[ScanPlan, List[PlannedSplit]],
-            blob_parallelism: Optional[int] = None,
-            parallelism: Optional[int] = None) -> pyarrow.ipc.RecordBatchReader:
+            *,
+            parallelism: Optional[int] = None,
+            blob_parallelism: Optional[int] = None) -> pyarrow.ipc.RecordBatchReader:
         """Stream Arrow batches in readiness order, with optional concurrency limits."""
         return self._execution._arrow_reader(splits, parallelism, blob_parallelism, managed=False)
 
@@ -1212,6 +1213,7 @@ class PythonReader(ReadOptions, TorchReadMixin, source.TableRead):
     def to_arrow(
         self,
         splits: Union[ScanPlan, List[PlannedSplit]],
+        *,
         parallelism: Optional[int] = None,
         blob_parallelism: Optional[int] = None,
     ) -> pyarrow.Table:

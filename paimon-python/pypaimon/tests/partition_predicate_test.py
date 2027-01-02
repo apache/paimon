@@ -480,12 +480,14 @@ class ReadBuilderPartitionFilterTest(unittest.TestCase):
         predicates = PredicateBuilder(TABLE_FIELDS)
         selector = predicates.equal('region', 'us-east-1')
         builder.with_partition_filter(selector)
+        captured = builder._partition_filter
+        self.assertIsNot(captured, selector)
         for invalid in [predicates.equal('name', 'x'),
                         predicates.and_predicates([selector, predicates.equal('name', 'x')]),
                         predicates.or_predicates([selector, predicates.equal('name', 'x')])]:
             with self.assertRaisesRegex(ValueError, 'only partition keys'):
                 builder.with_partition_filter(invalid)
-            self.assertIs(builder._partition_filter, selector)
+            self.assertIs(builder._partition_filter, captured)
         self.assertIs(builder.with_partition_filter(None), builder)
         self.assertIsNone(builder._partition_filter)
         unpartitioned = ReadBuilder(SimpleNamespace(partition_keys=[]))

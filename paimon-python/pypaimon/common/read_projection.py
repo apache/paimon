@@ -94,8 +94,16 @@ def bind_read_type(table, fields, projection):
     if projection is None:
         return sources, OutputProjection(columns, named=True)
     # Resolve only the root by field ID. Nested names and MAP keys are literal.
-    roots = {alias: path[0] for alias, path in columns}
-    bound = [(alias, [roots.get(root, root), *tail]) for alias, (root, *tail) in projection.columns]
+    roots = {}
+    for alias, (name,) in columns:
+        if roots.setdefault(alias, name) != name:
+            roots[alias] = None
+    bound = []
+    for alias, (root, *tail) in projection.columns:
+        name = roots.get(root, root)
+        if name is None:
+            raise ValueError("Ambiguous source field %r in output projection" % root)
+        bound.append((alias, [name, *tail]))
     return sources, projection._replace(columns=bound)
 
 

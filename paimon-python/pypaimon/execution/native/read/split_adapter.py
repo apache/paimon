@@ -32,7 +32,15 @@ def read_split(table, split):
     """Return a native Split with all selectors applied in the table's coordinates."""
     if is_native_split(split):
         return split
+    try:
+        return _adapt_split(table, split)
+    except Exception as error:
+        from pypaimon.execution.native.runtime import propagate_fork_safety_error
+        propagate_fork_safety_error(error)
+        raise
 
+
+def _adapt_split(table, split):
     from pypaimon.table.source.indexed_split import split_selections
     from pypaimon.table.source.sliced_split import SlicedSplit
     base, selectors = split_selections(split)

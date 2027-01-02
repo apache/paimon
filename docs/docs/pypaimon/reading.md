@@ -119,6 +119,7 @@ for batch in table_read.to_arrow_batch_reader(splits):
 
 With native execution, `to_arrow()` preserves the supplied split order.
 `to_arrow_batch_reader()` returns batches as they become available.
+Pass `parallelism` and `blob_parallelism` as keyword arguments to either method.
 The `parallelism` argument overrides the `read.parallelism` table option.
 
 ### Read Python Iterator

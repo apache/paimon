@@ -79,6 +79,75 @@ def test_renamed_field_binds_before_output_projection(tmp_path, native, streamin
             scan.close()
 
 
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("method", ["is_in", "is_not_in"])
+def test_filter_captures_membership_before_worker_handoff(tmp_path, native, method):
+    table = _table(tmp_path, native, partition_keys=['id'])
+    builder = table.new_read_builder()
+    ids = [1, 2]
+    predicate = getattr(builder.new_predicate_builder(), method)('id', ids)
+    builder.with_filter(predicate)
+    scan, reader = builder.new_scan(), builder.new_read()
+    ids[:] = [3]
+    predicate.literals[:] = [3]
+    worker_scan, worker_read = pickle.loads(pickle.dumps((scan, reader)))
+    expected = [1, 2] if method == 'is_in' else [3]
+    for source in (scan, worker_scan):
+        plan = source.plan()
+        for read in (reader, worker_read):
+            assert sorted(read.to_arrow(plan)['id'].to_pylist()) == expected
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_explicit_projection_rejects_ambiguous_source_names(tmp_path, native):
+    from dataclasses import replace
+    from pypaimon.common.read_projection import OutputProjection
+
+    table = _table(tmp_path, native, extra_column=True)
+    builder = table.new_read_builder()
+    left, right = (replace(field, name="same") for field in table.fields)
+    projection = OutputProjection([("x", ["same"])], named=True)
+    with pytest.raises(ValueError, match="Ambiguous.*same"):
+        builder.with_read_type([left, right], projection)
+    builder.with_read_type([left, left], projection)
+    assert builder.new_read().to_arrow(builder.new_scan().plan()).to_pydict() == {"x": [1, 2, 3]}
+    builder.with_read_type([left, right])
+    result = builder.new_read().to_arrow(builder.new_scan().plan())
+    assert result.column_names == ["same", "same"]
+    assert [column.to_pylist() for column in result.columns] == [[1, 2, 3], [41, 42, 43]]
+
+
+def test_native_worker_registers_read_types_in_fresh_interpreter(tmp_path):
+    import subprocess
+    import sys
+
+    builder = _table(tmp_path, True).new_read_builder()
+    payload = pickle.dumps((builder.new_scan(), builder.new_read()))
+    subprocess.run([sys.executable, '-c', """
+import pickle
+import sys
+import pypaimon_rust as sdk
+from pypaimon.table import source
+scan, reader = pickle.loads(sys.stdin.buffer.read())
+assert isinstance(scan, source.TableScan) and type(scan) is sdk.TableScan
+assert isinstance(reader, source.TableRead) and type(reader) is sdk.TableRead
+assert reader.to_torch.__self__ is reader and reader.to_ray.__self__ is reader
+assert reader.to_arrow(scan.plan()).to_pydict() == {'id': [1, 2, 3]}
+"""], input=payload, check=True, timeout=60)
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_arrow_concurrency_is_keyword_only(tmp_path, native):
+    builder = _table(tmp_path, native).new_read_builder()
+    reader, plan = builder.new_read(), builder.new_scan().plan()
+    for method in (reader.to_arrow, reader.to_arrow_batch_reader):
+        with pytest.raises(TypeError):
+            method(plan, 2)
+    expected = reader.to_arrow(plan, parallelism=2, blob_parallelism=1)
+    with reader.to_arrow_batch_reader(plan, parallelism=2, blob_parallelism=1) as batches:
+        assert batches.read_all().equals(expected)
+
+
 def test_native_read_and_scan_reuse_sdk_handles(tmp_path):
     import pypaimon_rust as sdk
     builder = _table(tmp_path, native=True).new_read_builder()
@@ -113,8 +182,11 @@ def test_native_worker_captures_planning_inputs_without_the_builder(tmp_path):
             to_ray.assert_called_once_with(read, plan, concurrency=2)
 
     standalone = table._native_table().new_read_builder().new_read()
-    assert not hasattr(standalone, 'to_torch')
-    assert not hasattr(standalone, 'to_ray')
+    for method in ('to_torch', 'to_ray'):
+        assert method in dir(reader)
+        assert method not in dir(standalone)
+        assert not hasattr(standalone, method)
+        assert not hasattr(sdk.TableRead, method)
 
 
 @pytest.mark.parametrize("balanced,counts", [(True, [1, 2]), (False, [0, 3])])
@@ -156,17 +228,20 @@ def table(tmp_path):
     return _table(tmp_path, native=False)
 
 
-def _table(tmp_path, native, options=None, primary_keys=None):
+def _table(tmp_path, native, options=None, primary_keys=None, partition_keys=None, extra_column=False):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
+    data = pa.table({'id': pa.array([1, 2, 3], type=pa.int32())})
+    if extra_column or partition_keys:
+        data = data.append_column('v', pa.array([41, 42, 43]))
     schema = Schema.from_pyarrow_schema(
-        pa.schema([('id', pa.int32())]), options=options, primary_keys=primary_keys)
+        data.schema, options=options, primary_keys=primary_keys, partition_keys=partition_keys)
     catalog.create_table('default.protocol', schema, False)
     table = catalog.get_table('default.protocol')
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
-        writer.write_arrow(pa.table({'id': pa.array([1, 2, 3], type=pa.int32())}))
+        writer.write_arrow(data)
         commit.commit(writer.prepare_commit())
     finally:
         writer.close()

@@ -36,7 +36,7 @@ class ReadOptions:
 
     table: "Table"
     predicate: Optional["Predicate"]
-    read_type: List["DataField"]
+    read_type: Optional[List["DataField"]]
     include_row_kind: bool = False
     output_projection: Optional["OutputProjection"] = None
     limit: Optional[int] = None
