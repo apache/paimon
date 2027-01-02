@@ -267,6 +267,34 @@ class CliTableTest(unittest.TestCase):
 
         self.assertEqual([{'id': 1}], json.loads(output))
 
+    def test_full_text_search_json_results(self):
+        from pypaimon.globalindex.global_index_result import GlobalIndexResult
+        from pypaimon.execution.common.search_builders import FullTextSearchBuilderImpl
+        from pypaimon.utils.range import Range
+
+        identifier = 'test_db.search_json'
+        schema = Schema.from_pyarrow_schema(pa.schema([('id', pa.int64()), ('content', pa.string())]))
+        schema.options.update({
+            'bucket': '-1', 'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
+        })
+        self.catalog.create_table(identifier, schema, False)
+        self._append_table_row(identifier, id=9007199254740993, content='paimon one')
+        self._append_table_row(identifier, id=pa.scalar(None, pa.int64()), content='paimon two')
+        last_id = self.catalog.get_table(identifier).snapshot_manager().get_latest_snapshot().next_row_id - 1
+
+        def search(result, output_format='json'):
+            with patch.object(FullTextSearchBuilderImpl, 'execute_local', return_value=result):
+                return self._run_table_command_success(
+                    'full-text-search', identifier, '--column', 'content', '--query', 'paimon',
+                    '--select', 'id', '--format', output_format)
+
+        with self.subTest('nullable bigint'):
+            output = search(GlobalIndexResult.from_range(Range(last_id - 1, last_id)))
+            self.assertCountEqual([{'id': 9007199254740993}, {'id': None}], json.loads(output))
+        with self.subTest('no matches'):
+            self.assertEqual([], json.loads(search(GlobalIndexResult.create_empty())))
+            self.assertEqual('No matching rows found.', search(GlobalIndexResult.create_empty(), 'table').strip())
+
     def _append_table_row(self, identifier, **values):
         builder = self.catalog.get_table(identifier).new_batch_write_builder()
         writer = builder.new_write()
