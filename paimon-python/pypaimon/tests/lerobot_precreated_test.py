@@ -205,7 +205,7 @@ def test_misdirected_companions_do_not_modify_either_group(tmp_path, components,
         elif entrypoint == "append":
             conn.append_to_lerobot("empty", uri)
         else:
-            conn.recover_lerobot_append("empty")
+            aggregate._recover_incomplete_append(conn, "empty")
     for name, (schema, data) in before.items():
         table = conn.get_table(name).raw_table
         assert table.table_schema == schema
@@ -239,7 +239,7 @@ def test_initialized_group_accepts_renamed_companions(tmp_path, component, entry
     elif entrypoint == "append":
         conn.append_to_lerobot("reference", uri)
     else:
-        assert conn.recover_lerobot_append("reference") == []
+        assert aggregate._recover_incomplete_append(conn, "reference") == []
     assert rows(conn, "reference_frames").num_rows == (5 if entrypoint == "recover" else 10)
 
 
@@ -263,7 +263,7 @@ def test_untracked_companion_is_rejected_before_writing(tmp_path, component, tra
         elif entrypoint == "append":
             conn.append_to_lerobot("empty", uri)
         else:
-            conn.recover_lerobot_append("empty")
+            aggregate._recover_incomplete_append(conn, "empty")
     for key, original in before.items():
         table = conn.catalog.get_table("default.empty_" + key)
         assert table.table_schema == original
@@ -286,7 +286,7 @@ def test_row_tracked_append_only_companions_accept_later_appends(tmp_path):
     for component, count in (("episodes", 4), ("datasets", 2)):
         table = conn.catalog.get_table("default.empty_" + component)
         assert _read_arrow(table).num_rows == count
-    assert conn.recover_lerobot_append("empty") == []
+    assert aggregate._recover_incomplete_append(conn, "empty") == []
 
 
 def test_frame_row_tracking_is_checked_before_writing(tmp_path):
@@ -362,12 +362,12 @@ def test_first_import_commit_failure_can_be_recovered_and_retried(tmp_path, fail
             conn.load_from_lerobot("empty", uri, append=True, parallelism=parallelism)
     if manual:
         assert rows(conn, "empty_frames").num_rows == 5
-        with pytest.raises(ValueError, match="call recover_lerobot_append"):
-            conn.load_from_lerobot("empty", uri, append=True, parallelism=parallelism)
-        assert "frames" in conn.recover_lerobot_append("empty")
-    for name in ("frames", "episodes", "datasets"):
-        assert rows(conn, "empty_" + name).num_rows == 0
-    assert conn.recover_lerobot_append("empty") == []
+        with pytest.raises(ValueError, match="incomplete frames"):
+            conn.load_from_lerobot("empty", uri, append=True, dry_run=True)
+        assert rows(conn, "empty_frames").num_rows == 5
+    else:
+        for name in ("frames", "episodes", "datasets"):
+            assert rows(conn, "empty_" + name).num_rows == 0
     conn.load_from_lerobot("empty", uri, append=True, parallelism=parallelism)
     assert rows(conn, "empty_frames").num_rows == 5
     assert rows(conn, "empty_episodes").num_rows == 2
@@ -393,7 +393,7 @@ def test_lost_dataset_commit_response_preserves_published_first_import(tmp_path)
     with patch.object(aggregate, "_append_arrow", lose_response):
         with pytest.raises(OSError, match="injected lost Dataset response"):
             conn.load_from_lerobot("empty", uri, append=True)
-    assert conn.recover_lerobot_append("empty") == []
+    assert aggregate._recover_incomplete_append(conn, "empty") == []
     assert rows(conn, "empty_frames").num_rows == 5
     assert rows(conn, "empty_episodes").num_rows == 2
     assert_dataset_uuids(conn, "empty", 1)
@@ -456,14 +456,14 @@ def test_initial_recovery_fences_delayed_dataset_commit(tmp_path, rest_client, a
                 "fence-rejected": (5, 2, 0), "fence-lost-response": (5, 2, 0),
                 "rollback-failed": (0, 2, 0)}
     assert actual == expected[outcome]
-    conn.recover_lerobot_append("empty")
+    aggregate._recover_incomplete_append(conn, "empty")
     # The server must reject a request still carrying the pre-recovery UUID.
     assert all(not original(*request) for request in pending)
     if not outcome.startswith("published"):
         conn.load_from_lerobot("empty", uri, append=True)
     for name, count in (("frames", 5), ("episodes", 2), ("datasets", 1)):
         assert _read_arrow(conn.catalog.get_table(conn._identifier("empty_" + name))).num_rows == count
-    assert conn.recover_lerobot_append("empty") == []
+    assert aggregate._recover_incomplete_append(conn, "empty") == []
 
 
 @pytest.mark.parametrize("published", [False, True])
@@ -481,7 +481,7 @@ def test_dataset_baseline_failure_can_be_retried(tmp_path, published):
     with patch.object(aggregate, "_append_arrow", fail_baseline):
         with pytest.raises(OSError, match="injected Dataset baseline failure"):
             conn.load_from_lerobot("empty", uri, append=True)
-    assert conn.recover_lerobot_append("empty") == []
+    assert aggregate._recover_incomplete_append(conn, "empty") == []
     for name in ("frames", "episodes", "datasets"):
         assert rows(conn, "empty_" + name).num_rows == 0
     conn.load_from_lerobot("empty", uri, append=True)
@@ -504,7 +504,7 @@ def test_first_import_lost_component_response_can_be_recovered(tmp_path, compone
     with patch.object(aggregate, "_commit_messages", lose_response):
         with pytest.raises(OSError, match="injected lost component response"):
             conn.load_from_lerobot("empty", uri, append=True)
-    assert conn.recover_lerobot_append("empty") == []
+    assert aggregate._recover_incomplete_append(conn, "empty") == []
     for name in ("frames", "episodes", "datasets"):
         assert rows(conn, "empty_" + name).num_rows == 0
     conn.load_from_lerobot("empty", uri, append=True)
@@ -531,7 +531,7 @@ def test_initial_recovery_rejects_expired_boundary(tmp_path):
     table.file_io.delete(table.snapshot_manager().get_snapshot_path(boundary["id"]))
     before = rows(conn, "empty_frames")
     with pytest.raises(RuntimeError, match="initial import boundary"):
-        conn.recover_lerobot_append("empty")
+        aggregate._recover_incomplete_append(conn, "empty")
     assert rows(conn, "empty_frames").equals(before)
 
 
@@ -543,7 +543,6 @@ def test_nonempty_components_without_datasets_are_rejected(tmp_path, component):
     with pytest.raises(ValueError, match="incomplete " + component) as error:
         conn.load_from_lerobot("empty", uri, append=True)
     assert "inspect existing data manually" in str(error.value)
-    assert "recover_lerobot_append" not in str(error.value)
     for name, original in before.items():
         assert rows(conn, "empty_" + name).equals(original)
 
@@ -556,9 +555,8 @@ def test_initial_recovery_preserves_independent_writes(tmp_path, component):
     with pytest.raises(ValueError, match="incomplete " + component) as error:
         conn.load_from_lerobot("empty", uri, append=True)
     assert "inspect existing data manually" in str(error.value)
-    assert "recover_lerobot_append" not in str(error.value)
     with pytest.raises(RuntimeError, match="initial import boundary"):
-        conn.recover_lerobot_append("empty")
+        aggregate._recover_incomplete_append(conn, "empty")
     for name, original in before.items():
         assert rows(conn, "empty_" + name).equals(original)
 
@@ -576,7 +574,7 @@ def test_initial_recovery_preserves_data_after_dataset_truncate(tmp_path, empty_
     snapshots = {name: conn.get_table(name).raw_table.snapshot_manager().get_latest_snapshot().id
                  for name in names}
     with pytest.raises(RuntimeError, match="initial import boundary"):
-        conn.recover_lerobot_append("empty")
+        aggregate._recover_incomplete_append(conn, "empty")
     for name in names:
         assert rows(conn, name).equals(before[name])
         assert conn.get_table(name).raw_table.snapshot_manager().get_latest_snapshot().id == snapshots[name]
@@ -598,7 +596,7 @@ def test_initial_recovery_preserves_data_after_dataset_recreation(tmp_path, empt
     snapshots = {name: conn.get_table(name).raw_table.snapshot_manager().get_latest_snapshot().id
                  for name in names}
     with pytest.raises(RuntimeError, match="initial import boundary"):
-        conn.recover_lerobot_append("empty")
+        aggregate._recover_incomplete_append(conn, "empty")
     for name in names:
         assert rows(conn, name).equals(before[name])
         assert conn.get_table(name).raw_table.snapshot_manager().get_latest_snapshot().id == snapshots[name]
@@ -627,7 +625,7 @@ def test_initial_recovery_validates_all_components_before_rollback(tmp_path, com
     with pytest.raises(ValueError, match="inspect existing data manually"):
         conn.load_from_lerobot("empty", uri, append=True)
     with pytest.raises(RuntimeError, match="initial import boundary"):
-        conn.recover_lerobot_append("empty")
+        aggregate._recover_incomplete_append(conn, "empty")
     for name, original in before.items():
         assert rows(conn, "empty_" + name).equals(original)
 

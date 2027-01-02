@@ -978,7 +978,7 @@ def test_append_recovers_after_episode_commit_failure(setup, manual_recovery):
         assert rows(conn, "robot_frames").num_rows == 10
         with pytest.raises(ValueError, match="incomplete frames"):
             conn.append_to_lerobot("robot", sources[1])
-        assert conn.recover_lerobot_append("robot") == ["frames"]
+        assert aggregate._recover_incomplete_append(conn, "robot") == ["frames"]
     assert rows(conn, "robot_frames").num_rows == 5
     assert rows(conn, "robot_episodes").num_rows == 2
     assert rows(conn, "robot_datasets").num_rows == 1
@@ -3378,7 +3378,7 @@ def test_failed_widening_append_preserves_training_read_and_shape(setup, operati
     with patch.object(aggregate, operation, side_effect=RuntimeError("injected append failure")):
         with pytest.raises(RuntimeError, match="injected append failure"):
             conn.append_to_lerobot("merged", wide)
-    assert not conn.recover_lerobot_append("merged")
+    assert not aggregate._recover_incomplete_append(conn, "merged")
     assert_dataset_uuids(conn, "merged", 1)
     frames = conn.get_table("merged_frames")
     field = _target_schema(frames.raw_table).field("joints")

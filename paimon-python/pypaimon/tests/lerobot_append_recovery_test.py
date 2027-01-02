@@ -70,7 +70,7 @@ def test_lost_publication_response(tmp_path, rest_client, published):
         recorded = state["snapshots"]
         for name in ("frames", "episodes"):
             assert recorded[name] == recovery._identity(recovery._latest(tables[name]))
-    conn.recover_lerobot_append("robot")
+    aggregate._recover_incomplete_append(conn, "robot")
     if not published:
         assert not recovery._state(recovery._latest(tables["datasets"]))
         for name in ("frames", "episodes"):
@@ -102,7 +102,7 @@ def test_retry_after_second_rollback_fails(tmp_path, rest_client, legacy):
         return rollback(table, target)
 
     with patch.object(cls, "rollback_to", fail_second), pytest.raises(TimeoutError, match="second rollback"):
-        conn.recover_lerobot_append("robot")
+        aggregate._recover_incomplete_append(conn, "robot")
     assert rows(conn, "robot_frames").num_rows == 5
     assert rows(conn, "robot_episodes").num_rows == 4
     conn = MultimodalConnection(rest_client.catalog_loader().load())
@@ -143,7 +143,7 @@ def test_delayed_rest_commit(tmp_path, rest_client, component, wins):
             with pytest.raises(RuntimeError, match="committed during recovery"):
                 conn.append_to_lerobot("robot", incoming)
         else:
-            conn.recover_lerobot_append("robot")
+            aggregate._recover_incomplete_append(conn, "robot")
     # Even a duplicate request against a restored UUID must lose.
     assert not original(*delayed[0])
     published = wins and component == "datasets"
@@ -167,7 +167,7 @@ def test_old_user_tags_and_expired_publication(tmp_path, rest_client):
     published = recovery._latest(table)
     recovery._record(table, {}, recovery._latest(table))
     table.file_io.delete(table.snapshot_manager().get_snapshot_path(published.id), recursive=False)
-    assert conn.recover_lerobot_append("robot") == []
+    assert aggregate._recover_incomplete_append(conn, "robot") == []
     conn.append_to_lerobot("robot", incoming)
     for name, table in tables.items():
         assert table.tag_manager().get(shared).id == snapshots[name]
@@ -187,7 +187,7 @@ def test_recovery_preserves_independent_changes(tmp_path, rest_client, independe
     with pytest.raises(RuntimeError, match="tagged|independent"):
         conn.append_to_lerobot("robot", incoming)
     with pytest.raises(RuntimeError, match="tagged|independent"):
-        conn.recover_lerobot_append("robot")
+        aggregate._recover_incomplete_append(conn, "robot")
     assert rows(conn, "robot_frames").num_rows == 12
     assert rows(conn, "robot_episodes").num_rows == 4
     if independent == "tag":
@@ -231,10 +231,10 @@ def test_failed_recovery_fence_keeps_data(tmp_path, rest_client, committed):
         raise TimeoutError("lost recovery response")
 
     with patch.object(type(conn.catalog), "commit_snapshot", fail), pytest.raises(RuntimeError, match="Commit failed"):
-        conn.recover_lerobot_append("robot")
+        aggregate._recover_incomplete_append(conn, "robot")
     assert rows(conn, "robot_frames").num_rows == 12
     assert rows(conn, "robot_episodes").num_rows == 4
-    assert conn.recover_lerobot_append("robot") == ["frames", "episodes"]
+    assert aggregate._recover_incomplete_append(conn, "robot") == ["frames", "episodes"]
     assert rows(conn, "robot_frames").num_rows == 5
     assert rows(conn, "robot_episodes").num_rows == 2
 
@@ -276,7 +276,7 @@ def test_preserve_legacy_frames_only(tmp_path, rest_client):
     with pytest.raises(ValueError, match="incomplete frames"):
         conn.append_to_lerobot("robot", incoming)
     with pytest.raises(RuntimeError, match="original PyPaimon version"):
-        conn.recover_lerobot_append("robot")
+        aggregate._recover_incomplete_append(conn, "robot")
     assert rows(conn, "robot_frames").num_rows == 12
     assert rows(conn, "robot_episodes").num_rows == 2
     assert before == {name: recovery._identity(recovery._latest(table)) for name, table in tables.items()}
@@ -296,7 +296,7 @@ def test_expired_independent_commit_blocks_rollback(tmp_path, rest_client):
     recovery._record(frames, recovery._written(state, 2), independent)
     frames.file_io.delete(frames.snapshot_manager().get_snapshot_path(independent.id), recursive=False)
     with pytest.raises(RuntimeError, match="independent frames"):
-        conn.recover_lerobot_append("robot")
+        aggregate._recover_incomplete_append(conn, "robot")
     assert rows(conn, "robot_frames").num_rows == 12
     assert rows(conn, "robot_episodes").num_rows == 4
 
@@ -316,10 +316,10 @@ def test_pending_without_commit_steps_requires_full_history(tmp_path, rest_clien
     if expired:
         frames.file_io.delete(frames.snapshot_manager().get_snapshot_path(base + 1), recursive=False)
         with pytest.raises(RuntimeError, match="independent frames"):
-            conn.recover_lerobot_append("robot")
+            aggregate._recover_incomplete_append(conn, "robot")
         assert rows(conn, "robot_frames").num_rows == 12
     else:
-        assert conn.recover_lerobot_append("robot") == ["frames", "episodes"]
+        assert aggregate._recover_incomplete_append(conn, "robot") == ["frames", "episodes"]
         assert rows(conn, "robot_frames").num_rows == 5
 
 

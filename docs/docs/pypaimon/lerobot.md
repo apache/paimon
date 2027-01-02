@@ -373,12 +373,11 @@ original snapshot or a Tag to read the data as it was before the append.
 For nonempty groups on REST catalogs, the next append automatically recovers
 an interrupted append using temporary snapshot tags. Stop the previous writer
 first. Recovery stops if it cannot verify which changes belong to the append.
-A dry run never performs recovery. For a failed first import or other catalogs,
-use `conn.recover_lerobot_append(table_name)` with writes paused.
+Retry an interrupted first import into a precreated group with `append=True`.
+A dry run never performs recovery.
 
 After a timeout, check for new IDs in `_datasets` before retrying. A lost
 response can hide a successful append, and resubmitting it creates duplicates.
-Resolve interrupted appends with the original PyPaimon version before upgrading.
 
 Nullable columns and widened physical types published before a failed append
 remain in the live schema and are reused on retry. Widening preserves existing

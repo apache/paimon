@@ -128,18 +128,7 @@ def _recover_incomplete_append(connection, table_name):
         rollbacks = _initial_append_rollbacks(frames, episodes, datasets)
         if not rollbacks:
             return []
-        marker = rollbacks[0][1].latest_snapshot().properties[_INITIAL_APPEND_PROPERTY]
-        # Advance the Dataset UUID before rolling back components: a timed-out
-        # REST request may still publish against the previous empty snapshot.
-        fence = datasets.copy({"snapshot.ignore-empty-commit": "false"})
-        with closing(fence.new_batch_write_builder().new_commit()) as commit:
-            _commit_messages(commit, [], snapshot_properties={_INITIAL_APPEND_PROPERTY: marker})
-        source_rows = _read_arrow(datasets, ["id", "info"]).sort_by("id").to_pylist()
-        if not source_rows:
-            rollbacks = _initial_append_rollbacks(frames, episodes, datasets)
-            for _, table, snapshot_id in rollbacks:
-                table.rollback_to(snapshot_id)
-            return [name for name, _, _ in rollbacks]
+        return _restore_initial_append(frames, episodes, datasets, rollbacks)
     ranges = _source_dataset_ranges(source_rows)
     expected = {"frames": ranges[-1][4], "episodes": ranges[-1][2]}
     if managed:
@@ -171,6 +160,20 @@ def _recover_incomplete_append(connection, table_name):
         table.rollback_to(previous.id)
         restored.append(name)
     return restored
+
+
+def _restore_initial_append(frames, episodes, datasets, rollbacks):
+    # Advance the Dataset UUID before rolling back a timed-out first import.
+    marker = rollbacks[0][1].latest_snapshot().properties[_INITIAL_APPEND_PROPERTY]
+    fence = datasets.copy({"snapshot.ignore-empty-commit": "false"})
+    with closing(fence.new_batch_write_builder().new_commit()) as commit:
+        _commit_messages(commit, [], snapshot_properties={_INITIAL_APPEND_PROPERTY: marker})
+    if datasets.latest_snapshot().next_row_id:
+        return []
+    rollbacks = _initial_append_rollbacks(frames, episodes, datasets)
+    for _, table, snapshot_id in rollbacks:
+        table.rollback_to(snapshot_id)
+    return [name for name, _, _ in rollbacks]
 
 
 def _initial_append_rollbacks(frames, episodes, datasets):
@@ -217,7 +220,7 @@ def _recover_failed_append(connection, table_name):
         except Exception as recovery_error:
             raise RuntimeError(
                 "LeRobot append failed and automatic recovery failed: %s. "
-                "Call recover_lerobot_append after resolving the cause."
+                "Inspect the table group before retrying."
                 % recovery_error) from error
         raise
 
@@ -727,16 +730,19 @@ def _read_append_target(connection, table, options, tag_name, *, dry_run):
     for name, component in components.items():
         snapshot = component.latest_snapshot()
         if (snapshot.next_row_id if snapshot is not None else 0) != expected_counts[name]:
-            instruction = "call recover_lerobot_append before appending."
-            if not source_rows:
+            if not source_rows and not dry_run:
                 try:
-                    recoverable = bool(_initial_append_rollbacks(frames, tables["episodes"], tables["datasets"]))
-                except RuntimeError:
-                    recoverable = False
-                if not recoverable:
-                    instruction = "no valid initial import boundary; inspect existing data manually."
-            raise ValueError(
-                "LeRobot group %s has incomplete %s data; %s" % (table.identifier, name, instruction))
+                    rollbacks = _initial_append_rollbacks(frames, tables["episodes"], tables["datasets"])
+                except RuntimeError as error:
+                    raise ValueError("LeRobot group %s has incomplete %s data; inspect existing data manually."
+                                     % (table.identifier, name)) from error
+                if rollbacks:
+                    if not _restore_initial_append(frames, tables["episodes"], tables["datasets"], rollbacks):
+                        raise RuntimeError("The first import committed during recovery. "
+                                           "Check Dataset IDs before retrying.")
+                    break
+            raise ValueError("LeRobot group %s has incomplete %s data; inspect existing data manually."
+                             % (table.identifier, name))
     return components, source_rows, ranges
 
 
