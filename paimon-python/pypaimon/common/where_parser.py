@@ -41,6 +41,7 @@ Examples:
   "age > 18 OR (name = 'Bob' AND status = 'active')"
 """
 
+import calendar
 import datetime
 import decimal
 import re
@@ -48,6 +49,7 @@ from typing import Any, List, Optional
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
+from pypaimon.common.time_utils import local_to_utc_seconds
 from pypaimon.schema.data_types import AtomicType, DataField
 
 
@@ -152,6 +154,45 @@ def _cast_timestamp(value_str: str, precision: int) -> Any:
     raise ValueError(f"Invalid TIMESTAMP literal: {value_str!r}") from None
 
 
+_ZONED_TIMESTAMP_PATTERN = re.compile(r'(.+?:.+?)(?:[Zz]|([+-])(\d{2})(?::?([0-5]\d))?)')
+
+
+def _cast_timestamp_ltz(value_str: str, precision: int) -> datetime.datetime:
+    """Parse a TIMESTAMP_LTZ literal as a UTC datetime.
+
+    The literal may end with ``Z`` or an offset such as ``+01:00``. Without one it
+    is in the process time zone, as in Java's string cast (``TimeZone.getDefault()``).
+    """
+    text = value_str.strip()
+    utc = datetime.timezone.utc
+    epoch = datetime.datetime(1970, 1, 1, tzinfo=utc)
+    try:
+        zoned = _ZONED_TIMESTAMP_PATTERN.fullmatch(text)
+        wall_clock = zoned.group(1) if zoned else text
+        value = _cast_timestamp(wall_clock, precision)
+        nanos = 0
+        if isinstance(value, str):
+            clock, fraction = wall_clock.split('.')
+            value = _cast_timestamp(clock + '.' + fraction[:6], precision)
+            nanos = int(fraction[6:].ljust(3, '0'))
+        if zoned:
+            sign, hours, minutes = zoned.groups()[1:]
+            offset = datetime.timedelta(hours=int(hours or 0), minutes=int(minutes or 0))
+            value = value.replace(tzinfo=datetime.timezone(-offset if sign == '-' else offset)).astimezone(utc)
+        else:
+            seconds = local_to_utc_seconds(calendar.timegm(value.timetuple()))
+            value = epoch + datetime.timedelta(seconds=seconds, microseconds=value.microsecond)
+        if nanos:
+            import pandas
+
+            # pandas.Timestamp is a datetime that also keeps nanoseconds.
+            micros = (value - epoch) // datetime.timedelta(microseconds=1)
+            value = pandas.Timestamp(micros * 1000 + nanos, unit='ns', tz='UTC')
+        return value
+    except (ValueError, OverflowError):
+        raise ValueError(f"Invalid TIMESTAMP_LTZ literal: {value_str!r}") from None
+
+
 def _cast_boolean(value_str: str) -> bool:
     """Parse a BOOLEAN literal, accepting the same spellings as Java ``BinaryStringUtils.toBoolean``."""
     literal = value_str.lower()
@@ -190,6 +231,10 @@ def _cast_literal(value_str: Optional[str], type_name: str) -> Any:
     timestamp = re.fullmatch(r'TIMESTAMP\b(?:\s*\(\s*(\d+)\s*\))?(?:\s*WITHOUT\s+TIME\s+ZONE)?', type_name)
     if timestamp:
         return _cast_timestamp(value_str, int(timestamp.group(1) or 6))
+    timestamp_ltz = re.fullmatch(
+        r'TIMESTAMP(?:_LTZ\b(?:\s*\(\s*(\d+)\s*\))?|(?:\s*\(\s*(\d+)\s*\))?\s*WITH\s+LOCAL\s+TIME\s+ZONE)', type_name)
+    if timestamp_ltz:
+        return _cast_timestamp_ltz(value_str, int(timestamp_ltz.group(1) or timestamp_ltz.group(2) or 6))
     return value_str
 
 

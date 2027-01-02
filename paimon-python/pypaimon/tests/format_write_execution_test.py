@@ -20,7 +20,7 @@
 import binascii
 import inspect
 import math
-from datetime import date, time
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 import subprocess
@@ -670,7 +670,9 @@ def test_format_read_timestamp_partition_literal(tmp_path, unit, tz, year, suffi
     predicate = parse_where_clause(f"pt = '{literal}'", table.fields)
     builder.with_filter(predicate).with_projection(['id'])
     assert builder.new_read().to_arrow(all_splits).to_pydict() == {'id': [1]}
-    assert predicate.literals == [literal if tz else pd.Timestamp(literal)]
+    micros = int(suffix[1:4]) * 1000 if suffix.startswith('.') else 0
+    zone = timezone(timedelta(hours=8 if suffix.endswith('+08:00') else 0)) if tz else None
+    assert predicate.literals == [datetime(year, 1, 1, microsecond=micros, tzinfo=zone)]
     assert [s.partition for s in builder.new_scan().plan().splits()] == [{'pt': literal}]
 
 
