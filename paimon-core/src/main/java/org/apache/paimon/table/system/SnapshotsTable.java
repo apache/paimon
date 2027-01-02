@@ -257,13 +257,10 @@ public class SnapshotsTable implements ReadonlyTable {
                 // optimize for IN filter
                 if ((compoundPredicate.function()) instanceof Or) {
                     InPredicateVisitor.extractInElements(predicate, leafName)
-                            .ifPresent(
-                                    leafs ->
-                                            leafs.forEach(
-                                                    leaf ->
-                                                            snapshotIds.add(
-                                                                    Long.parseLong(
-                                                                            leaf.toString()))));
+                            .orElse(Collections.emptyList()).stream()
+                            .filter(Objects::nonNull)
+                            .map(value -> Long.parseLong(value.toString()))
+                            .forEach(snapshotIds::add);
                 }
             } else {
                 handleLeafPredicate(predicate, leafName);
@@ -276,7 +273,8 @@ public class SnapshotsTable implements ReadonlyTable {
             LeafPredicate snapshotPred =
                     predicate.visit(LeafPredicateExtractor.INSTANCE).get(leafName);
             if (snapshotPred != null) {
-                if (snapshotPred.function() instanceof Equal) {
+                if (snapshotPred.function() instanceof Equal
+                        && snapshotPred.literals().get(0) != null) {
                     optionalFilterSnapshotIdMin =
                             Optional.of((Long) snapshotPred.literals().get(0));
                     optionalFilterSnapshotIdMax =

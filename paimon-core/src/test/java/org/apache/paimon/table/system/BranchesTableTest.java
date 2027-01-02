@@ -161,6 +161,28 @@ class BranchesTableTest extends TableTestBase {
     }
 
     @Test
+    void testInFilterWithNull() throws Exception {
+        table.createBranch("my_branch", "2023-07-17");
+        PredicateBuilder builder = new PredicateBuilder(BranchesTable.TABLE_TYPE);
+        Predicate predicate =
+                builder.in(0, Arrays.asList(BinaryString.fromString("my_branch"), null));
+
+        assertThat(readBranchNames(predicate)).containsExactly("my_branch");
+        assertThat(
+                        readBranchNames(
+                                builder.in(
+                                        0,
+                                        Arrays.asList(
+                                                BinaryString.fromString("my_branch/"), null))))
+                .isEmpty();
+        assertThat(
+                        readBranchNames(
+                                builder.in(
+                                        0, Arrays.asList(BinaryString.fromString("main"), null))))
+                .isEmpty();
+    }
+
+    @Test
     void testReadWithNullFilterReturnsAll() throws Exception {
         table.createBranch("my_branch1", "2023-07-17");
         table.createBranch("my_branch2", "2023-07-18");

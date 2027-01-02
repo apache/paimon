@@ -208,7 +208,9 @@ public class ConsumersTable implements ReadonlyTable {
                 CompoundPredicate compoundPredicate = (CompoundPredicate) predicate;
                 if ((compoundPredicate.function()) instanceof Or) {
                     // optimize for IN filter
+                    // Use the listing for nullable IN. Path lookup can match a different name.
                     InPredicateVisitor.extractInElements(predicate, leafName)
+                            .filter(values -> !values.contains(null))
                             .ifPresent(
                                     leafs ->
                                             leafs.forEach(
@@ -229,7 +231,9 @@ public class ConsumersTable implements ReadonlyTable {
         public void handleLeafPredicate(Predicate predicate, String leafName) {
             LeafPredicate consumerPred =
                     predicate.visit(LeafPredicateExtractor.INSTANCE).get(leafName);
-            if (consumerPred != null && consumerPred.function() instanceof Equal) {
+            if (consumerPred != null
+                    && consumerPred.function() instanceof Equal
+                    && consumerPred.literals().get(0) != null) {
                 consumerIds.add(consumerPred.literals().get(0).toString());
             }
         }

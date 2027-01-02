@@ -130,6 +130,34 @@ public class ConsumersTableTest extends TableTestBase {
     }
 
     @Test
+    public void testInFilterWithDuplicateConsumerIds() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(consumersTable.rowType());
+        BinaryString id = BinaryString.fromString("id1");
+        Predicate predicate = builder.in(0, Arrays.asList(id, id));
+
+        assertThat(readWithFilter(consumersTable, predicate))
+                .containsExactly(GenericRow.of(id, 5L));
+    }
+
+    @Test
+    public void testNullableConsumerNames() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(consumersTable.rowType());
+        Predicate alias = builder.in(0, Arrays.asList(BinaryString.fromString("id1/"), null));
+        assertThat(readWithFilter(consumersTable, alias, true)).isEmpty();
+        Predicate existing = builder.in(0, Arrays.asList(BinaryString.fromString("id1"), null));
+        assertThat(readWithFilter(consumersTable, existing, true))
+                .containsExactly(GenericRow.of(BinaryString.fromString("id1"), 5L));
+    }
+
+    @Test
+    public void testInFilterWithOnlyNull() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(ConsumersTable.TABLE_TYPE);
+        Predicate predicate = builder.in(0, Collections.singletonList(null));
+
+        assertThat(readWithFilter(consumersTable, predicate, true)).isEmpty();
+    }
+
+    @Test
     public void testFilterByConsumerIdInNoMatch() throws Exception {
         PredicateBuilder builder = new PredicateBuilder(ConsumersTable.TABLE_TYPE);
         Predicate predicate = builder.in(0, Arrays.asList("id998", "id999"));

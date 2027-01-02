@@ -255,7 +255,9 @@ public class TagsTable implements ReadonlyTable {
                     // optimize for IN filter
                     if ((compoundPredicate.function()) instanceof Or) {
                         List<String> tagNames = new ArrayList<>();
+                        // Use the listing for nullable IN. Path lookup can match a different name.
                         InPredicateVisitor.extractInElements(predicate, TAG_NAME)
+                                .filter(values -> !values.contains(null))
                                 .ifPresent(
                                         e ->
                                                 e.stream()

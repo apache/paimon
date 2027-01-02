@@ -32,8 +32,10 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.options.ExpireConfig;
+import org.apache.paimon.predicate.CompoundPredicate;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.LowerTransform;
+import org.apache.paimon.predicate.Or;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
@@ -182,6 +184,43 @@ public class SnapshotsTableTest extends TableTestBase {
                 .forEachRemaining(row -> result.add(serializer.copy(row)));
 
         assertThat(result).containsExactlyInAnyOrderElementsOf(getExpectedResult(new long[] {1}));
+    }
+
+    @Test
+    public void testInFilterWithNull() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(snapshotsTable.rowType());
+        int id = builder.indexOf("snapshot_id");
+
+        assertThat(readWithFilter(builder.in(id, Arrays.asList(1L, null))))
+                .containsExactlyElementsOf(getExpectedResult(new long[] {1}));
+        assertThat(readWithFilter(builder.in(id, Arrays.asList(null, null)), true)).isEmpty();
+    }
+
+    @Test
+    public void testInFilterWithDuplicateIdsAndNull() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(snapshotsTable.rowType());
+        int id = builder.indexOf("snapshot_id");
+        // PredicateBuilder.in nests four equalities, bypassing the flat OR lookup.
+        Predicate predicate =
+                new CompoundPredicate(
+                        Or.INSTANCE,
+                        Arrays.asList(
+                                builder.equal(id, 1L),
+                                builder.equal(id, 2L),
+                                builder.equal(id, 1L),
+                                builder.equal(id, null)));
+
+        assertThat(readWithFilter(predicate, true, id))
+                .containsExactlyInAnyOrder(GenericRow.of(1L), GenericRow.of(2L));
+    }
+
+    @Test
+    public void testInFilterWithOnlyNull() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(snapshotsTable.rowType());
+        Predicate predicate =
+                builder.in(builder.indexOf("snapshot_id"), Collections.singletonList(null));
+
+        assertThat(readWithFilter(predicate, true)).isEmpty();
     }
 
     @Test

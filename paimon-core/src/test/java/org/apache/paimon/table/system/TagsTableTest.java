@@ -131,6 +131,24 @@ class TagsTableTest extends TableTestBase {
     }
 
     @Test
+    void testNullableTagNames() throws Exception {
+        table.createTag("tag-a");
+        PredicateBuilder builder = new PredicateBuilder(TagsTable.TABLE_TYPE);
+        for (String name : Arrays.asList("tag-a/", " ")) {
+            assertThat(
+                            readTagNames(
+                                    builder.in(
+                                            0, Arrays.asList(null, BinaryString.fromString(name)))))
+                    .isEmpty();
+        }
+        assertThat(
+                        readTagNames(
+                                builder.in(
+                                        0, Arrays.asList(null, BinaryString.fromString("tag-a")))))
+                .containsExactly("tag-a");
+    }
+
+    @Test
     void testReadWithTagNameNotEqualFilter() throws Exception {
         table.createTag("tag-a");
         table.createTag("tag-b");
