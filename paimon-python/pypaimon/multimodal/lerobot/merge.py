@@ -88,8 +88,8 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
     ranges = _source_dataset_ranges(sources)
     if not ranges:
         raise ValueError("Source group has no Datasets.")
-    if source["frames"].resolve_snapshot().next_row_id != ranges[-1][4]:
-        raise ValueError("Source frames and Dataset metadata disagree; finish or recover its append.")
+    if source["frames"].resolve_snapshot().next_row_id < ranges[-1][4]:
+        raise ValueError("Source frames and Dataset metadata disagree.")
     by_id = {row["id"]: row for row in sources}
     ids = list(dataset_ids) if dataset_ids is not None else list(by_id)
     unknown = set(ids) - set(by_id)
@@ -133,7 +133,7 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
             raise ValueError("Merged Dataset extension %r differs between sources." % field)
     dataset["info"] = json.dumps(info, ensure_ascii=False)
     global_stats = _source_stats(selected)
-    if source["episodes"].resolve_snapshot().total_record_count != ranges[-1][2]:
+    if source["episodes"].resolve_snapshot().total_record_count < ranges[-1][2]:
         raise ValueError("Source Episodes and Dataset metadata disagree.")
     frame_fields = set(info["features"]) | {"dataset_id"}
     if not frame_fields.issubset(source_schema.names):
@@ -217,8 +217,8 @@ def _source_tables(connection, name, tag):
         key: connection.catalog.get_table(value)
         for key, value in _companion_table_identifiers(frames).items()}}
     pinned = {}
-    for key, table in tables.items():
-        table = _component_table(connection.catalog, table, tag)
+    for key in ("datasets", "frames", "episodes"):
+        table = _component_table(connection.catalog, tables[key], tag)
         if key in ("frames", "episodes") and "dataset_id" not in _target_schema(table).names:
             raise ValueError("LeRobot merge requires a source-local table group with dataset_id.")
         snapshot = table.resolve_snapshot()

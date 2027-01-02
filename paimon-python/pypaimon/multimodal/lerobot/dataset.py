@@ -770,7 +770,7 @@ class _PaimonTableDatasetReader(PaimonDatasetReader):
         if rows is None:
             rows = _PaimonTableFrameReader(self._frames_table, columns=projection)
         table_total_frames = getattr(self.meta, "_table_total_frames", self._total_frames)
-        if rows.num_rows != table_total_frames:
+        if rows.num_rows < table_total_frames or (self.meta.datasets is None and rows.num_rows != table_total_frames):
             raise ValueError(
                 "Paimon table has %d rows but metadata declares %d frames."
                 % (rows.num_rows, table_total_frames))
@@ -856,7 +856,7 @@ class _SourceEpisodeFrameReader:
                 pa.array(offsets, type=pa.int64()),
                 pa.array(counts, type=pa.int64()),
                 pa.array(values, type=pa.int64()))
-        self.num_rows = reader.num_rows
+        self.num_rows = self._frame_ends[-1]
         self.file_io = reader.file_io
         self.snapshot_id = reader.snapshot_id
         self._table = reader._table
@@ -1390,8 +1390,9 @@ def _resolve_group_tables(catalog, frames, tag_name, *, snapshot_ids=None, prefi
         table = _component_table(catalog, table, tag_name)
         return table.pin_read_view()
 
-    frames = pin(frames, "frames")
-    if tag_name is not None or snapshot_ids is not None:
+    historical = tag_name is not None or snapshot_ids is not None
+    if historical:
+        frames = pin(frames, "frames")
         # Time travel retains current runtime options. Resolve only the companion
         # links from the stored schema, including their absence in legacy groups.
         snapshot = frames.resolve_snapshot()
@@ -1405,8 +1406,11 @@ def _resolve_group_tables(catalog, frames, tag_name, *, snapshot_ids=None, prefi
         identifiers = _companion_table_identifiers(frames)
     else:
         identifiers = {key: _companion_identifier(prefix, "_" + key) for key in ("episodes", "datasets")}
-    episodes = pin(catalog.get_table(identifiers["episodes"]), "episodes")
+    # Pin the publication boundary before its append-only components.
     datasets = pin(catalog.get_table(identifiers["datasets"]), "datasets")
+    if not historical:
+        frames = pin(frames, "frames")
+    episodes = pin(catalog.get_table(identifiers["episodes"]), "episodes")
     return frames, episodes, datasets
 
 
@@ -1856,7 +1860,10 @@ def _episode_dataset(table, datasets=None, dataset_id=None, _data=None):
         ordinals = pc.index_in(data["dataset_id"],
                                value_set=pa.array(physical_ids, type=pa.string()))
         if ordinals.null_count:
-            raise ValueError("LeRobot Episode references an unknown Dataset UUID.")
+            # An interrupted append can leave Episodes without a published Dataset.
+            valid = pc.is_valid(ordinals)
+            data = data.filter(valid)
+            ordinals = ordinals.filter(valid)
         ordinals = pc.cast(ordinals, pa.int64())
         data = data.set_column(
             data.schema.get_field_index("dataset_id"),
