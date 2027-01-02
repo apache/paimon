@@ -48,7 +48,6 @@ public class AppendTableRead extends AbstractDataTableRead {
     @Nullable private RowType readType = null;
     private Predicate predicate = null;
     protected TopN topN = null;
-    protected Long limit = null;
     @Nullable private ReadBatchSizer readBatchSizer;
 
     public AppendTableRead(
@@ -106,8 +105,7 @@ public class AppendTableRead extends AbstractDataTableRead {
     @Override
     public InnerTableRead withLimit(long limit) {
         initialized().forEach(r -> r.withLimit(limit));
-        this.limit = limit;
-        return this;
+        return super.withLimit(limit);
     }
 
     @Override

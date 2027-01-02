@@ -407,6 +407,34 @@ public class TableScanTest extends ScannerTestBase {
         commit.close();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testZeroLimit(boolean primaryKey) throws Exception {
+        if (!primaryKey) {
+            Options options = new Options();
+            options.set(CoreOptions.FILE_INDEX_READ_ENABLED, false);
+            createAppendOnlyTable(options);
+        }
+        try (StreamTableWrite write = table.newWrite(commitUser);
+                StreamTableCommit commit = table.newCommit(commitUser)) {
+            write.write(rowData(1, 10, 100L));
+            commit.commit(0, write.prepareCommit(true, 0));
+        }
+
+        List<Split> splits = table.newScan().plan().splits();
+        assertThat(splits).hasSize(1);
+
+        ReadBuilder builder = table.newReadBuilder().withLimit(0);
+        TableScan scan = builder.newScan();
+        assertThat(scan.plan().splits()).isEmpty();
+        assertThatThrownBy(scan::plan).isInstanceOf(EndOfScanException.class);
+        assertThat(getResult(builder.newRead(), splits)).isEmpty();
+
+        builder.withFilter(new PredicateBuilder(table.rowType()).equal(1, 10));
+        assertThat(builder.newScan().plan().splits()).isEmpty();
+        assertThat(getResult(builder.newRead().executeFilter(), splits)).isEmpty();
+    }
+
     @Test
     public void testPostponeMergeReadBuilderAndPushDown() throws Exception {
         StreamTableWrite write = table.newWrite(commitUser);

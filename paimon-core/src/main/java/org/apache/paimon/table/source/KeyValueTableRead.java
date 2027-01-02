@@ -69,7 +69,6 @@ public final class KeyValueTableRead extends AbstractDataTableRead {
     private Predicate predicate = null;
     private IOManager ioManager = null;
     @Nullable private TopN topN = null;
-    @Nullable private Long limit = null;
     @Nullable private ReadBatchSizer readBatchSizer;
 
     public KeyValueTableRead(
@@ -157,12 +156,6 @@ public final class KeyValueTableRead extends AbstractDataTableRead {
     public InnerTableRead withTopN(TopN topN) {
         initialized().forEach(r -> r.withTopN(topN));
         this.topN = topN;
-        return this;
-    }
-
-    @Override
-    public InnerTableRead withLimit(long limit) {
-        this.limit = limit;
         return this;
     }
 

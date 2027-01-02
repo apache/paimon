@@ -47,6 +47,7 @@ import javax.annotation.Nullable;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
@@ -138,6 +139,10 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
             throw new EndOfScanException();
         }
         hasNext = false;
+
+        if (pushDownLimit != null && pushDownLimit == 0) {
+            return new DataFilePlan<>(Collections.emptyList());
+        }
 
         Plan preProcessedPlan = preProcessPlan();
         if (preProcessedPlan != null) {
