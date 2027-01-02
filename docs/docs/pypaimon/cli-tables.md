@@ -79,17 +79,47 @@ Import data from CSV or JSON files into an existing Paimon table. This is useful
 - **CSV** (`.csv`): Comma-separated values file
 - **JSON** (`.json`): JSON file with array of objects format
 
+Save this schema as `users-schema.json`:
+
+```json
+{
+  "fields": [
+    {"id": 0, "name": "id", "type": "BIGINT"},
+    {"id": 1, "name": "name", "type": "STRING"},
+    {"id": 2, "name": "age", "type": "INT"},
+    {"id": 3, "name": "city", "type": "STRING"}
+  ],
+  "options": {"bucket": "-1"}
+}
+```
+
+Create the database and the append table:
+
+```shell
+paimon db create mydb --ignore-if-exists
+paimon table create mydb.users --schema users-schema.json
+```
+
+Choose either CSV or JSON below. Both files contain the same data, so loading
+both into this append table would duplicate the rows.
+
 ### Import from CSV
 
 The CSV file should have:
 - A header row with column names matching the table schema
 - Data types compatible with the table columns
 
+Save these rows as `users.csv`:
+
 ```csv
 id,name,age,city
 1,Alice,25,Beijing
 2,Bob,30,Shanghai
 3,Charlie,35,Guangzhou
+```
+
+```shell
+paimon table import mydb.users --input users.csv
 ```
 
 Output:
@@ -101,6 +131,8 @@ Successfully imported 3 rows into 'mydb.users'.
 
 The JSON file should be an array of objects with keys matching the table column names.
 
+Save these rows as `users.json`:
+
 ```json
 [
   {"id": 1, "name": "Alice", "age": 25, "city": "Beijing"},
@@ -109,10 +141,24 @@ The JSON file should be an array of objects with keys matching the table column 
 ]
 ```
 
+```shell
+paimon table import mydb.users --input users.json
+```
+
 Output:
 ```
 Successfully imported 3 rows into 'mydb.users'.
 ```
+
+### Check the import
+
+Read back the row with `id` 2:
+
+```shell
+paimon table read mydb.users --select id,name,age,city --where "id = 2" --format json
+```
+
+The query returns the row with `id` 2 and `name` `Bob`.
 
 ### Important Notes
 
