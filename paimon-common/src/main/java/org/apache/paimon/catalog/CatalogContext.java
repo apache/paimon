@@ -102,28 +102,18 @@ public class CatalogContext implements Serializable {
     /**
      * Returns the optional logical name assigned by the caller. Different registrations of the same
      * catalog may have different names.
-     *
-     * @since 2.2
      */
     @Nullable
     public String name() {
         return name;
     }
 
-    /**
-     * Returns a copy with the given logical catalog name.
-     *
-     * @since 2.2
-     */
+    /** Returns a copy with the given logical catalog name. */
     public CatalogContext withName(@Nullable String name) {
         return new CatalogContext(name, options, hadoopConf, preferIOLoader, fallbackIOLoader);
     }
 
-    /**
-     * Returns a copy with new options, retaining the name, Hadoop configuration and IO loaders.
-     *
-     * @since 2.2
-     */
+    /** Returns a copy with new options, retaining the name, Hadoop configuration and IO loaders. */
     public CatalogContext copyWithOptions(Options options) {
         return new CatalogContext(name, options, hadoopConf, preferIOLoader, fallbackIOLoader);
     }
