@@ -1609,6 +1609,61 @@ public class PartialUpdateMergeFunctionTest {
         validate(function, 1, 30, 200);
     }
 
+    @Test
+    public void testRemoveRecordOnDeleteUpdateAfterStartsANewRow() {
+        Options options = new Options();
+        options.set("partial-update.remove-record-on-delete", "true");
+        MergeFunction<KeyValue> function =
+                PartialUpdateMergeFunction.factory(
+                                options,
+                                RowType.of(DataTypes.INT(), DataTypes.INT(), DataTypes.INT()),
+                                ImmutableList.of("f0"))
+                        .create();
+        function.reset();
+        add(function, 1, 10, 100);
+        add(function, RowKind.DELETE, 1, 10, 100);
+        add(function, RowKind.UPDATE_AFTER, 1, null, 200);
+        assertThat(function.getResult().valueKind()).isEqualTo(RowKind.INSERT);
+        validate(function, 1, null, 200);
+    }
+
+    @Test
+    public void testRemoveRecordOnDeleteConsecutiveDeletesThenInsert() {
+        Options options = new Options();
+        options.set("partial-update.remove-record-on-delete", "true");
+        MergeFunction<KeyValue> function =
+                PartialUpdateMergeFunction.factory(
+                                options,
+                                RowType.of(DataTypes.INT(), DataTypes.INT(), DataTypes.INT()),
+                                ImmutableList.of("f0"))
+                        .create();
+        function.reset();
+        add(function, 1, 10, 100);
+        add(function, RowKind.DELETE, 1, 10, 100);
+        add(function, RowKind.DELETE, 1, 10, 100);
+        assertThat(function.getResult().valueKind()).isEqualTo(RowKind.DELETE);
+
+        add(function, RowKind.INSERT, 1, null, 200);
+        assertThat(function.getResult().valueKind()).isEqualTo(RowKind.INSERT);
+        validate(function, 1, null, 200);
+    }
+
+    @Test
+    public void testInitRowThrowsOnNullForNonNullableFieldOnDelete() {
+        Options options = new Options();
+        options.set("partial-update.remove-record-on-delete", "true");
+        RowType rowType =
+                RowType.of(DataTypes.INT().notNull(), DataTypes.INT().notNull(), DataTypes.INT());
+        MergeFunction<KeyValue> function =
+                PartialUpdateMergeFunction.factory(options, rowType, ImmutableList.of("f0"))
+                        .create();
+        function.reset();
+        add(function, 1, 3, 5);
+        assertThatThrownBy(() -> add(function, RowKind.DELETE, 1, null, 5))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Field 1 can not be null");
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"", "otherValue,id"})
     public void testSequenceGroupDeleteStateWithProjectedCompositeSequence(String selectedFields) {
