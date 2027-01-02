@@ -79,6 +79,9 @@ def select(paths, full=False):
         if re.search(r"/src/test/.*?/JavaPy[^/]*\.java$", path):
             python = True
             continue
+        if path == ".github/workflows/ci-python.yml":
+            python = True
+            continue
         if path == ".github/workflows/ci-docs.yml":
             docs = True
             continue

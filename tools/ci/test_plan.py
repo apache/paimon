@@ -90,6 +90,11 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual(self.suites([plan.OPENAPI_V4_ACTIONS]), plan.ALL_JAVA)
         self.assertFalse(plan.select(['paimon-api/src/main/java/org/apache/paimon/rest/RESTApi.java'])['python'])
 
+    def test_pypaimon_workflow_changes_run_only_interoperability(self):
+        result = plan.select(['.github/workflows/ci-python.yml'])
+        self.assertTrue(result['python'])
+        self.assertFalse(result['java'] or result['docs'] or result['licensing'])
+
     def test_leaf_modules_and_workflows(self):
         self.assertEqual(self.suites(['paimon-eslib/pom.xml']), {'eslib'})
         self.assertEqual(self.suites(['paimon-e2e-tests/pom.xml']),
