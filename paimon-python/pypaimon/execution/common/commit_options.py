@@ -55,19 +55,25 @@ DATA_EVOLUTION_ROW_ID_CONFLICT_REWRITE_MAX_SIZE: ConfigOption[MemorySize] = Conf
         "disable."))
 
 
+def _millis(duration: timedelta) -> int:
+    # Avoid a float round trip and keep truncation toward zero for sub-millisecond inputs.
+    millis = abs(duration) // timedelta(milliseconds=1)
+    return -millis if duration.days < 0 else millis
+
+
 def commit_timeout(options) -> int:
     timeout = options.get(COMMIT_TIMEOUT)
     if timeout is None:
         return sys.maxsize
-    return int(timeout.total_seconds() * 1000)
+    return _millis(timeout)
 
 
 def min_retry_wait(options):
-    return int(options.get(COMMIT_MIN_RETRY_WAIT).total_seconds() * 1000)
+    return _millis(options.get(COMMIT_MIN_RETRY_WAIT))
 
 
 def max_retry_wait(options):
-    return int(options.get(COMMIT_MAX_RETRY_WAIT).total_seconds() * 1000)
+    return _millis(options.get(COMMIT_MAX_RETRY_WAIT))
 
 
 def rewrite_max_size(options):
