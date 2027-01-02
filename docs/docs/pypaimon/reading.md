@@ -123,17 +123,25 @@ The `parallelism` argument overrides the `read.parallelism` table option.
 
 ### Read Python Iterator
 
-Use `to_iterator()` for row-by-row processing. The iterator reuses
+Use `to_iterator()` for row-by-row processing. For file-store tables,
+read fields by position with `get_field()`. The iterator reuses
 the current row, so copy any values you want to keep. Close the iterator
 if you stop early.
 
+This example uses the `demo.scores` table from
+[Quick Start](./quick-start) and projects the `id` and `name` columns:
+
 ```python
+table = catalog.get_table("demo.scores")
+read_builder = table.new_read_builder()
+read_builder = read_builder.with_projection(["id", "name"])
+splits = read_builder.new_scan().plan().splits()
+
 table_read = read_builder.new_read()
 for row in table_read.to_iterator(splits):
-    print(row)
+    print((row.get_field(0), row.get_field(1)))
 
-# [1,2,3]
-# ["a","b","c"]
+# Example row: (1, 'Alice')
 ```
 
 ### Read Pandas
