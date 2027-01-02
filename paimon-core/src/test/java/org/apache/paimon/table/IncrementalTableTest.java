@@ -26,6 +26,7 @@ import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.options.ExpireConfig;
 import org.apache.paimon.schema.Schema;
@@ -59,7 +60,9 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.IntStream;
@@ -693,6 +696,61 @@ public class IncrementalTableTest extends TableTestBase {
 
         assertThat(read(table, Pair.of(INCREMENTAL_BETWEEN, "TAG1,TAG2")))
                 .containsExactlyInAnyOrder(GenericRow.of(1, 1, 2));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testTagIncrementalWithLimit(boolean primaryKey) throws Exception {
+        Table table = createPartitionedTable(primaryKey);
+        write(table, GenericRow.of(1, 1, 1), GenericRow.of(1, 2, 1));
+        table.createTag("TAG1", 1);
+        write(table, GenericRow.of(2, 1, 1), GenericRow.of(2, 2, 1));
+        table.createTag("TAG2", 2);
+
+        // the unchanged partition alone has enough rows for the limit
+        assertThat(readDiffWithLimit(table, "TAG1,TAG2", 2))
+                .containsExactlyInAnyOrder(GenericRow.of(2, 1, 1), GenericRow.of(2, 2, 1));
+    }
+
+    @Test
+    public void testAuditLogDiffWithLimitAfterCompaction() throws Exception {
+        Table table = createPartitionedTable(true);
+        write(table, GenericRow.of(1, 1, 1), GenericRow.of(1, 2, 1));
+        write(table, GenericRow.of(2, 1, 1), GenericRow.of(2, 2, 1));
+        write(table, GenericRow.of(1, 1, 2));
+        compact(table, row(1), 0);
+
+        // compaction changes no rows, but only the compacted files can be cut by the limit
+        Table auditLog = catalog.getTable(identifier("T$audit_log"));
+        assertThat(readDiffWithLimit(auditLog, "3,4", 2)).isEmpty();
+    }
+
+    private Table createPartitionedTable(boolean primaryKey) throws Exception {
+        Schema.Builder schema =
+                Schema.newBuilder()
+                        .column("pt", DataTypes.INT())
+                        .column("k", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .partitionKeys("pt");
+        if (primaryKey) {
+            schema.primaryKey("pt", "k").option("bucket", "1");
+        }
+        catalog.createTable(identifier("T"), schema.build(), false);
+        return catalog.getTable(identifier("T"));
+    }
+
+    private List<InternalRow> readDiffWithLimit(Table table, String between, int limit)
+            throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put(INCREMENTAL_BETWEEN.key(), between);
+        options.put(INCREMENTAL_BETWEEN_SCAN_MODE.key(), "diff");
+        ReadBuilder builder = table.copy(options).newReadBuilder().withLimit(limit);
+        InternalRowSerializer serializer = new InternalRowSerializer(table.rowType());
+        List<InternalRow> rows = new ArrayList<>();
+        builder.newRead()
+                .createReader(builder.newScan().plan())
+                .forEachRemaining(row -> rows.add(serializer.copy(row)));
+        return rows;
     }
 
     @Test

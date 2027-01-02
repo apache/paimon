@@ -232,6 +232,11 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
     }
 
     private Optional<StartingScanner.Result> applyPushDownLimit() {
+        if (startingScanner instanceof IncrementalDiffStartingScanner) {
+            // the limit would cut the files of each snapshot before they are compared
+            return Optional.empty();
+        }
+
         // A read-time filter (WHERE or auth) drops rows after scanning, so only push the limit down
         // when neither is present.
         if (pushDownLimit == null
