@@ -24,8 +24,13 @@ under the License.
 
 # Installation
 
-Use Python 3.10 or newer for the examples in these guides. On these versions,
-pip installs `pypaimon-rust` with PyPaimon and Rust is the default execution backend.
+Use Python 3.10 or newer for the examples in these guides. From 2.2 onwards,
+the `pypaimon` wheel includes the Rust extension, which is the default backend.
+Python 3.6–3.9 use a pure Python wheel under the same package name.
+
+When upgrading an existing environment, uninstall `pypaimon-rust` before
+installing `pypaimon>=2.2`. Both distributions would otherwise own the same
+`pypaimon_rust` files. Existing imports continue to work on Python 3.10+.
 
 ## Install the package
 
@@ -70,35 +75,21 @@ and [PyJindoSDK](./pyjindosdk-support).
 
 ## Install from source
 
-These guides describe the current source tree. A published package may
-not yet include every feature. Development builds require the Rust bindings from the
-[revision pinned in CI](https://github.com/apache/paimon/blob/@@BRANCH@@/.github/workflows/ci-python.yml).
-Build and install that wheel before installing PyPaimon from this checkout.
-
-Run the following command from the repository root to install the Python module.
+The [PyPaimon SDK](https://github.com/apache/paimon-rust/tree/main/paimon-python)
+and its Rust extension live in the same repository. To build a local package,
+use Python 3.11 or newer with Rust and the native build dependencies installed.
 
 ```shell
-python -m pip install ./paimon-python
+git clone https://github.com/apache/paimon-rust.git
+cd paimon-rust
+python -m pip install tomli-w
+python scripts/python_release_version.py --output target/pypaimon
+python -m pip install ./target/pypaimon/bindings/python
 ```
 
-For local Python development, use pip with dependency-group support to install
-the editable project and development tools together:
-
-```shell
-cd paimon-python
-python -m pip install -e . --group dev
-```
-
-To produce a source archive and wheel, run from `paimon-python/`:
-
-```shell
-python -m pip install --group build
-python -m build
-```
-
-The source archive and wheel are written to `dist/` with the same version.
-Development versions append the Git commit date, for example `2.2.dev20260927`.
-Install the wheel with `python -m pip install dist/*.whl`.
+Use a new output directory for each build. See the
+[contributor instructions](https://github.com/apache/paimon-rust/blob/main/paimon-python/README.md)
+for editable installs and Java interoperability tests.
 
 ## Optional OSS C++ backend
 
@@ -106,7 +97,7 @@ Native reads, writes and commits share the same OSS backend and credentials.
 OpenDAL's built-in OSS service is the default (`fs.oss.impl=legacy`).
 Set `fs.oss.impl=jindo` or `fs.oss.impl=cpp` to select an SDK.
 
-The C++ backend requires a `pypaimon-rust` build with `storage-oss-cpp`
+The C++ backend requires a `pypaimon` build with `storage-oss-cpp`
 and bridge discovery, plus `pypaimon_oss_cpp` on each worker. Writes need
 the ABI v3 bridge. ABI v2 supports reads only. Set
 `fs.oss.cpp.library.path` only for a manually installed bridge. Use `spawn`

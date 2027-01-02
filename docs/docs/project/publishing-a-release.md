@@ -24,7 +24,7 @@ under the License.
 
 # Publishing a Release
 
-This guide is for the Release Manager after the combined Paimon and PyPaimon
+This guide is for the Release Manager after the Apache Paimon
 vote has passed and its result has been recorded. To prepare a candidate, start
 with [Creating a Release](./creating-a-release.md).
 
@@ -53,9 +53,8 @@ Nexus access configured during [RM setup](./creating-a-release.md#one-time-rm-se
 | Publish | Preserve |
 | --- | --- |
 | Final Git tag | The exact approved RC commit |
-| ASF source releases | The approved archives, signatures, and checksums |
+| ASF source release | The approved archive, signature, and checksum |
 | Maven Central artifacts | The exact closed Nexus repository approved by the vote |
-| PyPI package | The approved source commit, using the final Python version |
 | Documentation and website | Version labels, links, and examples matching the release |
 
 ## Create the final signed tag
@@ -74,16 +73,12 @@ git push origin "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
 
 ## Promote the source releases
 
-Move, rather than copy or rebuild, both approved candidate directories:
+Move the approved candidate directory to the release area.
 
 ```shell
 svn mv -m "Release Apache Paimon ${PAIMON_VERSION}" \
   "https://dist.apache.org/repos/dist/dev/paimon/paimon-${PAIMON_VERSION}-rc${RC_NUMBER}" \
   "https://dist.apache.org/repos/dist/release/paimon/paimon-${PAIMON_VERSION}"
-
-svn mv -m "Release PyPaimon ${PAIMON_VERSION}" \
-  "https://dist.apache.org/repos/dist/dev/paimon/pypaimon-${PAIMON_VERSION}-rc${RC_NUMBER}" \
-  "https://dist.apache.org/repos/dist/release/paimon/pypaimon-${PAIMON_VERSION}"
 ```
 
 ## Promote convenience artifacts
@@ -92,15 +87,12 @@ svn mv -m "Release PyPaimon ${PAIMON_VERSION}" \
    and has the exact artifact tree approved by the vote.
 2. Release that exact closed repository to Maven Central. Do not upload or
    rebuild the Java artifacts again.
-3. Confirm that the final tag's PyPI publish job builds
-   `pypaimon==PAIMON_VERSION` from the approved tag commit and does not change
-   project source.
-4. Verify Maven Central and PyPI before announcing the release.
+3. Verify Maven Central before announcing the release.
 
 ## Publish and announce
 
 Create a GitHub release from `release-PAIMON_VERSION`, review the generated
-notes, and link both source releases.
+notes, and link to the signed source release.
 
 Before announcing the release, publish the versioned documentation and update
 the project website. Treat the documentation in `apache/paimon` and the project
@@ -119,7 +111,7 @@ website in `apache/paimon-website` as two separate, required updates.
      sections must render the released artifacts on the stable site.
    - Run `yarn build` from the `docs` directory for both configurations.
 2. In `apache/paimon-website`, update every public release entry point:
-   - Add the Paimon and PyPaimon source archives, checksums, signatures, and
+   - Add the Paimon source archive, checksum, signature, and
      current dependency examples to `community/docs/downloads.md`.
    - Create or update the appropriate
      `community/docs/releases/release-${DOC_VERSION}.md` release note. Its
@@ -134,11 +126,11 @@ website in `apache/paimon-website` as two separate, required updates.
    - `https://paimon.apache.org/docs/${DOC_VERSION}/` serves the released docs
      and the version switcher identifies it as stable;
    - the homepage `DOCUMENT` menu includes `DOC_VERSION` on desktop and mobile;
-   - `https://paimon.apache.org/downloads/` lists both signed source releases;
+   - `https://paimon.apache.org/downloads/` lists the signed source release.
    - `https://paimon.apache.org/releases/${PAIMON_VERSION}` shows the release
      note.
 
-After ASF mirrors, Maven Central, PyPI, the versioned documentation, and the
+After ASF mirrors, Maven Central, the versioned documentation, and the
 project website are all available, announce the release to
 `dev@paimon.apache.org` and `announce@apache.org` from an `@apache.org` address.
 
@@ -149,8 +141,8 @@ they remain available from the
 ## Completion checklist
 
 - The final signed tag resolves to the approved RC commit.
-- Both source releases and their signatures and checksums are available.
-- Maven Central and PyPI expose the intended release versions.
+- The source release, signature, and checksum are available.
+- Maven Central exposes the intended release version.
 - Versioned documentation, download links, and release notes are published.
 - The announcement links the public release, and superseded candidates have
   been handled without replacing the artifacts reviewed in the vote.

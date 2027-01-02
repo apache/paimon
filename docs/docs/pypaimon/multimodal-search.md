@@ -295,7 +295,7 @@ On Data Evolution tables, set `execution="ray"` to run single or batch vector
 queries on Ray workers and return Arrow results to the driver. To fetch the
 projected rows on workers, use [`to_ray()`](#return-search-rows-as-a-ray-dataset).
 
-Install the same versions of PyPaimon, `pypaimon-rust` and Ray on the driver
+Install the same versions of PyPaimon and Ray on the driver
 and every worker. All workers need access to the table's storage.
 
 ```shell

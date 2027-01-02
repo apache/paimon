@@ -24,13 +24,13 @@ under the License.
 
 # Creating a Release
 
-This guide is for the Release Manager (RM) of Apache Paimon and PyPaimon. It
+This guide is for the Release Manager (RM) of Apache Paimon. It
 follows the [ASF Release Policy](https://www.apache.org/legal/release-policy.html)
 and the [ASF Release Distribution Policy](https://infra.apache.org/release-distribution).
 
 :::warning
 
-The signed source archives are the Apache releases. Maven and PyPI packages are
+The signed source archive is the Apache release. Maven packages are
 convenience artifacts. The final release must promote the source files and Java
 staging repositories approved by the community; do not rebuild or replace them
 after the vote.
@@ -46,15 +46,15 @@ variable names. Select the version and release branch agreed by the community.
 | Step | Ready to continue when |
 | --- | --- |
 | [Set up the RM environment](#one-time-rm-setup) | The signing key, credentials, and service access are configured |
-| [Prepare the release](#prepare-the-release) | Versions agree and the signed RC tag identifies a clean commit |
+| [Prepare the release](#prepare-the-release) | The signed RC tag identifies the release version and a clean commit |
 | [Sign and stage Java artifacts](#sign-and-stage-the-java-convenience-artifacts-locally) | One complete Nexus repository is closed |
-| [Stage source candidates](#stage-the-source-candidates) | Both source archives, signatures, and checksums are available |
+| [Stage the source candidate](#stage-the-source-candidate) | The source archive, signature, and checksum are available |
 | [Call the vote](#call-the-vote) | All candidate URLs and provenance are in the vote email |
 | [Publish after approval](./publishing-a-release.md) | The vote passed and the approved candidate is unchanged |
 
 ## Release model
 
-Paimon and PyPaimon use one shared version and one combined vote. See the
+See the
 [deliverables and Java build matrix](./releases.md#release-model).
 
 ### Java build matrix
@@ -63,7 +63,7 @@ See the [JDK 8, 11, and 17 release targets](./releases.md#java-build-matrix).
 
 ## GitHub Actions release workflow
 
-The workflow packages Java artifacts and publishes Python candidates; the RM
+The workflow packages Java artifacts. The RM
 signs locally and stages the source and Java artifacts. See the
 [workflow contract](./releases.md#github-actions-release-workflow) before running
 the commands below.
@@ -88,11 +88,7 @@ Before managing the first release:
    GitHub Actions.
 5. Record Paimon's Apache Nexus staging profile ID. The local repository upload
    script requires it as `STAGING_PROFILE_ID`.
-6. Confirm access to the ASF distribution SVN repository, Apache Nexus,
-   TestPyPI, and PyPI.
-7. Verify that the repository Actions secrets `TEST_PYPI_API_TOKEN` and
-   `PYPI_API_TOKEN` are configured without printing their values in an Actions
-   log.
+6. Confirm access to the ASF distribution SVN repository and Apache Nexus.
 
 ```shell
 gpg --with-subkey-fingerprint --list-secret-keys --keyid-format LONG
@@ -115,7 +111,7 @@ the RM decides whether any unresolved failures block the release.
 
 ### Set the release variables
 
-For the 2.0.0 release, use matching Java and Python versions:
+For example, the 2.0.0 release uses the following settings.
 
 ```shell
 PAIMON_VERSION="2.0.0"
@@ -169,25 +165,18 @@ NEW_VERSION="${PAIMON_VERSION}" \
   ./tools/releasing/update_branch_version.sh
 ```
 
-Set `VERSION` in `paimon-python/pypaimon/_version.py` to the final
-`PAIMON_VERSION`, without `.dev` or an RC suffix. The release workflow
-derives the TestPyPI version by appending `rcRC_NUMBER`; the source candidate
-keeps the final version.
-
-Review and commit the Python version, dependency declarations, release notes,
+Review and commit the Maven version, dependency declarations, release notes,
 `LICENSE`, `NOTICE`, and any generated legal files. Then confirm that the
 candidate contains no snapshot or development version:
 
 ```shell
 mvn -q -DforceStdout help:evaluate -Dexpression=project.version
-python3 -c "import runpy; print(runpy.run_path('paimon-python/pypaimon/_version.py')['VERSION'])"
 rg --glob 'pom.xml' "<version>${PAIMON_VERSION}-SNAPSHOT</version>"
-rg '^VERSION = ".*\.dev' paimon-python/pypaimon/_version.py
 git status --short
 ```
 
-The first two commands must print the requested release versions, the `rg`
-commands must find no release-version marker, and the worktree must be clean.
+Confirm that Maven reports the requested version, `rg` finds no matching
+snapshot versions, and the worktree is clean.
 
 ### Sign and push the RC tag
 
@@ -196,20 +185,16 @@ same-named local RC branch. Use an explicit tag ref when pushing:
 
 ```shell
 git tag -s "${RC_REF}" \
-  -m "Apache Paimon ${PAIMON_VERSION} and PyPaimon ${PAIMON_VERSION} RC${RC_NUMBER}"
+  -m "Apache Paimon ${PAIMON_VERSION} RC${RC_NUMBER}"
 git tag -v "${RC_REF}"
 
 git push origin \
   "refs/tags/${RC_REF}:refs/tags/${RC_REF}"
 ```
 
-Pushing the signed tag starts all three Java packaging lanes from the exact same
-commit. Python publishing starts as soon as common validation and Python
-packaging succeed; it does not wait for Java packaging. Record:
-
-- the workflow run URL and `head_sha`;
-- the `java-release-repository` artifact name, manifest, and SHA-512 checksum;
-- the TestPyPI project/version URL.
+Pushing the signed tag starts all three Java packaging lanes after validation.
+Record the run URL, `head_sha`, and the name, manifest, and SHA-512 checksum
+of the `java-release-repository` artifact.
 
 Unrelated CI status is not an automatic release gate; the RM decides whether a
 failure blocks the candidate. The three Java packaging lanes and repository
@@ -301,42 +286,20 @@ confirm in Nexus that the plugin dropped the partial staging repository; drop
 it manually if necessary, then rerun the upload with the unchanged signed
 repository image.
 
-## Stage the source candidates
+## Stage the source candidate
 
-Create both source candidates locally from the exact signed tag in a fresh
+Create the source candidate locally from the exact signed tag in a fresh
 clone. The Paimon helper creates, signs, and checksums the main source archive.
 It also rejects unsafe archive paths and hidden macOS AppleDouble metadata.
-Build the PyPaimon source distribution separately and sign it with the same RM
-key:
 
 ```shell
 git checkout --detach "refs/tags/${RC_REF}"
 
 RELEASE_VERSION="${PAIMON_VERSION}" \
   ./tools/releasing/create_source_release.sh
-
-cd paimon-python
-python3 -m pip install --group build
-python3 -m build --sdist
-gpg --armor --detach-sig \
-  "dist/pypaimon-${PAIMON_VERSION}.tar.gz"
-
-(
-  cd dist
-  if command -v sha512sum >/dev/null 2>&1; then
-    sha512sum "pypaimon-${PAIMON_VERSION}.tar.gz" \
-      > "pypaimon-${PAIMON_VERSION}.tar.gz.sha512"
-  else
-    shasum -a 512 "pypaimon-${PAIMON_VERSION}.tar.gz" \
-      > "pypaimon-${PAIMON_VERSION}.tar.gz.sha512"
-  fi
-)
-
-cp "dist/pypaimon-${PAIMON_VERSION}.tar.gz"* ../release/
-cd ..
 ```
 
-Verify both signatures and checksum files locally before uploading them to ASF
+Verify the signature and checksum locally before uploading the files to ASF
 dist dev.
 
 ```shell
@@ -347,23 +310,13 @@ mkdir "paimon-dist-dev/paimon-${PAIMON_VERSION}-rc${RC_NUMBER}"
 cp "release/apache-paimon-${PAIMON_VERSION}-src.tgz"* \
   "paimon-dist-dev/paimon-${PAIMON_VERSION}-rc${RC_NUMBER}/"
 
-mkdir "paimon-dist-dev/pypaimon-${PAIMON_VERSION}-rc${RC_NUMBER}"
-cp "release/pypaimon-${PAIMON_VERSION}.tar.gz"* \
-  "paimon-dist-dev/pypaimon-${PAIMON_VERSION}-rc${RC_NUMBER}/"
-
-svn add \
-  "paimon-dist-dev/paimon-${PAIMON_VERSION}-rc${RC_NUMBER}" \
-  "paimon-dist-dev/pypaimon-${PAIMON_VERSION}-rc${RC_NUMBER}"
+svn add "paimon-dist-dev/paimon-${PAIMON_VERSION}-rc${RC_NUMBER}"
 svn commit -m \
-  "Stage Paimon ${PAIMON_VERSION} and PyPaimon ${PAIMON_VERSION} RC${RC_NUMBER}" \
+  "Stage Paimon ${PAIMON_VERSION} RC${RC_NUMBER}" \
   paimon-dist-dev
 ```
 
-Never overwrite an existing RC directory. TestPyPI versions are immutable for
-this release process as well: the workflow checks for an existing version before
-upload and fails instead of skipping files. The uploader also rejects duplicate
-files to cover races after the check. If any byte changes, create a new RC with
-a new RC number.
+Never overwrite an existing RC directory. If any byte changes, create a new RC with a new number.
 
 ## Call the vote
 
@@ -372,12 +325,11 @@ Send a plain-text vote to `dev@paimon.apache.org`. Keep it open for at least
 binding `+1` than binding `-1` votes.
 
 ```text
-Subject: [VOTE] Release Apache Paimon ${PAIMON_VERSION} and PyPaimon ${PAIMON_VERSION} (RC${RC_NUMBER})
+Subject: [VOTE] Release Apache Paimon ${PAIMON_VERSION} (RC${RC_NUMBER})
 
 Hi everyone,
 
-Please review and vote on Apache Paimon ${PAIMON_VERSION} and
-PyPaimon ${PAIMON_VERSION}, release candidate ${RC_NUMBER}.
+Please review and vote on Apache Paimon ${PAIMON_VERSION}, release candidate ${RC_NUMBER}.
 
 [ ] +1 Approve
 [ ]  0 No opinion
@@ -385,9 +337,6 @@ PyPaimon ${PAIMON_VERSION}, release candidate ${RC_NUMBER}.
 
 Paimon source candidate:
 https://dist.apache.org/repos/dist/dev/paimon/paimon-${PAIMON_VERSION}-rc${RC_NUMBER}/
-
-PyPaimon source candidate:
-https://dist.apache.org/repos/dist/dev/paimon/pypaimon-${PAIMON_VERSION}-rc${RC_NUMBER}/
 
 Signed Git tag:
 release-${PAIMON_VERSION}-rc${RC_NUMBER}
@@ -403,9 +352,6 @@ https://downloads.apache.org/paimon/KEYS
 
 Closed Java staging repository:
 <JAVA_NEXUS_URL>
-
-PyPaimon RC:
-https://test.pypi.org/project/pypaimon/${PAIMON_VERSION}rc${RC_NUMBER}/
 
 Verification guide:
 https://github.com/apache/paimon/blob/release-${PAIMON_VERSION}-rc${RC_NUMBER}/docs/docs/project/verifying-a-release-candidate.md
@@ -424,9 +370,9 @@ If the vote finds a problem:
 2. Drop the Nexus staging repository belonging to the failed RC.
 3. Remove the superseded dist-dev directories, or retain them temporarily when
    useful to the vote discussion. Never replace their contents.
-4. Increment `RC_NUMBER`; never reuse the failed candidate's TestPyPI version.
+4. Increment `RC_NUMBER`.
 5. Create a new local RC working branch and signed tag, push only the tag, run
-   every workflow lane again, stage new source candidates, and start a new
+   every workflow lane again, stage a new source candidate, and start a new
    72-hour vote.
 
 ## Finalize an approved release
@@ -444,7 +390,7 @@ with the approved candidate's variables and repository ID.
 
 ### Promote convenience artifacts
 
-[Release the closed Nexus repository and verify the final PyPI package](./publishing-a-release.md#promote-convenience-artifacts).
+[Release the closed Nexus repository](./publishing-a-release.md#promote-convenience-artifacts).
 
 ### Publish and announce
 

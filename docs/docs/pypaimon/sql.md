@@ -183,7 +183,7 @@ Output:
  / ____/ /_/ / / / / / / / /_/ / / / /
 /_/    \__,_/_/_/ /_/ /_/\____/_/ /_/
 
-  Powered by pypaimon-rust + DataFusion
+  Powered by PyPaimon + DataFusion
   Type 'help' for usage, 'exit' to quit.
 
 paimon> SHOW DATABASES;
