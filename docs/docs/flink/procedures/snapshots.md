@@ -181,8 +181,12 @@ To expire partitions. Argument:
 **Syntax**
 
 ```sql
-CALL [catalog.]sys.expire_partitions(table, expiration_time, timestamp_formatter, expire_strategy, options);
+CALL [catalog.]sys.expire_partitions(table, expiration_time, timestamp_formatter, timestamp_pattern, expire_strategy, max_expires, options);
 ```
+
+Flink 1.18 accepts either five or seven positional arguments. The five-argument
+form ends with `expire_strategy`. To set `max_expires` or pass table `options`,
+use the seven-argument form.
 
 **Example**
 
@@ -204,7 +208,7 @@ CALL sys.expire_partitions(
     timestamp_formatter => 'yyyy-MM-dd HH:mm',
     timestamp_pattern => '$dt $hm',
     expire_strategy => 'values-time',
-    options => 'partition.expiration-max-num=2'
+    max_expires => 2
 );
 ```
 
