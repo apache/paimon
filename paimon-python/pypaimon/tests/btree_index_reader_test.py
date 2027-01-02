@@ -130,6 +130,31 @@ class BTreeIndexReaderTest(unittest.TestCase):
                 with patch.object(BlockReader, 'values_for_keys', side_effect=AssertionError('sparse scan')):
                     self.assertEqual([251], reader.visit_in([2]).results().to_list())
 
+    def test_dense_scan_skips_unmatched_integer_keys_without_moving_the_cursor(self):
+        from pypaimon.execution.python.globalindex.btree.block_reader import UnalignedBlockReader
+
+        key = struct.pack('<i', 2)
+        other = struct.pack('<i', -1)
+        first = b'\x04' + other + b'\x01x'
+        value = b'x' * 128
+        block = UnalignedBlockReader(first + b'\x04' + key + b'\x80\x01' + value,
+                                     struct.pack('<II', 0, len(first)))
+        stream = block.block_input()
+        with patch.object(block, 'block_input', return_value=stream), \
+                patch.object(stream, 'set_position', wraps=stream.set_position) as seek:
+            self.assertEqual([value], list(block.values_for_keys({key})))
+            seek.assert_called_once_with(len(first) + 1 + len(key))
+
+    def test_dense_scan_retains_length_checks(self):
+        from pypaimon.execution.python.globalindex.btree.block_reader import AlignedBlockReader
+
+        key = b'k' * 128
+        record = b'\x80\x01' + key + b'\x01v'
+        self.assertEqual([b'v'], list(AlignedBlockReader(record, len(record)).values_for_keys({key})))
+        for truncated in (b'\x80', b'\x04abc', b'\x04abcd\x02x'):
+            with self.subTest(record=truncated), self.assertRaises(IndexError):
+                list(AlignedBlockReader(truncated, len(truncated)).values_for_keys({b'abcd'}))
+
     def test_integer_batch_checks_single_block_bound_once(self):
         with tempfile.TemporaryDirectory() as directory:
             file_io = LocalFileIO()
