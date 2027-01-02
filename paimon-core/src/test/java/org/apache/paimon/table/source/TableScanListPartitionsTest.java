@@ -21,10 +21,13 @@ package org.apache.paimon.table.source;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.manifest.PartitionEntry;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.source.snapshot.ScannerTestBase;
+import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowType;
 
 import org.junit.jupiter.api.Test;
 
@@ -34,6 +37,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.apache.paimon.io.DataFileTestUtils.row;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -68,6 +72,7 @@ public class TableScanListPartitionsTest extends ScannerTestBase {
     @Test
     public void testTopNPartitions() throws Exception {
         createAppendOnlyTable();
+        assertThat(table.newReadBuilder().newScan().topNPartitions(1, 1)).isEmpty();
 
         BatchTableWrite write = table.newWrite(commitUser);
         write.write(GenericRow.of(null, 1, 1L));
@@ -89,6 +94,9 @@ public class TableScanListPartitionsTest extends ScannerTestBase {
         write.close();
         commit.close();
 
+        assertThat(table.newReadBuilder().newScan().topNPartitions(1, 1))
+                .extracting(row -> row.getInt(0))
+                .containsExactly(10);
         assertThat(table.newReadBuilder().newScan().topNPartitions(2, 1))
                 .extracting(row -> row.getInt(0))
                 .containsExactly(10, 9);
@@ -108,5 +116,22 @@ public class TableScanListPartitionsTest extends ScannerTestBase {
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> scan.topNPartitions(1, 2))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    public void testTopNPartitionsWithMultipleFields() {
+        RowType partitionType = RowType.of(DataTypes.INT(), DataTypes.INT());
+        List<PartitionEntry> entries =
+                Arrays.asList(
+                        new PartitionEntry(row(2025, 2), 1, 1, 1, 0, 1),
+                        new PartitionEntry(row(2025, 10), 1, 1, 1, 0, 1),
+                        new PartitionEntry(row(2024, 12), 1, 1, 1, 0, 1),
+                        new PartitionEntry(row(2025, 10), 1, 1, 1, 0, 1),
+                        new PartitionEntry(row(2026, 1), 0, 0, 0, 0, 1));
+
+        assertThat(PartitionTopNUtils.topNFileStorePartitions(entries, partitionType, 1, 2))
+                .containsExactly(row(2025, 10));
+        assertThat(PartitionTopNUtils.topNFileStorePartitions(entries, partitionType, 1, 1))
+                .containsExactly(row(2025, 10), row(2025, 2));
     }
 }
