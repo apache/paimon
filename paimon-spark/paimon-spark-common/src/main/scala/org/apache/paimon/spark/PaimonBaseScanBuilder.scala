@@ -27,10 +27,12 @@ import org.apache.paimon.spark.schema.PaimonMetadataColumn.BUCKET_COLUMN
 import org.apache.paimon.table.{FullTextSearchTable, HybridSearchTable, SpecialFields, Table, VectorSearchTable}
 import org.apache.paimon.types.RowType
 
+import org.apache.spark.sql.connector.expressions.{Expression, Literal}
 import org.apache.spark.sql.connector.expressions.filter.{Predicate => SparkPredicate}
 import org.apache.spark.sql.connector.read.{SupportsPushDownLimit, SupportsPushDownRequiredColumns, SupportsPushDownV2Filters}
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
 import org.apache.spark.sql.types.StructType
+import org.apache.spark.unsafe.types.UTF8String
 
 import java.util.{List => JList}
 
@@ -65,6 +67,17 @@ abstract class PaimonBaseScanBuilder
 
   override def pruneColumns(requiredSchema: StructType): Unit = {
     this.requiredSchema = requiredSchema
+  }
+
+  // A lossy String conversion in pruning can discard a matching file before Spark
+  // evaluates the residual predicate. Leave these comparisons to Catalyst.
+  private def hasMalformedString(expr: Expression): Boolean = expr match {
+    case literal: Literal[_] =>
+      literal.value() match {
+        case value: UTF8String => UTF8String.fromString(value.toString) != value
+        case _ => false
+      }
+    case _ => expr.children().exists(hasMalformedString)
   }
 
   override def pushPredicates(predicates: Array[SparkPredicate]): Array[SparkPredicate] = {
@@ -103,6 +116,7 @@ abstract class PaimonBaseScanBuilder
             pushable.append(predicate)
             // Keep the residual so aggregate and TopN shortcuts cannot bypass bucket filtering.
             postScan.append(predicate)
+          case None if hasMalformedString(predicate) => postScan.append(predicate)
           case None =>
             converter.convert(predicate) match {
               case Some(paimonPredicate)

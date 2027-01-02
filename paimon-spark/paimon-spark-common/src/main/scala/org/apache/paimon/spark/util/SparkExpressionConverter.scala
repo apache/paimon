@@ -30,6 +30,7 @@ import org.apache.spark.sql.catalyst.util.{ArrayData, DateTimeUtils}
 import org.apache.spark.sql.connector.expressions.{Cast, Expression, Extract, GeneralScalarExpression, Literal, NamedReference}
 import org.apache.spark.sql.connector.expressions.filter.{Predicate => SparkPredicate}
 import org.apache.spark.sql.types.{ArrayType => SparkArrayType, BooleanType, ByteType, DataType => SparkDataType, DoubleType, FloatType, IntegerType, LongType, ShortType, StringType}
+import org.apache.spark.unsafe.types.UTF8String
 
 import scala.collection.JavaConverters._
 
@@ -330,7 +331,11 @@ object SparkExpressionConverter {
       case BOOLEAN | BIGINT | DOUBLE | TINYINT | SMALLINT | INTEGER | FLOAT | DATE =>
         value.asInstanceOf[AnyRef]
       case VARCHAR =>
-        BinaryString.fromString(value.toString)
+        value match {
+          // Decoding through a Java String replaces malformed UTF-8 and changes the predicate.
+          case string: UTF8String => BinaryString.fromBytes(string.getBytes)
+          case _ => BinaryString.fromString(value.toString)
+        }
       case DECIMAL =>
         val decimalType = dataType.asInstanceOf[DecimalType]
         val precision = decimalType.getPrecision

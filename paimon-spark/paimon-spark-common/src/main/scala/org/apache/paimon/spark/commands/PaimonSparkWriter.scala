@@ -49,6 +49,7 @@ import org.apache.spark.{Partitioner, TaskContext}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql._
 import org.apache.spark.sql.functions._
+import org.apache.spark.sql.types.{BinaryType, StringType}
 
 import java.io.IOException
 import java.util.{Map => JMap}
@@ -207,7 +208,19 @@ case class PaimonSparkWriter(
     }
 
     def writeWithBucket(dataFrame: DataFrame) = {
-      dataFrame.mapPartitions {
+      // Spark's external Row encoder replaces malformed UTF-8 when creating Java strings.
+      // Keep the bytes until SparkRow reads them, after partition and bucket assignment.
+      val input = if (rowKindColIdx < 0) {
+        dataFrame
+      } else {
+        val columns = dataFrame.schema.fields.map {
+          field =>
+            val value = col(BucketExpression.quote(field.name))
+            if (field.dataType == StringType) value.cast(BinaryType).as(field.name) else value
+        }
+        dataFrame.select(columns: _*)
+      }
+      input.mapPartitions {
         iter =>
           {
             val write = newWrite()
