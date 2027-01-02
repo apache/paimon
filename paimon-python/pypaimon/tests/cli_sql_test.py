@@ -16,7 +16,8 @@
 # under the License.
 
 import json
-from datetime import datetime
+from datetime import date, datetime, time
+from decimal import Decimal
 
 import pyarrow as pa
 import pytest
@@ -39,6 +40,25 @@ def test_json_timestamp_precision_and_timezone(capsys, unit, value, timezone, ex
     assert json.loads(capsys.readouterr().out) == [
         {'ts': expected},
         {'ts': None},
+    ]
+
+
+@pytest.mark.parametrize('data_type,value,expected', [
+    (pa.decimal128(20, 2), Decimal('1234567890123456.70'), '1234567890123456.70'),
+    (pa.date32(), date(2024, 2, 29), '2024-02-29'),
+    (pa.time64('us'), time(13, 1, 2, 345600), '13:01:02.345600'),
+    (pa.time64('ns'), 123456789, '00:00:00.123456789'),
+    (pa.binary(), b'\x00\xff', {'encoding': 'base64', 'data': 'AP8='}),
+])
+def test_json_typed_values(capsys, data_type, value, expected):
+    values = pa.array([value, None], type=data_type)
+    table = pa.table({'v': values, 'nested': pa.StructArray.from_arrays([values], ['v'])})
+
+    cli_sql._print_table(table, 'json')
+
+    assert json.loads(capsys.readouterr().out) == [
+        {'v': expected, 'nested': {'v': expected}},
+        {'v': None, 'nested': {'v': None}},
     ]
 
 
