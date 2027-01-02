@@ -44,18 +44,21 @@ public class CatalogContext implements Serializable {
 
     private static final long serialVersionUID = 1L;
 
+    @Nullable private final String name;
     private final Options options;
     @Nullable private final SerializableConfiguration hadoopConf;
     @Nullable private final FileIOLoader preferIOLoader;
     @Nullable private final FileIOLoader fallbackIOLoader;
 
     private CatalogContext(
+            @Nullable String name,
             Options options,
-            @Nullable Configuration hadoopConf,
+            @Nullable SerializableConfiguration hadoopConf,
             @Nullable FileIOLoader preferIOLoader,
             @Nullable FileIOLoader fallbackIOLoader) {
+        this.name = name;
         this.options = checkNotNull(options);
-        this.hadoopConf = loadHadoopConfiguration(options, hadoopConf);
+        this.hadoopConf = hadoopConf;
         this.preferIOLoader = preferIOLoader;
         this.fallbackIOLoader = fallbackIOLoader;
     }
@@ -67,28 +70,52 @@ public class CatalogContext implements Serializable {
     }
 
     public static CatalogContext create(Options options) {
-        return new CatalogContext(options, null, null, null);
+        return create(options, null, null, null);
     }
 
     public static CatalogContext create(Options options, Configuration hadoopConf) {
-        return new CatalogContext(options, hadoopConf, null, null);
+        return create(options, hadoopConf, null, null);
     }
 
     public static CatalogContext create(Options options, FileIOLoader fallbackIOLoader) {
-        return new CatalogContext(options, null, null, fallbackIOLoader);
+        return create(options, null, null, fallbackIOLoader);
     }
 
     public static CatalogContext create(
             Options options, FileIOLoader preferIOLoader, FileIOLoader fallbackIOLoader) {
-        return new CatalogContext(options, null, preferIOLoader, fallbackIOLoader);
+        return create(options, null, preferIOLoader, fallbackIOLoader);
     }
 
     public static CatalogContext create(
             Options options,
-            Configuration hadoopConf,
-            FileIOLoader preferIOLoader,
-            FileIOLoader fallbackIOLoader) {
-        return new CatalogContext(options, hadoopConf, preferIOLoader, fallbackIOLoader);
+            @Nullable Configuration hadoopConf,
+            @Nullable FileIOLoader preferIOLoader,
+            @Nullable FileIOLoader fallbackIOLoader) {
+        return new CatalogContext(
+                null,
+                options,
+                loadHadoopConfiguration(options, hadoopConf),
+                preferIOLoader,
+                fallbackIOLoader);
+    }
+
+    /**
+     * Returns the optional logical name assigned by the caller. Different registrations of the same
+     * catalog may have different names.
+     */
+    @Nullable
+    public String name() {
+        return name;
+    }
+
+    /** Returns a copy with the given logical catalog name. */
+    public CatalogContext withName(@Nullable String name) {
+        return new CatalogContext(name, options, hadoopConf, preferIOLoader, fallbackIOLoader);
+    }
+
+    /** Returns a copy with new options, retaining the name, Hadoop configuration and IO loaders. */
+    public CatalogContext copyWithOptions(Options options) {
+        return new CatalogContext(name, options, hadoopConf, preferIOLoader, fallbackIOLoader);
     }
 
     public Options options() {

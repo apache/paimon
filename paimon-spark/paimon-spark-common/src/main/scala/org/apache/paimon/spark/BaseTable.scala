@@ -18,7 +18,8 @@
 
 package org.apache.paimon.spark
 
-import org.apache.paimon.table.Table
+import org.apache.paimon.catalog.CatalogContext
+import org.apache.paimon.table.{FileStoreTable, FormatTable, FullTextSearchTable, HybridSearchTable, Table, VectorSearchTable}
 import org.apache.paimon.utils.StringUtils
 
 import org.apache.spark.sql.connector.catalog.TableCapability
@@ -37,7 +38,7 @@ abstract class BaseTable
 
   override def capabilities(): JSet[TableCapability] = JCollections.emptySet[TableCapability]()
 
-  override def name: String = table.fullName
+  override def name: String = BaseTable.qualifiedTableName(table)
 
   override lazy val schema: StructType = SparkTypeUtils.fromPaimonRowType(table.rowType)
 
@@ -49,5 +50,24 @@ abstract class BaseTable
 
   override def toString: String = {
     s"${table.getClass.getSimpleName}[${table.fullName()}]"
+  }
+}
+
+private[spark] object BaseTable {
+
+  def qualifiedTableName(table: Table): String = table match {
+    case t: FileStoreTable => qualify(t.catalogEnvironment().catalogContext(), t.fullName())
+    case t: FormatTable => qualify(t.catalogContext(), t.fullName())
+    case t: VectorSearchTable => qualifiedTableName(t.origin())
+    case t: HybridSearchTable => qualifiedTableName(t.origin())
+    case t: FullTextSearchTable => qualifiedTableName(t.origin())
+    case _ => table.fullName()
+  }
+
+  private def qualify(context: CatalogContext, fullName: String): String = {
+    Option(context)
+      .flatMap(ctx => Option(ctx.name()))
+      .filterNot(StringUtils.isNullOrWhitespaceOnly)
+      .fold(fullName)(name => s"$name.$fullName")
   }
 }

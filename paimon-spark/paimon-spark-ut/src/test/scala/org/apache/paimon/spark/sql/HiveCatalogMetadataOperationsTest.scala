@@ -29,6 +29,17 @@ import java.util.{HashMap => JHashMap}
 
 class HiveCatalogMetadataOperationsTest extends PaimonHiveTestBase {
 
+  test("Paimon format table scans use the Hive catalog registration name") {
+    withSparkSQLConf("spark.paimon.format-table.implementation" -> "paimon") {
+      val name = s"$paimonHiveCatalogName.$hiveDbName.events"
+      withTable(name) {
+        sql(s"CREATE TABLE $name (id INT) USING parquet")
+        val scan = getFormatTableScan(s"SELECT * FROM $name")
+        assert(scan.description().startsWith(s"PaimonFormatTableScan: [$name]"))
+      }
+    }
+  }
+
   Seq(sparkCatalogName, paimonHiveCatalogName).foreach {
     catalogName =>
       test(s"metadata operations with invalid options through $catalogName") {

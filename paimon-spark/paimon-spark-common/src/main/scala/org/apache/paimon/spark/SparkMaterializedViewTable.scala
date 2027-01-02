@@ -36,7 +36,7 @@ import scala.collection.JavaConverters._
 /** The Spark relation for a materialization created by CREATE MATERIALIZED VIEW. */
 final case class SparkMaterializedViewTable(table: FileStoreTable) extends Table with SupportsRead {
 
-  override def name: String = table.fullName()
+  override def name: String = BaseTable.qualifiedTableName(table)
 
   override lazy val schema: StructType =
     StructType(SparkTypeUtils.fromPaimonRowType(table.rowType()).fields.filterNot {
