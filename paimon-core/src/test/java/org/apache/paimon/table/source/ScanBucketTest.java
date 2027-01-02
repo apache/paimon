@@ -27,13 +27,19 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.StreamTableCommit;
 import org.apache.paimon.table.sink.StreamTableWrite;
+import org.apache.paimon.table.system.AuditLogTable;
+import org.apache.paimon.table.system.BinlogTable;
 import org.apache.paimon.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -55,6 +61,39 @@ public class ScanBucketTest {
                 .containsExactly(0);
         assertThat(extractBuckets(table.newReadBuilder().withBucket(0).newScan().plan().splits()))
                 .containsExactly(0);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testWithBucketAndShard(boolean streaming) throws Exception {
+        FileStoreTable table = createTable("4", true);
+        writeRows(table, 1, 2, 3, 4, 5, 6, 7, 8);
+
+        ReadBuilder builder = table.newReadBuilder().withBucket(0).withShard(0, 2);
+        assertThat(scanBuckets(builder, streaming)).containsExactly(0);
+
+        builder.withShard(1, 2);
+        assertThat(scanBuckets(builder, streaming)).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testLogTableBucketSelection(boolean streaming) throws Exception {
+        FileStoreTable table = createTable("4", true);
+        writeRows(table, 1, 2, 3, 4, 5, 6, 7, 8);
+
+        for (Table logTable : Arrays.asList(new AuditLogTable(table), new BinlogTable(table))) {
+            ReadBuilder builder = logTable.newReadBuilder().withBucket(2);
+            assertThat(scanBuckets(builder, streaming)).containsExactly(2);
+
+            builder = logTable.newReadBuilder().withBucketFilter(bucket -> bucket % 2 == 0);
+            assertThat(scanBuckets(builder, streaming)).containsExactly(0, 2);
+        }
+    }
+
+    private static List<Integer> scanBuckets(ReadBuilder builder, boolean streaming) {
+        TableScan scan = streaming ? builder.newStreamScan() : builder.newScan();
+        return extractBuckets(scan.plan().splits());
     }
 
     @Test

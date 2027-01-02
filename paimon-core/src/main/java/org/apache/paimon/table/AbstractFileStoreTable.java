@@ -25,8 +25,10 @@ import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.consumer.ConsumerManager;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.iceberg.IcebergCommitCallback;
 import org.apache.paimon.iceberg.IcebergOptions;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFileMeta;
@@ -119,6 +121,8 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
     @Nullable protected transient Cache<Path, Snapshot> snapshotCache;
     @Nullable protected transient Cache<String, Statistics> statsCache;
     @Nullable protected transient DVMetaCache dvmetaCache;
+    @Nullable protected transient FileReadCache fileFormatMetadataCache;
+    @Nullable protected transient GlobalIndexCache globalIndexCache;
 
     protected AbstractFileStoreTable(
             FileIO fileIO,
@@ -185,6 +189,31 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
     @Override
     public void setDVMetaCache(DVMetaCache cache) {
         this.dvmetaCache = cache;
+    }
+
+    @Override
+    public synchronized void setFileFormatMetadataCache(FileReadCache cache) {
+        this.fileFormatMetadataCache = cache;
+        if (lazyStore != null) {
+            lazyStore.setFileFormatMetadataCache(cache);
+        }
+    }
+
+    @Nullable
+    @Override
+    public FileReadCache fileFormatMetadataCache() {
+        return fileFormatMetadataCache;
+    }
+
+    @Override
+    public void setGlobalIndexCache(GlobalIndexCache cache) {
+        this.globalIndexCache = cache;
+    }
+
+    @Nullable
+    @Override
+    public GlobalIndexCache globalIndexCache() {
+        return globalIndexCache;
     }
 
     @Override
@@ -384,6 +413,9 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
                     if (snapshotCache != null) {
                         store.setSnapshotCache(snapshotCache);
                     }
+                    if (fileFormatMetadataCache != null) {
+                        store.setFileFormatMetadataCache(fileFormatMetadataCache);
+                    }
                     lazyStore = store;
                 }
             }
@@ -466,6 +498,11 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         // set dynamic options with default values
         CoreOptions.setDefaultValues(newOptions);
 
+        // Keep the current schema, but resolve the version for the starting scanner.
+        if (!tryTimeTravel && newOptions.contains(CoreOptions.SCAN_VERSION)) {
+            TimeTravelUtil.adaptScanVersion(newOptions, tagManager());
+        }
+
         // copy a new table schema to contain dynamic options
         TableSchema newTableSchema = tableSchema.copy(newOptions.toMap());
 
@@ -474,8 +511,7 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
             mergedDynamicOptionKeys.addAll(appliedDynamicOptionKeys);
         }
 
-        if (tryTimeTravel) {
-            // see if merged options contain time travel option
+        if (tryTimeTravel && TimeTravelUtil.hasTimeTravelOptions(newOptions)) {
             newTableSchema =
                     tryTimeTravel(newOptions, mergedDynamicOptionKeys).orElse(newTableSchema);
         }
@@ -541,6 +577,12 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         }
         if (dvmetaCache != null) {
             copied.setDVMetaCache(dvmetaCache);
+        }
+        if (fileFormatMetadataCache != null) {
+            copied.setFileFormatMetadataCache(fileFormatMetadataCache);
+        }
+        if (globalIndexCache != null) {
+            copied.setGlobalIndexCache(globalIndexCache);
         }
         return copied;
     }

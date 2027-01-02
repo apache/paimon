@@ -31,6 +31,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Random;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -233,5 +234,83 @@ public class BitSliceIndexBitmapTest {
         assertThat(bsi.eq(0)).isEqualTo(RoaringBitmap32.bitmapOf());
         assertThat(bsi.gt(0)).isEqualTo(RoaringBitmap32.bitmapOf());
         assertThat(bsi.gte(0)).isEqualTo(RoaringBitmap32.bitmapOf());
+    }
+
+    @Test
+    public void testOutOfRangeQueries() throws IOException {
+        BitSliceIndexBitmap.Appender small = new BitSliceIndexBitmap.Appender(0, 3);
+        small.append(0, 0);
+        small.append(1, 1);
+        small.append(2, 2);
+        small.append(3, 3);
+        // row 4 intentionally left null
+        BitSliceIndexBitmap smallBsi =
+                new BitSliceIndexBitmap(new ByteArraySeekableStream(small.serialize().array()), 0);
+
+        RoaringBitmap32 allNonNull = RoaringBitmap32.bitmapOf(0, 1, 2, 3);
+        assertThat(smallBsi.gt(3)).isEqualTo(RoaringBitmap32.bitmapOf());
+        assertThat(smallBsi.gt(4)).isEqualTo(RoaringBitmap32.bitmapOf());
+        assertThat(smallBsi.gt(7)).isEqualTo(RoaringBitmap32.bitmapOf());
+        assertThat(smallBsi.gt(Integer.MAX_VALUE)).isEqualTo(RoaringBitmap32.bitmapOf());
+        assertThat(smallBsi.gte(4)).isEqualTo(RoaringBitmap32.bitmapOf());
+        assertThat(smallBsi.gte(Integer.MAX_VALUE)).isEqualTo(RoaringBitmap32.bitmapOf());
+        assertThat(smallBsi.eq(-1)).isEqualTo(RoaringBitmap32.bitmapOf());
+        assertThat(smallBsi.eq(4)).isEqualTo(RoaringBitmap32.bitmapOf());
+        assertThat(smallBsi.eq(Integer.MIN_VALUE)).isEqualTo(RoaringBitmap32.bitmapOf());
+        assertThat(smallBsi.eq(Integer.MAX_VALUE)).isEqualTo(RoaringBitmap32.bitmapOf());
+        assertThat(smallBsi.gt(-1)).isEqualTo(allNonNull);
+        assertThat(smallBsi.gt(Integer.MIN_VALUE)).isEqualTo(allNonNull);
+        assertThat(smallBsi.gte(0)).isEqualTo(allNonNull);
+        assertThat(smallBsi.gte(-1)).isEqualTo(allNonNull);
+        assertThat(smallBsi.gte(Integer.MIN_VALUE)).isEqualTo(allNonNull);
+
+        BitSliceIndexBitmap.Appender maxIntAppender =
+                new BitSliceIndexBitmap.Appender(0, Integer.MAX_VALUE);
+        maxIntAppender.append(0, 0);
+        maxIntAppender.append(1, Integer.MAX_VALUE - 1);
+        maxIntAppender.append(2, Integer.MAX_VALUE);
+        BitSliceIndexBitmap maxIntBsi =
+                new BitSliceIndexBitmap(
+                        new ByteArraySeekableStream(maxIntAppender.serialize().array()), 0);
+        assertThat(maxIntBsi.gt(Integer.MAX_VALUE)).isEqualTo(RoaringBitmap32.bitmapOf());
+        assertThat(maxIntBsi.gte(Integer.MAX_VALUE)).isEqualTo(RoaringBitmap32.bitmapOf(2));
+        assertThat(maxIntBsi.eq(Integer.MAX_VALUE)).isEqualTo(RoaringBitmap32.bitmapOf(2));
+        assertThat(maxIntBsi.eq(-1)).isEqualTo(RoaringBitmap32.bitmapOf());
+        assertThat(maxIntBsi.gte(Integer.MIN_VALUE)).isEqualTo(RoaringBitmap32.bitmapOf(0, 1, 2));
+    }
+
+    @Test
+    public void testPartialSliceBulkLoading() throws IOException {
+        BitSliceIndexBitmap.Appender appender = new BitSliceIndexBitmap.Appender(0, 127);
+        appender.append(0, 0);
+        appender.append(1, 31);
+        appender.append(2, 64);
+        appender.append(3, 127);
+
+        AtomicInteger seeks = new AtomicInteger();
+        ByteArraySeekableStream countingStream =
+                new ByteArraySeekableStream(appender.serialize().array()) {
+                    @Override
+                    public void seek(long desired) throws IOException {
+                        seeks.incrementAndGet();
+                        super.seek(desired);
+                    }
+                };
+        BitSliceIndexBitmap bsi = new BitSliceIndexBitmap(countingStream, 0);
+        // Header seek
+        assertThat(seeks.get()).isEqualTo(1);
+
+        // gt(31) loads EBM (1 seek) and bulk-loads slices [5..6] (1 seek)
+        assertThat(bsi.gt(31)).isEqualTo(RoaringBitmap32.bitmapOf(2, 3));
+        assertThat(seeks.get()).isEqualTo(3);
+
+        // eq(0) must bulk-load slices [0..4] in 1 seek rather than 5 separate slice seeks
+        assertThat(bsi.eq(0)).isEqualTo(RoaringBitmap32.bitmapOf(0));
+        assertThat(seeks.get()).isEqualTo(4);
+
+        // All slices are now loaded; subsequent queries require 0 seeks
+        assertThat(bsi.topK(2, null, true)).isEqualTo(RoaringBitmap32.bitmapOf(2, 3));
+        assertThat(bsi.eq(31)).isEqualTo(RoaringBitmap32.bitmapOf(1));
+        assertThat(seeks.get()).isEqualTo(4);
     }
 }

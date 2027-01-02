@@ -22,9 +22,9 @@ import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.columnar.VectorizedColumnBatch;
 import org.apache.paimon.data.columnar.writable.WritableColumnVector;
+import org.apache.paimon.data.shredding.MapSelectedKeysMetadataUtils;
 import org.apache.paimon.data.shredding.MapSharedShreddingReadPlanFactory;
 import org.apache.paimon.data.shredding.ShreddingReadPlan;
-import org.apache.paimon.format.FileMetadataCache;
 import org.apache.paimon.format.FormatMetadataUtils;
 import org.apache.paimon.format.FormatReaderFactory;
 import org.apache.paimon.format.parquet.ParquetListLayoutResolver.LayoutContext;
@@ -33,6 +33,8 @@ import org.apache.paimon.format.parquet.type.ParquetField;
 import org.apache.paimon.format.shredding.ShreddingFormatReader;
 import org.apache.paimon.format.shredding.ShreddingReadPlanFactories;
 import org.apache.paimon.format.shredding.ShreddingReadPlanFactory;
+import org.apache.paimon.fs.LazySeekableInputStream;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.CompoundPredicate;
@@ -47,6 +49,7 @@ import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.MapType;
+import org.apache.paimon.types.MultisetType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VectorType;
 import org.apache.paimon.utils.Pair;
@@ -54,9 +57,14 @@ import org.apache.paimon.utils.Preconditions;
 import org.apache.paimon.utils.Range;
 
 import org.apache.parquet.ParquetReadOptions;
+import org.apache.parquet.column.statistics.BinaryStatistics;
+import org.apache.parquet.column.statistics.Statistics;
 import org.apache.parquet.filter2.compat.FilterCompat;
 import org.apache.parquet.filter2.predicate.ParquetFilters;
 import org.apache.parquet.hadoop.ParquetFileReader;
+import org.apache.parquet.hadoop.metadata.BlockMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
+import org.apache.parquet.hadoop.metadata.FileMetaData.EncryptionType;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
 import org.apache.parquet.io.ColumnIOFactory;
 import org.apache.parquet.io.MessageColumnIO;
@@ -103,8 +111,13 @@ public class ParquetReaderFactory implements FormatReaderFactory {
     private static final Logger LOG = LoggerFactory.getLogger(ParquetReaderFactory.class);
     private final Options conf;
     private final RowType readType;
+    private final DataField[] readFields;
     private final int batchSize;
     private final boolean caseSensitive;
+    private final boolean mayNeedMapShredding;
+    private final boolean hasVariantFields;
+    private final ShreddingReadPlan identityReadPlan;
+    private final List<ShreddingReadPlanFactory> shreddingReadPlanFactories;
     @Nullable private final List<Predicate> predicates;
 
     /**
@@ -124,8 +137,15 @@ public class ParquetReaderFactory implements FormatReaderFactory {
             Options conf, RowType readType, int batchSize, @Nullable List<Predicate> predicates) {
         this.conf = conf;
         this.readType = readType;
+        this.readFields = readFields(readType);
         this.batchSize = batchSize;
         this.caseSensitive = conf.getOptional(CatalogOptions.CASE_SENSITIVE).orElse(true);
+        this.mayNeedMapShredding = mayNeedMapShredding(readType);
+        this.hasVariantFields = VariantShreddingReadPlanFactory.containsVariantFields(readType);
+        this.identityReadPlan = ShreddingReadPlanFactories.identity(readType);
+        this.shreddingReadPlanFactories =
+                createShreddingReadPlanFactories(
+                        readType, caseSensitive, mayNeedMapShredding, hasVariantFields);
         this.predicates = predicates == null ? null : new ArrayList<>();
         if (predicates != null) {
             Set<String> projectedFields =
@@ -188,6 +208,16 @@ public class ParquetReaderFactory implements FormatReaderFactory {
         return requestedSchemaCache;
     }
 
+    @VisibleForTesting
+    boolean mayNeedMapShredding() {
+        return mayNeedMapShredding;
+    }
+
+    @VisibleForTesting
+    boolean hasVariantFields() {
+        return hasVariantFields;
+    }
+
     @Nullable
     @Override
     public List<Range> candidateRowRanges(FormatReaderFactory.Context context) throws IOException {
@@ -199,7 +229,7 @@ public class ParquetReaderFactory implements FormatReaderFactory {
                 ParquetInputFile.fromPath(context.fileIO(), context.filePath(), context.fileSize());
         ParquetReadOptions.Builder readOptionsBuilder =
                 ParquetUtil.getParquetReadOptionsBuilder(conf).withRange(0, context.fileSize());
-        ParquetInputStream inputStream = inputFile.newStream();
+        ParquetInputStream inputStream = openStream(context, inputFile);
         ParquetFileReader reader = null;
         try {
             ParquetMetadata footer =
@@ -227,19 +257,72 @@ public class ParquetReaderFactory implements FormatReaderFactory {
         }
     }
 
+    private static ParquetInputStream openStream(Context context, ParquetInputFile file)
+            throws IOException {
+        return context.metadataCache() == null
+                ? file.newStream()
+                : new ParquetInputStream(
+                        new LazySeekableInputStream(
+                                () -> context.fileIO().newInputStream(context.filePath())));
+    }
+
     private static ParquetMetadata readFooter(
             FormatReaderFactory.Context context,
             ParquetInputFile inputFile,
             ParquetReadOptions options,
             ParquetInputStream inputStream)
             throws IOException {
-        FileMetadataCache cache = context.metadataCache();
-        if (cache == null) {
-            return ParquetFileReader.readFooter(inputFile, options, inputStream, true);
+        FileReadCache cache = context.metadataCache();
+        if (cache == null || options.getDecryptionProperties() != null) {
+            return ParquetFileReader.readFooter(inputFile, options, inputStream);
         }
+        // Footer statistics depend on string ordering. The projection, row selection and
+        // per-column page indexes belong to each reader and never enter the shared footer.
+        int policy =
+                (options.useSignedStringMinMax() ? 1 : 0)
+                        | (options.useColumnIndexFilter() ? 2 : 0);
         return cache.getOrLoad(
-                context.filePath(),
-                path -> ParquetFileReader.readFooter(inputFile, options, inputStream, true));
+                new FileReadCache.Key<>(
+                        context.filePath(),
+                        context.fileSize(),
+                        ParquetMetadata.class,
+                        0,
+                        context.fileSize(),
+                        policy),
+                () -> ParquetFileReader.readFooter(inputFile, options, inputStream),
+                ParquetReaderFactory::footerSize);
+    }
+
+    private static long footerSize(ParquetMetadata footer) {
+        // A plaintext footer can contain encrypted column metadata. Skip caching it so weighing
+        // the footer never needs keys for columns outside the projection.
+        if (footer.getFileMetaData().getEncryptionType() != EncryptionType.UNENCRYPTED) {
+            return -1;
+        }
+
+        // Estimate the decoded schema, row groups, column chunks and user metadata.
+        long size = 256L + 256L * footer.getFileMetaData().getSchema().getColumns().size();
+        for (BlockMetaData block : footer.getBlocks()) {
+            size += 128L + 512L * block.getColumns().size();
+            for (ColumnChunkMetaData column : block.getColumns()) {
+                Statistics<?> stats = column.getStatistics();
+                if (stats instanceof BinaryStatistics && stats.hasNonNullValue()) {
+                    BinaryStatistics binary = (BinaryStatistics) stats;
+                    size +=
+                            (long) binary.genericGetMin().length()
+                                    + binary.genericGetMax().length();
+                }
+            }
+        }
+        for (Map.Entry<String, String> entry :
+                footer.getFileMetaData().getKeyValueMetaData().entrySet()) {
+            size += 96L + 2L * entry.getKey().length();
+            if (entry.getValue() != null) {
+                size += 2L * entry.getValue().length();
+            }
+        }
+        // Charge a minimum of 8 KiB per footer, as in the Rust reader.
+        return Math.max(8L << 10, size);
     }
 
     @Override
@@ -249,13 +332,13 @@ public class ParquetReaderFactory implements FormatReaderFactory {
                 ParquetInputFile.fromPath(context.fileIO(), context.filePath(), context.fileSize());
         ParquetReadOptions.Builder readOptionsBuilder =
                 ParquetUtil.getParquetReadOptionsBuilder(conf).withRange(0, context.fileSize());
-        ParquetInputStream inputStream = inputFile.newStream();
-        ParquetMetadata footer =
-                readFooter(context, inputFile, readOptionsBuilder.build(), inputStream);
-
-        MessageType fileSchema = footer.getFileMetaData().getSchema();
+        ParquetInputStream inputStream = openStream(context, inputFile);
+        MessageType fileSchema;
         ParquetFileReader reader;
         try {
+            ParquetMetadata footer =
+                    readFooter(context, inputFile, readOptionsBuilder.build(), inputStream);
+            fileSchema = footer.getFileMetaData().getSchema();
             FilterCompat.Filter filter =
                     ParquetFilters.convert(predicates, fileSchema, caseSensitive);
             ParquetReadOptions readOptions = readOptionsBuilder.withRecordFilter(filter).build();
@@ -273,13 +356,9 @@ public class ParquetReaderFactory implements FormatReaderFactory {
 
         // The reader owns the open stream from here, so close it if the setup below fails.
         try {
-            ShreddingReadPlan readPlan =
-                    ShreddingReadPlanFactories.createReadPlan(
-                            readType,
-                            readFieldMetadata(reader),
-                            fileSchema,
-                            shreddingReadPlanFactories(readType));
-            DataField[] physicalReadFields = readFields(readPlan.physicalRowType());
+            ShreddingReadPlan readPlan = createShreddingReadPlan(reader, fileSchema);
+            DataField[] physicalReadFields =
+                    readPlan.isIdentity() ? readFields : readFields(readPlan.physicalRowType());
             RequestedSchema requestedSchema =
                     readPlan.isIdentity()
                             ? getOrCreateRequestedSchema(fileSchema)
@@ -346,14 +425,64 @@ public class ParquetReaderFactory implements FormatReaderFactory {
         return requestedSchemaCache.computeIfAbsent(fileSchema, this::createRequestedSchema);
     }
 
-    private List<ShreddingReadPlanFactory> shreddingReadPlanFactories(RowType readType) {
-        return Arrays.<ShreddingReadPlanFactory>asList(
-                new MapSharedShreddingReadPlanFactory(readType),
-                new VariantShreddingReadPlanFactory(readType, caseSensitive));
+    private ShreddingReadPlan createShreddingReadPlan(
+            ParquetFileReader reader, MessageType fileSchema) {
+        if (!mayNeedMapShredding && !hasVariantFields) {
+            return identityReadPlan;
+        }
+        Map<String, Map<String, String>> fieldMetadata =
+                mayNeedMapShredding
+                        ? readFieldMetadataForShredding(reader)
+                        : Collections.emptyMap();
+        return ShreddingReadPlanFactories.createReadPlan(
+                readType, fieldMetadata, fileSchema, shreddingReadPlanFactories);
+    }
+
+    private static List<ShreddingReadPlanFactory> createShreddingReadPlanFactories(
+            RowType readType,
+            boolean caseSensitive,
+            boolean mayNeedMapShredding,
+            boolean hasVariantFields) {
+        if (!mayNeedMapShredding && !hasVariantFields) {
+            return Collections.emptyList();
+        }
+        List<ShreddingReadPlanFactory> factories = new ArrayList<>(2);
+        if (mayNeedMapShredding) {
+            factories.add(new MapSharedShreddingReadPlanFactory(readType));
+        }
+        if (hasVariantFields) {
+            factories.add(new VariantShreddingReadPlanFactory(readType, caseSensitive, true));
+        }
+        return Collections.unmodifiableList(factories);
+    }
+
+    private static boolean mayNeedMapShredding(DataType dataType) {
+        if (dataType instanceof MapType) {
+            return true;
+        }
+        if (dataType instanceof RowType) {
+            for (DataField field : ((RowType) dataType).getFields()) {
+                if (MapSelectedKeysMetadataUtils.isMapSelectedKeysField(field)
+                        || mayNeedMapShredding(field.type())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (dataType instanceof ArrayType) {
+            return mayNeedMapShredding(((ArrayType) dataType).getElementType());
+        }
+        if (dataType instanceof VectorType) {
+            return mayNeedMapShredding(((VectorType) dataType).getElementType());
+        }
+        if (dataType instanceof MultisetType) {
+            return mayNeedMapShredding(((MultisetType) dataType).getElementType());
+        }
+        return false;
     }
 
     private RequestedSchema createRequestedSchema(MessageType fileSchema) {
-        return createRequestedSchema(fileSchema, readFields(readType));
+        return createRequestedSchema(fileSchema, readFields);
     }
 
     private static DataField[] readFields(RowType readType) {
@@ -605,6 +734,11 @@ public class ParquetReaderFactory implements FormatReaderFactory {
             columns[i] = createParquetWritableColumnVector(batchSize, readFields[i].type());
         }
         return columns;
+    }
+
+    @VisibleForTesting
+    Map<String, Map<String, String>> readFieldMetadataForShredding(ParquetFileReader reader) {
+        return readFieldMetadata(reader);
     }
 
     public static Map<String, Map<String, String>> readFieldMetadata(ParquetFileReader reader) {

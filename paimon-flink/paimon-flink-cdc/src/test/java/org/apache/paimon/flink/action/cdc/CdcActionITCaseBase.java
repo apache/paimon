@@ -55,7 +55,10 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -276,6 +279,28 @@ public class CdcActionITCaseBase extends ActionITCaseBase {
         JobClient client = env.executeAsync();
         waitJobRunning(client);
         return client;
+    }
+
+    protected void cancelJob(@Nullable JobClient client) throws Exception {
+        if (client == null) {
+            return;
+        }
+        try {
+            if (!client.getJobStatus().get(30, TimeUnit.SECONDS).isGloballyTerminalState()) {
+                client.cancel().get(30, TimeUnit.SECONDS);
+            }
+        } catch (CancellationException | ExecutionException ignored) {
+            // The job has already terminated or was canceled concurrently.
+        }
+        long deadline = System.currentTimeMillis() + 30_000L;
+        while (!client.getJobStatus().get(30, TimeUnit.SECONDS).isGloballyTerminalState()) {
+            if (System.currentTimeMillis() >= deadline) {
+                throw new AssertionError(
+                        "Timed out waiting for job cancellation; status="
+                                + client.getJobStatus().get(30, TimeUnit.SECONDS));
+            }
+            Thread.sleep(100);
+        }
     }
 
     protected void waitJobRunning(JobClient client) throws Exception {

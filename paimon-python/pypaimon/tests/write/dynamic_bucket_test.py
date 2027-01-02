@@ -25,15 +25,14 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.write.backend_dispatch import python_commit
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
+from pypaimon.tests.commit_utils import python_commit, python_message
 from pypaimon import CatalogFactory, Schema
-from pypaimon.index.dynamic_bucket import to_signed_int32, validate_bucket_id
 from pypaimon.execution.python.write.dynamic_bucket import (
-    DynamicBucketAssigner, _PartitionIndex, _iter_hashes, compute_assigner,
+    DynamicBucketAssigner, _PartitionIndex, _iter_hashes, compute_assigner, to_signed_int32, validate_bucket_id,
 )
-from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.index.index_file_meta import IndexFileMeta
-from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+from pypaimon.execution.python.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.execution.python.write.row_key_extractor import DynamicBucketRowKeyExtractor
@@ -83,7 +82,7 @@ class DynamicBucketTest(unittest.TestCase):
     def _hash_indexes(table):
         snapshot = table.snapshot_manager().get_latest_snapshot()
         return [
-            entry for entry in IndexFileHandler(table).scan(snapshot)
+            entry for entry in IndexManifestFile(table).read_snapshot(snapshot)
             if entry.index_file.index_type == 'HASH'
         ]
 
@@ -256,11 +255,9 @@ class DynamicBucketTest(unittest.TestCase):
         )
         entry = Mock()
         entry.bucket = 32768
+        entry.index_file.index_type = 'HASH'
 
-        with patch(
-            'pypaimon.execution.python.write.dynamic_bucket.IndexFileHandler'
-        ) as handler:
-            handler.return_value.scan.return_value = [entry]
+        with patch.object(IndexManifestFile, 'read_snapshot', return_value=[entry]):
             with patch.object(
                 assigner, '_active_data_buckets', return_value=set()
             ):
@@ -343,13 +340,13 @@ class DynamicBucketTest(unittest.TestCase):
             ):
                 list(_iter_hashes(table, entry))
 
-    @pytest.mark.python_write
+    @pytest.mark.python_only
     def test_regular_dynamic_writer_uses_persistent_index(self):
         with tempfile.TemporaryDirectory() as root:
             table = self._create_table(root, 'regular_dynamic')
             writer = table.new_batch_write_builder().new_write()
 
-            self.assertIs(table, writer._execution.row_key_extractor._table)
+            self.assertIs(table, writer.row_key_extractor._table)
             writer.write_arrow_batch(pa.RecordBatch.from_pydict({
                 'id': [1],
                 'value': ['v-1'],
@@ -368,7 +365,7 @@ class DynamicBucketTest(unittest.TestCase):
             result = self._read_arrow(table).sort_by('id').to_pydict()
             self.assertEqual({'id': [1, 2], 'value': ['new', 'other']}, result)
 
-    @pytest.mark.python_write
+    @pytest.mark.python_only
     def test_regular_dynamic_writer_retains_only_requested_index_hashes(self):
         with tempfile.TemporaryDirectory() as root:
             table = self._create_table(root, 'bounded_restore')
@@ -379,17 +376,17 @@ class DynamicBucketTest(unittest.TestCase):
             writer = table.new_batch_write_builder().new_write()
             writer.write_arrow(pa.table({'id': [3], 'value': ['new-3']}))
 
-            partition_index = writer._execution.row_key_extractor._assigner._partition_indexes[()]
+            partition_index = writer.row_key_extractor._assigner._partition_indexes[()]
             self.assertEqual(1, len(partition_index.hash_to_bucket))
-            self.assertEqual({}, writer._execution.row_key_extractor._index_maintainer._states)
+            self.assertEqual({}, writer.row_key_extractor._index_maintainer._states)
 
-    @pytest.mark.python_write
+    @pytest.mark.python_only
     def test_legacy_dynamic_data_without_hash_index_fails_fast(self):
         with tempfile.TemporaryDirectory() as root:
             table = self._create_table(root, 'legacy_no_index')
             builder = table.new_batch_write_builder()
             writer = builder.new_write()
-            writer._execution.row_key_extractor = DynamicBucketRowKeyExtractor(
+            writer.row_key_extractor = DynamicBucketRowKeyExtractor(
                 table.table_schema
             )
             writer.write_arrow(pa.table({'id': [1], 'value': ['old']}))
@@ -403,7 +400,7 @@ class DynamicBucketTest(unittest.TestCase):
             ):
                 new_writer.write_arrow(pa.table({'id': [1], 'value': ['new']}))
 
-    @pytest.mark.python_write
+    @pytest.mark.python_only
     def test_cross_partition_write_requires_global_index(self):
         with tempfile.TemporaryDirectory() as root:
             catalog = CatalogFactory.create({'warehouse': root})
@@ -432,32 +429,27 @@ class DynamicBucketTest(unittest.TestCase):
             writer = table.new_batch_write_builder().new_write()
             writer.write_arrow(pa.table({'id': [1], 'value': ['v-1']}))
             messages = writer.prepare_commit()
-            index_path = messages[0].index_adds[0].index_file.external_path
-            if index_path is None:
-                index_path = (
-                    table.path_factory().global_index_path_factory()
-                    .to_path(messages[0].index_adds[0].index_file.file_name)
-                )
+            entry = python_message(messages[0]).index_adds[0]
+            index_path = table.path_factory().bucket_index_path(
+                tuple(entry.partition.values), entry.bucket, entry.index_file)
             self.assertTrue(table.file_io.exists(index_path))
 
             writer.abort()
 
             self.assertTrue(table.file_io.exists(index_path))
 
-    @pytest.mark.python_write
+    @pytest.mark.python_only
     def test_failed_hash_index_prepare_retries_the_complete_increment(self):
         for failed_call in (1, 2):
             with self.subTest(failed_call=failed_call), tempfile.TemporaryDirectory() as root:
                 table = self._create_table(root, 'retry_prepare', target_row_num=1).copy({
-                    'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-                    'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
                     'changelog-producer': 'input'})
                 builder = table.new_stream_write_builder()
                 writer, commit = builder.new_write(), builder.new_commit()
                 data = pa.table({'id': [1, 2, 3], 'value': ['v-1', 'v-2', 'v-3']})
                 try:
                     writer.write_arrow(data)
-                    maintainer = writer._execution.row_key_extractor._index_maintainer
+                    maintainer = writer.row_key_extractor._index_maintainer
                     bucket_count = len(maintainer._states)
                     self.assertGreaterEqual(bucket_count, 2)
                     write_index = maintainer._write_index
@@ -489,7 +481,7 @@ class DynamicBucketTest(unittest.TestCase):
                     writer.close()
                     commit.close()
 
-    @pytest.mark.python_write
+    @pytest.mark.python_only
     def test_stream_writer_releases_prepared_hash_index_ownership(self):
         with tempfile.TemporaryDirectory() as root:
             table = self._create_table(root, 'stream_prepared')
@@ -498,14 +490,11 @@ class DynamicBucketTest(unittest.TestCase):
             commit = builder.new_commit()
             writer.write_arrow(pa.table({'id': [1], 'value': ['v-1']}))
             messages = writer.prepare_commit(1)
-            index_path = messages[0].index_adds[0].index_file.external_path
-            if index_path is None:
-                index_path = (
-                    table.path_factory().global_index_path_factory()
-                    .to_path(messages[0].index_adds[0].index_file.file_name)
-                )
+            entry = messages[0].index_adds[0]
+            index_path = table.path_factory().bucket_index_path(
+                tuple(entry.partition.values), entry.bucket, entry.index_file)
             self.assertEqual(
-                [], writer._execution.row_key_extractor._index_maintainer._new_paths
+                [], writer.row_key_extractor._index_maintainer._new_paths
             )
 
             commit.commit(messages, 1)
@@ -537,7 +526,8 @@ class DynamicBucketTest(unittest.TestCase):
             )
             catalog.create_table('default.partitioned', schema, False)
             table = catalog.get_table('default.partitioned')
-            extractor = DynamicBucketRowKeyExtractor(table.table_schema)
+            from pypaimon.tests.table_utils import python_schema
+            extractor = DynamicBucketRowKeyExtractor(python_schema(table))
             hash_code = Mock(wraps=extractor._binary_row_hash_code)
             extractor._binary_row_hash_code = hash_code
 
@@ -562,7 +552,7 @@ class DynamicBucketTest(unittest.TestCase):
             table = self._create_table(root, 'implicit_hash_replace')
             self._commit_arrow(table, [1], ['one'])
             writer, commit, messages = self._prepare_indexed_write(table, [2])
-            self.assertEqual([], messages[0].index_deletes)
+            self.assertEqual([], python_message(messages[0]).index_deletes)
             commit.commit(messages)
             indexes = self._hash_indexes(table)
             self.assertEqual(1, len(indexes))
@@ -587,8 +577,8 @@ class DynamicBucketTest(unittest.TestCase):
             writer2, commit2, messages2 = self._prepare_indexed_write(
                 table, [3]
             )
-            self.assertEqual([], messages1[0].index_deletes)
-            self.assertEqual([], messages2[0].index_deletes)
+            self.assertEqual([], python_message(messages1[0]).index_deletes)
+            self.assertEqual([], python_message(messages2[0]).index_deletes)
             commit2.commit(messages2)
 
             indexes = self._hash_indexes(table)
@@ -621,7 +611,7 @@ class DynamicBucketTest(unittest.TestCase):
                 table, [4], bucket=1
             )
 
-            self.assertNotEqual(messages1[0].bucket, messages2[0].bucket)
+            self.assertNotEqual(python_message(messages1[0]).bucket, python_message(messages2[0]).bucket)
             commit1.commit(messages1)
             commit2.commit(messages2)
 
@@ -651,13 +641,13 @@ class DynamicBucketTest(unittest.TestCase):
             stale_messages = stale_writer.prepare_commit()
             stale_commit = stale_builder.new_commit()
             self.assertFalse(any(
-                message.index_adds or message.index_deletes
+                message.added_index_count() or message.deleted_index_count()
                 for message in stale_messages
             ))
 
             concurrent_messages = self._commit_arrow(table, [3], ['three'])
             self.assertTrue(any(
-                message.index_adds or message.index_deletes
+                message.added_index_count() or message.deleted_index_count()
                 for message in concurrent_messages
             ))
             stale_commit.commit(stale_messages)
@@ -670,6 +660,7 @@ class DynamicBucketTest(unittest.TestCase):
             stale_writer.close()
             stale_commit.close()
 
+    @pytest.mark.python_only
     def test_retry_after_disjoint_hash_index_commit_preserves_prepared_files(self):
         with tempfile.TemporaryDirectory() as root:
             table = self._create_table(root, 'retry_hash_commit', target_row_num=1)
@@ -682,14 +673,11 @@ class DynamicBucketTest(unittest.TestCase):
                 for message in messages
                 for file in message.new_files
             ] + [
-                entry.index_file.external_path
-                or table.path_factory().global_index_path_factory().to_path(
-                    entry.index_file.file_name
-                )
+                table.path_factory().bucket_index_path(tuple(entry.partition.values), entry.bucket, entry.index_file)
                 for message in messages
                 for entry in message.index_adds
             ]
-            original_snapshot_commit = python_commit(commit).file_store_commit.snapshot_commit
+            original_snapshot_commit = python_commit(commit).snapshot_commit
             snapshot_commit = original_snapshot_commit.commit
             calls = 0
 
@@ -712,7 +700,7 @@ class DynamicBucketTest(unittest.TestCase):
                 'commit',
                 side_effect=lose_first_compare_and_set,
             ), patch.object(
-                python_commit(commit).file_store_commit,
+                python_commit(commit),
                 '_commit_retry_wait',
             ):
                 commit.commit(messages)

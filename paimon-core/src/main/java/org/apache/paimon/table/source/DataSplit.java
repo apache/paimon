@@ -21,6 +21,7 @@ package org.apache.paimon.table.source;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.fs.Path;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFileMeta08Serializer;
 import org.apache.paimon.io.DataFileMeta09Serializer;
@@ -112,6 +113,13 @@ public class DataSplit implements Split {
     @Override
     public Optional<List<DeletionFile>> deletionFiles() {
         return Optional.ofNullable(dataDeletionFiles);
+    }
+
+    DataSplit copyWithoutDeletionFiles() {
+        DataSplit copy = new DataSplit();
+        copy.assign(this);
+        copy.dataDeletionFiles = null;
+        return copy;
     }
 
     public boolean isStreaming() {
@@ -301,7 +309,12 @@ public class DataSplit implements Split {
                 indexFiles.add(null);
             } else if (exFiles.size() == 1) {
                 hasIndexFile = true;
-                indexFiles.add(new IndexFile(bucketPath + "/" + exFiles.get(0)));
+                String indexName = exFiles.get(0);
+                String indexPath =
+                        file.externalPathDir()
+                                .map(dir -> new Path(dir, indexName).toString())
+                                .orElseGet(() -> bucketPath + "/" + indexName);
+                indexFiles.add(new IndexFile(indexPath));
             } else {
                 throw new RuntimeException(
                         "Wrong number of file index for file "

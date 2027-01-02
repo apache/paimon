@@ -52,10 +52,10 @@ class SstFileReaderCacheTest {
         BloomFixture fixture = new BloomFixture(compression, 16 * 1024);
         CountingInput input = new CountingInput(fixture.bytes);
         try (CacheManager manager =
-                        offHeap
-                                ? CacheManager.createOffHeap(MemorySize.ofMebiBytes(1), 0.5)
-                                : new CacheManager(MemorySize.ofMebiBytes(1), 0.5);
-                SstFileReader reader = fixture.reader(input, manager)) {
+                offHeap
+                        ? CacheManager.createOffHeap(MemorySize.ofMebiBytes(1), 0.5)
+                        : new CacheManager(MemorySize.ofMebiBytes(1), 0.5)) {
+            SstFileReader reader = fixture.reader(input, manager);
             assertThat(reader.lookup(new byte[] {2})).containsExactly(fixture.value);
             assertThat(manager.contains(fixture.bloomKey())).isFalse();
             assertThat(manager.dataCache().asMap()).hasSize(1);
@@ -86,10 +86,10 @@ class SstFileReaderCacheTest {
         BloomFixture fixture = new BloomFixture("NONE", 16 * 1024);
         CountingInput input = new CountingInput(fixture.bytes);
         try (CacheManager manager =
-                        offHeap
-                                ? CacheManager.createOffHeap(MemorySize.ofMebiBytes(1), 0.5)
-                                : new CacheManager(MemorySize.ofMebiBytes(1), 0.5);
-                SstFileReader reader = fixture.reader(input, manager)) {
+                offHeap
+                        ? CacheManager.createOffHeap(MemorySize.ofMebiBytes(1), 0.5)
+                        : new CacheManager(MemorySize.ofMebiBytes(1), 0.5)) {
+            SstFileReader reader = fixture.reader(input, manager);
             assertThat(reader.lookup(new byte[] {2})).containsExactly(fixture.value);
             assertThat(manager.contains(fixture.bloomKey())).isFalse();
             fixture.rejectBloom = false;
@@ -122,10 +122,10 @@ class SstFileReaderCacheTest {
         BloomFixture fixture = new BloomFixture(compression, bloomSize);
         CountingInput input = new CountingInput(fixture.bytes);
         try (CacheManager manager =
-                        offHeap
-                                ? CacheManager.createOffHeap(MemorySize.ofMebiBytes(1), 0.5)
-                                : new CacheManager(MemorySize.ofMebiBytes(1), 0.5);
-                SstFileReader reader = fixture.reader(input, manager)) {
+                offHeap
+                        ? CacheManager.createOffHeap(MemorySize.ofMebiBytes(1), 0.5)
+                        : new CacheManager(MemorySize.ofMebiBytes(1), 0.5)) {
+            SstFileReader reader = fixture.reader(input, manager);
             assertThat(reader.lookup(new byte[] {2})).containsExactly(fixture.value);
             manager.invalidPage(fixture.dataKey());
             input.reads = 0;
@@ -175,35 +175,33 @@ class SstFileReaderCacheTest {
                 offHeap
                         ? CacheManager.createOffHeap(MemorySize.ofKibiBytes(64), 0.5)
                         : new CacheManager(MemorySize.ofKibiBytes(64), 0.5)) {
-            // Keep both readers open so the second borrows the already decoded index page.
             CountingInput first = new CountingInput(file);
             CountingInput second = new CountingInput(file);
-            try (SstFileReader reader =
-                            new SstFileReader(
-                                    Comparator.comparingInt(slice -> slice.readInt(0)),
-                                    new BlockCache(path, first, manager),
-                                    index,
-                                    FileBasedBloomFilter.create(
-                                            first, path, manager, bloomHandle));
-                    SstFileReader reopened =
-                            new SstFileReader(
-                                    Comparator.comparingInt(slice -> slice.readInt(0)),
-                                    new BlockCache(path, second, manager),
-                                    index,
-                                    FileBasedBloomFilter.create(
-                                            second, path, manager, bloomHandle))) {
-                assertThat(first.reads).isOne();
-                assertThat(second.reads).isZero();
-                first.reads = 0;
-                first.bytesRead = 0;
-                assertThat(reader.lookup(missing.getHeapMemory())).isNull();
-                assertThat(reopened.lookup(missing.getHeapMemory())).isNull();
-                assertThat(first.reads).isOne();
-                assertThat(second.reads).isOne();
-                assertThat(first.bytesRead).isEqualTo(bloomHandle.size());
-                assertThat(second.bytesRead).isEqualTo(bloomHandle.size());
-                assertThat(manager.dataCache().asMap()).isEmpty();
-            }
+            BlockCache firstCache = new BlockCache(path, first, manager);
+            BlockCache secondCache = new BlockCache(path, second, manager);
+            SstFileReader reader =
+                    new SstFileReader(
+                            Comparator.comparingInt(slice -> slice.readInt(0)),
+                            firstCache,
+                            index,
+                            FileBasedBloomFilter.create(firstCache, bloomHandle));
+            SstFileReader reopened =
+                    new SstFileReader(
+                            Comparator.comparingInt(slice -> slice.readInt(0)),
+                            secondCache,
+                            index,
+                            FileBasedBloomFilter.create(secondCache, bloomHandle));
+            assertThat(first.reads).isOne();
+            assertThat(second.reads).isZero();
+            first.reads = 0;
+            first.bytesRead = 0;
+            assertThat(reader.lookup(missing.getHeapMemory())).isNull();
+            assertThat(reopened.lookup(missing.getHeapMemory())).isNull();
+            assertThat(first.reads).isOne();
+            assertThat(second.reads).isOne();
+            assertThat(first.bytesRead).isEqualTo(bloomHandle.size());
+            assertThat(second.bytesRead).isEqualTo(bloomHandle.size());
+            assertThat(manager.dataCache().asMap()).isEmpty();
         }
     }
 
@@ -259,15 +257,16 @@ class SstFileReaderCacheTest {
                         ? MemorySize.ofMebiBytes(1)
                         : MemorySize.ofBytes(cacheBudget == 2 ? 2L * (bloomHandle.size() - 1) : 0);
         try (CacheManager manager =
-                        offHeap
-                                ? CacheManager.createOffHeap(capacity, 0.5)
-                                : new CacheManager(capacity, 0.5);
-                SstFileReader reader =
-                        new SstFileReader(
-                                Comparator.comparingInt(slice -> slice.readByte(0)),
-                                new BlockCache(path, input, manager),
-                                index,
-                                FileBasedBloomFilter.create(input, path, manager, bloomHandle))) {
+                offHeap
+                        ? CacheManager.createOffHeap(capacity, 0.5)
+                        : new CacheManager(capacity, 0.5)) {
+            BlockCache cache = new BlockCache(path, input, manager);
+            SstFileReader reader =
+                    new SstFileReader(
+                            Comparator.comparingInt(slice -> slice.readByte(0)),
+                            cache,
+                            index,
+                            FileBasedBloomFilter.create(cache, bloomHandle));
             input.reads = 0;
             input.bytesRead = 0;
             assertThat(reader.lookup(new byte[] {2})).containsExactly(value);
@@ -312,10 +311,10 @@ class SstFileReaderCacheTest {
         Fixture fixture = new Fixture(compression);
         CountingInput input = new CountingInput(fixture.bytes);
         try (CacheManager manager =
-                        offHeap
-                                ? CacheManager.createOffHeap(MemorySize.ofMebiBytes(1), 0.5)
-                                : new CacheManager(MemorySize.ofMebiBytes(1), 0.5);
-                SstFileReader reader = fixture.reader(input, manager)) {
+                offHeap
+                        ? CacheManager.createOffHeap(MemorySize.ofMebiBytes(1), 0.5)
+                        : new CacheManager(MemorySize.ofMebiBytes(1), 0.5)) {
+            SstFileReader reader = fixture.reader(input, manager);
             assertThat(input.reads).isOne();
             assertThat(reader.lookup(new byte[] {2})).containsExactly(fixture.value);
             assertThat(input.reads).isEqualTo(2);
@@ -331,8 +330,8 @@ class SstFileReaderCacheTest {
     void testCorruptBlockIsRejectedAndCanBeRetried(String compression) throws Exception {
         Fixture fixture = new Fixture(compression);
         CountingInput input = new CountingInput(fixture.bytes);
-        try (CacheManager manager = new CacheManager(MemorySize.ofMebiBytes(1), 0.5);
-                SstFileReader reader = fixture.reader(input, manager)) {
+        try (CacheManager manager = new CacheManager(MemorySize.ofMebiBytes(1), 0.5)) {
+            SstFileReader reader = fixture.reader(input, manager);
             fixture.bytes[0] ^= 1;
             assertThatThrownBy(() -> reader.lookup(new byte[] {2}))
                     .isInstanceOf(IllegalArgumentException.class)
@@ -390,9 +389,9 @@ class SstFileReaderCacheTest {
         }
 
         private SstFileReader reader(CountingInput input, CacheManager manager) {
+            BlockCache cache = new BlockCache(path, input, manager);
             FileBasedBloomFilter filter =
-                    new FileBasedBloomFilter(
-                            input, path, manager, 16, bloom.offset(), bloom.size()) {
+                    new FileBasedBloomFilter(cache, 16, bloom.offset(), bloom.size()) {
                         @Override
                         public boolean testHash(int hash) {
                             boolean result = super.testHash(hash);
@@ -406,10 +405,7 @@ class SstFileReaderCacheTest {
                     };
             assertThat(filter.isCacheable()).isTrue();
             return new SstFileReader(
-                    Comparator.comparingInt(slice -> slice.readByte(0)),
-                    new BlockCache(path, input, manager),
-                    index,
-                    filter);
+                    Comparator.comparingInt(slice -> slice.readByte(0)), cache, index, filter);
         }
     }
 

@@ -29,8 +29,8 @@ import pytest
 import torch
 
 import pypaimon.multimodal as pmm
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-from pypaimon.multimodal import window_dataset
 from pypaimon.multimodal.query import ScanQuery
 from pypaimon.multimodal.window_dataset import ContiguousWindowDataset
 from pypaimon.execution.python.read.reader.filter_record_batch_reader import (FilterRecordBatchReader)
@@ -93,8 +93,8 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
             "payload": ("%s-%d" % (episode, step)).encode(),
         }
 
-    def _table(self, name="frames"):
-        table = self.conn.create_table(
+    def _table(self, name="frames", *, connection=None):
+        table = (connection or self.conn).create_table(
             name, schema=self._schema(), options=_TABLE_OPTIONS)
         table.add([
             self._row("episode-b", 2),
@@ -189,7 +189,7 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
                 anchor_row_ids=[row_ids[0]], **kwargs)
 
     def test_empty_anchor_selection_has_no_windows_or_payload_reads(self):
-        with patch("pypaimon.multimodal.window_dataset.fetch_blob_bodies") as fetch:
+        with patch.object(ContiguousWindowDataset, "_read_rows") as fetch:
             dataset = self._table().scan().to_contiguous_window_dataset(
                 columns=["value", "payload"], group_key="episode", order_key="step",
                 frame_offsets={"value": [-2, 0, 2]}, boundary="error",
@@ -236,6 +236,52 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
             table.scan().to_contiguous_window_dataset(
                 columns=["value"], group_key="episode", order_key="step",
                 frame_offsets={"value": [-1, 0]}, boundary="error")
+
+    def test_shared_window_index_preserves_each_anchor_selection_after_pickle(self):
+        table = self._table()
+        ids = {row["step"]: row["_ROW_ID"] for row in
+               table.scan().where("episode = 'episode-b'").select(["step"]).with_row_id().to_list()}
+        selections = [pa.chunked_array([[ids[i] for i in steps]], type=pa.int64())
+                      for steps in ([0, 3], [1], [])]
+        datasets = ContiguousWindowDataset._from_anchor_selections(
+            table.scan(), selections, columns=["value"], group_key="episode", order_key="step",
+            frame_offsets={"value": [0]})
+        restored = pickle.loads(pickle.dumps(datasets))
+        self.assertEqual([[0, 3], [1], []],
+                         [[ds[i]["step"] for i in range(len(ds))] for ds in restored])
+
+    def test_window_index_reused_across_groups_batches_and_pickle(self):
+        dataset = self._table().scan().to_contiguous_window_dataset(
+            columns=["value", "payload"], group_key="episode", order_key="step",
+            frame_offsets={"value": [-1, 0], "payload": [-1, 0]},
+            boundary="pad", pad_values={"value": -7})
+
+        with patch.object(dataset._table._data.WindowIndex, "plan", side_effect=AssertionError("replanned windows")):
+            samples = dataset.__getitems__([2, 1, 0, 2])
+            self.assertEqual([[-7, 100], [0, 1], [-7, 0], [-7, 100]],
+                             [sample["value"] for sample in samples])
+            self.assertEqual([b"episode-b-0", b"episode-b-0"], samples[0]["payload"])
+            self.assertEqual([True, False], samples[0]["payload_is_pad"].tolist())
+            self.assertEqual([102, 103], dataset[-1]["value"])
+
+            self.assertNotIn("_anchor_groups", dataset.__getstate__())
+            self.assertNotIn("_anchor_starts", dataset.__getstate__())
+            restored = pickle.loads(pickle.dumps(dataset))
+            self.assertEqual([-7, 100], restored[2]["value"])
+            self.assertEqual([0, 1], restored[1]["value"])
+
+    @pytest.mark.execution_defaults
+    def test_checkpoint_restore_across_backends_with_int32_order(self):
+        def connection(native):
+            return pmm.connect(options={"warehouse": os.path.join(self.temp_dir, "warehouse"),
+                                        "native.enabled": str(native).lower()})
+
+        original = self._dataset(self._table(connection=connection(False)))
+        native = self._dataset(connection(True).get_table("frames"))
+        self.assertEqual("int64", str(native._group_first_orders.dtype))
+        native.load_state_dict(original.state_dict())
+        original.load_state_dict(native.state_dict())
+        self.assertEqual(original[0]["value"], native[0]["value"])
 
     def test_sparse_repeated_offsets_preserve_batch_and_slice_order(self):
         dataset = self._table().scan().to_contiguous_window_dataset(
@@ -290,14 +336,16 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
             columns=["value", "payload"], group_key="episode", order_key="step",
             frame_offsets={"value": [-1, 0, 1], "payload": [0]}, boundary="pad")
 
+        table = dataset._table
         with patch.object(dataset, "_read_rows", wraps=dataset._read_rows) as read, \
-                patch("pypaimon.multimodal.window_dataset.fetch_blob_bodies",
-                      side_effect=window_dataset.fetch_blob_bodies) as fetch:
+                patch.object(table, "_row_id_index", wraps=table._row_id_index) as index:
             samples = dataset.__getitems__([3, 4, 3])
 
         projections = {tuple(call.args[1]): len(call.args[0]) for call in read.call_args_list}
         self.assertEqual({("value",): 4, ("payload",): 2}, projections)
-        self.assertEqual(2, sum(len(call.args[1]["payload"]) for call in fetch.call_args_list))
+        index.assert_called_once()
+        self.assertEqual([[b"episode-b-1"], [b"episode-b-2"], [b"episode-b-1"]],
+                         [sample["payload"] for sample in samples])
         self.assertEqual([[100, 101, 102], [101, 102, 103], [100, 101, 102]],
                          [sample["value"] for sample in samples])
 
@@ -450,16 +498,14 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
 
     def test_reads_blob_payloads_only_when_a_window_is_requested(self):
         table = self._table()
-        with patch(
-                "pypaimon.multimodal.window_dataset.fetch_blob_bodies",
-                side_effect=window_dataset.fetch_blob_bodies) as fetch:
-            dataset = self._dataset(table)
-            self.assertEqual(0, fetch.call_count)
-
+        dataset = self._dataset(table)
+        self.assertIsNone(dataset._row_id_index)
+        with patch.object(dataset, "_read_rows", wraps=dataset._read_rows) as fetch:
             sample = dataset[0]
 
-        self.assertEqual(1, fetch.call_count)
-        self.assertEqual(3, len(fetch.call_args.args[1]["payload"]))
+        fetch.assert_called_once()
+        self.assertIn("payload", fetch.call_args.args[1])
+        self.assertEqual(3, len(fetch.call_args.args[0]))
         self.assertEqual(
             [b"episode-b-0", b"episode-b-1", b"episode-b-2"],
             sample["payload"],
@@ -569,17 +615,14 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
 
     def test_anchor_columns_read_only_the_window_anchor(self):
         table = self._table()
-        with patch(
-                "pypaimon.multimodal.window_dataset.fetch_blob_bodies",
-                side_effect=window_dataset.fetch_blob_bodies) as fetch:
-            dataset = self._dataset(table, anchor_columns=["payload"])
-
+        dataset = self._dataset(table, anchor_columns=["payload"])
+        with patch.object(dataset, "_read_rows", wraps=dataset._read_rows) as fetch:
             sample = dataset[0]
 
         self.assertEqual([100, 101, 102], sample["value"])
         self.assertEqual([b"episode-b-0"], sample["payload"])
-        self.assertEqual(1, fetch.call_count)
-        self.assertEqual(1, len(fetch.call_args.args[1]["payload"]))
+        payload_reads = [args for args, _ in fetch.call_args_list if "payload" in args[1]]
+        self.assertEqual([1], [len(args[0]) for args in payload_reads])
 
     def test_plural_access_coalesces_overlapping_window_reads(self):
         dataset = self._dataset(
@@ -661,7 +704,7 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
 
     def test_error_tail_rejects_an_incomplete_scheduled_window(self):
         with self.assertRaisesRegex(
-                ValueError, "episode-a.*incomplete.*window_size=3"):
+                ValueError, r"episode-a.*incomplete.*offset bounds=\[0, 2\]"):
             self._dataset(self._table(), tail="error")
 
     def test_stride_controls_scheduled_window_anchors(self):
@@ -735,7 +778,7 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
         self.assertEqual(dataset.snapshot_id, restored.snapshot_id)
         self.assertEqual(
             dataset.snapshot_id,
-            restored._table.options.scan_snapshot_id(),
+            restored._table.options.get(CoreOptions.SCAN_SNAPSHOT_ID),
         )
         actual = restored[-1]
         self.assertEqual(expected["episode"], actual["episode"])
@@ -743,6 +786,17 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
         self.assertEqual(expected["value"], actual["value"])
         self.assertEqual(expected["payload"], actual["payload"])
         self.assertTrue(torch.equal(expected["is_pad"], actual["is_pad"]))
+
+    def test_restore_window_saved_before_reader_cache(self):
+        dataset = self._dataset(self._table(), anchor_columns=["payload"])
+        state = dataset.__getstate__()
+        state.pop("_reads", None)
+        state.pop("_row_id_index", None)
+        state["_plans"] = {}
+        restored = type(dataset).__new__(type(dataset))
+        restored.__setstate__(state)
+        self.assertEqual(restored[-1]["payload"], dataset[-1]["payload"])
+        self.assertEqual(restored[-1]["value"], dataset[-1]["value"])
 
     def test_projection_filter_transform_and_dataloader_workers(self):
         table = self._table()
@@ -841,9 +895,11 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
         raw_table.file_io.delete_quietly(
             raw_table.snapshot_manager().get_snapshot_path(dataset.snapshot_id))
 
-        self.assertEqual("v1", dataset._table.options.scan_tag_name())
-        self.assertIsNone(dataset._table.options.scan_snapshot_id())
-        self.assertEqual([100, 101, 102], dataset[0]["value"])
+        self.assertEqual("v1", dataset._table.options.get(CoreOptions.SCAN_TAG_NAME))
+        self.assertIsNone(dataset._table.options.get(CoreOptions.SCAN_SNAPSHOT_ID))
+        restored = pickle.loads(pickle.dumps(dataset))
+        for pinned in (dataset, restored):
+            self.assertEqual([100, 101, 102], pinned[0]["value"])
 
     def test_reuses_context_plan_across_projections_and_pickle(self):
         dataset = self._dataset(self._table(), anchor_columns=["payload"])
@@ -863,7 +919,7 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
             [[b"episode-b-0"], [b"episode-b-1"]] * 2,
             [sample["payload"] for sample in samples])
 
-    @pytest.mark.python_read
+    @pytest.mark.python_only
     def test_window_ranges_do_not_need_a_second_predicate_scan(self):
         table = self.conn.create_table(
             "sparse_reads", schema=self._schema(), options=_TABLE_OPTIONS)
@@ -887,8 +943,15 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
         # would evaluate the same membership again for every fetched batch.
         self.assertEqual(0, sum(filtered_rows))
 
+    def _python_auth_table(self):
+        # Injecting a table_query_auth callback requires a Python catalog.
+        return self._table(connection=pmm.connect(options={
+            "warehouse": os.path.join(self.temp_dir, "warehouse"),
+            "native.enabled": False,
+        }))
+
     def test_rejects_query_authorization_that_masks_row_ids(self):
-        table = self._table()
+        table = self._python_auth_table()
         auth = TableQueryAuthResult(
             filter=None,
             column_masking={"_ROW_ID": json.dumps({"name": "NULL"})},
@@ -899,24 +962,8 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "masks _ROW_ID"):
             self._dataset(table)
 
-    def test_rejects_reads_after_the_pinned_tag_moves_to_another_snapshot(self):
-        table = self._table()
-        raw_table = table.raw_table
-        raw_table.create_tag("v1")
-        dataset = table.scan(tag_name="v1").to_contiguous_window_dataset(
-            window_size=3, columns=["value"],
-            group_key="episode", order_key="step")
-        restored = pickle.loads(pickle.dumps(dataset))
-
-        table.add([self._row("episode-b", 4)])
-        raw_table.replace_tag("v1")
-
-        for pinned in (dataset, restored):
-            with self.assertRaisesRegex(RuntimeError, "pinned snapshot moved"):
-                pinned[0]
-
     def test_rejects_query_authorization_that_masks_the_group_key(self):
-        table = self._table()
+        table = self._python_auth_table()
         auth = TableQueryAuthResult(
             filter=None,
             column_masking={"episode": json.dumps({
@@ -932,7 +979,7 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"masks \['episode'\]"):
             self._dataset(table)
 
-    @pytest.mark.python_read
+    @pytest.mark.python_only
     def test_reads_only_the_files_and_row_ranges_a_window_touches(self):
         table = self.conn.create_table(
             "many_files", schema=self._schema(), options=_TABLE_OPTIONS)

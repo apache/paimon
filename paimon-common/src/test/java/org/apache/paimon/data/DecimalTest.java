@@ -18,6 +18,8 @@
 
 package org.apache.paimon.data;
 
+import org.apache.paimon.types.DataTypes;
+
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
@@ -28,11 +30,46 @@ import static org.apache.paimon.utils.DecimalUtils.castToBoolean;
 import static org.apache.paimon.utils.DecimalUtils.castToDecimal;
 import static org.apache.paimon.utils.DecimalUtils.castToIntegral;
 import static org.apache.paimon.utils.DecimalUtils.doubleValue;
+import static org.apache.paimon.utils.DecimalUtils.parseDecimal;
 import static org.apache.paimon.utils.DecimalUtils.subtract;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link Decimal}. */
 public class DecimalTest {
+
+    @Test
+    public void testParseDecimal() {
+        assertThat(parseDecimal("-1.235", 39, 2).toString()).isEqualTo("-1.24");
+        assertThat(parseDecimal("1E-76", 76, 76).toBigDecimal()).isEqualTo(new BigDecimal("1E-76"));
+        assertThat(parseDecimal("5E-77", 76, 76).toBigDecimal()).isEqualTo(new BigDecimal("1E-76"));
+        assertThat(parseDecimal("1E-1000", 76, 38).toBigDecimal()).isZero();
+        assertThatThrownBy(() -> parseDecimal("1E1000", 76, 38))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("overflows DECIMAL(76, 38)");
+        assertThatThrownBy(() -> parseDecimal("invalid", 76, 38))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid value for DECIMAL(76, 38)");
+        String roundsToTen = "9.999999999999999999999999999999999999999";
+        assertThatThrownBy(() -> parseDecimal(roundsToTen, 39, 38))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("overflows DECIMAL(39, 38)");
+    }
+
+    @Test
+    public void testPrecisionBoundaries() {
+        assertThat(DataTypes.DECIMAL(18, 0).defaultSize()).isEqualTo(8);
+        assertThat(DataTypes.DECIMAL(19, 0).defaultSize()).isEqualTo(16);
+        assertThat(DataTypes.DECIMAL(38, 0).defaultSize()).isEqualTo(16);
+        assertThat(DataTypes.DECIMAL(39, 0).defaultSize()).isEqualTo(32);
+        assertThat(DataTypes.DECIMAL(76, 38).asSQLString()).isEqualTo("DECIMAL(76, 38)");
+        assertThat(DataTypes.DECIMAL(76, 76).defaultSize()).isEqualTo(32);
+        assertThatThrownBy(() -> DataTypes.DECIMAL(77, 38))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> DataTypes.DECIMAL(76, 77))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(Decimal.fromBigDecimal(BigDecimal.TEN.pow(38), 76, 38)).isNull();
+    }
 
     @SuppressWarnings("ConstantConditions")
     @Test

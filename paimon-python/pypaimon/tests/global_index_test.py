@@ -22,20 +22,19 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.common.index_options import IndexOptions
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchMode
 from pypaimon.common.options.options import Options
-from pypaimon.common.options.vector_index_options import VectorIndexOptions
+from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.execution.python.globalindex.global_index_evaluator import GlobalIndexEvaluation
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.index.index_file_meta import IndexFileMeta
-from pypaimon.index.index_file_handler import IndexFileHandler
-from pypaimon.read.read_dispatch import _python_scan_execution
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.schema.data_types import AtomicType, DataField
-from pypaimon.snapshot.snapshot_manager import SnapshotManager
 from pypaimon.tests.data_evolution_test_helpers import (
     BatchModeMixin,
     DataEvolutionTestBase,
@@ -48,10 +47,10 @@ class GlobalIndexTest(unittest.TestCase):
 
     def test_generic_merge_does_not_interpret_vector_parameters(self):
         values = {'fields.embedding.index-options': '{"metric":"INNER-PRODUCT","nlist":64}'}
-        resolved = CoreOptions(Options(values)).global_index_options('ivf-pq', 'embedding').to_map()
+        resolved = IndexOptions(Options(values)).global_index_options('ivf-pq', 'embedding').to_map()
         self.assertEqual('INNER-PRODUCT', resolved['ivf-pq.metric'])
         self.assertNotIn('ivf-pq.distance.metric', resolved)
-        self.assertNotIn('ivf-pq.metric', CoreOptions(Options({})).global_index_options(
+        self.assertNotIn('ivf-pq.metric', IndexOptions(Options({})).global_index_options(
             'ivf-pq', 'embedding').to_map())
 
     def test_legacy_primary_key_metric_resolution_is_idempotent(self):
@@ -74,14 +73,14 @@ class GlobalIndexTest(unittest.TestCase):
             with self.subTest(index_type=index_type):
                 values = {"pk-%s.index.columns" % legacy: "old",
                           "fields.old.pk-vector.index.type": "ivf-pq"}
-                core = CoreOptions(Options(values))
-                columns = (VectorIndexOptions.columns(core.options) if CoreOptions._is_vector_index_type(index_type)
+                core = IndexOptions(Options(values))
+                columns = (VectorIndexOptions.columns(core.options) if IndexOptions._is_vector_index_type(index_type)
                            else core.global_index_columns(index_type))
                 self.assertEqual(["old"], columns)
                 values["global-index.%s.index-column" % index_type] = "single"
-                self.assertEqual(["single"], CoreOptions(Options(values)).global_index_columns(index_type))
+                self.assertEqual(["single"], IndexOptions(Options(values)).global_index_columns(index_type))
                 values["global-index.%s.index-columns" % index_type] = " first, second "
-                core = CoreOptions(Options(values))
+                core = IndexOptions(Options(values))
                 self.assertEqual(["first", "second"], core.global_index_columns(index_type))
                 self.assertEqual([index_type], core.global_index_types())
 
@@ -94,7 +93,7 @@ class GlobalIndexTest(unittest.TestCase):
                 values = {prefix + key: "old",
                           "fields.payload.index-options": '{"%s":"new"}' % key,
                           "sorted-index.records-per-file": "20"}
-                core = CoreOptions(Options(values))
+                core = IndexOptions(Options(values))
                 resolved = core.global_index_options(index_type, "payload").to_map()
                 self.assertEqual("new", resolved[prefix + key])
                 self.assertEqual("20", resolved["sorted-index.records-per-file"])
@@ -108,13 +107,13 @@ class GlobalIndexTest(unittest.TestCase):
                   "ivf-pq.dimension": "768",
                   "fields.embedding.nlist": "48",
                   "fields.embedding.distance.metric": "cosine"}
-        core = CoreOptions(Options(values))
+        core = IndexOptions(Options(values))
         self.assertEqual(["embedding"], VectorIndexOptions.columns(core.options))
         self.assertEqual("ivf-pq", VectorIndexOptions.resolve(
             core.options, None, "embedding", default_metric=False).index_type)
         self.assertEqual("cosine", VectorIndexOptions.resolve(core.options, None, "embedding").metric)
         values["fields.embedding.index-options"] = '{"nlist":64,"distance.metric":"inner_product"}'
-        core = CoreOptions(Options(values))
+        core = IndexOptions(Options(values))
         self.assertEqual("inner_product", VectorIndexOptions.resolve(core.options, None, "embedding").metric)
         resolved = VectorIndexOptions.resolve(core.options, None, "embedding").options.to_map()
         self.assertEqual("768", resolved["ivf-pq.dimension"])
@@ -124,12 +123,12 @@ class GlobalIndexTest(unittest.TestCase):
     def test_shared_field_options_reject_invalid_values(self):
         for serialized in ('[]', '{"nlist":null}', '{"":64}', 'invalid'):
             with self.subTest(serialized=serialized):
-                core = CoreOptions(Options({"fields.embedding.index-options": serialized}))
+                core = IndexOptions(Options({"fields.embedding.index-options": serialized}))
                 with self.assertRaisesRegex(ValueError, 'fields.embedding.index-options'):
                     core.global_index_options("ivf-pq", "embedding")
 
     def test_primary_key_sorted_index_columns_preserve_java_split_semantics(self):
-        options = CoreOptions(Options({
+        options = IndexOptions(Options({
             "pk-btree.index.columns": "name, id",
             "pk-bitmap.index.columns": "category",
         }))
@@ -165,17 +164,9 @@ class GlobalIndexTest(unittest.TestCase):
         self.assertEqual(result.results().cardinality(), 10001)
 
 
-class _CoverageOptions:
-    def __init__(self, mode):
-        self.options = Options({"global-index.search-mode": mode})
-
-    def scalar_index_search_mode(self):
-        return CoreOptions(self.options).scalar_index_search_mode()
-
-
 class _CoverageTable:
     def __init__(self, mode, data_ranges=None):
-        self.options = _CoverageOptions(mode)
+        self.options = CoreOptions.from_dict({"global-index.search-mode": mode})
         self.fields = [
             DataField(0, "id", AtomicType("INT")),
             DataField(1, "name", AtomicType("STRING")),
@@ -334,12 +325,12 @@ class DataEvolutionGlobalIndexCoverageTest(unittest.TestCase):
 
 class GlobalIndexScalarFallbackTest(unittest.TestCase):
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_full_fallback_groups_are_pruned_before_split_packing(self):
         from pypaimon.execution.python.read.scanner.file_scanner import (_GlobalIndexPlanningResult)
 
         with tempfile.TemporaryDirectory() as warehouse:
-            catalog = CatalogFactory.create({'warehouse': warehouse})
+            catalog = CatalogFactory.create({'warehouse': warehouse, 'native.enabled': False})
             catalog.create_database('default', False)
             schema = Schema.from_pyarrow_schema(
                 pa.schema([('key', pa.int64()), ('value', pa.string())]),
@@ -379,18 +370,13 @@ class GlobalIndexScalarFallbackTest(unittest.TestCase):
                 )
             )
 
-            baseline_scan = read_builder.new_scan()
-            baseline_scanner = _python_scan_execution(baseline_scan)._file_scanner()
-            baseline_scanner._global_index_result = index_plan
-            baseline_scanner.predicate_for_stats = None
+            baseline_scan = read_builder.new_scan().with_global_index_result(index_plan)
+            baseline_scan._execution._file_scanner().predicate_for_stats = None
             baseline_plan = baseline_scan.plan()
 
-            scan = read_builder.new_scan()
-            _python_scan_execution(scan)._file_scanner()._global_index_result = index_plan
-            plan = scan.plan()
+            plan = read_builder.new_scan().with_global_index_result(index_plan).plan()
 
-            stats_scan = read_builder.new_scan()
-            _python_scan_execution(stats_scan)._file_scanner()._global_index_result = index_plan
+            stats_scan = read_builder.new_scan().with_global_index_result(index_plan)
             stats_plan, stats = stats_scan.scan_with_stats()
 
             self.assertEqual(
@@ -417,19 +403,13 @@ class GlobalIndexScalarFallbackTest(unittest.TestCase):
     def test_eval_global_index_keeps_unindexed_ranges_out_of_bitmap(self):
         from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner, _GlobalIndexPlanningResult)
 
-        class _Options:
-            def global_index_enabled(self):
-                return True
-
-            def scalar_scan_search_mode(self):
-                return GlobalIndexSearchMode.FULL
-
         class _Table:
-            options = _Options()
+            options = CoreOptions.from_dict({})
             fields = [DataField(0, 'id', AtomicType('INT'))]
 
         predicate = Predicate(method="equal", index=0, field="id", literals=[1])
         scanner = FileScanner.__new__(FileScanner)
+        scanner.file_creation_time_millis = None
         scanner.is_streaming = False
         scanner.predicate = predicate
         scanner.partition_key_predicate = None
@@ -466,11 +446,9 @@ class GlobalIndexScalarFallbackTest(unittest.TestCase):
         from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner, _GlobalIndexPlanningResult)
 
         scanner = FileScanner.__new__(FileScanner)
-        scanner.idx_of_this_subtask = None
-        scanner.start_pos_of_this_subtask = None
+        scanner.file_creation_time_millis = None
         scanner.manifest_scanner = unittest.mock.MagicMock(
             return_value=([], unittest.mock.Mock(id=3)))
-        scanner._global_index_result = None
         scanner._eval_global_index = unittest.mock.MagicMock(
             return_value=_GlobalIndexPlanningResult(
                 GlobalIndexResult.from_range(Range(1, 1)),
@@ -508,15 +486,12 @@ class GlobalIndexScalarFallbackTest(unittest.TestCase):
     def test_eval_global_index_keeps_none_as_full_scan(self):
         from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
 
-        class _Options:
-            def global_index_enabled(self):
-                return True
-
         class _Table:
-            options = _Options()
+            options = CoreOptions.from_dict({})
             fields = [DataField(0, 'id', AtomicType('INT'))]
 
         scanner = FileScanner.__new__(FileScanner)
+        scanner.file_creation_time_millis = None
         scanner.is_streaming = False
         scanner.predicate = Predicate(
             method="equal", index=0, field="id", literals=[1])
@@ -540,6 +515,7 @@ class GlobalIndexScalarFallbackTest(unittest.TestCase):
 
 class PlanSnapshotFetchRegressionTest(
         BatchModeMixin, DataEvolutionTestBase, unittest.TestCase):
+    catalog_options = {'native.enabled': False}
 
     table_options = {
         'row-tracking.enabled': 'true',
@@ -548,7 +524,7 @@ class PlanSnapshotFetchRegressionTest(
         'bucket': '-1',
     }
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_plan_accepts_row_ranges_without_bitmap(self):
         table = self._create_table()
         self._write_arrow(table, pa.table(
@@ -569,7 +545,7 @@ class PlanSnapshotFetchRegressionTest(
         self.assertEqual(
             [], read_builder.new_scan().with_row_ranges([]).plan().splits())
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_plan_fetches_latest_snapshot_only_once(self):
         table = self._create_table()
         self._write_arrow(table, pa.table(
@@ -581,14 +557,15 @@ class PlanSnapshotFetchRegressionTest(
         rb = fresh_table.new_read_builder()
         rb = rb.with_filter(rb.new_predicate_builder().equal('id', 1))
 
-        orig_get_latest = SnapshotManager.get_latest_snapshot
+        manager_type = type(fresh_table.snapshot_manager())
+        orig_get_latest = manager_type.get_latest_snapshot
         call_count = [0]
 
         def counting(self_sm, *args, **kwargs):
             call_count[0] += 1
             return orig_get_latest(self_sm, *args, **kwargs)
 
-        with patch.object(SnapshotManager, 'get_latest_snapshot', counting):
+        with patch.object(manager_type, 'get_latest_snapshot', counting):
             rb.new_scan().plan().splits()
 
         self.assertEqual(
@@ -597,7 +574,17 @@ class PlanSnapshotFetchRegressionTest(
                 "duplicate from #7513: manifest_scanner + "
                 "DataEvolutionGlobalIndexScanner.create both fetch independently.")
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
+    def test_index_scan_rejects_missing_dynamic_snapshot(self):
+        from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
+            DataEvolutionGlobalIndexScanner)
+
+        table = self._create_table().copy({'scan.snapshot-id': '42'})
+        predicate = table.new_read_builder().new_predicate_builder().equal('id', 1)
+        with self.assertRaisesRegex(ValueError, "Snapshot id '42'"):
+            DataEvolutionGlobalIndexScanner.create(table, predicate=predicate)
+
+    @pytest.mark.python_only
     def test_time_travel_plan(self):
         table = self._create_table()
         self._write_arrow(table, pa.table(
@@ -614,18 +601,18 @@ class PlanSnapshotFetchRegressionTest(
         rb = travel_table.new_read_builder()
         rb = rb.with_filter(rb.new_predicate_builder().equal('id', 1))
 
-        orig_scan = IndexFileHandler.scan
+        orig_scan = IndexManifestFile.read_snapshot
         seen_snapshot_ids = []
 
         def spy_scan(self_h, snapshot, entry_filter=None):
             seen_snapshot_ids.append(snapshot.id if snapshot else None)
             return orig_scan(self_h, snapshot, entry_filter)
 
-        with patch.object(IndexFileHandler, 'scan', spy_scan):
+        with patch.object(IndexManifestFile, 'read_snapshot', spy_scan):
             rb.new_scan().plan().splits()
 
         self.assertTrue(seen_snapshot_ids,
-                        "IndexFileHandler.scan was never called")
+                        "IndexManifestFile.read_snapshot was never called")
         self.assertEqual(
             snapshot_1_id, seen_snapshot_ids[0],
             msg=f"Global index evaluated against snapshot "

@@ -63,9 +63,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
 import java.util.function.Function;
@@ -73,6 +75,7 @@ import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.AGG_FUNCTION;
 import static org.apache.paimon.CoreOptions.BUCKET_KEY;
+import static org.apache.paimon.CoreOptions.CHANGELOG_PRODUCER_ROW_DEDUPLICATE_IGNORE_FIELDS;
 import static org.apache.paimon.CoreOptions.CLUSTERING_COLUMNS;
 import static org.apache.paimon.CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY;
 import static org.apache.paimon.CoreOptions.DELETION_VECTORS_ENABLED;
@@ -87,11 +90,15 @@ import static org.apache.paimon.CoreOptions.LIST_AGG_DELIMITER;
 import static org.apache.paimon.CoreOptions.MAP_SHARED_SHREDDING_COLUMN_PLACEMENT_POLICY;
 import static org.apache.paimon.CoreOptions.MAP_SHARED_SHREDDING_MAX_COLUMNS;
 import static org.apache.paimon.CoreOptions.MAP_STORAGE_LAYOUT;
+import static org.apache.paimon.CoreOptions.MERGE_MAP_OVERWRITE_ON_EQUAL_TS;
+import static org.apache.paimon.CoreOptions.MERGE_MAP_TS_FIELD;
 import static org.apache.paimon.CoreOptions.NESTED_KEY;
 import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE;
 import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP;
 import static org.apache.paimon.CoreOptions.PK_CLUSTERING_OVERRIDE;
+import static org.apache.paimon.CoreOptions.PRODUCT_FAIL_ON_OVERFLOW;
 import static org.apache.paimon.CoreOptions.SEQUENCE_FIELD;
+import static org.apache.paimon.CoreOptions.SUM_FAIL_ON_OVERFLOW;
 import static org.apache.paimon.catalog.AbstractCatalog.DB_SUFFIX;
 import static org.apache.paimon.catalog.Identifier.DEFAULT_MAIN_BRANCH;
 import static org.apache.paimon.catalog.Identifier.UNKNOWN_DATABASE;
@@ -117,6 +124,17 @@ final class SchemaManagerUtils {
             throws Catalog.ColumnAlreadyExistException, Catalog.ColumnNotExistException {
         Map<String, String> oldOptions = new HashMap<>(oldTableSchema.options());
         Map<String, String> newOptions = new HashMap<>(oldTableSchema.options());
+
+        // A name can be reused in one ALTER, so apply stats mode changes in order.
+        Set<String> renamedStatsKeys = new HashSet<>();
+        for (RenameColumn rename : Iterables.filter(changes, RenameColumn.class)) {
+            if (rename.fieldNames().length == 1) {
+                renamedStatsKeys.add(statsModeKey(rename.fieldNames()[0]));
+                renamedStatsKeys.add(statsModeKey(rename.newName()));
+            }
+        }
+        Map<String, String> statsModeSources = new HashMap<>();
+
         boolean disableNullToNotNull =
                 Boolean.parseBoolean(
                         oldOptions.getOrDefault(
@@ -161,8 +179,14 @@ final class SchemaManagerUtils {
                 if (hasSnapshots.get() && !unchanged) {
                     checkAlterTableOption(oldOptions, setOption.key(), oldValue, newValue);
                 }
-                if (!unchanged) {
+                // an earlier rename may have changed these options, so set an equal value again
+                if (!unchanged
+                        || renamedStatsKeys.contains(setOption.key())
+                        || CHANGELOG_PRODUCER_ROW_DEDUPLICATE_IGNORE_FIELDS
+                                .key()
+                                .equals(setOption.key())) {
                     newOptions.put(setOption.key(), setOption.value());
+                    statsModeSources.remove(setOption.key());
                 }
             } else if (change instanceof RemoveOption) {
                 RemoveOption removeOption = (RemoveOption) change;
@@ -172,7 +196,18 @@ final class SchemaManagerUtils {
                 if (hasSnapshots.get()) {
                     checkResetTableOption(oldOptions, removeOption.key());
                 }
-                newOptions.remove(removeOption.key());
+                String key = removeOption.key();
+                newOptions.remove(key);
+                statsModeSources.remove(key);
+                // A reset can still refer to the old name, unless another column now owns it.
+                if (statsModeSources.containsValue(key)
+                        && newFields.stream().noneMatch(f -> statsModeKey(f.name()).equals(key))) {
+                    for (Map.Entry<String, String> entry : statsModeSources.entrySet()) {
+                        if (entry.getValue().equals(key)) {
+                            newOptions.remove(entry.getKey());
+                        }
+                    }
+                }
             } else if (change instanceof UpdateComment) {
                 UpdateComment updateComment = (UpdateComment) change;
                 newComment = updateComment.comment();
@@ -291,15 +326,24 @@ final class SchemaManagerUtils {
                                             field.defaultValue(),
                                             field.generationExpression());
                             newFields.set(i, newField);
+                            if (rename.fieldNames().length == 1) {
+                                moveStatsMode(rename, newOptions, statsModeSources);
+                            }
                             return;
                         }
                     }
                 }.updateIntermediateColumn(newFields, 0);
+                applyRenameToRowDeduplicateIgnoreFields(newOptions, rename);
             } else if (change instanceof DropColumn) {
                 DropColumn drop = (DropColumn) change;
                 dropColumnValidation(oldTableSchema, drop);
                 if (drop.fieldNames().length == 1) {
                     String dropName = drop.fieldNames()[0];
+                    String key = statsModeKey(dropName);
+                    if (renamedStatsKeys.contains(key)) {
+                        newOptions.remove(key);
+                        statsModeSources.remove(key);
+                    }
                     newFields.stream()
                             .filter(f -> f.name().equals(dropName))
                             .findFirst()
@@ -473,6 +517,7 @@ final class SchemaManagerUtils {
                         newSchema.primaryKeys(),
                         applyRenameColumnToSequenceGroupDeleteOption(newSchema, changes),
                         newSchema.comment());
+        newTableSchema.options().keySet().forEach(CoreOptions::validateSchemaOption);
         String strategy = DATA_FILE_EXTERNAL_PATHS_STRATEGY.key();
         SchemaValidation.validateExternalPathStrategyChange(
                 oldOptions.get(strategy), newTableSchema.options().get(strategy));
@@ -649,6 +694,55 @@ final class SchemaManagerUtils {
         }
     }
 
+    private static String statsModeKey(String fieldName) {
+        return FIELDS_PREFIX + "." + fieldName + "." + CoreOptions.STATS_MODE_SUFFIX;
+    }
+
+    private static void moveStatsMode(
+            RenameColumn rename, Map<String, String> options, Map<String, String> sources) {
+        String key = statsModeKey(rename.fieldNames()[0]);
+        String target = statsModeKey(rename.newName());
+        String mode = options.remove(key);
+        String source = sources.remove(key);
+        if (mode != null && options.putIfAbsent(target, mode) == null) {
+            sources.put(target, source == null ? key : source);
+        }
+    }
+
+    /**
+     * Renames the column in the current ignore list. This runs for each rename in order, so that a
+     * later SET or RESET of the option in the same schema change takes effect.
+     */
+    private static void applyRenameToRowDeduplicateIgnoreFields(
+            Map<String, String> options, RenameColumn rename) {
+        String key = CHANGELOG_PRODUCER_ROW_DEDUPLICATE_IGNORE_FIELDS.key();
+        String ignoreFields = options.get(key);
+        if (rename.fieldNames().length != 1 || StringUtils.isNullOrWhitespaceOnly(ignoreFields)) {
+            return;
+        }
+
+        // reading this option splits at commas and trims the names
+        List<String> fields =
+                Arrays.stream(ignoreFields.split(","))
+                        .map(String::trim)
+                        .collect(Collectors.toList());
+        String oldName = rename.fieldNames()[0];
+        String newName = rename.newName();
+        if (!fields.contains(oldName)) {
+            return;
+        }
+        if (newName.isEmpty() || newName.contains(",") || !newName.equals(newName.trim())) {
+            throw new UnsupportedOperationException(
+                    String.format(
+                            "Cannot rename column '%s' to '%s', because it is listed in '%s', which "
+                                    + "does not support names that are empty, contain a comma, or "
+                                    + "start or end with whitespace.",
+                            oldName, newName, key));
+        }
+        Collections.replaceAll(fields, oldName, newName);
+        options.put(key, String.join(",", fields));
+    }
+
     static Map<String, String> applyRenameColumnsToOptions(
             Map<String, String> options, Iterable<SchemaChange> changes) {
         Iterable<RenameColumn> renameColumns =
@@ -694,8 +788,32 @@ final class SchemaManagerUtils {
                 ImmutableList.of(
                         fieldName -> FIELDS_PREFIX + "." + fieldName + "." + AGG_FUNCTION,
                         fieldName -> FIELDS_PREFIX + "." + fieldName + "." + IGNORE_RETRACT,
+                        fieldName -> FIELDS_PREFIX + "." + fieldName + "." + SUM_FAIL_ON_OVERFLOW,
+                        fieldName ->
+                                FIELDS_PREFIX + "." + fieldName + "." + PRODUCT_FAIL_ON_OVERFLOW,
                         fieldName -> FIELDS_PREFIX + "." + fieldName + "." + DISTINCT,
+                        fieldName ->
+                                FIELDS_PREFIX + "." + fieldName + "." + CoreOptions.COUNT_LIMIT,
+                        fieldName ->
+                                FIELDS_PREFIX
+                                        + "."
+                                        + fieldName
+                                        + "."
+                                        + CoreOptions.NESTED_SEQUENCE_FIELD,
+                        fieldName ->
+                                FIELDS_PREFIX
+                                        + "."
+                                        + fieldName
+                                        + "."
+                                        + CoreOptions.NESTED_KEY_NULL_STRATEGY,
                         fieldName -> FIELDS_PREFIX + "." + fieldName + "." + LIST_AGG_DELIMITER,
+                        fieldName -> FIELDS_PREFIX + "." + fieldName + "." + MERGE_MAP_TS_FIELD,
+                        fieldName ->
+                                FIELDS_PREFIX
+                                        + "."
+                                        + fieldName
+                                        + "."
+                                        + MERGE_MAP_OVERWRITE_ON_EQUAL_TS,
                         fieldName -> FIELDS_PREFIX + "." + fieldName + "." + MAP_STORAGE_LAYOUT,
                         fieldName ->
                                 FIELDS_PREFIX
@@ -735,6 +853,8 @@ final class SchemaManagerUtils {
                     matchedSuffix = SEQUENCE_GROUP;
                 } else if (key.endsWith(NESTED_KEY)) {
                     matchedSuffix = NESTED_KEY;
+                    // The value names fields of the array element.
+                    valueContainsFieldNames = false;
                 }
 
                 if (matchedSuffix != null) {
@@ -927,7 +1047,7 @@ final class SchemaManagerUtils {
                     continue;
                 }
                 List<DataField> nestedFields = new ArrayList<>();
-                int newDepth = depth + extractRowDataFields(field.type(), nestedFields);
+                int newDepth = extractRowDataFields(field.type(), nestedFields, depth + 1);
                 updateIntermediateColumn(nestedFields, newFields, newDepth, depth);
                 field = newFields.get(i);
                 newFields.set(
@@ -952,18 +1072,25 @@ final class SchemaManagerUtils {
             updateIntermediateColumn(newFields, newFields, depth, depth);
         }
 
-        private int extractRowDataFields(DataType type, List<DataField> nestedFields) {
+        private int extractRowDataFields(DataType type, List<DataField> nestedFields, int depth) {
             switch (type.getTypeRoot()) {
                 case ROW:
                     nestedFields.addAll(((RowType) type).getFields());
-                    return 1;
+                    return depth;
                 case ARRAY:
-                    return extractRowDataFields(((ArrayType) type).getElementType(), nestedFields)
-                            + 1;
+                    return extractRowDataFields(
+                            ((ArrayType) type).getElementType(), nestedFields, depth + 1);
                 case MAP:
-                    return extractRowDataFields(((MapType) type).getValueType(), nestedFields) + 1;
+                    // Some clients use placeholders other than "value" for map values.
+                    checkArgument(
+                            depth >= updateFieldNames.length
+                                    || !"key".equalsIgnoreCase(updateFieldNames[depth]),
+                            "Cannot alter a map key in column path '%s'.",
+                            String.join(".", updateFieldNames));
+                    return extractRowDataFields(
+                            ((MapType) type).getValueType(), nestedFields, depth + 1);
                 default:
-                    return 1;
+                    return depth;
             }
         }
 

@@ -22,8 +22,8 @@ import unittest
 from datetime import datetime
 
 from pypaimon.consumer.consumer import Consumer
-from pypaimon.consumer.consumer_manager import ConsumerManager
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.consumer_manager import PythonConsumerManager
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 
 
 class ConsumerManagerTest(unittest.TestCase):
@@ -33,8 +33,8 @@ class ConsumerManagerTest(unittest.TestCase):
         """Set up test environment."""
         self.temp_dir = tempfile.mkdtemp()
         self.file_io = LocalFileIO(self.temp_dir)
-        self.manager = ConsumerManager(self.file_io, self.temp_dir)
-        self.consumer_manager_branch = ConsumerManager(self.file_io, self.temp_dir, "branch1")
+        self.manager = PythonConsumerManager(self.file_io, self.temp_dir)
+        self.consumer_manager_branch = PythonConsumerManager(self.file_io, self.temp_dir, "branch1")
 
     def tearDown(self):
         """Clean up test environment."""
@@ -294,14 +294,14 @@ class ConsumerManagerTest(unittest.TestCase):
             {"job": 1, "job-backup": 2, "other": 3, "prefix-other": 4},
         )
 
-    def test_clear_consumers_preserves_existing_prefix_exclusions(self):
+    def test_clear_consumers_matches_entire_excluded_id(self):
         self.manager.reset_consumer("prod", Consumer(41))
         self.manager.reset_consumer("prod-backup", Consumer(42))
         self.manager.reset_consumer("other", Consumer(43))
 
         self.manager.clear_consumers(".*", excluding_pattern="prod")
 
-        self.assertEqual(self.manager.consumers(), {"prod": 41, "prod-backup": 42})
+        self.assertEqual(self.manager.consumers(), {"prod": 41})
 
     def test_clear_consumers_with_exact_exclusion_pattern(self):
         self.manager.reset_consumer("job", Consumer(1))

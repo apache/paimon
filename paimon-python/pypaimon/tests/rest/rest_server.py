@@ -32,36 +32,24 @@ from typing import Any, Dict, List, Optional, Tuple, Union, TYPE_CHECKING
 from urllib.parse import urlparse
 
 if TYPE_CHECKING:
-    from pypaimon.catalog.rest.rest_token import RESTToken
+    from pypaimon.execution.python.rest.rest_token import RESTToken
 
-from pypaimon.api.api_request import (AlterDatabaseRequest, AlterTableRequest,
-                                      CreateBranchRequest,
-                                      CreateDatabaseRequest,
-                                      CreatePartitionsRequest,
-                                      CreateTableRequest, CreateTagRequest,
-                                      DropPolicyRequest,
-                                      GrantPermissionRequest, PolicyRequest,
-                                      RenameTableRequest,
-                                      RevokePermissionRequest)
-from pypaimon.api.api_response import (ConfigResponse, CreatePartitionsResponse,
-                                       GetDatabaseResponse,
-                                       GetFunctionResponse,
-                                       GetTableResponse, GetTagResponse,
-                                       ListBranchesResponse,
-                                       ListDatabasesResponse,
-                                       ListFunctionDetailsResponse,
-                                       ListFunctionsGloballyResponse,
-                                       ListFunctionsResponse,
-                                       ListPartitionsResponse,
-                                       ListPermissionsResponse,
-                                       ListPoliciesResponse, ListTablesResponse,
-                                       ListTagsResponse,
-                                       PagedList, Partition,
-                                       RESTResponse, ErrorResponse)
-from pypaimon.api.model import (CreateModelRequest, GetModelResponse,
-                                ListModelsResponse)
-from pypaimon.api.resource_paths import ResourcePaths
-from pypaimon.api.rest_util import RESTUtil
+from pypaimon.execution.python.rest.api_request import (
+    AlterDatabaseRequest, AlterTableRequest, CreateBranchRequest, CreateDatabaseRequest, CreatePartitionsRequest,
+    CreateTableRequest, CreateTagRequest, DropPolicyRequest, GrantPermissionRequest, PolicyRequest,
+    RenameTableRequest, RevokePermissionRequest
+)
+from pypaimon.execution.python.rest.api_response import (
+    ConfigResponse, CreatePartitionsResponse, GetDatabaseResponse, GetFunctionResponse, GetTableResponse,
+    GetTagResponse, ListBranchesResponse, ListDatabasesResponse, ListFunctionDetailsResponse,
+    ListFunctionsGloballyResponse, ListFunctionsResponse, ListPartitionsResponse, ListPermissionsResponse,
+    ListPoliciesResponse, ListTablesResponse, ListTagsResponse, PagedList, Partition, RESTResponse, ErrorResponse
+)
+from pypaimon.execution.python.rest.model import (
+    CreateModelRequest, GetModelResponse, ListModelsResponse
+)
+from pypaimon.execution.python.rest.resource_paths import ResourcePaths
+from pypaimon.execution.python.rest.rest_util import RESTUtil
 from pypaimon.catalog.catalog_exception import (BranchAlreadyExistException,
                                                 BranchNotExistException,
                                                 ColumnAlreadyExistException,
@@ -79,21 +67,20 @@ from pypaimon.catalog.catalog_exception import (BranchAlreadyExistException,
                                                 DefinitionNotExistException,
                                                 TagNotExistException,
                                                 TagAlreadyExistException)
-from pypaimon.schema import data_type_casts as casts
-from pypaimon.catalog.rest.table_metadata import TableMetadata
+from pypaimon.execution.python.schema import data_type_casts as casts
+from pypaimon.execution.python.rest.table_metadata import TableMetadata
 from pypaimon.common.identifier import Identifier
-from pypaimon.api.typedef import RESTAuthParameter
+from pypaimon.common.java_instant import epoch_day, parse_instant
+from pypaimon.execution.python.rest.typedef import RESTAuthParameter
 from pypaimon.common.json_util import JSON
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.common.time_utils import (duration_to_iso8601,
-                                        local_datetime_to_system_zone_millis)
+from pypaimon.common.time_utils import local_datetime_to_system_zone_millis
+from pypaimon.execution.python.tag_manager import duration_to_iso8601
 from pypaimon.management.column_mask import ColumnMask
 from pypaimon.management.data_policy import DataPolicy
 from pypaimon.management.list_permissions_request import ListPermissionsRequest
 from pypaimon.management.permission_access import PermissionAccess
-from pypaimon.management.permission_assignment import (PermissionAssignment, _INSTANT,
-                                                       _days_from_civil, _days_in_month,
-                                                       _parse_instant as _instant_nanos)
+from pypaimon.management.permission_assignment import PermissionAssignment
 from pypaimon.management.permission_columns import PermissionColumns
 from pypaimon.management.permission_resource import PermissionResource
 from pypaimon.management.resource_type import ResourceType
@@ -102,7 +89,7 @@ from pypaimon import Schema
 from pypaimon.schema.data_types import (ArrayType, AtomicType, DataField, DataType, DataTypeParser, MapType,
                                         MultisetType, RowType, VectorType, current_highest_field_id)
 from pypaimon.schema.schema_change import Actions, SchemaChange
-from pypaimon.schema.schema_manager import SchemaManager
+from pypaimon.execution.python.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
 
 # Constants
@@ -480,12 +467,12 @@ def _java_time(hour: int, minute: int, second: int, nanos: int, seconds: bool = 
     return text
 
 
-def _parse_date(text: str) -> Tuple[int, int, int]:
+def _parse_date(text: str) -> int:
     match = _LOCAL_DATE.fullmatch(text)
-    year, month, day = map(int, match.groups()) if match else (0, 0, 0)
-    if not 1 <= month <= 12 or not 1 <= day <= _days_in_month(year, month) or (year == 0 and text[0] == "-"):
+    days = epoch_day(*map(int, match.groups())) if match else None
+    if days is None or (text.startswith("-") and int(match.group(1)) == 0):
         raise ValueError("Not a date: {!r}".format(text))
-    return year, month, day
+    return days
 
 
 def _parse_time(text: str) -> Tuple[int, int, int, int]:
@@ -506,24 +493,11 @@ def _civil_from_days(days: int) -> Tuple[int, int, int]:
     return year_of_era + era * 400 + (month <= 2), month, day_of_year - (153 * shifted_month + 2) // 5 + 1
 
 
-def _timestamp(days: int, hour: int, minute: int, second: int, nanos: int) -> _Timestamp:
-    nano_of_day = ((hour * 60 + minute) * 60 + second) * 10 ** 9 + nanos
-    millisecond = days * 86400000 + nano_of_day // 10 ** 6
+def _timestamp(epoch_second: int, nanos: int) -> _Timestamp:
+    millisecond = epoch_second * 1000 + nanos // 10 ** 6
     if not -2 ** 63 <= millisecond < 2 ** 63:
         raise _UnsupportedConversion("Timestamp literal overflows the epoch milliseconds Java keeps in a long.")
-    return _Timestamp(millisecond, nano_of_day % 10 ** 6)
-
-
-def _parse_instant(text: str) -> _Timestamp:
-    nanos = _instant_nanos(text)
-    if nanos is None:
-        raise ValueError("Not an instant: {!r}".format(text))
-    sign, digits, month, day, hour, minute, second, _ = _INSTANT.fullmatch(text).groups()
-    hour, minute, second = int(hour), int(minute), int(second)
-    next_day = hour == 24
-    hour, second = 0 if next_day else hour, 59 if (hour, minute, second) == (23, 59, 60) else second
-    return _timestamp(_days_from_civil(int(sign + digits), int(month), int(day)) + next_day, hour, minute, second,
-                      nanos)
+    return _Timestamp(millisecond, nanos % 10 ** 6)
 
 
 def _date_time_parts(timestamp: _Timestamp) -> Tuple[str, int, int, int, int]:
@@ -559,7 +533,7 @@ def _internal_literal(literal_type: DataType, literal: Any) -> Any:
     if root == casts.DECIMAL:
         return _java_decimal(literal, literal_type)
     if root == casts.DATE:
-        return _days_from_civil(*_parse_date(literal))
+        return _parse_date(literal)
     if root == casts.TIME:
         hour, minute, second, nanos = _parse_time(literal)
         return ((hour * 60 + minute) * 60 + second) * 1000 + nanos // 10 ** 6
@@ -567,9 +541,14 @@ def _internal_literal(literal_type: DataType, literal: Any) -> Any:
         parts = re.split("[Tt]", literal, maxsplit=1)
         if len(parts) != 2:
             raise ValueError("Not a timestamp: {!r}".format(literal))
-        return _timestamp(_days_from_civil(*_parse_date(parts[0])), *_parse_time(parts[1]))
+        days = _parse_date(parts[0])
+        hour, minute, second, nanos = _parse_time(parts[1])
+        return _timestamp(days * 86400 + hour * 3600 + minute * 60 + second, nanos)
     if root == casts.TIMESTAMP_LTZ:
-        return _parse_instant(literal)
+        instant = parse_instant(literal)
+        if instant is None:
+            raise ValueError("Not an instant: {!r}".format(literal))
+        return _timestamp(*instant)
     raise ValueError("Unsupported literal type {}.".format(literal_type))
 
 
@@ -853,14 +832,8 @@ def _expired(assignment: PermissionAssignment) -> bool:
     expire_time = assignment.get_expire_time()
     if expire_time is None:
         return False
-    sign, digits, month, day, hour, minute, second, fraction = _INSTANT.fullmatch(expire_time).groups()
-    hour, minute, second = int(hour), int(minute), int(second)
-    days = _days_from_civil(-int(digits) if sign == "-" else int(digits), int(month), int(day))
-    if hour == 24:
-        days, hour = days + 1, 0
-    second = min(second, 59)
-    epoch_millis = ((days * 86400 + hour * 3600 + minute * 60 + second) * 1000
-                    + int((fraction or "").ljust(9, "0")) // 1000000)
+    epoch_second, nanos = parse_instant(expire_time)
+    epoch_millis = epoch_second * 1000 + nanos // 10 ** 6
     return epoch_millis <= int(time.time() * 1000)
 
 
@@ -908,6 +881,7 @@ class RESTCatalogServer:
         # Initialize storage
         self.database_store: Dict[str, GetDatabaseResponse] = {}
         self.table_metadata_store: Dict[str, TableMetadata] = {}
+        self.table_path_overrides: Dict[str, str] = {}
         self.table_latest_snapshot_store: Dict[str, str] = {}
         self.table_partitions_store: Dict[str, List] = {}
         self.function_store: Dict[str, Dict] = {}  # key: "db.func_name", value: GetFunctionResponse-like dict
@@ -1034,7 +1008,7 @@ class RESTCatalogServer:
                     data=data or "",
                     parameters=params or {},
                 )
-                from pypaimon.api.auth.base import RESTAuthFunction
+                from pypaimon.execution.python.rest.auth.base import RESTAuthFunction
                 auth_fn = RESTAuthFunction({}, server_instance.auth_provider)
                 expected_headers = auth_fn(rest_auth_parameter)
                 expected_token = expected_headers.get(
@@ -1316,6 +1290,23 @@ class RESTCatalogServer:
                 return self._branches_handle(method, data, lookup_identifier)
             else:
                 return self._mock_response(ErrorResponse(None, None, "Not Found", 404), 404)
+        elif method == "POST" and path_parts[3:] == [ResourcePaths.PARTITIONS, "list-by-names"]:
+            specs = json.loads(data)["specs"]
+            partitions = [p for p in self._list_partitions(lookup_identifier, {}) if p.spec in specs]
+            return self._mock_response(ListPartitionsResponse(partitions=partitions, next_page_token=None), 200)
+        elif method == "POST" and path_parts[3:] == [ResourcePaths.PARTITIONS, "list-by-filter"]:
+            # Exercise the catalog's name-pattern fallback when the optional
+            # server-side predicate API is unavailable.
+            return self._mock_response(ErrorResponse(None, None, "Not Implemented", 501), 501)
+        elif method == "POST" and path_parts[3:] == [ResourcePaths.PARTITIONS, "drop"]:
+            request = json.loads(data)
+            store = self.table_partitions_store.setdefault(lookup_identifier.get_full_name(), [])
+            specs = request["partitionSpecs"]
+            existing = [p.spec for p in store]
+            if not request["ignoreIfNotExists"] and any(spec not in existing for spec in specs):
+                return self._mock_response(ErrorResponse(None, None, "Missing partition", 404), 404)
+            store[:] = [p for p in store if p.spec not in specs]
+            return self._mock_response("{}", 200)
         elif len(path_parts) == 5 and path_parts[3] == ResourcePaths.TAGS:
             tag_name = RESTUtil.decode_string(path_parts[4])
             return self._tag_handle(method, lookup_identifier, tag_name, branch_part)
@@ -2153,7 +2144,7 @@ class RESTCatalogServer:
             raise TableNotExistException(identifier)
         select = json.loads(data).get('select')
         self._check_column_grants(identifier, select)
-        from pypaimon.api.api_response import AuthTableQueryResponse
+        from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
         response = self.table_query_auth_store.get(identifier.get_full_name())
         if response is None:
             response = AuthTableQueryResponse(*self._policy_rules(identifier))
@@ -2168,7 +2159,7 @@ class RESTCatalogServer:
         if identifier.get_full_name() not in self.table_metadata_store:
             raise TableNotExistException(identifier)
 
-        from pypaimon.api.api_response import GetTableTokenResponse
+        from pypaimon.execution.python.rest.api_response import GetTableTokenResponse
 
         token_key = identifier.get_full_name()
         if token_key in self.table_token_store:
@@ -2211,8 +2202,8 @@ class RESTCatalogServer:
 
         try:
             # Parse the commit request
-            from pypaimon.api.api_request import CommitTableRequest
-            from pypaimon.api.api_response import CommitTableResponse
+            from pypaimon.execution.python.rest.api_request import CommitTableRequest
+            from pypaimon.execution.python.rest.api_response import CommitTableResponse
 
             commit_request = JSON.from_json(data, CommitTableRequest)
 
@@ -2370,8 +2361,8 @@ class RESTCatalogServer:
                 404)
             return self._mock_response(response, 404)
 
-        from pypaimon.api.api_response import GetTableSnapshotResponse
-        from pypaimon.snapshot.table_snapshot import TableSnapshot
+        from pypaimon.execution.python.rest.api_response import GetTableSnapshotResponse
+        from pypaimon.catalog.metadata import TableSnapshot
 
         table_snapshot = TableSnapshot(
             snapshot=snapshot,
@@ -2390,10 +2381,10 @@ class RESTCatalogServer:
         (without catalog loader so rollback goes through local file cleanup),
         and returns a FileStoreTable.
         """
-        from pypaimon.catalog.catalog_environment import CatalogEnvironment
+        from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
         from pypaimon.common.file_io import FileIO
         from pypaimon.common.options.options import Options
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.execution.python.file_store_table import FileStoreTable
 
         table_metadata = self._branch_table_metadata(identifier, branch)
         table_schema = table_metadata.schema
@@ -2814,7 +2805,7 @@ class RESTCatalogServer:
             id=str(table_metadata.uuid),
             database=identifier.get_database_name(),
             name=identifier.get_object_name(),
-            path=path,
+            path=self.table_path_overrides.get(identifier.get_full_name(), path),
             is_external=table_metadata.is_external,
             schema_id=table_metadata.schema.id,
             schema=schema,

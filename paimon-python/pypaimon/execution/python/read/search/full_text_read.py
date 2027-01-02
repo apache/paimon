@@ -16,15 +16,16 @@
 # under the License.
 
 
-from pypaimon.table.source.search_types import (FullTextRead)
-"""Full-text read to read index files."""
+"""Read full-text indexes with the Python executor."""
+
+from pypaimon.execution.python.common import table_options as py_options
 
 from copy import copy
 from concurrent.futures import wait
 from io import BytesIO
-from typing import Dict, List
+from typing import Dict, List, TYPE_CHECKING
 
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common.index_options import IndexOptions
 from pypaimon.common.options.options import Options
 from pypaimon.globalindex.full_text_search import FullTextSearch
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
@@ -35,7 +36,8 @@ from pypaimon.globalindex.vector_search_result import (
     ScoredGlobalIndexResult,
 )
 from pypaimon.execution.python.read.search import global_index_live_row_filter
-from pypaimon.table.source.full_text_search_split import (
+from pypaimon.execution.python.read.search.search_types import FullTextRead
+from pypaimon.execution.python.read.search.full_text_search_split import (
     FullTextSearchSplit,
     IndexFullTextSearchSplit,
     RawFullTextSearchSplit,
@@ -43,6 +45,9 @@ from pypaimon.table.source.full_text_search_split import (
 from pypaimon.execution.python.read.search.full_text_scan import FullTextScanPlan
 from pypaimon.utils.range import Range
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
+
+if TYPE_CHECKING:
+    from pypaimon.execution.python.file_store_table import FileStoreTable
 
 _UNSET = object()
 
@@ -116,8 +121,7 @@ class DataEvolutionFullTextRead(FullTextRead):
         from pypaimon.execution.python.globalindex.data_evolution_global_index_coverage import (
             DataEvolutionGlobalIndexCoverage,
         )
-        from pypaimon.snapshot.time_travel_util import TimeTravelUtil
-        from pypaimon.execution.python.read.search.global_index_row_filter import is_exact
+        from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 
         covered = RoaringBitmap64()
         files = {}
@@ -131,7 +135,7 @@ class DataEvolutionFullTextRead(FullTextRead):
         snapshot = getattr(self, '_snapshot', None)
         if snapshot is None:
             snapshot = TimeTravelUtil.resolve_snapshot(self._table)
-        mode = self._table.options.scalar_prefilter_search_mode()
+        mode = py_options.scalar_prefilter_search_mode(self._table.options)
         scalar_files = list(files.values())
         coverage = DataEvolutionGlobalIndexCoverage(self._table, snapshot, self._partition_filter, scalar_files)
         raw_ranges = coverage.unindexed_ranges(self._table.fields, self._filter, mode)
@@ -143,28 +147,18 @@ class DataEvolutionFullTextRead(FullTextRead):
                 scalar_result = self._scalar_index_result(scalar_files, snapshot)
             if scalar_result is not None:
                 candidates = RoaringBitmap64.and_(scalar_result.results(), decided)
-                if is_exact(self._filter, scalar_result):
+                if scalar_result.is_exact():
                     matched = candidates
-                elif self._table.options.global_index_filter_refine_from_data():
+                elif self._table.options.get(py_options.GLOBAL_INDEX_FILTER_REFINE_FROM_DATA):
                     matched = self._matching_rows(candidates)
             elif mode != GlobalIndexSearchMode.FAST:
                 unindexed = RoaringBitmap64.or_(unindexed, decided)
         return RoaringBitmap64.or_(matched, self._matching_rows(unindexed))
 
     def _scalar_index_result(self, scalar_files, snapshot):
-        from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
-            DataEvolutionGlobalIndexScanner,
-        )
+        from pypaimon.execution.python.read.search.global_index_row_filter import scalar_index_result
 
-        scanner = DataEvolutionGlobalIndexScanner.create(
-            self._table, index_files=scalar_files, snapshot=snapshot, partition_filter=self._partition_filter)
-        if scanner is None:
-            return None
-        try:
-            evaluation = scanner.scan_with_coverage(self._filter)
-            return None if evaluation is None else evaluation.result
-        finally:
-            scanner.close()
+        return scalar_index_result(self._table, self._filter, scalar_files, self._partition_filter, snapshot)
 
     def _eval_column_query(
             self,
@@ -220,7 +214,7 @@ class DataEvolutionFullTextRead(FullTextRead):
             )
 
         index_type = full_text_index_files[0].index_type
-        index_path = self._table.path_factory().global_index_path_factory().index_path()
+        index_path = self._table.path_factory().index_path()
         file_io = self._table.file_io
 
         reader = _create_full_text_reader(
@@ -284,8 +278,7 @@ class DataEvolutionFullTextRead(FullTextRead):
         ).top_k(self._limit)
 
     def _read_raw_rows(self, raw_row_ranges):
-        read_table = self._table.copy_without_time_travel({
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+        read_table = self._table
         read_builder = read_table.new_read_builder()
         if self._partition_filter is not None:
             read_builder = read_builder.with_partition_filter(self._partition_filter)
@@ -303,11 +296,11 @@ class DataEvolutionFullTextRead(FullTextRead):
         except ImportError as e:
             raise ImportError(
                 "paimon-ftindex is required to search uncovered full-text "
-                "row ranges. Install paimon-ftindex==0.1.0 or "
+                "row ranges. Install paimon-ftindex==0.3.0 or "
                 "pypaimon[full-text]."
             ) from e
 
-        from pypaimon.globalindex.full_text_options import NativeFullTextIndexOptions
+        from pypaimon.execution.python.globalindex.full_text_options import NativeFullTextIndexOptions
 
         writer = FullTextIndexWriter(
             NativeFullTextIndexOptions.from_options(
@@ -342,7 +335,7 @@ def _index_candidate_limit(splits, limit):
 
 def _create_full_text_reader(index_type, file_io, index_path, index_io_meta_list, max_candidates=None):
     """Create a global index reader for full-text search."""
-    from pypaimon.globalindex.full_text_options import FULL_TEXT_IDENTIFIER
+    from pypaimon.globalindex.index_types import FULL_TEXT_IDENTIFIER
     if index_type == FULL_TEXT_IDENTIFIER:
         from pypaimon.execution.python.read.native_full_text_global_index_reader import NativeFullTextGlobalIndexReader
         return NativeFullTextGlobalIndexReader(file_io, index_path, index_io_meta_list, max_candidates)
@@ -350,7 +343,7 @@ def _create_full_text_reader(index_type, file_io, index_path, index_io_meta_list
 
 
 def _supports_full_text_search(index_type):
-    from pypaimon.globalindex.full_text_options import FULL_TEXT_IDENTIFIER
+    from pypaimon.globalindex.index_types import FULL_TEXT_IDENTIFIER
     return index_type == FULL_TEXT_IDENTIFIER
 
 
@@ -407,12 +400,12 @@ def _search_raw_full_text(index_bytes, row_range_start, query, limit, include_ro
 
 
 def _raw_search_options(table, column):
-    table_options = getattr(getattr(table, "options", None), "options", None)
+    table_options = getattr(table, "options", None)
     if table_options is not None:
         options = dict(table_options.to_map())
     else:
         options = dict(getattr(getattr(table, "table_schema", None), "options", {}) or {})
-    resolved = CoreOptions(Options(options)).global_index_options("full-text", column).to_map()
+    resolved = IndexOptions(Options(options)).global_index_options("full-text", column).to_map()
     resolved["full-text.searcher-pool.max-size"] = "0"
     return resolved
 

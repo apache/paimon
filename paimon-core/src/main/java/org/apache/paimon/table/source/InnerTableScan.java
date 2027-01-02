@@ -31,6 +31,7 @@ import org.apache.paimon.utils.RowRangeIndex;
 
 import javax.annotation.Nullable;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
@@ -133,5 +134,11 @@ public interface InnerTableScan extends TableScan {
     @Nullable
     default String readProtectionTagName() {
         return null;
+    }
+
+    /** All temporary tags to release after reading the planned splits. */
+    default List<String> readProtectionTagNames() {
+        String tag = readProtectionTagName();
+        return tag == null ? Collections.emptyList() : Collections.singletonList(tag);
     }
 }

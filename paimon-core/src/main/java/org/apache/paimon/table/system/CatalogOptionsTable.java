@@ -18,6 +18,8 @@
 
 package org.apache.paimon.table.system;
 
+import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
@@ -25,6 +27,7 @@ import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.predicate.LeafPredicateExtractor;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.ReadonlyTable;
@@ -41,6 +44,8 @@ import org.apache.paimon.utils.IteratorRecordReader;
 import org.apache.paimon.utils.ProjectedRow;
 
 import org.apache.paimon.shade.guava30.com.google.common.collect.Iterators;
+
+import javax.annotation.Nullable;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -72,6 +77,11 @@ public class CatalogOptionsTable implements ReadonlyTable {
     @Override
     public String name() {
         return CATALOG_OPTIONS;
+    }
+
+    @Override
+    public Identifier identifier() {
+        return Identifier.create(Catalog.SYSTEM_DATABASE_NAME, name());
     }
 
     /** Returns the row type of this table. */
@@ -159,15 +169,24 @@ public class CatalogOptionsTable implements ReadonlyTable {
     private static class CatalogOptionsRead implements InnerTableRead {
 
         private RowType readType;
+        @Nullable private Predicate predicate;
+        private boolean executeFilter = false;
 
         @Override
         public InnerTableRead withFilter(Predicate predicate) {
+            this.predicate = predicate;
             return this;
         }
 
         @Override
         public InnerTableRead withReadType(RowType readType) {
             this.readType = readType;
+            return this;
+        }
+
+        @Override
+        public TableRead executeFilter() {
+            this.executeFilter = true;
             return this;
         }
 
@@ -185,6 +204,13 @@ public class CatalogOptionsTable implements ReadonlyTable {
                     Iterators.transform(
                             ((CatalogOptionsSplit) split).catalogOptions.entrySet().iterator(),
                             this::toRow);
+            Predicate rowFilter =
+                    executeFilter
+                            ? predicate
+                            : LeafPredicateExtractor.rowFilterForTransforms(predicate);
+            if (rowFilter != null) {
+                rows = Iterators.filter(rows, rowFilter::test);
+            }
             if (readType != null) {
                 rows =
                         Iterators.transform(

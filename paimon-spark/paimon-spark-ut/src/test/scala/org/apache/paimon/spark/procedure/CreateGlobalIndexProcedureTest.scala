@@ -18,14 +18,18 @@
 
 package org.apache.paimon.spark.procedure
 
-import org.apache.paimon.data.{BinaryRow, BinaryString, GenericRow, InternalRow}
-import org.apache.paimon.globalindex.{KeySerializer, SortedIndexFileMeta}
+import org.apache.paimon.Snapshot.CommitKind
+import org.apache.paimon.catalog.Identifier
+import org.apache.paimon.data.{BinaryRow, BinaryString, Decimal, GenericRow, InternalRow, Timestamp}
+import org.apache.paimon.fs.Path
+import org.apache.paimon.globalindex.{IndexedSplit, KeySerializer, SortedIndexFileMeta}
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexWriter
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta
 import org.apache.paimon.manifest.IndexManifestEntry
 import org.apache.paimon.memory.MemorySlice
+import org.apache.paimon.schema.Schema
 import org.apache.paimon.spark.PaimonSparkTestBase
-import org.apache.paimon.types.VarCharType
+import org.apache.paimon.types.{DataTypes, VarCharType}
 import org.apache.paimon.utils.Range
 
 import org.apache.spark.scheduler.{SparkListener, SparkListenerStageSubmitted}
@@ -34,6 +38,7 @@ import org.apache.spark.sql.paimon.Utils
 import org.apache.spark.sql.streaming.StreamTest
 
 import java.io.File
+import java.time.{LocalDate, LocalDateTime}
 
 import scala.collection.JavaConverters._
 import scala.collection.immutable
@@ -248,6 +253,165 @@ class CreateGlobalIndexProcedureTest extends PaimonSparkTestBase with StreamTest
     }
   }
 
+  test("compact btree indexes across partitions") {
+    withTable("T") {
+      sql("""CREATE TABLE T (id INT, pt INT) PARTITIONED BY (pt)
+            |TBLPROPERTIES ('row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true',
+            |'sorted-index.records-per-file' = '3')
+            |""".stripMargin)
+      (0 until 6).foreach {
+        i =>
+          sql(s"INSERT INTO T VALUES ($i, ${i / 2})")
+          createBTreeIndex("T", "id")
+      }
+
+      val table = loadTable("T")
+      def ranges = table
+        .store()
+        .newIndexFileHandler()
+        .scan("btree")
+        .asScala
+        .map(_.indexFile().globalIndexMeta().rowRange())
+        .sortBy(_.from)
+      assert(ranges.size == 6)
+      sql("CALL sys.compact_global_index('test.T', 'id', 'btree')")
+      assert(ranges == Seq(new Range(0, 1), new Range(2, 3), new Range(4, 5)))
+    }
+  }
+
+  test("compaction fails if a data file is missing or corrupt") {
+    withTable("T") {
+      sql("""CREATE TABLE T (v STRING)
+            |TBLPROPERTIES ('row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true',
+            |'scan.ignore-lost-files' = 'true', 'scan.ignore-corrupt-files' = 'true')
+            |""".stripMargin)
+      Seq("A", "B").foreach {
+        value =>
+          sql(s"INSERT INTO T VALUES ('$value')")
+          sql("CALL sys.create_global_index('test.T', 'v', 'btree')")
+      }
+      val table = loadTable("T")
+      val before = table.snapshotManager().latestSnapshot().id()
+      val path =
+        new Path(sql("SELECT file_path FROM `T$files` WHERE first_row_id = 0").head().getString(0))
+      val backup = new Path(path.toString + ".bak")
+      val io = table.fileIO()
+      val compact = "CALL sys.compact_global_index('test.T', 'v', 'btree')"
+      assert(io.rename(path, backup))
+      try {
+        intercept[RuntimeException](sql(compact).collect())
+        assert(table.snapshotManager().latestSnapshot().id() == before)
+        io.overwriteFileUtf8(path, "corrupt")
+        intercept[RuntimeException](sql(compact).collect())
+        assert(table.snapshotManager().latestSnapshot().id() == before)
+      } finally {
+        io.deleteQuietly(path)
+        assert(io.rename(backup, path))
+      }
+      checkAnswer(sql("SELECT v FROM T WHERE v = 'A'"), Seq(Row("A")))
+      sql(compact).collect()
+      assert(table.store().newIndexFileHandler().scan("btree").size() == 1)
+    }
+  }
+
+  Seq(("bitmap", "A.B"), ("btree", "A.B,x`y")).foreach {
+    case (indexType, columns) =>
+      test(s"compact $indexType on literal top-level column names") {
+        withTable("T") {
+          sql("""CREATE TABLE T (`A.B` STRING, a STRUCT<b: STRING>, `x``y` INT)
+                |TBLPROPERTIES ('row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true',
+                |'global-index.enabled' = 'true', 'scalar-index.search-mode' = 'fast')
+                |""".stripMargin)
+          val args = s"('test.T', '$columns', '$indexType')"
+          Seq("A", "B").foreach {
+            value =>
+              sql(s"INSERT INTO T VALUES ('$value', named_struct('b', 'z'), 1)")
+              sql(s"CALL sys.create_global_index$args")
+          }
+          def files = loadTable("T").store().newIndexFileHandler().scan(indexType)
+          def checkIndex(): Unit = {
+            val splits =
+              getPaimonScan("SELECT * FROM T WHERE `A.B` = 'A' AND `x``y` = 1").inputSplits
+            assert(splits.size == 1)
+            assert(
+              splits.head.asInstanceOf[IndexedSplit].rowRanges().asScala == Seq(new Range(0, 0)))
+          }
+          assert(files.size() == 2)
+          checkIndex()
+          sql(s"CALL sys.compact_global_index$args")
+          assert(files.size() == 1)
+          checkIndex()
+        }
+      }
+  }
+
+  Seq(
+    (DataTypes.CHAR(4), true, Seq("A", "B").map(BinaryString.fromString)),
+    (
+      DataTypes.DATE(),
+      true,
+      Seq("2011-12-30", "2011-12-31").map(d => Int.box(LocalDate.parse(d).toEpochDay.toInt))),
+    (
+      DataTypes.TIMESTAMP(6),
+      true,
+      Seq("2024-03-10T02:30", "2024-03-10T03:30").map(
+        t => Timestamp.fromLocalDateTime(LocalDateTime.parse(t)))),
+    (DataTypes.TIMESTAMP(9), true, Seq(100, 200).map(Timestamp.fromEpochMillis(0L, _))),
+    (
+      DataTypes.DECIMAL(39, 0),
+      true,
+      Seq(2L, 10L).map(v => Decimal.fromBigDecimal(java.math.BigDecimal.valueOf(v), 39, 0))),
+    (DataTypes.INT(), false, Seq(Int.box(1), Int.box(2)))
+  ).foreach {
+    case (keyType, dataEvolution, keys) =>
+      test(s"skip btree compaction for $keyType with data-evolution.enabled=$dataEvolution") {
+        withTable("T") {
+          val schema = Schema
+            .newBuilder()
+            .column("v", keyType)
+            .option("row-tracking.enabled", "true")
+            .option("data-evolution.enabled", dataEvolution.toString)
+            .build()
+          paimonCatalog.createTable(Identifier.create("test", "T"), schema, false)
+          val table = loadTable("T")
+          val builder = table.newBatchWriteBuilder()
+          val write = builder.newWrite()
+          val commit = builder.newCommit()
+          try {
+            keys.foreach(key => write.write(GenericRow.of(key)))
+            commit.commit(write.prepareCommit())
+          } finally {
+            write.close()
+            commit.close()
+          }
+
+          // Seed two adjacent BTree files with the original Paimon keys.
+          val writer = new SortedGlobalIndexWriter(table, "btree").withIndexFields(Seq("v").asJava)
+          val snapshotId = table.snapshotManager().latestSnapshot().id()
+          val messages = keys.zipWithIndex.flatMap {
+            case (key, id) =>
+              writer
+                .buildForSinglePartition(
+                  new Range(id, id),
+                  BinaryRow.EMPTY_ROW,
+                  Iterator[InternalRow](GenericRow.of(key, Long.box(id))).asJava,
+                  snapshotId)
+                .asScala
+          }
+          val indexCommit = table.newCommit("btree-index")
+          try indexCommit.commit(messages.asJava)
+          finally indexCommit.close()
+          assert(table.store().newIndexFileHandler().scan("btree").size() == 2)
+          val before = table.snapshotManager().latestSnapshot().id()
+          val legacy = keyType == DataTypes.TIMESTAMP(6)
+          withSparkSQLConf("spark.paimon.legacy-timestamp-mapping.enabled" -> legacy.toString) {
+            spark.sql("CALL sys.compact_global_index('test.T', 'v', 'btree')").collect()
+          }
+          assert(table.snapshotManager().latestSnapshot().id() == before)
+        }
+      }
+  }
+
   test("bitmap row id shards cover incremental fragments and coexist with sorted files") {
     withTable("T") {
       spark.sql("""
@@ -262,9 +426,9 @@ class CreateGlobalIndexProcedureTest extends PaimonSparkTestBase with StreamTest
                   |  'sorted-index.build.max-parallelism' = '4')
                   |""".stripMargin)
 
-      def build(): Unit = {
+      def build(procedure: String = "create_global_index"): Unit = {
         spark
-          .sql("CALL sys.create_global_index(table => 'test.T', index_column => 'name', " +
+          .sql(s"CALL sys.$procedure(table => 'test.T', index_column => 'name', " +
             "index_type => 'bitmap')")
           .collect()
       }
@@ -312,6 +476,27 @@ class CreateGlobalIndexProcedureTest extends PaimonSparkTestBase with StreamTest
       checkAnswer(
         spark.sql("SELECT id FROM T WHERE name IS NOT NULL"),
         Seq(0, 1, 2, 4, 5, 7, 8).map(Row(_)))
+
+      val beforeCompaction = table.snapshotManager().latestSnapshot()
+      assert(beforeCompaction.commitKind() == CommitKind.APPEND)
+      assert(beforeCompaction.commitUser().startsWith("global-index-bitmap-create-"))
+      withSparkSQLConf("spark.paimon.scan.snapshot-id" -> "1") {
+        val error = intercept[RuntimeException](build("compact_global_index"))
+        assert(error.getCause.getMessage.contains("does not support time travel"))
+        assert(table.snapshotManager().latestSnapshot().id() == beforeCompaction.id())
+      }
+      build("compact_global_index")
+      val compacted = table.snapshotManager().latestSnapshot()
+      assert(compacted.id() == beforeCompaction.id() + 1)
+      assert(compacted.commitKind() == CommitKind.COMPACT)
+      assert(compacted.commitUser().startsWith("Compact-Global-Index-Procedure-Committer_"))
+      assert(compacted.deltaRecordCount() == 0L)
+      assert(fileRanges == Seq((0L, 3L), (4L, 7L), (8L, 8L)))
+      checkAnswer(spark.sql("SELECT id FROM T WHERE name = 'B'"), Seq(0, 2, 5, 7, 8).map(Row(_)))
+      checkAnswer(spark.sql("SELECT id FROM T WHERE name IS NULL"), Seq(Row(3), Row(6)))
+
+      build("compact_global_index")
+      assert(table.snapshotManager().latestSnapshot().id() == compacted.id())
     }
   }
 
@@ -411,6 +596,208 @@ class CreateGlobalIndexProcedureTest extends PaimonSparkTestBase with StreamTest
       assert(entries.size > 1)
       assert(entries.map(_.rowCount()).sum == 8L)
       entries.foreach(entry => assert(entry.globalIndexMeta() != null))
+    }
+  }
+
+  test("create multivalue global index on array row fields") {
+    withTable("T_ROW_ARRAY") {
+      spark.sql("""
+                  |CREATE TABLE T_ROW_ARRAY (
+                  |  id STRING,
+                  |  seq BIGINT,
+                  |  items ARRAY<STRUCT<
+                  |    f_id: BIGINT,
+                  |    f_key: STRING,
+                  |    f_val: STRING,
+                  |    extra: ARRAY<INT>>>
+                  |)
+                  |TBLPROPERTIES (
+                  |  'bucket' = '-1',
+                  |  'global-index.enabled' = 'true',
+                  |  'row-tracking.enabled' = 'true',
+                  |  'data-evolution.enabled' = 'true',
+                  |  'fields.items.index-options' = '{"fields":"f_id,f_key,f_val"}'
+                  |)
+                  |""".stripMargin)
+
+      val structType =
+        "STRUCT<f_id: BIGINT, f_key: STRING, f_val: STRING, extra: ARRAY<INT>>"
+      val arrayType = s"ARRAY<$structType>"
+      spark.sql(s"""
+                   |INSERT INTO T_ROW_ARRAY VALUES
+                   |  ('r1', 1, array(
+                   |    named_struct('f_id', 10L, 'f_key', 'k1', 'f_val', 'v1', 'extra', array(1)),
+                   |    named_struct('f_id', 20L, 'f_key', 'k2', 'f_val', 'v2', 'extra', array(2)))),
+                   |  ('r2', 1, array(
+                   |    named_struct('f_id', 20L, 'f_key', 'k1', 'f_val', 'v1', 'extra', array(3)))),
+                   |  ('r2', 2, CAST(NULL AS $arrayType)),
+                   |  ('r3', 1, array(CAST(NULL AS $structType))),
+                   |  ('r4', 1, CAST(array() AS $arrayType))
+                   |""".stripMargin)
+
+      val output = spark
+        .sql(
+          "CALL sys.create_global_index(table => 'test.T_ROW_ARRAY', " +
+            "index_column => 'items', index_type => 'multivalue', " +
+            "options => 'sorted-index.records-per-file=2')")
+        .collect()
+        .head
+      assert(output.getBoolean(0))
+
+      val table = loadTable("T_ROW_ARRAY")
+      val children = table
+        .rowType()
+        .getField("items")
+        .`type`()
+        .asInstanceOf[org.apache.paimon.types.ArrayType]
+        .getElementType
+        .asInstanceOf[org.apache.paimon.types.RowType]
+      val expectedIds = Array(
+        children.getField("f_id").id(),
+        children.getField("f_key").id(),
+        children.getField("f_val").id()
+      ).sorted
+
+      val files = table
+        .store()
+        .newIndexFileHandler()
+        .scanEntries()
+        .asScala
+        .map(_.indexFile())
+        .filter(_.indexType() == "multivalue")
+      assert(files.size == 3)
+      assert(files.map(_.rowCount()).sum == 5L)
+      files.foreach {
+        file =>
+          val meta = org.apache.paimon.globalindex.bitmap.MultiValueIndexFileMeta
+            .deserialize(file.globalIndexMeta().indexMeta())
+          assert(meta.indexedChildFieldIds().sameElements(expectedIds))
+      }
+
+      // Building the index must preserve existing row-filtering semantics.
+      val read = table
+        .newReadBuilder()
+        .withFilter(new org.apache.paimon.predicate.PredicateBuilder(table.rowType())
+          .arrayContains("items.f_id", 10L))
+      val matched = scala.collection.mutable.ArrayBuffer[String]()
+      read
+        .newRead()
+        .executeFilter()
+        .createReader(read.newScan().plan())
+        .forEachRemaining(row => matched += row.getString(0).toString)
+      assert(matched == Seq("r1"))
+
+      // Removing the selector must preserve the existing child indexes.
+      spark.sql("ALTER TABLE T_ROW_ARRAY UNSET TBLPROPERTIES ('fields.items.index-options')")
+      val beforeCompaction = table.snapshotManager().latestSnapshot().id()
+      spark
+        .sql("CALL sys.compact_global_index(table => 'test.T_ROW_ARRAY', " +
+          "index_column => 'items', index_type => 'multivalue')")
+        .collect()
+      assert(table.snapshotManager().latestSnapshot().id() == beforeCompaction)
+      checkAnswer(
+        spark.sql("SELECT id, seq FROM T_ROW_ARRAY WHERE items IS NULL"),
+        Seq(org.apache.spark.sql.Row("r2", 2L)))
+    }
+  }
+
+  test("create multivalue global index on array row timestamp(9) fields preserves nanoseconds") {
+    withTable("T_TS9") {
+      val ident = org.apache.paimon.catalog.Identifier.create("test", "T_TS9")
+      val schema = org.apache.paimon.schema.Schema
+        .newBuilder()
+        .column("id", org.apache.paimon.types.DataTypes.INT())
+        .column(
+          "tags",
+          org.apache.paimon.types.DataTypes.ARRAY(
+            org.apache.paimon.types.RowType.of(new org.apache.paimon.types.DataField(
+              2,
+              "stamp",
+              org.apache.paimon.types.DataTypes.TIMESTAMP(9))))
+        )
+        .option("bucket", "-1")
+        .option("global-index.enabled", "true")
+        .option("row-tracking.enabled", "true")
+        .option("data-evolution.enabled", "true")
+        .option("fields.tags.index-options", "{\"fields\":\"stamp\"}")
+        .build()
+      paimonCatalog.createTable(ident, schema, false)
+
+      val table = loadTable("T_TS9")
+      val writeBuilder = table.newBatchWriteBuilder()
+      val write = writeBuilder.newWrite()
+      val commit = writeBuilder.newCommit()
+      try {
+        write.write(
+          org.apache.paimon.data.GenericRow.of(
+            Integer.valueOf(1),
+            new org.apache.paimon.data.GenericArray(Array[AnyRef](org.apache.paimon.data.GenericRow
+              .of(org.apache.paimon.data.Timestamp.fromEpochMillis(0L, 100))))
+          ))
+        write.write(
+          org.apache.paimon.data.GenericRow.of(
+            Integer.valueOf(2),
+            new org.apache.paimon.data.GenericArray(Array[AnyRef](org.apache.paimon.data.GenericRow
+              .of(org.apache.paimon.data.Timestamp.fromEpochMillis(0L, 200))))
+          ))
+        commit.commit(write.prepareCommit())
+      } finally {
+        write.close()
+        commit.close()
+      }
+
+      val output = spark
+        .sql("CALL sys.create_global_index(table => 'test.T_TS9', " +
+          "index_column => 'tags', index_type => 'multivalue')")
+        .collect()
+        .head
+      assert(output.getBoolean(0))
+
+      val files = loadTable("T_TS9")
+        .store()
+        .newIndexFileHandler()
+        .scanEntries()
+        .asScala
+        .map(_.indexFile())
+        .filter(_.indexType() == "multivalue")
+      assert(files.size == 1)
+
+      val rawMeta = files.head.globalIndexMeta().indexMeta()
+      val meta = org.apache.paimon.globalindex.bitmap.MultiValueIndexFileMeta.deserialize(rawMeta)
+      val boundsOffset = (2 + meta.indexedChildFieldIds().length) * Integer.BYTES
+      val bounds = org.apache.paimon.globalindex.SortedIndexFileMeta
+        .deserialize(java.util.Arrays.copyOfRange(rawMeta, boundsOffset, rawMeta.length))
+      val stampFieldId = table
+        .rowType()
+        .getField("tags")
+        .`type`()
+        .asInstanceOf[org.apache.paimon.types.ArrayType]
+        .getElementType
+        .asInstanceOf[org.apache.paimon.types.RowType]
+        .getField("stamp")
+        .id()
+      val tsSerializer =
+        org.apache.paimon.globalindex.KeySerializer
+          .create(org.apache.paimon.types.DataTypes.TIMESTAMP(9))
+
+      val firstKey = bounds.getFirstKey
+      val lastKey = bounds.getLastKey
+      assert(java.nio.ByteBuffer.wrap(firstKey, 0, Integer.BYTES).getInt == stampFieldId)
+      assert(java.nio.ByteBuffer.wrap(lastKey, 0, Integer.BYTES).getInt == stampFieldId)
+      val firstTs = tsSerializer
+        .deserialize(
+          org.apache.paimon.memory.MemorySlice
+            .wrap(firstKey)
+            .slice(Integer.BYTES, firstKey.length - Integer.BYTES))
+        .asInstanceOf[org.apache.paimon.data.Timestamp]
+      val lastTs = tsSerializer
+        .deserialize(
+          org.apache.paimon.memory.MemorySlice
+            .wrap(lastKey)
+            .slice(Integer.BYTES, lastKey.length - Integer.BYTES))
+        .asInstanceOf[org.apache.paimon.data.Timestamp]
+      assert(firstTs == org.apache.paimon.data.Timestamp.fromEpochMillis(0L, 100))
+      assert(lastTs == org.apache.paimon.data.Timestamp.fromEpochMillis(0L, 200))
     }
   }
 

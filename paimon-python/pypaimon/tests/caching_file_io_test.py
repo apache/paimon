@@ -33,13 +33,14 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
 
-from pypaimon.filesystem.caching_file_io import (
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.execution.python.filesystem.caching_file_io import (
     LocalDiskCacheManager,
     LocalMemoryCacheManager,
     CachingFileIO,
     CachingInputStream,
 )
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 
 
 class _CountingLocalFileIO(LocalFileIO):
@@ -81,6 +82,35 @@ def _read_rest_cached_twice(file_io, path, connection):
             values.append(stream.read())
     connection.send((values, file_io._cache.get_block(path, 0)))
     connection.close()
+
+
+class FileSizeCacheTest(unittest.TestCase):
+
+    @patch("pypaimon.execution.python.filesystem.caching_file_io._MAX_FILE_SIZE_ENTRIES", 2)
+    def test_file_size_lru_preserves_cached_blocks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for cache in (LocalMemoryCacheManager(128, 64), LocalDiskCacheManager(directory, 128, 64)):
+                with self.subTest(cache=type(cache).__name__):
+                    cache.put_block("cold", 0, b"data")
+                    cache.put_file_size("hot", 0)
+                    cache.put_file_size("cold", 4)
+                    self.assertEqual(0, cache.get_file_size("hot"))
+                    cache.put_file_size("new", 1)
+                    self.assertEqual(1, cache.get_file_size("new"))
+                    self.assertEqual(-1, cache.get_file_size("cold"))
+                    self.assertEqual(0, cache.get_file_size("hot"))
+                    self.assertEqual(b"data", cache.get_block("cold", 0))
+
+                    source = MagicMock()
+                    source.get_file_size.return_value = 4
+                    with CachingInputStream(source, "cold", cache) as stream:
+                        self.assertEqual(b"data", stream.read())
+                    source.get_file_size.assert_called_once_with("cold")
+                    source.new_input_stream.assert_not_called()
+                    self.assertEqual(4, cache.get_file_size("cold"))
+                    self.assertEqual(-1, cache.get_file_size("new"))
+                    cache.invalidate("cold")
+                    self.assertEqual(-1, cache.get_file_size("cold"))
 
 
 class LocalDiskCacheManagerTest(unittest.TestCase):
@@ -127,6 +157,29 @@ class LocalDiskCacheManagerTest(unittest.TestCase):
         remaining_0 = cache.get_block("f", 0)
         remaining_1 = cache.get_block("f", 1)
         self.assertTrue(remaining_0 is None or remaining_1 is None)
+
+    def test_eviction_of_block_removed_by_another_manager(self):
+        cache = LocalDiskCacheManager(self.cache_dir, max_size_bytes=8, block_size=4)
+        cache.put_block("f", 0, b"aaaa")
+
+        # Another worker scans the directory and evicts block 0.
+        other = LocalDiskCacheManager(self.cache_dir, max_size_bytes=8, block_size=4)
+        other.put_block("g", 0, b"bbbb")
+        other.put_block("g", 1, b"cccc")
+
+        cache.put_block("f", 1, b"bbbb")
+        cache.put_block("f", 2, b"cccc")
+        cache.put_block("f", 3, b"dddd")
+        self.assertEqual(b"cccc", cache.get_block("f", 2))
+        self.assertEqual(b"dddd", cache.get_block("f", 3))
+
+    def test_eviction_keeps_block_if_deletion_fails(self):
+        cache = LocalDiskCacheManager(self.cache_dir, max_size_bytes=4, block_size=4)
+        cache.put_block("f", 0, b"aaaa")
+        with patch("os.unlink", side_effect=PermissionError("read-only cache")):
+            cache.put_block("f", 1, b"bbbb")
+        self.assertEqual(b"aaaa", cache.get_block("f", 0))
+        self.assertEqual(8, cache._current_size)
 
     def test_scan_size_on_restart(self):
         cache1 = LocalDiskCacheManager(self.cache_dir, 2 ** 63 - 1, block_size=64)
@@ -579,6 +632,33 @@ class CachingFileIOTest(unittest.TestCase):
                     delegate.get_file_size.assert_not_called()
                     self.assertEqual(value.decode(), file_io.read_file_utf8("snapshot-2"))
 
+    def test_concurrent_fills_keep_one_copy_of_a_disk_block(self):
+        path = 'manifest-abc'
+        data = b'x' * 64
+        delegate = self._make_delegate({path: data})
+        cache = LocalDiskCacheManager(self.cache_dir, max_size_bytes=len(data), block_size=len(data))
+        file_io = CachingFileIO(delegate, cache)
+
+        def read():
+            with file_io.new_input_stream(path) as stream:
+                return stream.read()
+
+        # Both readers miss the same block before either temporary file is published.
+        barrier = threading.Barrier(2, timeout=10)
+        rename = os.rename
+
+        def publish(src, dst):
+            barrier.wait()
+            rename(src, dst)
+
+        with patch('os.rename', side_effect=publish), ThreadPoolExecutor(2) as pool:
+            futures = [pool.submit(read) for _ in range(2)]
+            self.assertEqual([f.result() for f in futures], [data, data])
+
+        delegate.new_input_stream.reset_mock()
+        self.assertEqual(data, read())
+        delegate.new_input_stream.assert_not_called()
+
     def test_manifest_file_is_cached(self):
         data = b"manifest data"
         delegate = self._make_delegate({"manifest-abc": data})
@@ -609,7 +689,7 @@ class CachingFileIOTest(unittest.TestCase):
         delegate.get_file_size.assert_not_called()
 
     def test_bucket_index_cached_when_in_whitelist(self):
-        from pypaimon.utils.file_type import FileType
+        from pypaimon.execution.python.utils.file_type import FileType
         data = b"bucket index"
         delegate = self._make_delegate({"index-uuid-0": data})
         cache = LocalDiskCacheManager(self.cache_dir, 2 ** 63 - 1, block_size=64)
@@ -620,7 +700,7 @@ class CachingFileIOTest(unittest.TestCase):
             self.assertEqual(data, s.read())
 
     def test_custom_whitelist_meta_only(self):
-        from pypaimon.utils.file_type import FileType
+        from pypaimon.execution.python.utils.file_type import FileType
         delegate = self._make_delegate({
             "snapshot-1": b"snap",
             "global-index-uuid.index": b"idx",
@@ -635,8 +715,8 @@ class CachingFileIOTest(unittest.TestCase):
         self.assertNotIsInstance(result, CachingInputStream)
 
     def test_structured_data_cache_preserves_existing_selectors(self):
-        from pypaimon.filesystem.caching_file_io import LocalMemoryCacheManager
-        from pypaimon.utils.file_type import FileType
+        from pypaimon.execution.python.filesystem.caching_file_io import LocalMemoryCacheManager
+        from pypaimon.execution.python.utils.file_type import FileType
 
         for disk in (False, True):
             for whitelist in ('meta,global-index', 'data', 'structured-data',
@@ -676,7 +756,7 @@ class CachingFileIOTest(unittest.TestCase):
                                 delegate.get_file_size.assert_not_called()
 
     def test_data_whitelist_still_caches_blob(self):
-        from pypaimon.utils.file_type import FileType
+        from pypaimon.execution.python.utils.file_type import FileType
         delegate = self._make_delegate({"data.blob": b"abcdefgh"})
         cache = LocalDiskCacheManager(self.cache_dir, 1024, block_size=4)
         caching_io = CachingFileIO(delegate, cache, {FileType.DATA})
@@ -736,7 +816,7 @@ class CachingFileIOTest(unittest.TestCase):
         delegate.new_output_stream.assert_called_once_with("/out")
 
     def test_pickle_preserves_memory_cache_configuration(self):
-        from pypaimon.utils.file_type import FileType
+        from pypaimon.execution.python.utils.file_type import FileType
 
         cache = LocalMemoryCacheManager(128, block_size=64)
         cache.put_block("snapshot-1", 0, b"parent data")
@@ -901,8 +981,8 @@ class CachingFileIOTest(unittest.TestCase):
             process.join(10)
 
     def test_spawn_rest_file_io_preserves_cache_wrapper(self):
-        from pypaimon.catalog.rest.rest_token import RESTToken
-        from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
+        from pypaimon.execution.python.rest.rest_token import RESTToken
+        from pypaimon.execution.python.rest.rest_token_file_io import RESTTokenFileIO
         from pypaimon.common.identifier import Identifier
         from pypaimon.common.options import Options
 
@@ -949,7 +1029,7 @@ class CachingFileIOTest(unittest.TestCase):
 
     def test_write_parquet_when_enable_local_cache(self):
         import pyarrow as pa
-        from pypaimon.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 
         delegate = LocalFileIO()
         cache = LocalDiskCacheManager(self.cache_dir, 2 ** 63 - 1, block_size=64)
@@ -963,7 +1043,7 @@ class CachingFileIOTest(unittest.TestCase):
         self.assertEqual(table, pa.parquet.read_table(out_path))
 
     def test_file_io_for_data_wraps_cache_when_data_token_enabled(self):
-        from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+        from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
         from pypaimon.common.identifier import Identifier
         from pypaimon.common.options.options import Options
 
@@ -992,7 +1072,7 @@ class CachingFileIOTest(unittest.TestCase):
 
     def test_default_memory_cache_max_size_capped(self):
         from pypaimon.common.options.options import Options
-        from pypaimon.filesystem.caching_file_io import LocalMemoryCacheManager
+        from pypaimon.execution.python.filesystem.caching_file_io import LocalMemoryCacheManager
 
         cache = CachingFileIO.create_cache_manager(Options({
             'local-cache.enabled': 'true',
@@ -1005,7 +1085,7 @@ class CachingFileIOTest(unittest.TestCase):
 
     def test_default_disk_cache_max_size_capped(self):
         from pypaimon.common.options.options import Options
-        from pypaimon.filesystem.caching_file_io import LocalDiskCacheManager
+        from pypaimon.execution.python.filesystem.caching_file_io import LocalDiskCacheManager
 
         cache = CachingFileIO.create_cache_manager(Options({
             'local-cache.enabled': 'true',
@@ -1025,11 +1105,11 @@ class ConfigOptionsTest(unittest.TestCase):
         from pypaimon.common.options.core_options import CoreOptions
 
         opts = CoreOptions(Options({}))
-        self.assertFalse(opts.local_cache_enabled())
-        self.assertIsNone(opts.local_cache_dir())
-        self.assertIsNone(opts.local_cache_max_size())
-        self.assertEqual(1 * 1024 * 1024, opts.local_cache_block_size().get_bytes())
-        self.assertEqual("meta,global-index", opts.local_cache_whitelist())
+        self.assertFalse(opts.get(py_options.LOCAL_CACHE_ENABLED))
+        self.assertIsNone(opts.get(py_options.LOCAL_CACHE_DIR))
+        self.assertIsNone(opts.get(py_options.LOCAL_CACHE_MAX_SIZE))
+        self.assertEqual(1 * 1024 * 1024, opts.get(py_options.LOCAL_CACHE_BLOCK_SIZE).get_bytes())
+        self.assertEqual("meta,global-index", opts.get(py_options.LOCAL_CACHE_WHITELIST))
 
     def test_local_cache_options_custom(self):
         from pypaimon.common.options import Options
@@ -1042,11 +1122,11 @@ class ConfigOptionsTest(unittest.TestCase):
             "local-cache.block-size": "4mb",
             "local-cache.whitelist": "meta,global-index,bucket-index",
         }))
-        self.assertTrue(opts.local_cache_enabled())
-        self.assertEqual("/custom/cache", opts.local_cache_dir())
-        self.assertEqual(2 * 1024 * 1024 * 1024, opts.local_cache_max_size().get_bytes())
-        self.assertEqual(4 * 1024 * 1024, opts.local_cache_block_size().get_bytes())
-        self.assertEqual("meta,global-index,bucket-index", opts.local_cache_whitelist())
+        self.assertTrue(opts.get(py_options.LOCAL_CACHE_ENABLED))
+        self.assertEqual("/custom/cache", opts.get(py_options.LOCAL_CACHE_DIR))
+        self.assertEqual(2 * 1024 * 1024 * 1024, opts.get(py_options.LOCAL_CACHE_MAX_SIZE).get_bytes())
+        self.assertEqual(4 * 1024 * 1024, opts.get(py_options.LOCAL_CACHE_BLOCK_SIZE).get_bytes())
+        self.assertEqual("meta,global-index,bucket-index", opts.get(py_options.LOCAL_CACHE_WHITELIST))
 
 
 if __name__ == '__main__':

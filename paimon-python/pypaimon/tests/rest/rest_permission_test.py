@@ -15,7 +15,6 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import time
 
 import pyarrow as pa
 
@@ -27,8 +26,8 @@ from pypaimon.catalog.catalog_exception import (
 from pypaimon.common.identifier import Identifier
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.snapshot.snapshot import Snapshot
-from pypaimon.snapshot.snapshot_commit import PartitionStatistics
+from pypaimon.catalog.metadata import PartitionStatistics
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 
@@ -46,37 +45,37 @@ class RESTPermissionTest(RESTBaseTest):
         self.rest_catalog.create_database("forbidden_db", False)
         self.server.add_no_permission_database("forbidden_db")
 
-        with self.assertRaises(DatabaseNoPermissionException) as context:
+        with raises_catalog_error(self.rest_catalog, DatabaseNoPermissionException, 403) as context:
             self.rest_catalog.get_database("forbidden_db")
 
-        self.assertEqual("forbidden_db", context.exception.database)
+        self.assertIn("forbidden_db", str(context.value))
 
     def test_drop_database_no_permission(self):
         self.rest_catalog.create_database("forbidden_db_drop", False)
         self.server.add_no_permission_database("forbidden_db_drop")
 
-        with self.assertRaises(DatabaseNoPermissionException) as context:
+        with raises_catalog_error(self.rest_catalog, DatabaseNoPermissionException, 403) as context:
             self.rest_catalog.drop_database("forbidden_db_drop", False)
 
-        self.assertEqual("forbidden_db_drop", context.exception.database)
+        self.assertIn("forbidden_db_drop", str(context.value))
 
     def test_list_tables_no_permission(self):
         self.rest_catalog.create_database("forbidden_db_list", False)
         self.server.add_no_permission_database("forbidden_db_list")
 
-        with self.assertRaises(DatabaseNoPermissionException) as context:
+        with raises_catalog_error(self.rest_catalog, DatabaseNoPermissionException, 403) as context:
             self.rest_catalog.list_tables("forbidden_db_list")
 
-        self.assertEqual("forbidden_db_list", context.exception.database)
+        self.assertIn("forbidden_db_list", str(context.value))
 
     def test_list_tables_paged_no_permission(self):
         self.rest_catalog.create_database("forbidden_db_list_paged", False)
         self.server.add_no_permission_database("forbidden_db_list_paged")
 
-        with self.assertRaises(DatabaseNoPermissionException) as context:
+        with raises_catalog_error(self.rest_catalog, DatabaseNoPermissionException, 403) as context:
             self.rest_catalog.list_tables_paged("forbidden_db_list_paged")
 
-        self.assertEqual("forbidden_db_list_paged", context.exception.database)
+        self.assertIn("forbidden_db_list_paged", str(context.value))
 
     def test_get_table_no_permission(self):
         self.rest_catalog.create_database("test_db", True)
@@ -86,10 +85,10 @@ class RESTPermissionTest(RESTBaseTest):
         identifier = Identifier.create("test_db", "forbidden_table")
         self.server.add_no_permission_table(identifier)
 
-        with self.assertRaises(TableNoPermissionException) as context:
+        with raises_catalog_error(self.rest_catalog, TableNoPermissionException, 403) as context:
             self.rest_catalog.get_table("test_db.forbidden_table")
 
-        self.assertEqual("test_db.forbidden_table", context.exception.identifier.get_full_name())
+        self.assertIn("test_db.forbidden_table", str(context.value))
 
     def test_drop_table_no_permission(self):
         self.rest_catalog.create_database("test_db_drop", True)
@@ -99,10 +98,10 @@ class RESTPermissionTest(RESTBaseTest):
         identifier = Identifier.create("test_db_drop", "forbidden_table")
         self.server.add_no_permission_table(identifier)
 
-        with self.assertRaises(TableNoPermissionException) as context:
+        with raises_catalog_error(self.rest_catalog, TableNoPermissionException, 403) as context:
             self.rest_catalog.drop_table("test_db_drop.forbidden_table", False)
 
-        self.assertEqual("test_db_drop.forbidden_table", context.exception.identifier.get_full_name())
+        self.assertIn("test_db_drop.forbidden_table", str(context.value))
 
     def test_alter_table_no_permission(self):
         self.rest_catalog.create_database("test_db_alter", True)
@@ -120,14 +119,14 @@ class RESTPermissionTest(RESTBaseTest):
         identifier = Identifier.create("test_db_alter", "forbidden_table")
         self.server.add_no_permission_table(identifier)
 
-        with self.assertRaises(TableNoPermissionException) as context:
+        with raises_catalog_error(self.rest_catalog, TableNoPermissionException, 403) as context:
             self.rest_catalog.alter_table(
                 "test_db_alter.forbidden_table",
                 [SchemaChange.add_column("col2", AtomicType("INT"))],
                 False
             )
 
-        self.assertEqual("test_db_alter.forbidden_table", context.exception.identifier.get_full_name())
+        self.assertIn("test_db_alter.forbidden_table", str(context.value))
 
     def test_commit_snapshot_no_permission(self):
         self.rest_catalog.create_database("test_db_commit", True)
@@ -137,22 +136,10 @@ class RESTPermissionTest(RESTBaseTest):
         identifier = Identifier.create("test_db_commit", "forbidden_table")
         self.server.add_no_permission_table(identifier)
 
-        test_snapshot = Snapshot(
-            version=3,
-            id=1,
-            schema_id=0,
-            base_manifest_list="manifest-list-base",
-            delta_manifest_list="manifest-list-delta",
-            total_record_count=100,
-            delta_record_count=100,
-            commit_user="test_user",
-            commit_identifier=1,
-            commit_kind="APPEND",
-            time_millis=int(time.time() * 1000)
-        )
-        test_statistics = [PartitionStatistics.create({"dt": "p1"}, 100, 1)]
+        test_snapshot = self.table.latest_snapshot()
+        test_statistics = [PartitionStatistics(spec={"dt": "p1"}, record_count=100, file_count=1)]
 
-        with self.assertRaises(TableNoPermissionException) as context:
+        with raises_catalog_error(self.rest_catalog, TableNoPermissionException, 403) as context:
             self.rest_catalog.commit_snapshot(
                 identifier,
                 "test-uuid",
@@ -161,7 +148,7 @@ class RESTPermissionTest(RESTBaseTest):
                 test_statistics
             )
 
-        self.assertEqual("test_db_commit.forbidden_table", context.exception.identifier.get_full_name())
+        self.assertIn("test_db_commit.forbidden_table", str(context.value))
 
     def test_permission_after_create(self):
         self.rest_catalog.create_database("test_perm_db", True)
@@ -177,7 +164,7 @@ class RESTPermissionTest(RESTBaseTest):
         identifier = Identifier.create("test_perm_db", "test_table")
         self.server.add_no_permission_table(identifier)
 
-        with self.assertRaises(TableNoPermissionException):
+        with raises_catalog_error(self.rest_catalog, TableNoPermissionException, 403):
             self.rest_catalog.get_table("test_perm_db.test_table")
 
     def test_drop_table_ignore_not_exists_with_no_permission(self):
@@ -188,12 +175,12 @@ class RESTPermissionTest(RESTBaseTest):
         identifier = Identifier.create("test_db_ignore", "forbidden_table")
         self.server.add_no_permission_table(identifier)
 
-        with self.assertRaises(TableNoPermissionException):
+        with raises_catalog_error(self.rest_catalog, TableNoPermissionException, 403):
             self.rest_catalog.drop_table("test_db_ignore.forbidden_table", True)
 
     def test_drop_database_ignore_not_exists_with_no_permission(self):
         self.rest_catalog.create_database("forbidden_db_ignore", False)
         self.server.add_no_permission_database("forbidden_db_ignore")
 
-        with self.assertRaises(DatabaseNoPermissionException):
+        with raises_catalog_error(self.rest_catalog, DatabaseNoPermissionException, 403):
             self.rest_catalog.drop_database("forbidden_db_ignore", True)

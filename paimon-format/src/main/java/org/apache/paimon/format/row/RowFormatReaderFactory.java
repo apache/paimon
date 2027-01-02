@@ -23,6 +23,7 @@ import org.apache.paimon.format.FormatReaderFactory;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.reader.FileRecordReader;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.IOUtils;
@@ -55,39 +56,19 @@ public class RowFormatReaderFactory implements FormatReaderFactory {
         // before it parses lengths and offsets taken from the file itself, so a truncated or
         // corrupt file can throw anywhere in between and would otherwise leak the stream.
         try {
-            if (fileSize < RowFileFooter.FOOTER_SIZE) {
-                throw new IOException(
-                        String.format(
-                                "Row file %s holds %d bytes, too few for a %d-byte footer.",
-                                path, fileSize, RowFileFooter.FOOTER_SIZE));
-            }
-
-            int tailSize = (int) Math.min(TAIL_PREFETCH_SIZE, fileSize);
-            long tailOffset = fileSize - tailSize;
-            in.seek(tailOffset);
-            byte[] tailBuf = new byte[tailSize];
-            IOUtils.readFully(in, tailBuf);
-
-            RowFileFooter footer =
-                    RowFileFooter.readFrom(tailBuf, tailSize - RowFileFooter.FOOTER_SIZE);
-            footer.validate(fileSize);
-
-            RowBlockIndex blockIndex;
-            if (footer.indexOffset >= tailOffset) {
-                int indexOffsetInBuf = (int) (footer.indexOffset - tailOffset);
-                byte[] indexData = new byte[footer.indexLength];
-                System.arraycopy(tailBuf, indexOffsetInBuf, indexData, 0, footer.indexLength);
-                blockIndex = RowBlockIndex.readFrom(indexData);
-            } else {
-                blockIndex = RowBlockIndex.readFrom(in, footer.indexOffset, footer.indexLength);
-            }
-            blockIndex.validate(footer);
-
+            FileReadCache cache = context.metadataCache();
+            Metadata metadata =
+                    cache == null
+                            ? readMetadata(in, path, fileSize)
+                            : cache.getOrLoad(
+                                    new FileReadCache.Key<>(path, fileSize, Metadata.class),
+                                    () -> readMetadata(in, path, fileSize),
+                                    Metadata::retainedSizeInBytes);
             return new RowFormatReader(
                     in,
                     path,
-                    footer,
-                    blockIndex,
+                    metadata.footer,
+                    metadata.blockIndex,
                     rowType,
                     // Each reader needs its own wrapper: it is mutated in place per row,
                     // so sharing one instance across readers corrupts interleaved reads.
@@ -96,6 +77,53 @@ public class RowFormatReaderFactory implements FormatReaderFactory {
         } catch (Throwable t) {
             IOUtils.closeQuietly(in);
             throw t;
+        }
+    }
+
+    private static Metadata readMetadata(SeekableInputStream in, Path path, long fileSize)
+            throws IOException {
+        if (fileSize < RowFileFooter.FOOTER_SIZE) {
+            throw new IOException(
+                    String.format(
+                            "Row file %s holds %d bytes, too few for a %d-byte footer.",
+                            path, fileSize, RowFileFooter.FOOTER_SIZE));
+        }
+
+        int tailSize = (int) Math.min(TAIL_PREFETCH_SIZE, fileSize);
+        long tailOffset = fileSize - tailSize;
+        in.seek(tailOffset);
+        byte[] tailBuf = new byte[tailSize];
+        IOUtils.readFully(in, tailBuf);
+
+        RowFileFooter footer =
+                RowFileFooter.readFrom(tailBuf, tailSize - RowFileFooter.FOOTER_SIZE);
+        footer.validate(fileSize);
+
+        RowBlockIndex blockIndex;
+        if (footer.indexOffset >= tailOffset) {
+            int indexOffsetInBuf = (int) (footer.indexOffset - tailOffset);
+            byte[] indexData = new byte[footer.indexLength];
+            System.arraycopy(tailBuf, indexOffsetInBuf, indexData, 0, footer.indexLength);
+            blockIndex = RowBlockIndex.readFrom(indexData);
+        } else {
+            blockIndex = RowBlockIndex.readFrom(in, footer.indexOffset, footer.indexLength);
+        }
+        blockIndex.validate(footer);
+        return new Metadata(footer, blockIndex);
+    }
+
+    private static final class Metadata {
+        private final RowFileFooter footer;
+        private final RowBlockIndex blockIndex;
+
+        private Metadata(RowFileFooter footer, RowBlockIndex blockIndex) {
+            this.footer = footer;
+            this.blockIndex = blockIndex;
+        }
+
+        private long retainedSizeInBytes() {
+            // Offsets, compressed and uncompressed sizes and first row positions.
+            return 160L + 4L * Long.BYTES * blockIndex.blockCount();
         }
     }
 }

@@ -25,6 +25,16 @@ import static org.apache.paimon.options.ConfigOptions.key;
 /** Options for spark connector. */
 public class SparkConnectorOptions {
 
+    public static final ConfigOption<Integer> SCAN_PARALLELISM =
+            key("scan.parallelism")
+                    .intType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "For regular batch scans, a positive value sets the target number of input partitions. "
+                                    + "If the option is unset, Paimon uses size-based split packing. "
+                                    + "Zero and negative values are invalid. The actual partition count cannot exceed the "
+                                    + "number of independently readable files or whole splits.");
+
     public static final ConfigOption<Boolean> SCAN_PRESERVE_DATA_GROUPING =
             key("scan.preserve-data-grouping")
                     .booleanType()
@@ -52,6 +62,54 @@ public class SparkConnectorOptions {
                     .withDescription(
                             "If true, map Paimon TIMESTAMP to Spark TIMESTAMP instead of TIMESTAMP_NTZ.");
 
+    public static final ConfigOption<Boolean> OPTIMIZE_IN_SUBQUERY_ENABLED =
+            key("join.in-subquery.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to use a semi join inside a positive IN subquery that projects only the "
+                                    + "left key of an inner join on append tables.");
+
+    public static final ConfigOption<Boolean> DEDUPLICATE_SEMI_JOIN_KEYS_ENABLED =
+            key("join.deduplicate-semi-keys.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to group repeated build keys before a null-safe semi join over append "
+                                    + "tables.");
+
+    public static final ConfigOption<Boolean> PRUNE_EMPTY_JOINS_ENABLED =
+            key("join.prune-empty.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to prune an inner join when planning a filtered append scan proves that it "
+                                    + "has no input splits. This can require extra metadata reads.");
+
+    public static final ConfigOption<Boolean> AGGREGATE_BEFORE_LOOKUP_ENABLED =
+            key("aggregate.before-lookup.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Compute eligible subtotals before an inner lookup join on append tables. Requires "
+                                    + "non-ANSI mode and disabled CBO join reordering.");
+
+    public static final ConfigOption<Boolean> FILTER_RANK_CANDIDATES_ENABLED =
+            key("rank.filter-candidates.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to discard rows that cannot qualify for a bounded rank before shuffling an "
+                                    + "append table. Spark still computes the final rank.");
+
+    public static final ConfigOption<Boolean> COMPACT_DECIMAL_ARITHMETIC_ENABLED =
+            key("decimal.compact-arithmetic.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Evaluate exact compact decimal arithmetic on append table columns using unscaled "
+                                    + "longs. Operations that can round or overflow keep Spark decimal evaluation.");
+
     public static final ConfigOption<Integer> VECTOR_SEARCH_LATERAL_JOIN_PARALLELISM =
             key("vector-search.lateral-join.parallelism")
                     .intType()
@@ -59,6 +117,15 @@ public class SparkConnectorOptions {
                     .withDescription(
                             "Parallelism used to repartition a single-partition LIMIT input before "
                                     + "executing a lateral vector search.");
+
+    public static final ConfigOption<Boolean> VECTOR_SEARCH_LATERAL_JOIN_CENTROID_SHUFFLE_ENABLED =
+            key("vector-search.lateral-join.centroid-shuffle.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to partition lateral vector queries by routed centroid ID "
+                                    + "before searching index shards. Unsupported queries fail "
+                                    + "when this option is enabled.");
 
     public static final ConfigOption<Boolean> MERGE_SCHEMA =
             key("write.merge-schema")
@@ -180,6 +247,22 @@ public class SparkConnectorOptions {
                     .withDescription(
                             "Whether to allow full scan when reading a partitioned table.");
 
+    public static final ConfigOption<Integer> READ_PARQUET_PREFETCH =
+            key("read.parquet.prefetch")
+                    .intType()
+                    .defaultValue(0)
+                    .withDescription(
+                            "Number of subsequent Parquet files to prefetch per task for append tables. Values "
+                                    + "above three are capped at three. Zero disables prefetching.");
+
+    public static final ConfigOption<Integer> READ_PARQUET_PREFETCH_THREADS =
+            key("read.parquet.prefetch-threads")
+                    .intType()
+                    .defaultValue(32)
+                    .withDescription(
+                            "Maximum number of prefetch threads shared by tasks in each executor. Set a "
+                                    + "positive value in the Spark application configuration before startup.");
+
     public static final ConfigOption<Boolean> READ_REPARTITION_LARGE_BLOB_SCAN_ENABLED =
             key("read.repartition-large-blob-scan.enabled")
                     .booleanType()
@@ -191,6 +274,14 @@ public class SparkConnectorOptions {
                                     + "the total input bytes divided by filesMaxPartitionBytes, rounded up. "
                                     + "Skips the shuffle if this count is no greater than the existing input partition count. "
                                     + "Does not change the number of scan tasks.");
+
+    public static final ConfigOption<Long> READ_TARGET_ROWS_PER_TASK =
+            key("read.target-rows-per-task")
+                    .longType()
+                    .defaultValue(0L)
+                    .withDescription(
+                            "Target rows per task for a single Parquet file in an ordinary append "
+                                    + "table. Does not apply to Data Evolution tables. Set to zero to disable splitting.");
 
     public static final ConfigOption<Boolean> FORMAT_TABLE_REPAIR_COLLECT_STATISTICS =
             key("format-table.repair.collect-statistics")
@@ -217,4 +308,20 @@ public class SparkConnectorOptions {
                     .withDescription(
                             "Whether to adjust the target split size based on pruned (projected) columns. "
                                     + "If enabled, split size estimation uses only the columns actually being read.");
+
+    public static final ConfigOption<Boolean> MERGE_RANGE_AGGREGATES_ENABLED =
+            key("aggregate.merge-ranges.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Merge repeated scalar aggregates on different ranges of the same append table into "
+                                    + "one filtered aggregate. Requires subquery reuse and non-ANSI mode.");
+
+    public static final ConfigOption<Boolean> MERGE_FILTERED_AGGREGATES_ENABLED =
+            key("aggregate.merge-filtered.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Combine cross joins of compatible single-row aggregates over the same append "
+                                    + "table. Requires subquery reuse and non-ANSI mode.");
 }

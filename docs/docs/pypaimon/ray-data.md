@@ -44,6 +44,7 @@ backend, see [Running Daft on Ray](./daft#running-daft-on-ray).
 | Task | Guide |
 | --- | --- |
 | Read a table into a Dataset | [Read](#read) |
+| Read one row per LeRobot Episode | [Read LeRobot Episodes](#read-lerobot-episodes) |
 | Write a Dataset and publish its results | [Write](#write) |
 | Match rows across tables | [Joins and merge](./ray-joins) |
 | Fetch selected payloads or backfill features | [Row IDs and backfills](./ray-row-ids) |
@@ -146,6 +147,36 @@ ray_dataset = read_paimon(
 - `**read_args`: additional kwargs forwarded to `ray.data.read_datasource`
   (e.g. `per_task_row_limit` in Ray 2.52.0+).
 
+### Read LeRobot Episodes
+
+Use a [LeRobot Episode scan](./lerobot#scan-lerobot-episodes) to get one row
+per Episode. Pass the same group prefix that you used for import. Workers
+need access to the catalog and storage.
+
+```python
+from pypaimon.multimodal import connect
+
+conn = connect(options=catalog_options)
+views = ["observation.images.overhead", "observation.images.wrist"]
+scan = conn.scan_lerobot_episodes(
+    "robotics.robot",
+    dataset_name="pick_place",
+    video_columns=views,
+).select(["dataset_id", "episode_index", "tasks"])
+
+episodes = scan.to_ray(concurrency=4)
+```
+
+The scan shares the Arrow reader's snapshots, projection, and video lookup.
+Ray reads the projected Episode metadata using `TableRead.to_ray()`. Each
+worker resolves the requested views for its own rows without shuffling frame
+data between workers. Omit `video_columns` to read only the metadata. Row
+order is unspecified.
+
+With an explicit `episodes` list the driver checks the selected Episode IDs
+for missing or duplicate entries. A full distributed scan assumes unique
+Episode IDs within each source and does not check across workers.
+
 ### `TableRead.to_ray()` (lower-level)
 
 If you already have a `read_builder` and `splits`, you can convert them to a
@@ -200,6 +231,13 @@ write_paimon(
 `write_paimon` opens its own catalog, resolves the table, and commits the
 write through Ray's Datasink API — there is no separate `prepare_commit` or
 `close` step to run.
+
+Ray re-infers column types when a transform returns Python rows or NumPy
+batches, for example `BIGINT` for an `INT` column. The write restores the table's
+column types when every value converts exactly, and accepts one-dimensional tensor
+columns for `ARRAY` and `VECTOR`. Values that would overflow or be rounded are
+rejected, so convert those first, for example with `astype("float32")` for a
+`FLOAT` embedding. Column names and order must match the table.
 
 **Overwrite mode:**
 
@@ -266,9 +304,11 @@ append-only partitions should use the default mode or
 For non-HASH_FIXED append-only tables, the dataset is written as-is.
 Postpone-bucket tables (`bucket = -2`) follow
 `postpone.batch-write-fixed-bucket` (default: `true`). Existing partitions
-reuse their bucket count; new partitions infer one from the configured target
-row count or size. Ray materializes the input for this global plan, then groups
-by partition and bucket. Each complete group is written by one writer inside
+reuse their bucket count on append. For new or overwritten partitions, the
+writer uses `postpone.default-bucket-num` when set or estimates a count from
+the target rows or size per bucket. When the writer needs partition statistics,
+Ray materializes the input before grouping by partition and bucket. Each
+complete group is written by one writer inside
 `map_groups()`, including when its input spans multiple Ray blocks. Each group
 must fit in memory on one node. Set
 `hash_fixed_precluster="off"` to retain `bucket-postpone` writes. Fixed-bucket
@@ -277,12 +317,6 @@ CROSS_PARTITION primary-key Ray writes are not supported and fail fast,
 including the default dynamic-bucket primary-key table (`bucket = -1`).
 Ray write tasks create independent Paimon writers, which can assign
 overlapping buckets or sequence numbers for those modes.
-
-With `write.native.enabled=true`, fixed and postpone input bucket routing runs
-in Rust, including POSTPONE per-partition input statistics and bucket-count
-inference. Ray still materializes, groups, and schedules the input; workers
-reconstruct native routing state from the shared plan. The grouping and
-single-writer ownership rules above remain the same.
 
 **Parameters:**
 - `dataset`: the Ray Dataset to write.
@@ -340,8 +374,13 @@ table_write.write_ray(
 table_write.close()
 ```
 
-An explicit `new_postpone_fixed_bucket_write_builder()` also enables the
-real-bucket path without setting `hash_fixed_precluster`.
+Calling `new_postpone_fixed_bucket_write_builder()` also enables the
+real-bucket path without setting `hash_fixed_precluster`. Pass a dictionary
+to the builder's `with_bucket_plan()` method to skip the Ray statistics pass.
+For example, `builder.with_bucket_plan({("a",): 3, ("b",): 5})` assigns three
+buckets to partition `a` and five to `b`. Use tuples in partition key order,
+or `()` for an unpartitioned table. If an input partition is missing from
+the dictionary, the write fails before commit.
 
 ### Overwrite
 

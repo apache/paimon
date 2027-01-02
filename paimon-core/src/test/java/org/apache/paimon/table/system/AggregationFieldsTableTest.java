@@ -22,9 +22,13 @@ import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaManager;
@@ -32,6 +36,7 @@ import org.apache.paimon.schema.SchemaUtils;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.TableTestBase;
+import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.BranchManager;
 
@@ -88,6 +93,148 @@ public class AggregationFieldsTableTest extends TableTestBase {
     }
 
     @Test
+    public void testExcludeStatsAndMapOptions() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("price", DataTypes.INT())
+                        .column(
+                                "attrs",
+                                DataTypes.MAP(DataTypes.STRING().notNull(), DataTypes.INT()))
+                        .primaryKey("id")
+                        .option("merge-engine", "aggregation")
+                        .option("fields.price.aggregate-function", "max")
+                        .option("fields.price.stats-mode", "none")
+                        .option("fields.attrs.map.storage-layout", "shared-shredding")
+                        .option("fields.attrs.map.shared-shredding.max-columns", "32")
+                        .option("fields.attrs.map.shared-shredding.column-placement-policy", "lru")
+                        .build();
+        catalog.createTable(identifier("orders"), schema, false);
+
+        List<InternalRow> rows = read(catalog.getTable(identifier("orders$aggregation_fields")));
+        assertThat(rows.get(1).getString(2).toString()).isEqualTo("[max]");
+        assertThat(rows.get(1).getString(3).toString())
+                .isEqualTo("[fields.price.aggregate-function]");
+        assertThat(rows.get(2).getString(2).toString()).isEqualTo("[]");
+        assertThat(rows.get(2).getString(3).toString()).isEqualTo("[]");
+    }
+
+    @Test
+    public void testExcludeIndexOptions() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("amount", DataTypes.INT())
+                        .column("embedding", DataTypes.VECTOR(2, DataTypes.FLOAT()))
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option("merge-engine", "aggregation")
+                        .option("fields.amount.aggregate-function", "max")
+                        .option("deletion-vectors.enabled", "true")
+                        .option("global-index.btree.index-columns", "amount")
+                        .option("fields.amount.index-options", "{\"block-size\":\"64 kb\"}")
+                        .option("fields.amount.pk-btree.index.options", "{\"block-size\":\"8 kb\"}")
+                        .option("pk-vector.index.columns", "embedding")
+                        .option("fields.embedding.pk-vector.index.type", "ivf-flat")
+                        .option("fields.embedding.pk-vector.index.options", "{\"nlist\":64}")
+                        .option("fields.embedding.pk-vector.distance.metric", "l2")
+                        .build();
+        catalog.createTable(identifier("orders"), schema, false);
+
+        List<InternalRow> rows = read(catalog.getTable(identifier("orders$aggregation_fields")));
+        assertThat(rows.get(1).getString(2).toString()).isEqualTo("[max]");
+        assertThat(rows.get(1).getString(3).toString())
+                .isEqualTo("[fields.amount.aggregate-function]");
+        assertThat(rows.get(2).getString(2).toString()).isEqualTo("[]");
+        assertThat(rows.get(2).getString(3).toString()).isEqualTo("[]");
+    }
+
+    @Test
+    public void testVectorMetricAliasesOnlyOnIndexedColumns() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("price", DataTypes.INT())
+                        .column("embedding", DataTypes.VECTOR(2, DataTypes.FLOAT()))
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option("merge-engine", "aggregation")
+                        .option("deletion-vectors.enabled", "true")
+                        .option("global-index.ivf-flat.index-columns", "embedding,price.usd")
+                        .option("fields.embedding.metric", "cosine")
+                        .option("fields.embedding.distance.metric", "cosine")
+                        .option("fields.embedding.nlist", "64")
+                        .option("fields.price.aggregate-function", "custom")
+                        .option("fields.price.metric", "first")
+                        .option("fields.price.distance.metric", "second")
+                        .option("fields.price.nlist", "third")
+                        .option("fields.price.usd.metric", "fourth")
+                        .build();
+        catalog.createTable(identifier("orders"), schema, false);
+        List<InternalRow> rows = read(catalog.getTable(identifier("orders$aggregation_fields")));
+        assertThat(rows.get(1).getString(2).toString())
+                .contains("custom", "first", "second", "third", "fourth");
+        assertThat(rows.get(1).getString(3).toString())
+                .contains(
+                        "fields.price.metric",
+                        "fields.price.distance.metric",
+                        "fields.price.nlist",
+                        "fields.price.usd.metric");
+        assertThat(rows.get(2).getString(2).toString()).isEqualTo("[]");
+        assertThat(rows.get(2).getString(3).toString()).isEqualTo("[]");
+    }
+
+    @Test
+    public void testPreserveCustomOptionsWithMatchingSuffixes() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("price", DataTypes.STRING())
+                        .primaryKey("id")
+                        .option("merge-engine", "aggregation")
+                        .option("fields.price.aggregate-function", "custom")
+                        .option("fields.price.usd.index-options", "first")
+                        .option("fields.price.usd.stats-mode", "second")
+                        .build();
+        catalog.createTable(identifier("orders"), schema, false);
+
+        // Without a price.usd column, these keys belong to the custom aggregator on price.
+        List<InternalRow> rows = read(catalog.getTable(identifier("orders$aggregation_fields")));
+        assertThat(rows.get(1).getString(2).toString()).contains("custom", "first", "second");
+        assertThat(rows.get(1).getString(3).toString())
+                .contains("fields.price.usd.index-options", "fields.price.usd.stats-mode");
+    }
+
+    @Test
+    public void testExcludeOptionsForDottedColumns() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("price", DataTypes.INT())
+                        .column("price.usd", DataTypes.INT())
+                        .column(
+                                "price.attrs",
+                                DataTypes.MAP(DataTypes.STRING().notNull(), DataTypes.INT()))
+                        .primaryKey("id")
+                        .option("merge-engine", "aggregation")
+                        .option("bucket", "1")
+                        .option("deletion-vectors.enabled", "true")
+                        .option("global-index.btree.index-columns", "price.usd")
+                        .option("fields.price.usd.index-options", "{\"block-size\":\"64 kb\"}")
+                        .option("fields.price.usd.stats-mode", "none")
+                        .option("fields.price.attrs.map.storage-layout", "default")
+                        .build();
+        catalog.createTable(identifier("orders"), schema, false);
+
+        List<InternalRow> rows = read(catalog.getTable(identifier("orders$aggregation_fields")));
+        assertThat(rows).hasSize(4);
+        for (InternalRow row : rows) {
+            assertThat(row.getString(2).toString()).isEqualTo("[]");
+            assertThat(row.getString(3).toString()).isEqualTo("[]");
+        }
+    }
+
+    @Test
     public void testBranchAggregationFieldsRecord() throws Exception {
         FileStoreTable table = (FileStoreTable) catalog.getTable(identifier(tableName));
         table.createBranch("b1");
@@ -126,6 +273,19 @@ public class AggregationFieldsTableTest extends TableTestBase {
         assertThat(result).containsExactlyElementsOf(expectRow);
     }
 
+    @Test
+    public void testExecuteFilterBeforeProjection() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(AggregationFieldsTable.TABLE_TYPE);
+        int fieldName = builder.indexOf("field_name");
+        int function = builder.indexOf("function");
+        Predicate filter = builder.equal(fieldName, BinaryString.fromString("price"));
+        Predicate missing = builder.contains(fieldName, BinaryString.fromString("ZZZ_MISSING"));
+
+        assertThat(readWithFilter(filter, function))
+                .containsExactly(GenericRow.of(BinaryString.fromString("[max]")));
+        assertThat(readWithFilter(missing, function)).isEmpty();
+    }
+
     private List<InternalRow> getExpectedResult() {
         return getExpectedResult(schemaManager);
     }
@@ -151,5 +311,19 @@ public class AggregationFieldsTableTest extends TableTestBase {
             expectedRow.add(genericRow);
         }
         return expectedRow;
+    }
+
+    private List<InternalRow> readWithFilter(Predicate filter, int... projection) throws Exception {
+        ReadBuilder readBuilder =
+                aggregationFieldsTable
+                        .newReadBuilder()
+                        .withFilter(filter)
+                        .withProjection(projection);
+        RecordReader<InternalRow> reader =
+                readBuilder.newRead().executeFilter().createReader(readBuilder.newScan().plan());
+        InternalRowSerializer serializer = new InternalRowSerializer(readBuilder.readType());
+        List<InternalRow> rows = new ArrayList<>();
+        reader.forEachRemaining(row -> rows.add(serializer.copy(row)));
+        return rows;
     }
 }

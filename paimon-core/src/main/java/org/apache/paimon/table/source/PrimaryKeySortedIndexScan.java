@@ -20,6 +20,7 @@ package org.apache.paimon.table.source;
 
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReadThreadPool;
@@ -52,6 +53,8 @@ import org.apache.paimon.utils.RoaringNavigableMap64;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -69,6 +72,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static org.apache.paimon.CoreOptions.GLOBAL_INDEX_THREAD_NUM;
@@ -94,7 +98,11 @@ public final class PrimaryKeySortedIndexScan {
     }
 
     static ReaderFactory readerFactory(
-            FileIO fileIO, FileStorePathFactory pathFactory, RowType rowType, Options options) {
+            FileIO fileIO,
+            FileStorePathFactory pathFactory,
+            RowType rowType,
+            Options options,
+            @Nullable GlobalIndexCache sharedCache) {
         IndexFilePathFactories pathFactories = new IndexFilePathFactories(pathFactory);
         ExecutorService executor =
                 GlobalIndexReadThreadPool.getExecutorService(options.get(GLOBAL_INDEX_THREAD_NUM));
@@ -116,7 +124,8 @@ public final class PrimaryKeySortedIndexScan {
                             definition.indexType(),
                             Collections.singletonList(rowType.getField(definition.fieldId())),
                             definition.options());
-            return indexer.createReader(fileReader, ioMetas, totalRowCount, null, executor);
+            return indexer.createReader(
+                    fileReader, ioMetas, totalRowCount, null, executor, sharedCache);
         };
     }
 
@@ -247,6 +256,43 @@ public final class PrimaryKeySortedIndexScan {
             Predicate predicate,
             List<PrimaryKeyIndexDefinition> definitions,
             ReaderFactory readerFactory) {
+        return evaluate(plan, rowType, split -> predicate, definitions, readerFactory);
+    }
+
+    static EvaluatedPlan evaluate(
+            Plan plan,
+            RowType rowType,
+            Predicate predicate,
+            List<PrimaryKeyIndexDefinition> definitions,
+            ReaderFactory readerFactory,
+            @Nullable PrimaryKeySortedIndexBucketRouter bucketRouter) {
+        if (bucketRouter == null) {
+            return evaluate(plan, rowType, split -> predicate, definitions, readerFactory);
+        }
+        Map<Pair<Integer, Integer>, Predicate> routedPredicates = new HashMap<>();
+        return evaluate(
+                plan,
+                rowType,
+                split -> {
+                    Integer totalBuckets = split.totalBuckets();
+                    int bucket = split.bucket();
+                    if (bucket < 0 || totalBuckets == null || totalBuckets <= 0) {
+                        return predicate;
+                    }
+                    return routedPredicates.computeIfAbsent(
+                            Pair.of(bucket, totalBuckets),
+                            key -> bucketRouter.route(predicate, key.getLeft(), key.getRight()));
+                },
+                definitions,
+                readerFactory);
+    }
+
+    static EvaluatedPlan evaluate(
+            Plan plan,
+            RowType rowType,
+            Function<DataSplit, Predicate> predicateForSplit,
+            List<PrimaryKeyIndexDefinition> definitions,
+            ReaderFactory readerFactory) {
         Map<Integer, PrimaryKeyIndexDefinition> definitionsByField = new LinkedHashMap<>();
         for (PrimaryKeyIndexDefinition definition : definitions) {
             if (definition.family().isScalar()) {
@@ -260,6 +306,18 @@ public final class PrimaryKeySortedIndexScan {
         List<EvaluatedFile> files = new ArrayList<>();
         try {
             for (FilePlan file : plan.files()) {
+                Predicate filePredicate = predicateForSplit.apply(file.sourceSplit());
+                if (filePredicate == null) {
+                    resultFutures.add(CompletableFuture.completedFuture(Optional.empty()));
+                    continue;
+                }
+                if (PrimaryKeySortedIndexBucketRouter.isAlwaysFalse(filePredicate)) {
+                    // no row of this bucket can match, so skip probing its index
+                    resultFutures.add(
+                            CompletableFuture.completedFuture(
+                                    Optional.of(GlobalIndexResult.createEmpty())));
+                    continue;
+                }
                 GlobalIndexEvaluator evaluator =
                         new GlobalIndexEvaluator(
                                 rowType,
@@ -290,7 +348,7 @@ public final class PrimaryKeySortedIndexScan {
                                 });
                 evaluators.add(evaluator);
                 try {
-                    resultFutures.add(evaluator.evaluateAsync(predicate));
+                    resultFutures.add(evaluator.evaluateAsync(filePredicate));
                 } catch (RuntimeException e) {
                     rethrowIfInterrupted(e);
                     resultFutures.add(FutureUtils.completedExceptionally(e));

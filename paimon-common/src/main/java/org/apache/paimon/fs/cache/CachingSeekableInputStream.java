@@ -63,6 +63,11 @@ public class CachingSeekableInputStream extends SeekableInputStream implements V
         this.pos = 0;
     }
 
+    /** Returns the cache block size in bytes. Blocks start at multiples of this size. */
+    public int cacheBlockSize() {
+        return cache.blockSize();
+    }
+
     private long fileSize() throws IOException {
         // guarded like the remote stream below, and for the same reason: a vectored fan-out reaches
         // this first, and an unguarded lazy init would issue one getFileStatus per thread

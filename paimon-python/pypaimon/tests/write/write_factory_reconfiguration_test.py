@@ -24,18 +24,17 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.schema.data_types import PyarrowFieldParser
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
-_ENGINES = [False, pytest.param(True, marks=[pytest.mark.native_plan, pytest.mark.skipif(
+_ENGINES = [False, pytest.param(True, marks=[pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed')])]
 
 
 def _table(tmp_path, native, precomputed=False, unwritten_not_null=False, blob=False, unwritten_blob=False):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     fields = [pa.field('id', pa.int32()), pa.field('value', pa.int32())]
     if unwritten_not_null:
@@ -45,8 +44,7 @@ def _table(tmp_path, native, precomputed=False, unwritten_not_null=False, blob=F
     if unwritten_blob:
         fields.append(pa.field('unused_blob', pa.large_binary()))
     schema = pa.schema(fields + [pa.field('pt', pa.string())])
-    options = {'write.native.enabled': str(native).lower(), 'commit.native.enabled': 'false',
-               'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'}
+    options = {}
     if precomputed:
         options.update({'bucket': '2', 'bucket-key': 'id'})
     if blob:
@@ -105,7 +103,7 @@ def test_write_type_is_fixed_after_first_write_even_after_idle_retirement(
                                {'id': 3, 'value': 30, 'pt': 'new'}], mode)
         messages = writer.prepare_commit(3)
         assert all(file.write_cols == (None if initial_full else columns)
-                   for message in messages for file in message.new_files)
+                   for message in messages for file in message_files(message))
         commit.commit(messages, 3)
     finally:
         writer.close()
@@ -215,7 +213,7 @@ def test_failed_bucket_creation_does_not_fix_write_type(tmp_path):
     table = _table(tmp_path, False)
     writer = table.new_batch_write_builder().new_write().with_write_type(['value', 'pt'])
     try:
-        store = writer._execution.file_store_write
+        store = writer.file_store_write
         with patch.object(store, '_create_data_writer', side_effect=OSError('cannot create writer')):
             with pytest.raises(OSError, match='cannot create writer'):
                 _write(writer, table, [{'id': 1, 'value': 10, 'pt': 'old'}])
@@ -223,7 +221,7 @@ def test_failed_bucket_creation_does_not_fix_write_type(tmp_path):
         writer.with_write_type(['id', 'pt'])
         _write(writer, table, [{'id': 2, 'value': 20, 'pt': 'old'}])
         messages = writer.prepare_commit()
-        assert [file.write_cols for message in messages for file in message.new_files] == [['id', 'pt']]
+        assert [file.write_cols for message in messages for file in message_files(message)] == [['id', 'pt']]
     finally:
         writer.close()
 
@@ -232,7 +230,7 @@ def test_requested_write_columns_are_distinct_from_optimized_physical_metadata(t
     table = _table(tmp_path, False)
     writer = table.new_batch_write_builder().new_write().with_write_type(['pt', 'id'])
     try:
-        store = writer._execution.file_store_write
+        store = writer.file_store_write
         optimized = Mock(write_cols=['id'])
         with patch.object(store, '_create_data_writer', return_value=optimized):
             _write(writer, table, [{'id': 1, 'value': 10, 'pt': 'old'}])
@@ -245,16 +243,14 @@ def test_requested_write_columns_are_distinct_from_optimized_physical_metadata(t
         writer.close()
 
 
-@pytest.mark.parametrize('backend', ['python', 'native-mock'])
+@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 @pytest.mark.parametrize('blob_input', ['none', 'omitted', 'selected'])
-def test_first_row_encoding_failure_does_not_fix_write_type(tmp_path, backend, blob_input):
-    from pypaimon.execution.native.write.native_write import NativeTableWrite as NativeWrite
+def test_first_row_encoding_failure_does_not_fix_write_type(tmp_path, native, blob_input):
     from pypaimon.table.row.blob import Blob
 
-    table = _table(tmp_path, False, blob=blob_input != 'none')
+    table = _table(tmp_path, native, blob=blob_input != 'none')
     builder = table.new_batch_write_builder()
-    core = Mock(spec_set=['with_blob_uri_reader_factory', 'with_write_type', 'write_arrow', 'close'])
-    writer = builder.new_write() if backend == 'python' else NativeWrite(table, 'job', None, False, core)
+    writer = builder.new_write()
     payload = Mock(spec=Blob)
     payload.new_input_stream.side_effect = AssertionError('unused Blob was opened')
     payload.to_descriptor.side_effect = AssertionError('unused Blob was encoded')
@@ -267,29 +263,22 @@ def test_first_row_encoding_failure_does_not_fix_write_type(tmp_path, backend, b
         with pytest.raises(pa.ArrowInvalid):
             writer.write_row(GenericRow(list(values.values()), [table.field_dict[name] for name in values]))
         assert not list(tmp_path.rglob('*.parquet')) and not list(tmp_path.rglob('*.blob'))
-        if backend == 'python':
-            assert writer._execution.file_store_write.data_writers == {}
-            assert not writer._execution.file_store_write._ever_written
-        else:
-            core.write_arrow.assert_not_called()
-            assert not writer._written
+        if not native:
+            assert writer.file_store_write.data_writers == {}
+            assert not writer.file_store_write._ever_written
         assert writer.with_write_type(['value', 'pt']) is writer
         values['id'] = 1
         values['value'] = 20
         writer.write_row(GenericRow(list(values.values()), [table.field_dict[name] for name in values]))
-        if backend == 'python':
-            commit = builder.new_commit()
-            try:
-                commit.commit(writer.prepare_commit())
-            finally:
-                commit.close()
-            expected = {'id': None, 'value': 20, 'pt': 'old'}
-            if blob_input != 'none':
-                expected['payload'] = None
-            assert _read(table) == [expected]
-        else:
-            core.write_arrow.assert_called_once()
-            assert core.write_arrow.call_args[0][0].to_pydict() == {'value': [20], 'pt': ['old']}
+        commit = builder.new_commit()
+        try:
+            commit.commit(writer.prepare_commit())
+        finally:
+            commit.close()
+        expected = {'id': None, 'value': 20, 'pt': 'old'}
+        if blob_input != 'none':
+            expected['payload'] = None
+        assert _read(table) == [expected]
         payload.new_input_stream.assert_not_called()
         payload.to_descriptor.assert_not_called()
     finally:
@@ -352,16 +341,14 @@ def test_failure_after_row_encoding_keeps_the_created_write_type_fixed(tmp_path)
         writer.close()
 
 
-@pytest.mark.parametrize('backend', ['python', 'native-mock'])
+@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 @pytest.mark.parametrize('inline', ['descriptor', 'view'])
-def test_inline_blob_conversion_failure_does_not_fix_write_type(tmp_path, backend, inline):
-    from pypaimon.execution.native.write.native_write import NativeTableWrite as NativeWrite
+def test_inline_blob_conversion_failure_does_not_fix_write_type(tmp_path, native, inline):
     from pypaimon.table.row.blob import Blob, BlobView
 
-    table = _table(tmp_path, False, blob=True).copy({'blob-%s-field' % inline: 'payload'})
+    table = _table(tmp_path, native, blob=True).copy({'blob-%s-field' % inline: 'payload'})
     builder = table.new_batch_write_builder()
-    core = Mock(spec_set=['with_blob_uri_reader_factory', 'with_write_type', 'write_arrow', 'close'])
-    writer = builder.new_write() if backend == 'python' else NativeWrite(table, 'job', None, False, core)
+    writer = builder.new_write()
     value = Blob.from_data(b'not a descriptor')
     if inline == 'view':
         value = Mock(spec=BlobView)
@@ -372,23 +359,17 @@ def test_inline_blob_conversion_failure_does_not_fix_write_type(tmp_path, backen
         with pytest.raises(ValueError):
             writer.write_row(GenericRow([value, 'old'], [table.field_dict[name] for name in ['payload', 'pt']]))
         assert not list(tmp_path.rglob('*.parquet')) and not list(tmp_path.rglob('*.blob'))
-        if backend == 'python':
-            assert writer._execution.file_store_write.data_writers == {}
-            assert not writer._execution.file_store_write._ever_written
-        else:
-            core.write_arrow.assert_not_called()
-            assert not writer._written
+        if not native:
+            assert writer.file_store_write.data_writers == {}
+            assert not writer.file_store_write._ever_written
         assert writer.with_write_type(['value', 'pt']) is writer
         writer.write_row(GenericRow([20, 'old'], [table.field_dict[name] for name in ['value', 'pt']]))
-        if backend == 'python':
-            commit = builder.new_commit()
-            try:
-                commit.commit(writer.prepare_commit())
-            finally:
-                commit.close()
-            assert _read(table) == [dict(id=None, value=20, payload=None, pt='old')]
-        else:
-            assert core.write_arrow.call_args[0][0].to_pydict() == {'value': [20], 'pt': ['old']}
+        commit = builder.new_commit()
+        try:
+            commit.commit(writer.prepare_commit())
+        finally:
+            commit.close()
+        assert _read(table) == [dict(id=None, value=20, payload=None, pt='old')]
     finally:
         writer.close()
 
@@ -401,7 +382,7 @@ def test_inline_blob_wire_validation_failure_keeps_write_type_fixed(tmp_path, in
         with pytest.raises(ValueError, match='blob-%s-field' % inline):
             writer.write_row(GenericRow([b'invalid wire bytes', 'old'],
                                         [table.field_dict[name] for name in ['payload', 'pt']]))
-        assert writer._execution.file_store_write._ever_written
+        assert writer.file_store_write._ever_written
         assert writer.with_write_type(['payload', 'pt']) is writer
         with pytest.raises(RuntimeError, match='before any write'):
             writer.with_write_type(['value', 'pt'])
@@ -433,7 +414,7 @@ def test_inline_blob_encoding_is_reused_and_unselected_blob_is_untouched(tmp_pat
         names = ['payload', 'unused_blob', 'pt']
         writer.write_row(GenericRow([value, unused, 'old'], [table.field_dict[name] for name in names]))
         messages = writer.prepare_commit()
-        paths = [file.file_path for message in messages for file in message.new_files]
+        paths = [file.file_path for message in messages for file in message_files(message)]
         assert len(paths) == 1
         assert pq.ParquetFile(paths[0]).read(columns=['payload']).column('payload').to_pylist() == [encoded]
         if inline == 'descriptor':

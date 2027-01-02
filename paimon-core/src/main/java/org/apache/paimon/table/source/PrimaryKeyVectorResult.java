@@ -48,7 +48,8 @@ public class PrimaryKeyVectorResult implements GlobalIndexSplitResult {
                             candidate.bucket(),
                             candidate.dataFileName(),
                             candidate.rowPosition(),
-                            score(normalizedMetric, candidate.distance())));
+                            score(normalizedMetric, candidate.distance()),
+                            candidate.distance()));
         }
         this.delegate = new PrimaryKeyScoredResult(plan.snapshotId(), sourceSplits, positions);
     }

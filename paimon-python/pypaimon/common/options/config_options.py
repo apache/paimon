@@ -15,200 +15,72 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import Dict, Type, TypeVar, Generic
 from datetime import timedelta
 from enum import Enum
+from typing import Dict, Type
 
-from .config_option import ConfigOption, Description
-from ..memory_size import MemorySize
-
-T = TypeVar('T')
+from pypaimon.common.memory_size import MemorySize
+from pypaimon.common.options.config_option import ConfigOption
 
 
 class ConfigOptions:
-    """
-    ConfigOptions are used to build a ConfigOption. The option is typically built in
-    one of the following pattern:
-
-    Examples:
-        # simple string-valued option with a default value
-        temp_dirs = ConfigOptions.key("tmp.dir").string_type().default_value("/tmp")
-
-        # simple integer-valued option with a default value
-        parallelism = ConfigOptions.key("application.parallelism").int_type().default_value(100)
-
-        # option with no default value
-        user_name = ConfigOptions.key("user.name").string_type().no_default_value()
-    """
+    """Fluent declaration API for custom options."""
 
     @staticmethod
-    def key(key: str) -> 'OptionBuilder':
-        """
-        Starts building a new ConfigOption.
-
-        Args:
-            key: The key for the config option.
-
-        Returns:
-            The builder for the config option with the given key.
-        """
+    def key(key: str) -> 'ConfigOptions.OptionBuilder':
         if not key:
             raise ValueError("Key must not be None or empty.")
         return ConfigOptions.OptionBuilder(key)
 
     class OptionBuilder:
-        """
-        The option builder is used to create a ConfigOption. It is instantiated via
-        ConfigOptions.key(String).
-        """
-
         def __init__(self, key: str):
-            """
-            Creates a new OptionBuilder.
-
-            Args:
-                key: The key for the config option
-            """
             self.key = key
 
-        def boolean_type(self) -> 'TypedConfigOptionBuilder[bool]':
-            """Defines that the value of the option should be of bool type."""
+        def boolean_type(self):
             return ConfigOptions.TypedConfigOptionBuilder(self.key, bool)
 
-        def int_type(self) -> 'TypedConfigOptionBuilder[int]':
-            """Defines that the value of the option should be of int type."""
+        def int_type(self):
             return ConfigOptions.TypedConfigOptionBuilder(self.key, int)
 
-        def long_type(self) -> 'TypedConfigOptionBuilder[int]':
-            """Defines that the value of the option should be of long (int) type."""
-            return ConfigOptions.TypedConfigOptionBuilder(self.key, int)
+        long_type = int_type
 
-        def float_type(self) -> 'TypedConfigOptionBuilder[float]':
-            """Defines that the value of the option should be of float type."""
+        def float_type(self):
             return ConfigOptions.TypedConfigOptionBuilder(self.key, float)
 
-        def double_type(self) -> 'TypedConfigOptionBuilder[float]':
-            """Defines that the value of the option should be of double (float) type."""
-            return ConfigOptions.TypedConfigOptionBuilder(self.key, float)
+        double_type = float_type
 
-        def string_type(self) -> 'TypedConfigOptionBuilder[str]':
-            """Defines that the value of the option should be of str type."""
+        def string_type(self):
             return ConfigOptions.TypedConfigOptionBuilder(self.key, str)
 
-        def duration_type(self) -> 'TypedConfigOptionBuilder[timedelta]':
-            """Defines that the value of the option should be of timedelta type."""
+        def duration_type(self):
             return ConfigOptions.TypedConfigOptionBuilder(self.key, timedelta)
 
-        def memory_type(self) -> 'TypedConfigOptionBuilder[MemorySize]':
-            """Defines that the value of the option should be of MemorySize type."""
+        def memory_type(self):
             return ConfigOptions.TypedConfigOptionBuilder(self.key, MemorySize)
 
-        def enum_type(self, enum_class: Type[T]) -> 'TypedConfigOptionBuilder[T]':
-            """
-            Defines that the value of the option should be of Enum type.
-
-            Args:
-                enum_class: Concrete type of the expected enum.
-            """
+        def enum_type(self, enum_class: Type[Enum]):
             if not issubclass(enum_class, Enum):
                 raise ValueError("enum_class must be a subclass of Enum")
             return ConfigOptions.TypedConfigOptionBuilder(self.key, enum_class)
 
-        def map_type(self) -> 'TypedConfigOptionBuilder[Dict[str, str]]':
-            """
-            Defines that the value of the option should be a set of properties,
-            which can be represented as Dict[str, str].
-            """
+        def map_type(self):
             return ConfigOptions.TypedConfigOptionBuilder(self.key, Dict[str, str])
 
-        def default_value(self, value: T) -> 'ConfigOption[T]':
-            """
-            Creates a ConfigOption with the given default value.
-
-            This method does not accept None. For options with no default value, choose
-            one of the no_default_value methods.
-
-            Args:
-                value: The default value for the config option
-
-            Returns:
-                The config option with the default value.
-
-            Note:
-                This method is deprecated. Define the type explicitly first with one of the
-                *_type() methods.
-            """
+        def default_value(self, value):
             if value is None:
                 raise ValueError("Value must not be None.")
-            return ConfigOption(
-                key=self.key,
-                clazz=type(value),
-                description=ConfigOption.EMPTY_DESCRIPTION,
-                default_value=value
-            )
+            return ConfigOption(self.key, type(value), default_value=value)
 
-        def no_default_value(self) -> ConfigOption[str]:
-            """
-            Creates a string-valued option with no default value. String-valued options are
-            the only ones that can have no default value.
+        def no_default_value(self):
+            return ConfigOption(self.key, str)
 
-            Returns:
-                The created ConfigOption.
-
-            Note:
-                This method is deprecated. Define the type explicitly first with one of the
-                *_type() methods.
-            """
-            return ConfigOption(
-                key=self.key,
-                clazz=str,
-                description=ConfigOption.EMPTY_DESCRIPTION,
-                default_value=None
-            )
-
-    class TypedConfigOptionBuilder(Generic[T]):
-        """
-        Builder for ConfigOption with a defined atomic type.
-        """
-
-        def __init__(self, key: str, clazz: Type[T]):
-            """
-            Create a new TypedConfigOptionBuilder.
-
-            Args:
-                key: The configuration key
-                clazz: The type class for this option
-            """
+    class TypedConfigOptionBuilder:
+        def __init__(self, key: str, clazz: Type):
             self.key = key
             self.clazz = clazz
 
-        def default_value(self, value: T) -> ConfigOption[T]:
-            """
-            Creates a ConfigOption with the given default value.
+        def default_value(self, value):
+            return ConfigOption(self.key, self.clazz, default_value=value)
 
-            Args:
-                value: The default value for the config option
-
-            Returns:
-                The config option with the default value.
-            """
-            return ConfigOption(
-                key=self.key,
-                clazz=self.clazz,
-                description=ConfigOption.EMPTY_DESCRIPTION,
-                default_value=value
-            )
-
-        def no_default_value(self) -> ConfigOption[T]:
-            """
-            Creates a ConfigOption without a default value.
-
-            Returns:
-                The config option without a default value.
-            """
-            return ConfigOption(
-                key=self.key,
-                clazz=self.clazz,
-                description=Description.builder().text("").build(),
-                default_value=None
-            )
+        def no_default_value(self):
+            return ConfigOption(self.key, self.clazz)

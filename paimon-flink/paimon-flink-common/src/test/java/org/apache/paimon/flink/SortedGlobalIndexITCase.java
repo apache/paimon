@@ -25,6 +25,7 @@ import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.flink.globalindex.SortedIndexTopoBuilder;
 import org.apache.paimon.globalindex.IndexedSplit;
+import org.apache.paimon.globalindex.bitmap.MultiValueIndexFileMeta;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexTestUtils;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexWriter;
 import org.apache.paimon.globalindex.sorted.SortedIndexOptions;
@@ -45,6 +46,7 @@ import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.TableScan;
+import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.ExceptionUtils;
 import org.apache.paimon.utils.InternalRowUtils;
@@ -730,6 +732,70 @@ public class SortedGlobalIndexITCase extends CatalogITCaseBase {
                 null,
                 new Options(table.options()));
         verify(env, never()).execute(anyString());
+    }
+
+    @Test
+    public void testClipTagRowMultiValueIndexBuild() throws Exception {
+        tEnv.getConfig().set(TableConfigOptions.TABLE_DML_SYNC, true);
+        String tagsType =
+                "ARRAY<ROW<tag_id BIGINT, tag_key STRING, tag_value STRING, ignored ARRAY<INT>>>";
+        sql(
+                "CREATE TABLE T_CLIP_TAGS (clip_id STRING, data_revision BIGINT, tags "
+                        + tagsType
+                        + ") WITH ('bucket'='-1', 'global-index.enabled'='true', "
+                        + "'row-tracking.enabled'='true', 'data-evolution.enabled'='true', "
+                        + "'fields.tags.index-options'='{\"fields\":\"tag_id,tag_key,tag_value\"}')");
+        sql(
+                "INSERT INTO T_CLIP_TAGS VALUES "
+                        + "('clip-a', 1, ARRAY[ROW(CAST(10 AS BIGINT), 'scene', 'kitchen', ARRAY[1]), "
+                        + "ROW(CAST(20 AS BIGINT), 'scene', 'office', ARRAY[2])]), "
+                        + "('clip-b', 1, ARRAY[ROW(CAST(20 AS BIGINT), 'room', 'kitchen', ARRAY[3])]), "
+                        + "('clip-b', 2, CAST(NULL AS "
+                        + tagsType
+                        + ")), ('clip-c', 1, ARRAY[CAST(NULL AS "
+                        + "ROW<tag_id BIGINT, tag_key STRING, tag_value STRING, ignored ARRAY<INT>>)])");
+        sql(
+                "CALL sys.create_global_index(`table` => 'default.T_CLIP_TAGS', "
+                        + "index_column => 'tags', index_type => 'multivalue', "
+                        + "options => 'sorted-index.records-per-file=2')");
+
+        FileStoreTable table = paimonTable("T_CLIP_TAGS");
+        RowType children =
+                (RowType) ((ArrayType) table.rowType().getField("tags").type()).getElementType();
+        List<IndexFileMeta> files =
+                table.store().newIndexFileHandler().scanEntries().stream()
+                        .map(IndexManifestEntry::indexFile)
+                        .filter(file -> "multivalue".equals(file.indexType()))
+                        .collect(Collectors.toList());
+        assertThat(files).hasSize(2);
+        assertThat(files.stream().mapToLong(IndexFileMeta::rowCount).sum()).isEqualTo(4);
+        assertThat(files)
+                .allSatisfy(
+                        file ->
+                                assertThat(
+                                                MultiValueIndexFileMeta.deserialize(
+                                                                file.globalIndexMeta().indexMeta())
+                                                        .indexedChildFieldIds())
+                                        .containsExactly(
+                                                children.getField("tag_id").id(),
+                                                children.getField("tag_key").id(),
+                                                children.getField("tag_value").id()));
+        // Building the index must preserve the existing row-filtering semantics.
+        ReadBuilder read =
+                table.newReadBuilder()
+                        .withFilter(
+                                new PredicateBuilder(table.rowType())
+                                        .arrayContains("tags.tag_id", 10L));
+        List<String> clips = new java.util.ArrayList<>();
+        read.newRead()
+                .executeFilter()
+                .createReader(read.newScan().plan())
+                .forEachRemaining(row -> clips.add(row.getString(0).toString()));
+        assertThat(clips).containsExactly("clip-a");
+
+        sql("ALTER TABLE T_CLIP_TAGS RESET ('fields.tags.index-options')");
+        assertThat(sql("SELECT clip_id, data_revision FROM T_CLIP_TAGS WHERE tags IS NULL"))
+                .containsExactly(Row.of("clip-b", 2L));
     }
 
     @Test

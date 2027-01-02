@@ -42,6 +42,7 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.TableTestBase;
 import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.table.source.TableRead;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.SnapshotManager;
 
@@ -216,6 +217,33 @@ public class ManifestsTableTest extends TableTestBase {
     }
 
     @Test
+    public void testExecuteFilter() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(manifestsTable.rowType());
+        Predicate filter =
+                builder.contains(builder.indexOf("file_name"), BinaryString.fromString("ZZZ"));
+        List<InternalRow> expected = getExpectedResult(2L);
+
+        assertThat(readWithFilter(manifestsTable, filter)).containsExactlyElementsOf(expected);
+        assertThat(readWithFilter(manifestsTable, filter, true)).isEmpty();
+        assertThat(readWithFilter(manifestsTable, null, true)).containsExactlyElementsOf(expected);
+    }
+
+    @Test
+    public void testExecuteFilterBeforeProjection() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(manifestsTable.rowType());
+        int fileName = builder.indexOf("file_name");
+        int fileSize = builder.indexOf("file_size");
+        int schemaId = builder.indexOf("schema_id");
+        InternalRow expected = getExpectedResult(2L).get(0);
+        Predicate filter =
+                PredicateBuilder.and(
+                        schemaIdEqual(0L), builder.equal(fileName, expected.getString(fileName)));
+
+        assertThat(readWithFilter(manifestsTable, filter, true, schemaId, fileSize))
+                .containsExactly(GenericRow.of(0L, expected.getLong(fileSize)));
+    }
+
+    @Test
     void testManifestCreationTimeTimestamp() throws Exception {
         Identifier identifier = identifier("T_CreationTime");
         Schema schema =
@@ -301,10 +329,22 @@ public class ManifestsTableTest extends TableTestBase {
     }
 
     private List<InternalRow> readWithFilter(Table table, Predicate predicate) throws Exception {
+        return readWithFilter(table, predicate, false);
+    }
+
+    private List<InternalRow> readWithFilter(
+            Table table, Predicate predicate, boolean executeFilter, int... projection)
+            throws Exception {
         ReadBuilder readBuilder = table.newReadBuilder().withFilter(predicate);
-        RecordReader<InternalRow> reader =
-                readBuilder.newRead().createReader(readBuilder.newScan().plan());
-        InternalRowSerializer serializer = new InternalRowSerializer(table.rowType());
+        if (projection.length > 0) {
+            readBuilder.withProjection(projection);
+        }
+        TableRead read = readBuilder.newRead();
+        if (executeFilter) {
+            read = read.executeFilter();
+        }
+        RecordReader<InternalRow> reader = read.createReader(readBuilder.newScan().plan());
+        InternalRowSerializer serializer = new InternalRowSerializer(readBuilder.readType());
         List<InternalRow> rows = new ArrayList<>();
         reader.forEachRemaining(row -> rows.add(serializer.copy(row)));
         return rows;

@@ -297,6 +297,27 @@ Notes:
   few large reads); scattered point reads coalesce less.
 - Blob reads are available only on `scan()`, not on the `search()` queries.
 
+### Reading audio windows
+
+For a table with `blob-field=audio`, select a clip by ID and read seconds 10–13.
+
+```python
+recordings = conn.get_table("recordings").copy({"blob-as-descriptor": "true"})
+reader = recordings.audio_reader()
+clip = recordings.scan().where("clip_id = 'clip_001'").select(["audio"])
+blob = clip.limit(1).to_list()[0]["audio"]
+info = reader.info(blob)
+samples, rate = reader.read(blob, offset=10, duration=3)
+```
+
+- `info` provides `sample_rate`, `channels`, `frame_count` and `duration` (seconds). The last two can be `None`.
+- `read(blob)` returns the whole recording as `float32[frames, channels]` and its sample rate.
+  Use `start_frame` and `frame_count` for exact frame ranges. Each frame includes all channels.
+- Out-of-bounds reads raise by default. Use `pad_mode="zero"` or `"truncate"`.
+- `reader.read_batch(blobs, offset=[0, 10, 20], duration=3)` reads three seconds from each of three recordings.
+
+For FLAC and other libsndfile formats, install `pypaimon[audio]`.
+
 ### Contiguous windows for PyTorch
 
 Use `to_contiguous_window_dataset` to build map-style training samples from a

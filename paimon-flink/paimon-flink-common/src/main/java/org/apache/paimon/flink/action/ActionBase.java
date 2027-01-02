@@ -27,6 +27,7 @@ import org.apache.paimon.flink.LogicalTypeConversion;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeCasts;
+import org.apache.paimon.types.DataTypeChecks;
 
 import org.apache.flink.api.common.functions.OpenContext;
 import org.apache.flink.api.common.functions.RichFlatMapFunction;
@@ -155,12 +156,19 @@ public abstract class ActionBase implements Action, Serializable {
         }
 
         for (int i = 0; i < actualTypes.size(); i++) {
-            if (!DataTypeCasts.supportsCompatibleCast(actualTypes.get(i), expectedTypes.get(i))) {
+            if (!supportsFlinkInput(actualTypes.get(i), expectedTypes.get(i))) {
                 return false;
             }
         }
 
         return true;
+    }
+
+    protected static boolean supportsFlinkInput(DataType source, DataType target) {
+        if (DataTypeChecks.containsDecimal256(target)) {
+            target = LogicalTypeConversion.toDataType(LogicalTypeConversion.toLogicalType(target));
+        }
+        return DataTypeCasts.supportsCompatibleCast(source, target);
     }
 
     @VisibleForTesting

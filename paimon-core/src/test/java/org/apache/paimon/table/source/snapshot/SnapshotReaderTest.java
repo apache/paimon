@@ -19,6 +19,9 @@
 package org.apache.paimon.table.source.snapshot;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
+import org.apache.paimon.TestAppendFileStore;
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
@@ -27,6 +30,7 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.FileIOFinder;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
@@ -44,11 +48,15 @@ import org.apache.paimon.table.source.RawFile;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.DVMetaCache;
+import org.apache.paimon.utils.SegmentsCache;
 import org.apache.paimon.utils.TraceableFileIO;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -60,6 +68,8 @@ import java.util.UUID;
 import static org.apache.paimon.CoreOptions.BUCKET_KEY;
 import static org.apache.paimon.io.DataFilePathFactory.INDEX_PATH_SUFFIX;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 /** Tests for {@link SnapshotReader}. */
 public class SnapshotReaderTest {
@@ -73,6 +83,56 @@ public class SnapshotReaderTest {
     public void before() throws Exception {
         tablePath = new Path(TraceableFileIO.SCHEME + "://" + tempDir);
         fileIO = FileIOFinder.find(tablePath);
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {-1, 1, Long.MAX_VALUE})
+    void testDvPrefetchAcrossBuckets(long maxElementSize) throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.BUCKET.key(), "2");
+        options.put(BUCKET_KEY.key(), "shopId");
+        options.put(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true");
+        TestAppendFileStore store = TestAppendFileStore.createAppendStore(tempDir, options);
+        BinaryRow partition =
+                new InternalRowSerializer(store.partitionType())
+                        .toBinaryRow(GenericRow.of(BinaryString.fromString("20240101"), 0));
+        store.commit(
+                store.writeDataFiles(partition, 0, Collections.singletonList("f0.avro")),
+                store.writeDataFiles(partition, 1, Collections.singletonList("f1.avro")));
+        store.commit(
+                store.writeDVIndexFiles(
+                        partition, 0, Collections.singletonMap("f0.avro", Arrays.asList(1, 2))),
+                store.writeDVIndexFiles(
+                        partition,
+                        1,
+                        Collections.singletonMap("f1.avro", Collections.singletonList(3))));
+
+        Snapshot snapshot = store.snapshotManager().latestSnapshot();
+        Path manifest = store.newIndexFileHandler().indexManifestFilePath(snapshot.indexManifest());
+        FileIO io = spy(fileIO);
+        FileStoreTable table = FileStoreTableFactory.create(io, tablePath);
+        if (maxElementSize >= 0) {
+            table.setManifestCache(
+                    new SegmentsCache<>(4096, MemorySize.ofMebiBytes(8), maxElementSize));
+        }
+        DVMetaCache dvCache = new DVMetaCache(100);
+        table.setDVMetaCache(dvCache);
+        for (int bucket = 0; bucket < 2; bucket++) {
+            List<DataSplit> splits =
+                    table.newSnapshotReader()
+                            .withSnapshot(snapshot)
+                            .withBucket(bucket)
+                            .read()
+                            .dataSplits();
+            assertThat(splits).hasSize(1);
+            assertThat(splits.get(0).bucket()).isEqualTo(bucket);
+            assertThat(splits.get(0).deletionFiles().get().get(0).cardinality())
+                    .isEqualTo(bucket == 0 ? 2L : 1L);
+            if (bucket == 0 && maxElementSize == Long.MAX_VALUE) {
+                assertThat(dvCache.read(manifest, partition, 1)).isNull();
+            }
+        }
+        verify(io).newInputStream(manifest);
     }
 
     @Test

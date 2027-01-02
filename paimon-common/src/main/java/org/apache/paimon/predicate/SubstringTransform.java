@@ -35,7 +35,6 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Objects;
 
-import static org.apache.paimon.types.DataTypeFamily.CHARACTER_STRING;
 import static org.apache.paimon.types.DataTypeFamily.INTEGER_NUMERIC;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
@@ -54,11 +53,9 @@ public class SubstringTransform implements Transform {
                     @JsonDeserialize(contentUsing = InputDeserializer.class)
                     List<Object> inputs) {
         checkArgument(inputs.size() == 2 || inputs.size() == 3);
-        Object source = inputs.get(0);
-        // transform() casts this slot to BinaryString
-        checkArgument(
-                source == null || source instanceof FieldRef || source instanceof BinaryString,
-                "SUBSTRING source must be a string or a field reference");
+        TransformInputUtils.checkString(
+                inputs.get(0),
+                "SUBSTRING source must be a string or a field reference to a string");
         this.inputs = inputs;
     }
 
@@ -91,18 +88,9 @@ public class SubstringTransform implements Transform {
 
     @Override
     public final Object transform(InternalRow row) {
-        Object source = inputs.get(0);
-        BinaryString sourceString = null;
-        if (source instanceof FieldRef) {
-            FieldRef sourceFieldRef = (FieldRef) source;
-            checkArgument(sourceFieldRef.type().is(CHARACTER_STRING));
-            int sourceIndex = sourceFieldRef.index();
-            sourceString = row.isNullAt(sourceIndex) ? null : row.getString(sourceIndex);
-        } else {
-            sourceString = (BinaryString) inputs.get(0);
-        }
+        BinaryString sourceString = TransformInputUtils.string(inputs.get(0), row);
         if (sourceString == null) {
-            return sourceString;
+            return null;
         }
 
         // SQL null propagation: any null input yields null, whether it arrives as a

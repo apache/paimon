@@ -22,20 +22,20 @@ from dataclasses import replace
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 
 
 def _initial_level_table(tmp_path, levels):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
     catalog.create_database('db', True)
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
     catalog.create_table('db.t', Schema.from_pyarrow_schema(
         schema, primary_keys=['id'], options={
-            'bucket': '1', 'write.native.enabled': 'false',
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
+            'bucket': '1',
         }), False)
     table = catalog.get_table('db.t')
     for level in levels:
@@ -81,7 +81,7 @@ def test_initial_frame_selects_only_published_changelog_levels(tmp_path, produce
     scan = AsyncStreamingTableScan(table)
     try:
         plan = scan._create_initial_plan(snapshot)
-        assert plan.snapshot_id == snapshot.id
+        assert plan_snapshot_id(plan) == snapshot.id
         assert sorted(file.level for split in plan.splits() for file in split.files) == expected
         assert sorted(row['id'] for row in builder.new_read().to_arrow(plan.splits()).to_pylist()) == expected
         assert all(not split.is_streaming for split in plan.splits())
@@ -97,7 +97,7 @@ def test_initial_frame_with_only_level_zero_is_empty(tmp_path, producer):
     scan = AsyncStreamingTableScan(table)
     try:
         plan = scan._create_initial_plan(snapshot)
-        assert plan.snapshot_id == snapshot.id
+        assert plan_snapshot_id(plan) == snapshot.id
         assert plan.splits() == []
         assert builder.new_read().to_arrow(plan.splits()).num_rows == 0
     finally:

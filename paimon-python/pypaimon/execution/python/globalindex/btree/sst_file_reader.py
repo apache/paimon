@@ -27,8 +27,8 @@ Thread-safe when the underlying stream supports position-based reads
 
 import struct
 import threading
-from typing import Optional, Callable
-from typing import BinaryIO
+from collections import defaultdict
+from typing import BinaryIO, Callable, Iterable, Iterator, Optional
 
 from pypaimon.common.file_io import pread
 from pypaimon.execution.python.globalindex.block_compression import (
@@ -182,8 +182,8 @@ class SstFileReader:
             read_block,
             self.index_block.iterator())
 
-    def lookup(self, key: bytes) -> Optional[bytes]:
-        """Return the value for an exact key, or ``None`` when absent."""
+    def _lookup_block_handle(self, key: bytes) -> Optional[bytes]:
+        """Return the encoded handle of the only block that can contain key."""
         if (
             self._bloom_filter_handle is not None
             and not self._test_bloom_filter(murmur_hash_bytes(key))
@@ -195,12 +195,47 @@ class SstFileReader:
         if not index_iterator.has_next():
             return None
 
-        index_entry = next(index_iterator)
-        handle = SstFileIterator._parse_block_handle(index_entry.value)
+        return next(index_iterator).value
+
+    def lookup(self, key: bytes) -> Optional[bytes]:
+        """Return the value for an exact key, or ``None`` when absent."""
+        encoded = self._lookup_block_handle(key)
+        if encoded is None:
+            return None
+        handle = SstFileIterator._parse_block_handle(encoded)
         data_iterator = self._read_block(handle).iterator()
         if not data_iterator.seek_to(key):
             return None
         return next(data_iterator).value
+
+    def lookup_many(self, keys: Iterable[bytes], *, exact_bytes: bool = False) -> Iterator[bytes]:
+        """Yield matching values in unspecified order. Enable exact_bytes only for byte-wise equality."""
+        groups = defaultdict(set)
+        if exact_bytes and self.index_block.record_count == 1 and self._bloom_filter_handle is None:
+            # Only one possible block. Once one key is in bounds, other keys
+            # can be tested directly against the block, including misses.
+            entry = next(self.index_block.iterator())
+            group = set(keys)
+            if any(self.comparator(entry.key, key) >= 0 for key in group):
+                groups[entry.value] = group
+        else:
+            for key in keys:
+                encoded = self._lookup_block_handle(key)
+                if encoded is not None:
+                    groups[encoded].add(key)
+
+        for encoded, group in groups.items():
+            handle = SstFileIterator._parse_block_handle(encoded)
+            block = self._read_block(handle)
+            # Binary search decodes a key and a value at each step. For dense
+            # probes a single pass over the keys amortizes the scan cost.
+            if exact_bytes and len(group) * 16 >= block.record_count:
+                yield from block.values_for_keys(group)
+                continue
+            data = block.iterator()
+            for key in group:
+                if data.seek_to(key):
+                    yield next(data).value
 
     def _test_bloom_filter(self, hash_value: int) -> bool:
         bloom_filter = self._bloom_filter

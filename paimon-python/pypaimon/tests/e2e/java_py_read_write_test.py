@@ -26,6 +26,11 @@ from decimal import Decimal
 import pandas as pd
 import pyarrow as pa
 from parameterized import parameterized
+from pypaimon.tests.table_utils import python_schema
+from pypaimon.table.source.plan import plan_snapshot_id
+from pypaimon.table.source.split import split_files
+from pypaimon.tests.commit_utils import message_files, python_messages
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import DataEvolutionGlobalIndexScanner
@@ -166,20 +171,20 @@ class JavaPyReadWriteTest(unittest.TestCase):
         for grouping in ('batch', 'commits')
     ])
     def test_py_write_floating_sequence(self, type_name, order, grouping):
+        catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         table_name = 'default.floating_sequence_{}_{}_{}'.format(type_name, order, grouping)
-        self.catalog.drop_table(table_name, True)
+        catalog.drop_table(table_name, True)
         arrow_schema = pa.schema([
             pa.field('id', pa.int32(), nullable=False),
             ('seq', pa.float32() if type_name == 'float' else pa.float64()),
             ('val', pa.string()),
         ])
-        self.catalog.create_table(table_name, Schema.from_pyarrow_schema(
+        catalog.create_table(table_name, Schema.from_pyarrow_schema(
             arrow_schema, primary_keys=['id'], options={
                 'bucket': '1', 'file.format': 'parquet',
                 'sequence.field': 'seq', 'sequence.field.sort-order': order,
-                'write.native.enabled': 'false', 'commit.native.enabled': 'false',
             }), False)
-        table = self.catalog.get_table(table_name)
+        table = catalog.get_table(table_name)
         # Java verifies both the winning payload and the stored sequence value.
         # The two versions are either folded together or merged by Java on read.
         versions = [
@@ -209,6 +214,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
                 commit.close()
 
     def test_py_write_renamed_sequence_field(self):
+        catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         nbsp_ts = '\u00a0ts'
         arrow_schema = pa.schema([
             pa.field('id', pa.int32(), nullable=False),
@@ -221,14 +227,13 @@ class JavaPyReadWriteTest(unittest.TestCase):
             ('other', [SchemaChange.rename_column('ts', 'stamp')]),
         ]:
             table_name = 'default.renamed_sequence_field_' + case
-            self.catalog.drop_table(table_name, True)
-            self.catalog.create_table(table_name, Schema.from_pyarrow_schema(
+            catalog.drop_table(table_name, True)
+            catalog.create_table(table_name, Schema.from_pyarrow_schema(
                 arrow_schema, primary_keys=['id'], options={
                     'bucket': '1', 'file.format': 'parquet', 'merge-engine': 'partial-update',
                     'sequence.field': 't0,' + nbsp_ts,
-                    'write.native.enabled': 'false', 'commit.native.enabled': 'false',
                 }), False)
-            table = self.catalog.get_table(table_name)
+            table = catalog.get_table(table_name)
             # Separate commits leave both versions for Java to merge by the NBSP column.
             for values in [(1, 5, 10, 1, 100), (1, 5, 9, 99, 900)]:
                 builder = table.new_batch_write_builder()
@@ -241,7 +246,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
                 finally:
                     writer.close()
                     commit.close()
-            self.catalog.alter_table(table_name, changes)
+            catalog.alter_table(table_name, changes)
 
     def test_py_write_column_default_values(self):
         # Java testReadPythonColumnDefaultValues opens a writer on this schema,
@@ -279,7 +284,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         ]
         for column, value in rejected:
             with self.subTest(column=column, value=value):
-                with self.assertRaisesRegex(RuntimeError, 'Unsupported default value'):
+                with self.assertRaisesRegex((RuntimeError, ValueError), 'Unsupported default value'):
                     self.catalog.alter_table(table_name, [
                         SchemaChange.update_column_default_value([column], value)])
         self.assertEqual(0, self.catalog.get_table(table_name).table_schema.id)
@@ -311,7 +316,8 @@ class JavaPyReadWriteTest(unittest.TestCase):
         schema = Schema.from_pyarrow_schema(
             pa_schema,
             partition_keys=['category'],
-            options={'dynamic-partition-overwrite': 'false', 'file.format': file_format}
+            options={'dynamic-partition-overwrite': 'false', 'file.format': file_format,
+                     'orc.timestamp-ltz.legacy.type': 'false'}
         )
 
         table_name = f'default.mixed_test_append_tablep_{file_format}'
@@ -451,7 +457,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         expected_bucket_first_row = 2
         first_row = initial_data.head(1)
         batch = pa.RecordBatch.from_pandas(first_row, schema=pa_schema)
-        extractor = FixedBucketRowKeyExtractor(table.table_schema)
+        extractor = FixedBucketRowKeyExtractor(python_schema(table))
         _, buckets = extractor.extract_partition_bucket_batch(batch)
         self.assertEqual(buckets[0], expected_bucket_first_row,
                          "bucket for first row (id=1) with num_buckets=4 must be %d" % expected_bucket_first_row)
@@ -628,7 +634,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         # Unfiltered scan: count total files
         rb_all = table.new_read_builder()
         all_splits = rb_all.new_scan().plan().splits()
-        all_files_count = sum(len(s.files) for s in all_splits)
+        all_files_count = sum(len(split_files(s)) for s in all_splits)
 
         # Filtered scan: b < 500 should only match a few rows (b in {100,200,300,400})
         # and prune files whose value stats don't overlap
@@ -636,7 +642,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         pred = predicate_builder.less_than('b', 500)
         rb_filtered = table.new_read_builder().with_filter(pred)
         filtered_splits = rb_filtered.new_scan().plan().splits()
-        filtered_files_count = sum(len(s.files) for s in filtered_splits)
+        filtered_files_count = sum(len(split_files(s)) for s in filtered_splits)
         filtered_result = table_sort_by(
             rb_filtered.new_read().to_arrow(filtered_splits), 'a')
 
@@ -845,9 +851,9 @@ class JavaPyReadWriteTest(unittest.TestCase):
             'k': ['k_updated'] * len(row_ids),
         })
         msgs = tu.update_by_arrow_with_row_id(update_data)
-        with self.assertRaises(RuntimeError) as cm:
+        with self.assertRaises((RuntimeError, ValueError)) as cm:
             wb.new_commit().commit(msgs)
-        self.assertIn("'k'", str(cm.exception))
+        self.assertRegex(str(cm.exception), r"""['"]k['"]""")
         self.assertIn("Conflicted columns", str(cm.exception))
 
         table_drop = table.copy(
@@ -864,7 +870,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         self.assertGreater(len(rows_new), 0,
                            "after DROP_PARTITION_INDEX, new value should read")
 
-        from pypaimon.manifest.index_manifest_file import IndexManifestFile
+        from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
         snap = table_after.snapshot_manager().get_latest_snapshot()
         entries = (IndexManifestFile(table_after).read(snap.index_manifest)
                    if snap.index_manifest else [])
@@ -1043,13 +1049,18 @@ class JavaPyReadWriteTest(unittest.TestCase):
         table = self.catalog.get_table(
             f'default.mixed_test_append_tablej_{file_format}_gz')
         read_builder = table.new_read_builder()
-        table_scan = read_builder.new_scan()
-        table_read = read_builder.new_read()
-        splits = table_scan.plan().splits()
-        with self.assertRaises(NotImplementedError) as ctx:
-            table_read.to_arrow(splits)
-        self.assertIn(file_format, str(ctx.exception))
-        self.assertIn("not yet supported", str(ctx.exception))
+        splits = read_builder.new_scan().plan().splits()
+        reader = read_builder.new_read()
+        if not is_rust_table(table):
+            with self.assertRaisesRegex(NotImplementedError, f"Reading '{file_format}' format is not yet supported"):
+                reader.to_arrow(splits)
+            return
+        result = reader.to_arrow(splits)
+        self.assertEqual(table_sort_by(result, 'id').to_pydict(), {
+            'id': [1, 2, 3],
+            'name': ['Apple', 'Banana', 'Carrot'],
+            'value': [1.5, 0.8, 0.6],
+        })
 
     def test_read_vector_append_table(self):
         table = self.catalog.get_table('default.mixed_test_vector_append_tablej_avro')
@@ -1093,7 +1104,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         # Verify that splits contain .vector.vortex files
         has_vector_file = False
         for split in splits:
-            for f in split.files:
+            for f in split_files(split):
                 if DataFileMeta.is_vector_file(f.file_name):
                     has_vector_file = True
                     self.assertIn('.vector.vortex', f.file_name)
@@ -1159,7 +1170,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         # Verify that commit messages contain .vector.vortex files
         all_files = []
         for msg in commit_messages:
-            all_files.extend(msg.new_files)
+            all_files.extend(message_files(msg))
         vector_files = [f for f in all_files if DataFileMeta.is_vector_file(f.file_name)]
         self.assertGreater(len(vector_files), 0, "Should have .vector.vortex files")
         for vf in vector_files:
@@ -1259,7 +1270,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         # All vector columns should be in the same .vector.vortex file
         all_files = []
         for msg in commit_messages:
-            all_files.extend(msg.new_files)
+            all_files.extend(message_files(msg))
         vector_files = [f for f in all_files if DataFileMeta.is_vector_file(f.file_name)]
         self.assertEqual(len(vector_files), 1, "All vector columns should be in a single file")
         self.assertEqual(sorted(vector_files[0].write_cols), ['embed1', 'embed2'])
@@ -1455,10 +1466,12 @@ class JavaPyReadWriteTest(unittest.TestCase):
 
     def test_read_lumina_vector_index(self):
         """Test reading a Lumina vector index built by Java in ORC format."""
+        # Lumina is a Python index plugin. Rust supports paimon-vindex.
+        catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         test_cases = [('default.test_lumina_vector', 'orc')]
         for table_name, label in test_cases:
             with self.subTest(file_format=label):
-                table = self.catalog.get_table(table_name)
+                table = catalog.get_table(table_name)
 
                 builder = table.new_vector_search_builder()
                 builder.with_vector_column('embedding')
@@ -1562,7 +1575,8 @@ class JavaPyReadWriteTest(unittest.TestCase):
         global index on `id` (JavaPyLuminaE2ETest.testLuminaVectorWithBTreeIndexWrite)."""
         from pypaimon.common.predicate_builder import PredicateBuilder
 
-        table = self.catalog.get_table('default.test_lumina_vector_btree_filter')
+        catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
+        table = catalog.get_table('default.test_lumina_vector_btree_filter')
 
         # Baseline search — same 6 vectors as test_read_lumina_vector_index,
         # no filter, top 6 covers the whole table.
@@ -2044,7 +2058,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         import subprocess
 
         table = self.catalog.get_table('default.blob_compact_conflict_test')
-        snapshot_before = table.new_read_builder().new_scan().plan().snapshot_id
+        snapshot_before = plan_snapshot_id(table.new_read_builder().new_scan().plan())
 
         wb = table.new_batch_write_builder()
         table_update = wb.new_update().with_update_type(['f2'])
@@ -2070,15 +2084,20 @@ class JavaPyReadWriteTest(unittest.TestCase):
                          f"Java compact failed:\n{result.stdout}\n{result.stderr}")
 
         table = self.catalog.get_table('default.blob_compact_conflict_test')
-        snapshot_after = table.new_read_builder().new_scan().plan().snapshot_id
+        snapshot_after = plan_snapshot_id(table.new_read_builder().new_scan().plan())
         self.assertGreater(snapshot_after, snapshot_before)
 
+        # Java accepts a dedicated BLOB range contained in the compacted data
+        # range. Verify the update still addresses the same row after compaction.
         tc = wb.new_commit()
         try:
-            with self.assertRaises(RuntimeError):
-                tc.commit(stale_commit_msgs)
+            tc.commit(stale_commit_msgs)
         finally:
             tc.close()
+        reader = table.new_read_builder().with_projection(['_ROW_ID', 'f2'])
+        rows = reader.new_read().to_arrow(reader.new_scan().plan().splits())
+        values = zip(rows.column('_ROW_ID').to_pylist(), rows.column('f2').to_pylist())
+        self.assertEqual([50], [row_id for row_id, value in values if value == b'blob50-updated'])
 
     @parameterized.expand(get_file_format_params())
     def test_read_data_evolution_table(self, file_format):
@@ -2118,6 +2137,25 @@ class JavaPyReadWriteTest(unittest.TestCase):
             result.column('f3').to_pylist(),
             [bytes([i]) for i in expected_ids])
 
+    def test_read_data_evolution_bitmap64_deletion_vector_table(self):
+        """Read a table with 32-bit and 64-bit deletion vectors written by Java."""
+        try:
+            from pyroaring import BitMap64  # noqa: F401
+        except ImportError:
+            self.skipTest('pyroaring>=1.0.0 is required for 64-bit bitmaps')
+        from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
+
+        # Use Python execution: Native execution already reads 64-bit deletion vectors.
+        catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
+        table = catalog.get_table('default.data_evolution_dv64_test')
+        read_builder = table.new_read_builder()
+        result = read_builder.new_read().to_arrow(read_builder.new_scan().plan().splits())
+        result = table_sort_by(result, 'f0')
+        self.assertEqual(result.column('f0').to_pylist(), [0, 2, 3, 11, 13, 14])
+
+        with self.assertRaisesRegex(NotImplementedError, '64-bit deletion vectors'):
+            PythonTableDeleteByRowId(table).delete([0])
+
     @parameterized.expand(get_file_format_params())
     def test_py_write_data_evolution_table(self, file_format):
         """Python writes data evolution tables for Java to read."""
@@ -2155,7 +2193,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
             'f2': [f'b{i}' for i in range(5)],
         }, schema=pa.schema([('f2', pa.utf8())]))
         table_write.write_arrow(data1)
-        cmts = table_write.prepare_commit()
+        cmts = python_messages(table_write.prepare_commit())
         cmts[0].new_files[0].first_row_id = 0
         table_commit.commit(cmts)
         table_write.close()

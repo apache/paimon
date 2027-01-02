@@ -26,7 +26,7 @@ import pyarrow as pa
 import pytest
 
 import pypaimon.multimodal as pmm
-from pypaimon.execution.native.read.plan import NativeTableScan
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon import Schema
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.multimodal.query import ScanQuery
@@ -74,8 +74,7 @@ class ContiguousWindowPlanTest(unittest.TestCase):
             window_size=2, columns=["value"],
             group_key="episode", order_key="step")
 
-    @pytest.mark.python_plan
-    @pytest.mark.python_read
+    @pytest.mark.python_only
     def test_task_query_keeps_its_pruned_files_for_window_reads(self):
         table = self._table(partitioned=["episode"])
         table.add(self._rows("wanted", range(4)))
@@ -113,8 +112,7 @@ class ContiguousWindowPlanTest(unittest.TestCase):
         # File statistics may prune the earlier file in the wanted partition.
         self.assertEqual(planned_files, {os.path.basename(path) for path in opened})
 
-    @pytest.mark.python_plan
-    @pytest.mark.python_read
+    @pytest.mark.python_only
     def test_payload_authorization_controls_index_membership_and_masking(self):
         table = self._table()
         table.add(self._rows("denied", range(4)))
@@ -146,15 +144,14 @@ class ContiguousWindowPlanTest(unittest.TestCase):
         self.assertEqual([0, 1, 2], [sample["step"] for sample in samples])
         self.assertEqual([[None, None]] * 3, [sample["value"] for sample in samples])
 
-    @pytest.mark.python_plan
-    @pytest.mark.python_read
+    @pytest.mark.python_only
     def test_independent_payload_column_files_are_read(self):
         self._check_independent_column_files(native=False)
 
-    @pytest.mark.native_plan
+    @pytest.mark.execution_defaults
     @unittest.skipUnless(native_runtime_available(),
                          'pypaimon-rust not installed')
-    def test_native_plan_retains_independent_payload_column_files(self):
+    def test_plan_retains_independent_payload_column_files(self):
         self._check_independent_column_files(native=True)
 
     def _check_independent_column_files(self, native):
@@ -172,7 +169,7 @@ class ContiguousWindowPlanTest(unittest.TestCase):
                 {"value": [100, 200, 300, 400]},
                 schema=pa.schema([self.schema.field("value")]),
             ))
-            messages = keys.prepare_commit() + values.prepare_commit()
+            messages = python_messages(keys.prepare_commit() + values.prepare_commit())
             for message in messages:
                 for file in message.new_files:
                     file.first_row_id = 0
@@ -182,20 +179,22 @@ class ContiguousWindowPlanTest(unittest.TestCase):
             values.close()
             commit.close()
 
-        raw = table.raw_table.copy({
-            "scan.native-plan.enabled": str(native).lower(),
-            "read.native.enabled": str(native).lower(),
-        })
+        raw = table.raw_table
         native_plans = []
-        original_native_plan = NativeTableScan._plan
+        original_plan = TableScan.plan
 
         def record_native_plan(scan):
-            plan = original_native_plan(scan)
-            native_plans.append(plan)
+            from pypaimon.table.source.plan import is_native_plan
+            plan = original_plan(scan)
+            if is_native_plan(plan):
+                native_plans.append(plan)
             return plan
 
-        with patch.object(NativeTableScan, "_plan", record_native_plan):
+        from pypaimon.multimodal import window_dataset
+        with patch.object(TableScan, "plan", record_native_plan), \
+                patch.object(window_dataset, "row_id_input", wraps=window_dataset.row_id_input) as prepare:
             dataset = self._windows(ScanQuery(raw))
+            prepare.assert_called_once()
             samples = dataset.__getitems__([2, 0, 1])
 
         self.assertEqual([[300, 400], [100, 200], [200, 300]], [
@@ -219,7 +218,7 @@ class ContiguousWindowPlanTest(unittest.TestCase):
         self.assertEqual([[12, 13], [13, 14], [14, 15]], [
             sample["value"] for sample in samples])
 
-    @pytest.mark.python_read
+    @pytest.mark.python_only
     def test_non_de_sparse_windows_keep_file_offsets(self):
         # The multimodal creation facade requires DE. CWD also accepts raw
         # row-tracked tables, so create this append-only fixture via catalog.

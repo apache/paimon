@@ -19,11 +19,12 @@
 package org.apache.paimon.spark.extensions
 
 import org.apache.paimon.spark.catalyst.analysis.{PaimonAnalysis, PaimonDeleteTable, PaimonFunctionResolver, PaimonIncompatibleResolutionRules, PaimonMergeInto, PaimonPostHocResolutionRules, PaimonProcedureResolver, PaimonUpdateTable, PaimonViewResolver, ReplacePaimonFunctions}
-import org.apache.paimon.spark.catalyst.optimizer.{MergePaimonScalarSubqueries, OptimizeMetadataOnlyDeleteFromPaimonTable, PushDownArrayPredicates, PushDownLateralVectorSearchFilter, RepartitionLargeBlobScan, RepartitionLateralVectorSearchInput}
+import org.apache.paimon.spark.catalyst.optimizer.{BindTextMatch, MergePaimonScalarSubqueries, OptimizeMetadataOnlyDeleteFromPaimonTable, PruneVectorRangeSearchColumns, PushDownArrayPredicates, PushDownDisjunctivePredicates, PushDownLateralVectorSearchFilter, PushDownTextMatch, RepartitionLargeBlobScan, RepartitionLateralVectorSearchInput}
 import org.apache.paimon.spark.catalyst.plans.logical.PaimonTableValuedFunctions
 import org.apache.paimon.spark.commands.BucketExpression
 import org.apache.paimon.spark.execution.{OldCompatibleStrategy, PaimonStrategy}
 import org.apache.paimon.spark.execution.adaptive.DisablePostponeCarrierShuffleCoalescing
+import org.apache.paimon.spark.read.PaimonScanMerging
 
 import org.apache.spark.sql.SparkSessionExtensions
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
@@ -60,6 +61,7 @@ class PaimonSparkSessionExtensions extends (SparkSessionExtensions => Unit) {
       extensions.injectPostHocResolutionRule(_ => PrunePaimonExistsProjection)
     }
     extensions.injectPostHocResolutionRule(spark => ReplacePaimonFunctions(spark))
+    extensions.injectPostHocResolutionRule(_ => BindTextMatch)
     extensions.injectPostHocResolutionRule(spark => PaimonPostHocResolutionRules(spark))
 
     extensions.injectPostHocResolutionRule(_ => PaimonUpdateTable)
@@ -108,31 +110,55 @@ class PaimonSparkSessionExtensions extends (SparkSessionExtensions => Unit) {
     }
 
     // scalar function extensions
+    BindTextMatch.register(extensions)
     SparkShimLoader.shim.injectSpatialFunctions(extensions)
     BucketExpression.supportedFnNames.foreach {
       fnName => extensions.injectFunction(BucketExpression.getFunctionInjection(fnName))
     }
 
     // optimization rules
+    extensions.injectPreCBORule(_ => OptimizePaimonSemiJoins)
+    extensions.injectPreCBORule(_ => AggregateBeforeLookup)
+    // Add prefix candidates after boolean simplification and before scan pushdown.
+    extensions.injectPreCBORule(_ => PushDownDisjunctivePredicates)
     extensions.injectOptimizerRule(spark => ReplacePaimonFunctions(spark))
     extensions.injectOptimizerRule(spark => OptimizeMetadataOnlyDeleteFromPaimonTable(spark))
+    // Let Spark substitute cached plans before combining any branches.
+    extensions.injectOptimizerRule(_ => MergePaimonAggregates)
     extensions.injectOptimizerRule(_ => MergePaimonScalarSubqueries)
+    extensions.injectOptimizerRule(_ => PaimonScanMerging)
     // Spark 3.2 uses the V1 filter translation path, which cannot translate the
-    // comparison-shaped array predicate bridge used by this rule.
+    // comparison wrappers used to push down array and text predicates.
     if (org.apache.spark.SPARK_VERSION >= "3.3") {
       extensions.injectOptimizerRule(_ => PushDownArrayPredicates)
+      extensions.injectOptimizerRule(_ => PushDownTextMatch)
     }
+    extensions.injectPreCBORule(_ => CompactDecimalArithmetic)
     extensions.injectOptimizerRule(_ => RepartitionLateralVectorSearchInput)
     extensions.injectOptimizerRule(_ => PushDownLateralVectorSearchFilter)
+    extensions.injectOptimizerRule(_ => PruneVectorRangeSearchColumns)
 
     extensions.injectOptimizerRule {
       spark =>
         RepartitionLargeBlobScan.register(spark)
         RepartitionLargeBlobScan
     }
+    SparkShimLoader.shim.columnStatsOptimizerRule().foreach {
+      rule =>
+        extensions.injectOptimizerRule {
+          spark =>
+            val experimental = spark.experimental
+            if (!experimental.extraOptimizations.contains(rule)) {
+              experimental.extraOptimizations = experimental.extraOptimizations :+ rule
+            }
+            rule
+        }
+    }
 
     // planner extensions
     extensions.injectPlannerStrategy(spark => PaimonStrategy(spark))
+    extensions.injectPlannerStrategy(spark => new PaimonJoinStrategy(spark))
+    extensions.injectPlannerStrategy(spark => new PaimonRankStrategy(spark))
     // old compatible
     extensions.injectPlannerStrategy(spark => OldCompatibleStrategy(spark))
 

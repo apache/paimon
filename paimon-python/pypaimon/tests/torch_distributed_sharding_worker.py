@@ -25,7 +25,7 @@ import torch
 from torch.utils.data import DataLoader
 from torch.nn.parallel import DistributedDataParallel
 
-from pypaimon.read.datasource.torch_dataset import TorchIterDataset
+from pypaimon.torch.dataset import TorchIterDataset
 
 
 class _OffsetRow:

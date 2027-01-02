@@ -37,6 +37,7 @@ import org.apache.paimon.spark.catalog.SupportView;
 import org.apache.paimon.spark.catalog.functions.FunctionIdentifierConverter;
 import org.apache.paimon.spark.catalog.functions.PaimonFunctions;
 import org.apache.paimon.spark.catalyst.analysis.PaimonGeneratedColumn;
+import org.apache.paimon.spark.util.DefaultValueConverter;
 import org.apache.paimon.spark.utils.CatalogUtils;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FormatTable;
@@ -566,6 +567,12 @@ public class SparkCatalog extends SparkBaseCatalog
             Map<String, String> properties)
             throws NoSuchNamespaceException, NoSuchTableException {
         org.apache.paimon.catalog.Identifier tableIdent = toIdentifier(ident, catalogName);
+        Map<String, String> loadOptions =
+                getMergedOptions(catalogName, tableIdent, Collections.emptyMap());
+        org.apache.paimon.catalog.CatalogUtils.checkNotBranch(
+                withBranch(tableIdent, loadOptions.get(CoreOptions.BRANCH.key())), "replaceTable");
+        org.apache.paimon.catalog.CatalogUtils.checkNotBranch(
+                withBranch(tableIdent, properties.get(CoreOptions.BRANCH.key())), "replaceTable");
         Schema targetSchema = toInitialSchema(schema, partitions, properties);
 
         try {
@@ -795,7 +802,8 @@ public class SparkCatalog extends SparkBaseCatalog
                     type,
                     comment,
                     field.metadata().contains(CURRENT_DEFAULT_COLUMN_METADATA_KEY)
-                            ? field.metadata().getString(CURRENT_DEFAULT_COLUMN_METADATA_KEY)
+                            ? DefaultValueConverter.toPaimonDefaultValue(
+                                    field.metadata().getString(CURRENT_DEFAULT_COLUMN_METADATA_KEY))
                             : null,
                     generationExpression);
         }

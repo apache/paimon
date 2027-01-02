@@ -25,12 +25,10 @@ under the License.
 
 # System Tables
 
-PyPaimon exposes `table$<name>` system tables through the existing
-catalog and read-builder APIs. The supported short names are:
-`snapshots`, `schemas`, `options`, `manifests`, `files`, `partitions`,
-`tags`, and `branches`. Global tables under the `sys` database
-(`sys.all_tables`, `sys.catalog_options`, ...) and the streaming
-`audit_log` / `binlog` family are not exposed yet.
+Open a system table with `catalog.get_table("database.table$name")`.
+For example, `default.orders$snapshots` lists the snapshots of `default.orders`.
+System tables are read-only. Use the [available table names](#available-tables)
+directly, since `list_tables()` does not enumerate them.
 
 ## Basic Usage
 
@@ -49,7 +47,7 @@ print(read_builder.new_read().to_pandas(splits))
 ```
 
 `with_projection`, `with_filter`, and `with_limit` chain on the same builder.
-The filter runs on the in-memory system table before projection and limit:
+The filter applies before projection and limit.
 
 ```python
 read_builder = snapshots.new_read_builder()
@@ -67,21 +65,17 @@ arrow_table = read_builder.new_read().to_arrow(splits)
 Supported filters are equality and comparison (`equal`, `not_equal`,
 `less_than`, `less_or_equal`, `greater_than`, `greater_or_equal`,
 `between`, `not_between`), `is_in` / `is_not_in`, `is_null` /
-`is_not_null`, and `and_predicates` / `or_predicates`. On `STRING`
+`is_not_null`, `always_true` / `always_false`, and `and_predicates` / `or_predicates`. On `STRING`
 columns, `startswith`, `endswith`, `contains`, and SQL `like` (`%`,
 `_`, and `\` escapes) are applied by an exact row match. `like` treats
 `_` as one character, including a newline.
 
-The returned object exposes the regular `Table` surface, so the same
-read builder works with `to_pandas`, `to_arrow`, `to_iterator`,
-`to_record_batch_iterator`, and `to_duckdb`. Writes raise
-`NotImplementedError` — system tables are read-only.
+Use the same read builder with `to_pandas`, `to_arrow`, `to_iterator`,
+`to_record_batch_iterator` or `to_duckdb`.
 
 ## Available Tables
 
-Each system table is listed below with its column layout (including
-nullability) and primary-key choice. Tables are listed in the order
-they appear in `SystemTableLoader`.
+Use the suffixes below with the name of your table.
 
 ### `$snapshots`
 
@@ -103,6 +97,8 @@ One row per persisted snapshot.
 | `changelog_record_count`  | BIGINT          |                                |
 | `watermark`               | BIGINT          |                                |
 | `next_row_id`             | BIGINT          |                                |
+| `operation`               | STRING          | Operation recorded for the snapshot |
+| `writer_version`          | STRING          | Writer version, when available |
 
 Dedicated Format columns are stored in separate data files, and each of those files contributes to
 the snapshot record counts. For example, appending `N` logical rows to a table with one dedicated
@@ -144,8 +140,8 @@ Manifest list for the latest snapshot.
 | `num_added_files`     | BIGINT NOT NULL |                               |
 | `num_deleted_files`   | BIGINT NOT NULL |                               |
 | `schema_id`           | BIGINT NOT NULL |                               |
-| `min_partition_stats` | STRING          | `{v1, v2}`; `NULL` for some partition types (see Limitations) |
-| `max_partition_stats` | STRING          | `{v1, v2}`; `NULL` for some partition types (see Limitations) |
+| `min_partition_stats` | STRING          | Lower bounds for partition values |
+| `max_partition_stats` | STRING          | Upper bounds for partition values |
 | `min_row_id`          | BIGINT          |                               |
 | `max_row_id`          | BIGINT          |                               |
 
@@ -220,37 +216,30 @@ Every named branch with the branch directory's modification time.
 | `branch_name` | STRING NOT NULL       | Primary key  |
 | `create_time` | TIMESTAMP(3) NOT NULL |              |
 
-## Limitations
+### `$row_ranges`
 
-* **Value comparisons on nested system-table columns are rejected.**
-  Columns such as `$files.write_cols` (`ARRAY`) have no PyArrow
-  comparison kernel. `with_filter` raises `NotImplementedError` for
-  equality, comparison, `in`, and string match on those columns.
-  `is_null` and `is_not_null` still apply. String match methods on a
-  non-string column also raise `NotImplementedError`.
-* **`min_partition_stats` / `max_partition_stats` in `$manifests`**
-  use the same `{v1, v2}` text as Java. An unpartitioned table renders
-  `{}`. The whole value stays `NULL` when any partition field is
-  `FLOAT`, `DOUBLE`, `TIMESTAMP_LTZ`, `BINARY`, `VARBINARY`, or
-  `BYTES`, because those casts are not stable across JVM versions and
-  Python.
-* **`$tags.create_time` and `$tags.time_retained` are `NULL` when the
-  tag was created without retention.** A tag created with
-  `time_retained` fills `create_time` and stores the duration as Java
-  `Duration` text (`1d` becomes `PT24H`).
-* **`branch.create_time` falls back to epoch 0** when the underlying
-  store cannot provide an mtime (some remote object stores via
-  `PyArrowFileIO`). Local filesystem catalogs always populate the
-  real time.
-* **`partitions.created_at / created_by / updated_by / options / done`**
-  are filled with placeholders for the filesystem path. REST-managed
-  catalogs that expose those fields will be wired in a follow-up.
-* **`list_tables` does not enumerate system tables.** System tables
-  remain accessible through `get_table('db.t$name')`.
+For a [Data Evolution table](../multimodal-table/data-evolution), each row describes the
+smallest inclusive row ID range that can be rewritten independently within a partition.
+Files with overlapping ranges belong to the same group. For example, `[0, 1]` and
+`[2, 3]` remain separate unless another file such as `[1, 2]` connects them.
 
-## Supported via Catalogs
+| Column               | Type            | Notes                                        |
+|----------------------|-----------------|----------------------------------------------|
+| `partition`          | STRING NOT NULL | `{}` for an unpartitioned table               |
+| `start_row_id`       | BIGINT NOT NULL | First row ID                                 |
+| `end_row_id`         | BIGINT NOT NULL | Last row ID                                  |
+| `file_count`         | BIGINT NOT NULL | Number of physical data files in the group   |
+| `file_size_in_bytes` | BIGINT NOT NULL | Total size of those files in bytes           |
+| `snapshot_id`        | BIGINT NOT NULL | Snapshot used to compute the ranges          |
 
-* `FilesystemCatalog` — fully supported.
-* `RESTCatalog` — fully supported; columns that depend on catalog
-  metadata (such as `$partitions.created_by`) are populated via the
-  REST API where the server exposes them.
+### `$audit_log` and `$binlog`
+
+Use `$audit_log` to read the current rows with their `rowkind`. For a batch
+read of `$binlog`, each data column is a single-element array. The `rowkind`
+and optional sequence number are scalar values.
+
+### `$physical_files_size`
+
+Use `$physical_files_size` to get file counts and total bytes for manifests,
+data files and indexes. It includes files outside the current snapshot,
+so reading it can require listing the table's storage.

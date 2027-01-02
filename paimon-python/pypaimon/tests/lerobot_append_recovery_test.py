@@ -14,7 +14,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import json
 import sys
 from unittest.mock import patch
 
@@ -39,8 +38,8 @@ def _tables(conn):
 
 
 @pytest.mark.parametrize("published", [False, True])
-def test_lost_publication_response(tmp_path, native_rest_catalog, published):
-    conn, incoming = _group(tmp_path, native_rest_catalog)
+def test_lost_publication_response(tmp_path, rest_client, published):
+    conn, incoming = _group(tmp_path, rest_client)
     tables = _tables(conn)
     before = {name: recovery._latest(table).id for name, table in tables.items()}
     append = aggregate._append_arrow
@@ -56,7 +55,7 @@ def test_lost_publication_response(tmp_path, native_rest_catalog, published):
     def marker(table):
         props = recovery._latest(table).properties
         assert [k for k in props if k.startswith("paimon.lerobot.append")] == ["paimon.lerobot.append"]
-        return json.loads(props["paimon.lerobot.append"])
+        return recovery._state(table.latest_snapshot())
 
     state = marker(tables["datasets"])
     assert state["status"] == ("published" if published else "pending")
@@ -85,8 +84,8 @@ def test_lost_publication_response(tmp_path, native_rest_catalog, published):
 
 
 @pytest.mark.parametrize("legacy", [True, False])
-def test_retry_after_second_rollback_fails(tmp_path, native_rest_catalog, legacy):
-    conn, incoming = _group(tmp_path, native_rest_catalog)
+def test_retry_after_second_rollback_fails(tmp_path, rest_client, legacy):
+    conn, incoming = _group(tmp_path, rest_client)
     tables = _tables(conn)
     with patch.object(aggregate, "_append_arrow", side_effect=TimeoutError()), pytest.raises(TimeoutError):
         conn.append_to_lerobot("robot", incoming)
@@ -106,20 +105,19 @@ def test_retry_after_second_rollback_fails(tmp_path, native_rest_catalog, legacy
         conn.recover_lerobot_append("robot")
     assert rows(conn, "robot_frames").num_rows == 5
     assert rows(conn, "robot_episodes").num_rows == 4
-    conn = MultimodalConnection(native_rest_catalog.catalog_loader().load())
-    assert conn.recover_lerobot_append("robot") == ["episodes"]
-    assert rows(conn, "robot_episodes").num_rows == 2
+    conn = MultimodalConnection(rest_client.catalog_loader().load())
     conn.append_to_lerobot("robot", incoming)
+    assert rows(conn, "robot_episodes").num_rows == 4
     assert rows(conn, "robot_frames").num_rows == 12
 
 
-@pytest.mark.python_commit
+@pytest.mark.python_only
 @pytest.mark.parametrize("component", ["frames", "episodes", "index", "datasets"])
 @pytest.mark.parametrize("wins", [True, False])
-def test_delayed_rest_commit(tmp_path, native_rest_catalog, component, wins):
+def test_delayed_rest_commit(tmp_path, rest_client, component, wins):
     from pypaimon.schema.schema_change import SchemaChange
 
-    conn, incoming = _group(tmp_path, native_rest_catalog)
+    conn, incoming = _group(tmp_path, rest_client)
     name = conn._identifier("robot_" + ("frames" if component == "index" else component))
     conn.catalog.alter_table(name, [SchemaChange.set_option("commit.max-retries", "0")])
     original = type(conn.catalog).commit_snapshot
@@ -141,11 +139,11 @@ def test_delayed_rest_commit(tmp_path, native_rest_catalog, component, wins):
             conn.append_to_lerobot("robot", incoming)
         assert len(delayed) == 1
         if component == "datasets" and wins:
-            # The recovery commit must stop on retry when publication wins.
             conn.catalog.alter_table(name, [SchemaChange.set_option("commit.max-retries", "1")])
-        with pytest.raises(RuntimeError, match="pending"):
-            conn.append_to_lerobot("robot", incoming)
-        conn.recover_lerobot_append("robot")
+            with pytest.raises(RuntimeError, match="committed during recovery"):
+                conn.append_to_lerobot("robot", incoming)
+        else:
+            conn.recover_lerobot_append("robot")
     # Even a duplicate request against a restored UUID must lose.
     assert not original(*delayed[0])
     published = wins and component == "datasets"
@@ -157,8 +155,8 @@ def test_delayed_rest_commit(tmp_path, native_rest_catalog, component, wins):
     assert rows(conn, "robot_frames").num_rows == 12
 
 
-def test_old_user_tags_and_expired_publication(tmp_path, native_rest_catalog):
-    conn, incoming = _group(tmp_path, native_rest_catalog)
+def test_old_user_tags_and_expired_publication(tmp_path, rest_client):
+    conn, incoming = _group(tmp_path, rest_client)
     tables = _tables(conn)
     old = "__paimon_lerobot_append_dataset_v1"
     tables["datasets"].create_tag(old)
@@ -177,8 +175,8 @@ def test_old_user_tags_and_expired_publication(tmp_path, native_rest_catalog):
 
 
 @pytest.mark.parametrize("independent", ["tag", "commit"])
-def test_recovery_preserves_independent_changes(tmp_path, native_rest_catalog, independent):
-    conn, incoming = _group(tmp_path, native_rest_catalog)
+def test_recovery_preserves_independent_changes(tmp_path, rest_client, independent):
+    conn, incoming = _group(tmp_path, rest_client)
     with patch.object(aggregate, "_append_arrow", side_effect=TimeoutError()), pytest.raises(TimeoutError):
         conn.append_to_lerobot("robot", incoming)
     table = _tables(conn)["episodes"]
@@ -186,6 +184,8 @@ def test_recovery_preserves_independent_changes(tmp_path, native_rest_catalog, i
         table.create_tag("user")
     else:
         recovery._record(table, {}, recovery._latest(table))
+    with pytest.raises(RuntimeError, match="tagged|independent"):
+        conn.append_to_lerobot("robot", incoming)
     with pytest.raises(RuntimeError, match="tagged|independent"):
         conn.recover_lerobot_append("robot")
     assert rows(conn, "robot_frames").num_rows == 12
@@ -195,8 +195,8 @@ def test_recovery_preserves_independent_changes(tmp_path, native_rest_catalog, i
 
 
 @pytest.mark.parametrize("failed_pin", [1, 2])
-def test_partial_tag_creation(tmp_path, native_rest_catalog, failed_pin):
-    conn, incoming = _group(tmp_path, native_rest_catalog)
+def test_partial_tag_creation(tmp_path, rest_client, failed_pin):
+    conn, incoming = _group(tmp_path, rest_client)
     create = recovery._create_tag
     calls = []
 
@@ -208,18 +208,17 @@ def test_partial_tag_creation(tmp_path, native_rest_catalog, failed_pin):
 
     with patch.object(recovery, "_create_tag", interrupt), pytest.raises(TimeoutError, match="pin failed"):
         conn.append_to_lerobot("robot", incoming)
-    assert conn.recover_lerobot_append("robot") == []
-    assert not any(table.list_tags() for table in _tables(conn).values())
     conn.append_to_lerobot("robot", incoming)
+    assert not any(table.list_tags() for table in _tables(conn).values())
     assert rows(conn, "robot_frames").num_rows == 12
 
 
-@pytest.mark.python_commit
+@pytest.mark.python_only
 @pytest.mark.parametrize("committed", [False, True])
-def test_failed_recovery_fence_keeps_data(tmp_path, native_rest_catalog, committed):
+def test_failed_recovery_fence_keeps_data(tmp_path, rest_client, committed):
     from pypaimon.schema.schema_change import SchemaChange
 
-    conn, incoming = _group(tmp_path, native_rest_catalog)
+    conn, incoming = _group(tmp_path, rest_client)
     conn.catalog.alter_table(conn._identifier("robot_datasets"), [
         SchemaChange.set_option("commit.max-retries", "0")])
     with patch.object(aggregate, "_append_arrow", side_effect=TimeoutError()), pytest.raises(TimeoutError):
@@ -241,8 +240,8 @@ def test_failed_recovery_fence_keeps_data(tmp_path, native_rest_catalog, committ
 
 
 @pytest.mark.parametrize("expired", [(1,), (2,), (1, 2)])
-def test_recover_after_intermediate_frames_expire(tmp_path, native_rest_catalog, expired):
-    conn, incoming = _group(tmp_path, native_rest_catalog)
+def test_recover_after_intermediate_frames_expire(tmp_path, rest_client, expired):
+    conn, incoming = _group(tmp_path, rest_client)
     frames = _tables(conn)["frames"]
     base = recovery._latest(frames).id
     with patch.object(aggregate, "_append_arrow", side_effect=TimeoutError()), pytest.raises(TimeoutError):
@@ -250,15 +249,14 @@ def test_recover_after_intermediate_frames_expire(tmp_path, native_rest_catalog,
     assert recovery._latest(frames).id == base + 3
     for offset in expired:
         frames.file_io.delete(frames.snapshot_manager().get_snapshot_path(base + offset), recursive=False)
-    assert conn.recover_lerobot_append("robot") == ["frames", "episodes"]
-    assert rows(conn, "robot_frames").num_rows == 5
-    assert rows(conn, "robot_episodes").num_rows == 2
     conn.append_to_lerobot("robot", incoming)
+    assert rows(conn, "robot_episodes").num_rows == 4
+    assert rows(conn, "robot_datasets").num_rows == 2
     assert rows(conn, "robot_frames").num_rows == 12
 
 
-def test_preserve_legacy_frames_only(tmp_path, native_rest_catalog):
-    conn, incoming = _group(tmp_path, native_rest_catalog)
+def test_preserve_legacy_frames_only(tmp_path, rest_client):
+    conn, incoming = _group(tmp_path, rest_client)
     commit_messages = aggregate._commit_messages
     calls = []
 
@@ -275,6 +273,8 @@ def test_preserve_legacy_frames_only(tmp_path, native_rest_catalog):
         conn.append_to_lerobot("robot", incoming)
     tables = _tables(conn)
     before = {name: recovery._identity(recovery._latest(table)) for name, table in tables.items()}
+    with pytest.raises(ValueError, match="incomplete frames"):
+        conn.append_to_lerobot("robot", incoming)
     with pytest.raises(RuntimeError, match="original PyPaimon version"):
         conn.recover_lerobot_append("robot")
     assert rows(conn, "robot_frames").num_rows == 12
@@ -283,8 +283,8 @@ def test_preserve_legacy_frames_only(tmp_path, native_rest_catalog):
     assert not any(table.list_tags() for table in tables.values())
 
 
-def test_expired_independent_commit_blocks_rollback(tmp_path, native_rest_catalog):
-    conn, incoming = _group(tmp_path, native_rest_catalog)
+def test_expired_independent_commit_blocks_rollback(tmp_path, rest_client):
+    conn, incoming = _group(tmp_path, rest_client)
     tables = _tables(conn)
     frames = tables["frames"]
     with patch.object(aggregate, "_append_arrow", side_effect=TimeoutError()), pytest.raises(TimeoutError):
@@ -293,7 +293,7 @@ def test_expired_independent_commit_blocks_rollback(tmp_path, native_rest_catalo
     frames.rollback_to(state["base"]["frames"][0] + 1)
     recovery._record(frames, {}, recovery._latest(frames))
     independent = recovery._latest(frames)
-    recovery._record(frames, recovery.commit_properties(state, 2), independent)
+    recovery._record(frames, recovery._written(state, 2), independent)
     frames.file_io.delete(frames.snapshot_manager().get_snapshot_path(independent.id), recursive=False)
     with pytest.raises(RuntimeError, match="independent frames"):
         conn.recover_lerobot_append("robot")
@@ -302,8 +302,8 @@ def test_expired_independent_commit_blocks_rollback(tmp_path, native_rest_catalo
 
 
 @pytest.mark.parametrize("expired", [False, True])
-def test_pending_without_commit_steps_requires_full_history(tmp_path, native_rest_catalog, expired):
-    conn, incoming = _group(tmp_path, native_rest_catalog)
+def test_pending_without_commit_steps_requires_full_history(tmp_path, rest_client, expired):
+    conn, incoming = _group(tmp_path, rest_client)
     frames = _tables(conn)["frames"]
     base = recovery._latest(frames).id
 
@@ -321,3 +321,20 @@ def test_pending_without_commit_steps_requires_full_history(tmp_path, native_res
     else:
         assert conn.recover_lerobot_append("robot") == ["frames", "episodes"]
         assert rows(conn, "robot_frames").num_rows == 5
+
+
+def test_append_recovers_pending_only_on_write(tmp_path, rest_client):
+    conn, incoming = _group(tmp_path, rest_client)
+    with patch.object(aggregate, "_append_arrow", side_effect=TimeoutError()), pytest.raises(TimeoutError):
+        conn.append_to_lerobot("robot", incoming)
+    tables = _tables(conn)
+    before = {name: recovery._identity(table.latest_snapshot()) for name, table in tables.items()}
+    with pytest.raises(RuntimeError, match="pending"):
+        conn.append_to_lerobot("robot", incoming, dry_run=True)
+    assert before == {name: recovery._identity(table.latest_snapshot()) for name, table in tables.items()}
+
+    conn.append_to_lerobot("robot", source(tmp_path / "other", frames=9))
+    assert rows(conn, "robot_frames").num_rows == 14
+    assert rows(conn, "robot_episodes").num_rows == 4
+    assert rows(conn, "robot_datasets").num_rows == 2
+    assert not any(table.list_tags() for table in tables.values())

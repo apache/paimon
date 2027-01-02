@@ -24,6 +24,8 @@ import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.consumer.ConsumerManager;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.globalindex.GlobalIndexCache;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.operation.LocalOrphanFilesClean;
 import org.apache.paimon.options.ExpireConfig;
 import org.apache.paimon.schema.SchemaManager;
@@ -91,6 +93,17 @@ public interface FileStoreTable extends DataTable {
 
     void setDVMetaCache(DVMetaCache cache);
 
+    void setFileFormatMetadataCache(FileReadCache cache);
+
+    @Nullable
+    FileReadCache fileFormatMetadataCache();
+
+    /** Sets the catalog's global index metadata and content caches. */
+    void setGlobalIndexCache(GlobalIndexCache cache);
+
+    @Nullable
+    GlobalIndexCache globalIndexCache();
+
     @Override
     default RowType rowType() {
         return schema().logicalRowType();
@@ -135,6 +148,7 @@ public interface FileStoreTable extends DataTable {
     CatalogEnvironment catalogEnvironment();
 
     /** Returns the catalog identifier, falling back to the table location. */
+    @Override
     default Identifier identifier() {
         Identifier identifier = catalogEnvironment().identifier();
         return identifier == null

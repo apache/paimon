@@ -27,9 +27,10 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.tests.commit_utils import python_message, python_messages
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.schema.data_types import DataField, AtomicType
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 
 
 class ChangelogProducerTest(unittest.TestCase):
@@ -38,7 +39,7 @@ class ChangelogProducerTest(unittest.TestCase):
     def setUpClass(cls):
         cls.tempdir = tempfile.mkdtemp()
         cls.warehouse = os.path.join(cls.tempdir, 'warehouse')
-        cls.catalog = CatalogFactory.create({'warehouse': cls.warehouse})
+        cls.catalog = CatalogFactory.create({'warehouse': cls.warehouse, 'native.enabled': False})
         cls.catalog.create_database('default', True)
         cls.pk_schema = pa.schema([
             pa.field('user_id', pa.int32(), nullable=False),
@@ -75,7 +76,7 @@ class ChangelogProducerTest(unittest.TestCase):
 
         msg2 = CommitMessage(partition=('p1',), bucket=0, new_files=['fake'])
         self.assertFalse(msg2.is_empty())
-        self.assertEqual(msg2.changelog_files, [])
+        self.assertEqual(python_message(msg2).changelog_files, [])
 
     def test_full_compaction_and_lookup_no_changelog_from_writer(self):
         """FULL_COMPACTION and LOOKUP rely on dedicated compaction for changelog,
@@ -201,7 +202,7 @@ class ChangelogProducerTest(unittest.TestCase):
             writer.write_arrow(self._sample_data())
             messages = writer.prepare_commit()
             self.assertTrue(messages)
-            self.assertTrue(all(not message.changelog_files for message in messages))
+            self.assertTrue(all(not message.changelog_files for message in python_messages(messages)))
             commit.commit(messages)
         finally:
             writer.close()
@@ -235,7 +236,7 @@ class ChangelogProducerTest(unittest.TestCase):
         try:
             writer.write_arrow(self._sample_data())
             messages = writer.prepare_commit()
-            self.assertTrue(any(message.changelog_files for message in messages))
+            self.assertTrue(any(message.changelog_files for message in python_messages(messages)))
             overwrite_commit.commit(messages)
         finally:
             writer.close()
@@ -257,7 +258,7 @@ class ChangelogProducerTest(unittest.TestCase):
         table_write.write_arrow(self._sample_data())
         table_commit.commit(table_write.prepare_commit())
 
-        from pypaimon.snapshot.snapshot_manager import SnapshotManager
+        from pypaimon.execution.python.snapshot_manager import SnapshotManager
         snapshot_manager = SnapshotManager(table.file_io, table.table_path)
         snapshot = snapshot_manager.get_latest_snapshot()
 
@@ -303,7 +304,7 @@ class ChangelogProducerTest(unittest.TestCase):
         table_write2.close()
         table_commit2.close()
 
-        from pypaimon.snapshot.snapshot_manager import SnapshotManager
+        from pypaimon.execution.python.snapshot_manager import SnapshotManager
         snapshot_manager = SnapshotManager(table.file_io, table.table_path)
         snapshot = snapshot_manager.get_latest_snapshot()
         self.assertEqual(snapshot.id, 2)
@@ -337,7 +338,7 @@ class ChangelogProducerTest(unittest.TestCase):
         table_write.close()
         table_commit.close()
 
-    @pytest.mark.python_write
+    @pytest.mark.python_only
     def test_failed_changelog_write_leaves_nothing_to_commit(self):
         """A data file and its changelog are committed together or not at all.
 

@@ -27,24 +27,28 @@ from typing import Any, Dict, List, Optional
 
 import pyarrow as pa
 
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.ray.data_evolution_merge_into import (
     _normalize_source,
     _reraise_inner,
     _require_ray_join,
 )
 from pypaimon.ray.data_evolution_merge_join import distributed_update_apply
-from pypaimon.write.merge_transform import build_update_schema
+from pypaimon.execution.common.merge_arrow import build_update_schema
 from pypaimon.ray.partitioning import (
     _estimate_dataset_num_rows,
     _estimate_dataset_size_bytes,
 )
 from pypaimon.schema.data_types import is_blob_file_field
+from pypaimon.table.table import Table
+from pypaimon.execution.common.row_id import normalize_arrow_row_ids
 
 __all__ = ["update_by_row_id"]
 
 
-def _blob_col_names(table: "FileStoreTable") -> set:
-    return {f.name for f in table.table_schema.fields
+def _blob_col_names(table: Table) -> set:
+    return {f.name for f in table.fields
             if is_blob_file_field(f)}
 
 
@@ -72,7 +76,7 @@ def update_by_row_id(
     Returns ``{"num_updated": <rows>}``.
     """
     from pypaimon.catalog.catalog_factory import CatalogFactory
-    from pypaimon.schema.data_types import PyarrowFieldParser
+    from pypaimon.common.read_projection import table_arrow_schema
     from pypaimon.table.special_fields import SpecialFields
 
     _require_ray_join()
@@ -80,10 +84,10 @@ def update_by_row_id(
         raise ValueError("update_cols must be non-empty.")
     update_cols = list(dict.fromkeys(update_cols))  # de-dup, keep order
     table = CatalogFactory.create(catalog_options).get_table(target)
-    if not table.options.data_evolution_enabled():
+    if not table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
         raise ValueError(
             f"update_by_row_id requires 'data-evolution.enabled'='true' on '{target}'.")
-    if not table.options.row_tracking_enabled():
+    if not table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
         raise ValueError(
             f"update_by_row_id requires 'row-tracking.enabled'='true' on '{target}'.")
 
@@ -109,7 +113,7 @@ def update_by_row_id(
         raise ValueError(
             "update_by_row_id does not accept a table-name source; pass a ray.data."
             f"Dataset / pyarrow.Table / pandas.DataFrame carrying the target {rid}.")
-    source_ds = _normalize_source(source, catalog_options)
+    source_ds = _normalize_source(source)
     estimated_size_bytes = None
     estimated_num_rows = None
     data_context = None
@@ -125,17 +129,22 @@ def update_by_row_id(
 
     # Cast to the on-disk schema (int64 _ROW_ID + target column types) so the writer
     # gets exactly the target types regardless of the source's arrow types.
-    target_pa = PyarrowFieldParser.from_paimon_schema(table.table_schema.fields)
+    target_pa = table_arrow_schema(table)
     update_schema = build_update_schema(target_pa, update_cols, rid)
 
     def _project_cast(batch: pa.Table) -> pa.Table:
-        return batch.select([rid] + update_cols).cast(update_schema)
+        if not batch.num_rows:
+            return update_schema.empty_table()
+        # Validate identity before casting the payload. Arrow accepts "1" and True as 1.
+        ids = normalize_arrow_row_ids(batch.column(rid))
+        projected = batch.select([rid] + update_cols).set_column(0, update_schema.field(0), ids)
+        return cast_arrow(projected, update_schema)
 
     update_ds = source_ds.map_batches(_project_cast, batch_format="pyarrow")
 
-    base = table.snapshot_manager().get_latest_snapshot()
+    base = table.latest_snapshot()
     if base is None or (base.total_record_count == 0
-                        and not table.options.deletion_vectors_enabled()):
+                        and not table.options.get(CoreOptions.DELETION_VECTORS_ENABLED)):
         # Every source row id is foreign; don't silently no-op non-empty input.
         if update_ds.limit(1).count() > 0:
             raise ValueError(
@@ -143,7 +152,7 @@ def update_by_row_id(
         return {"num_updated": 0}
     try:
         msgs, num_updated, _ = distributed_update_apply(
-            update_ds, table, update_cols,
+            update_ds, table, update_schema,
             num_partitions=num_partitions,
             ray_remote_args=ray_remote_args,
             base_snapshot_id=base.id,

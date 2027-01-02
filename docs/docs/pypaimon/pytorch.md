@@ -27,14 +27,11 @@ under the License.
 
 ## Read
 
-This requires `torch` to be installed.
+Install [PyPaimon with the PyTorch extra](./installation#optional-dependencies).
 
-For multi-worker loading, set `multiprocessing_context="spawn"` and create and
-iterate the DataLoader inside an `if __name__ == "__main__":` guarded entry
-point. Native row iteration uses multithreaded Polars; forking after a read can
-inherit locked worker state and hang. See the
-[Polars multiprocessing guide](https://docs.pola.rs/user-guide/misc/multiprocessing/).
-Define custom transforms and collators at module scope so workers can import them.
+For multi-worker loading, use `multiprocessing_context="spawn"`. Create and
+iterate the DataLoader inside an `if __name__ == "__main__":` guard. Define
+custom transforms and collators at module scope so workers can import them.
 
 You can read all the data into a `torch.utils.data.Dataset` or `torch.utils.data.IterableDataset`:
 
@@ -71,11 +68,19 @@ positions, including sampling with replacement. For example, `[2, 0, 2]`
 returns `[dataset[2], dataset[0], dataset[2]]`. DataLoader uses this batch
 interface for sampler output. Empty input returns an empty list; out-of-range
 positions raise `IndexError`. These indices are Dataset positions, not Paimon
-`_ROW_ID` values. To fetch an ordered batch of Paimon row IDs directly, use
-[`MultimodalTable.take_batch`](./multimodal-reading#row-ids).
+`_ROW_ID` values. For repeated reads by row ID, see
+[Sampling by Paimon row ID](#sampling-by-paimon-row-id).
 
 **`prefetch_concurrency`** (default: 1): In streaming row mode, controls
 reader threads per DataLoader worker. It has no effect in non-streaming mode.
+
+For map-style image batches, use
+`table_read.to_torch(splits, streaming=False, blob_parallelism=8)`
+to allow up to eight concurrent BLOB range reads per split, subject to the
+reader's total concurrency budget. This controls payload I/O within a batch.
+It does not change the sampler, DataLoader workers, or streaming prefetch.
+Use `1` for serial reads within each split, for example with a throttled HTTP
+origin. When the dataset materializes at construction, the setting applies then.
 
 ### Named nested projections
 
@@ -94,11 +99,15 @@ sample = dataset[0]
 samples = dataset.__getitems__([2, 0, 2])
 ```
 
-Each sample uses the specified aliases in projection order. These requests
-materialize their Arrow result in memory when the dataset is constructed,
-including on Data Evolution tables. Indexing preserves the requested order
-and duplicate indices. Values and supported reads follow `to_arrow`, including
-its table, format, and authorization restrictions.
+Each sample uses the specified aliases in projection order. Indexing preserves
+the requested order and duplicate indices. Values and supported reads follow
+`to_arrow`, including its table, format, and authorization restrictions.
+
+With row tracking enabled, the native reader loads rows on demand on both
+ordinary append and Data Evolution tables. The Python reader supports lazy
+lookup on Data Evolution tables. Filters may require scanning the matching IDs
+during construction. If row ID lookup is unavailable, the dataset loads the
+Arrow result into memory during construction.
 
 Map-style row datasets also support the existing float32 `variant_get` and
 `try_variant_get` projections, including mixtures with ordinary columns and
@@ -115,13 +124,69 @@ sample = dataset[0]
 samples = dataset.__getitems__([2, 0, 2])
 ```
 
-VARIANT extractions require a compatible Native reader. These requests
-materialize through `to_arrow` when the dataset is constructed, including on
-Data Evolution tables; they do not use lazy row-ID reads. Aliases, output order,
-repeated sources, extracted values and nulls follow the same Arrow request.
-`variant_get` cast errors propagate during construction, while `try_variant_get`
-returns null for failed casts. Initialization retains the Arrow result in memory.
+Aliases, output order, repeated sources and extracted values follow `to_arrow`.
+A failed `variant_get` cast raises an error when the dataset loads the data.
+`try_variant_get` returns null for failed casts.
 Batch formats (`"pyarrow"` and `"torch"`) still require `streaming=True`.
+
+### Sampling by Paimon row ID
+
+If a sampler already has Paimon `_ROW_ID` values from the same snapshot,
+reuse the Dataset's split plan across requests. For example, if the
+Dataset contains rows 7 and 12 in that order, their positions are 0 and 1.
+
+```python
+dataset = table_read.to_torch(splits, streaming=False)
+rows = dataset.get_by_row_ids([12, 7, 12])
+```
+
+The result is a list of projected row dictionaries in request order,
+including repeats. Empty input returns `[]`. An ID outside the selected
+ranges raises `KeyError` before reading the batch. Negative IDs do not
+count backwards from the end.
+
+This method requires a lazy dataset with row tracking and disjoint row ID
+ranges. Ordinary append tables require native execution for lazy lookup. Materialized datasets, limits, row filters,
+deletion vectors and authorization wrappers raise `ValueError`.
+For an Arrow table or an explicit snapshot or tag, use
+[`MultimodalTable.take_batch`](./multimodal-reading#row-ids).
+
+### Reusing BLOB descriptors for repeated sampling
+
+A map-style Dataset normally looks up the requested rows on demand. If you
+sample the same snapshot over many batches, you can trade extra startup time
+and memory for fewer metadata and scalar reads.
+
+```python
+dataset = table_read.to_torch(
+    splits, cache_blob_descriptors=True, descriptor_cache_max_bytes=32 * 1024 * 1024
+)
+try:
+    rows = dataset.__getitems__([2, 0, 2])
+finally:
+    dataset.close()
+```
+
+The dataset caches the projected scalar columns and BLOB locations at
+construction and reads payloads on demand. Row ID lookups still use the
+regular snapshot reader.
+
+This option requires unfiltered Data Evolution splits with disjoint row IDs,
+one managed BLOB column and optional scalar columns.
+It rejects deletions, query authorization, limits and streaming reads.
+The default cache budget is 64 MiB. Exceeding the budget raises `MemoryError`
+during construction. The limit counts Arrow data and encoded paths, excluding
+temporary buffers and Python object overhead. Each spawned worker may hold
+its own copy. For short jobs or large snapshots, keep the default on-demand
+behavior.
+
+To reuse the same Arrow buffers across spawned DataLoader workers, call
+`dataset.share_memory_()` **before** creating workers. This requires
+`cache_blob_descriptors=True` and moves the compact metadata to a shared
+CPU tensor using Arrow IPC. Allow room for both buffers during the move.
+Each worker keeps its own file handles and fetches its own payloads.
+Sharing applies to PyTorch multiprocessing. A separate, ordinary pickle
+round trip restores a readable Dataset but may copy the tensor.
 
 ### Distributed Sharding
 
@@ -172,6 +237,37 @@ DataLoader through an `if __name__ == "__main__":` guarded entry point.
 A rank may receive fewer rows because splits have different sizes; `join()`
 keeps DDP collectives aligned while preserving every row without duplication.
 A limit that may truncate the input is rejected when multiple ranks are active.
+
+### Incomplete batches with multiple workers
+
+With `streaming=True` and the default `batch_format="row"`, each worker
+batches the rows from its own splits. PyTorch applies
+[`drop_last=True`](https://docs.pytorch.org/docs/stable/data.html#loading-batched-and-non-batched-data)
+to each worker's incomplete batch. A training loop can receive **zero batches**
+even when the total row count exceeds the batch size.
+
+For example, suppose two workers read 6 and 4 rows after filtering.
+With `batch_size=8`, neither worker can form a full batch.
+
+| Dataset | `num_workers` | Batch sizes with `drop_last=False` | Batch sizes with `drop_last=True` |
+| --- | --- | --- | --- |
+| Streaming | 2 | 6 and 4 | No batches |
+| Streaming | 0 | 8 and 2 | 8 |
+| Map-style | 2 | 8 and 2 | 8 |
+
+Before training, check batch sizes with the same splits and worker count.
+For a dataset that includes `user_id`, run this inside the guarded entry point.
+
+```python
+loader = DataLoader(dataset, batch_size=8, num_workers=2, drop_last=False,
+                    multiprocessing_context="spawn")
+for batch in loader:
+    print(len(batch["user_id"]))
+```
+
+Keep `drop_last=False` to retain all rows. If training requires full batches,
+reduce the batch size or worker count, or use `streaming=False` so the
+DataLoader groups indices into batches before assigning them to workers.
 
 ### Batch Streaming
 
@@ -550,26 +646,6 @@ loader; the sampler's state does not itself contain the epoch. Cross-rank
 checkpoint publication, gradient-accumulation boundaries, scheduler/scaler state
 and deterministic model execution remain the trainer's responsibility.
 
-## File Format Metadata Cache
-
-Reusable PyArrow Dataset metadata is cached across reads. Configure its estimated
-size limit in the catalog options:
-
-```python
-catalog = CatalogFactory.create({
-    "warehouse": "file:///path/to/warehouse",
-    "file-format.metadata-cache.max-size": "50 mb",
-})
-table = catalog.get_table("database.table")
-read_builder = table.new_read_builder()
-```
-
-The default limit is 50 MB; set it to `0 b` to disable and clear the cache. The
-cache is local to each process and benefits workers reused with
-`DataLoader(..., persistent_workers=True)`. The cache uses a conservative
-per-entry memory estimate and an internal entry-count safeguard; actual native
-PyArrow memory may still be higher. The cache assumes immutable Paimon data files.
-
 ## Shuffle
 
 PyPaimon supports streaming shuffle for PyTorch `IterableDataset`. The shuffle
@@ -583,13 +659,9 @@ pipeline can be composed of three layers:
 3. **Buffer shuffle**: apply a reservoir-style row shuffle buffer before rows
    are yielded to PyTorch.
 
-Chunk shuffle is a scan planning feature for append tables, including
-Data Evolution append tables. For Data Evolution tables, chunk shuffle keeps
-row-id-aligned data files and sidecar files together while slicing by row-id
-range. Chunk shuffle should be used with file formats that **support random
-access**. Currently, the random-access file formats are Vortex, Row, and
-Blob. Primary-key tables and deletion-vector scans are not supported by
-`with_chunk_shuffle`.
+Chunk shuffle works on ordinary append tables and Data Evolution append
+tables. For Data Evolution, columns stay aligned by row ID within each
+chunk. Primary-key tables do not support chunk shuffle.
 
 The second and third layers are Dataset features. They work on the splits you
 pass to `to_torch`, so they can be used with either normal splits or

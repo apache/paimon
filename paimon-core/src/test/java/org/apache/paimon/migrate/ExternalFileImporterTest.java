@@ -19,12 +19,17 @@
 package org.apache.paimon.migrate;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.FileStatus;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaUtils;
@@ -35,8 +40,10 @@ import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.StringUtils;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -46,6 +53,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -315,12 +323,86 @@ class ExternalFileImporterTest {
                 .hasMessageContaining("row tracking");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"truncate(16)", "full", "counts"})
+    void testFilterFileWithPartialRowGroupStats(String statsMode) throws Exception {
+        RowType rowType =
+                RowType.builder()
+                        .field("id", DataTypes.INT())
+                        .field("category", DataTypes.STRING())
+                        .build();
+        // start a new row group every 3 rows
+        Map<String, String> writeOptions = new HashMap<>();
+        writeOptions.put("parquet.block.size", "1");
+        writeOptions.put("parquet.page.size.row.check.min", "3");
+        FileStoreTable producer =
+                createTable("parquet", rowType, Collections.emptyList(), writeOptions);
+        // Parquet drops the statistics of the second row group, as its max is over 4096 bytes.
+        externalFile(
+                producer,
+                "data.parquet",
+                GenericRow.of(1, fromString("app-west")),
+                GenericRow.of(2, fromString("app-west")),
+                GenericRow.of(3, fromString("app-west")),
+                GenericRow.of(4, fromString("app-east")),
+                GenericRow.of(5, fromString("bpp-" + StringUtils.repeat("x", 5000))),
+                GenericRow.of(6, null));
+
+        FileStoreTable table =
+                createTable(
+                        "parquet",
+                        rowType,
+                        Collections.emptyList(),
+                        Collections.singletonMap("metadata.stats-mode", statsMode));
+        assertThat(ExternalFileImporter.importFiles(table, source.toString(), "")).isEqualTo(1);
+
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+        BinaryString west = fromString("app-west");
+        BinaryString east = fromString("app-east");
+        assertThat(readIds(table, builder.equal(1, east))).containsExactly(4);
+        assertThat(readIds(table, builder.notEqual(1, west))).containsExactly(4, 5);
+        assertThat(readIds(table, builder.in(1, Arrays.asList(east, fromString("z")))))
+                .containsExactly(4);
+        assertThat(readIds(table, builder.notIn(1, Arrays.asList(west, fromString("z")))))
+                .containsExactly(4, 5);
+        assertThat(readIds(table, builder.lessThan(1, west))).containsExactly(4);
+        assertThat(readIds(table, builder.greaterThan(1, west))).containsExactly(5);
+        assertThat(readIds(table, builder.startsWith(1, fromString("bpp")))).containsExactly(5);
+        assertThat(readIds(table, builder.endsWith(1, fromString("east")))).containsExactly(4);
+        assertThat(readIds(table, builder.contains(1, fromString("-eas")))).containsExactly(4);
+        assertThat(readIds(table, builder.startsWith(1, fromString("app-w")).negate().get()))
+                .containsExactly(4, 5);
+        assertThat(readIds(table, builder.isNull(1))).containsExactly(6);
+        assertThat(readIds(table, builder.isNotNull(1))).containsExactly(1, 2, 3, 4, 5);
+
+        // id has statistics in both row groups, category does not
+        DataFileMeta meta = splits(table).get(0).dataFiles().get(0);
+        assertThat(meta.valueStatsCols()).containsExactly("id");
+    }
+
+    private List<Integer> readIds(FileStoreTable table, Predicate filter) throws Exception {
+        ReadBuilder readBuilder = table.newReadBuilder().withFilter(filter);
+        List<Integer> ids = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                readBuilder
+                        .newRead()
+                        .executeFilter()
+                        .createReader(readBuilder.newScan().plan().splits())) {
+            reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+        }
+        return ids;
+    }
+
     private Path externalFile(String format, String name, int... ids) throws Exception {
-        FileStoreTable producer = createTable(format, Collections.emptyMap());
         GenericRow[] rows =
                 Arrays.stream(ids)
                         .mapToObj(id -> GenericRow.of(id, fromString("source"), 0))
                         .toArray(GenericRow[]::new);
+        return externalFile(createTable(format, Collections.emptyMap()), name, rows);
+    }
+
+    private Path externalFile(FileStoreTable producer, String name, GenericRow... rows)
+            throws Exception {
         write(producer, rows);
         DataSplit split = splits(producer).get(0);
         DataFileMeta meta = split.dataFiles().get(0);
@@ -344,23 +426,32 @@ class ExternalFileImporterTest {
 
     private FileStoreTable createTable(String format, Map<String, String> overrides)
             throws Exception {
-        Path tablePath = new Path(tempDir.resolve("table-" + System.nanoTime()).toUri());
-        Map<String, String> options = new HashMap<>();
-        options.put(CoreOptions.BUCKET.key(), "-1");
-        options.put(CoreOptions.FILE_FORMAT.key(), format);
-        options.putAll(overrides);
         RowType rowType =
                 RowType.builder()
                         .field("id", DataTypes.INT())
                         .field("dt", DataTypes.STRING())
                         .field("hour", DataTypes.INT())
                         .build();
+        return createTable(format, rowType, Arrays.asList("dt", "hour"), overrides);
+    }
+
+    private FileStoreTable createTable(
+            String format,
+            RowType rowType,
+            List<String> partitionKeys,
+            Map<String, String> overrides)
+            throws Exception {
+        Path tablePath = new Path(tempDir.resolve("table-" + System.nanoTime()).toUri());
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.BUCKET.key(), "-1");
+        options.put(CoreOptions.FILE_FORMAT.key(), format);
+        options.putAll(overrides);
         TableSchema schema =
                 SchemaUtils.forceCommit(
                         new FileSystemSchemaManager(fileIO, tablePath),
                         new Schema(
                                 rowType.getFields(),
-                                Arrays.asList("dt", "hour"),
+                                partitionKeys,
                                 Collections.emptyList(),
                                 options,
                                 ""));

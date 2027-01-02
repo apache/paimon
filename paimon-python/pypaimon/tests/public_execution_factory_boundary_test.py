@@ -25,28 +25,26 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.source.batch_vector_search_builder import BatchVectorSearchBuilderImpl
-from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
-from pypaimon.table.source.vector_search_builder import VectorSearchBuilderImpl
+from pypaimon.execution.common.search_builders import BatchVectorSearchBuilderImpl
+from pypaimon.execution.common.search_builders import FullTextSearchBuilderImpl
+from pypaimon.execution.native.rust_table import RustTable
+from pypaimon.execution.common.search_builders import VectorSearchBuilderImpl
 
 
-def _search_table(path, native):
+def _search_table(path):
     catalog = CatalogFactory.create({'warehouse': str(path)})
     catalog.create_database('default', True)
     catalog.create_table('default.search', Schema.from_pyarrow_schema(
         pa.schema([('embedding', pa.list_(pa.float32())), ('body', pa.string())]),
-        options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-                 'read.native.enabled': str(native).lower()}), False)
+        options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}), False)
     return catalog.get_table('default.search')
 
 
 @pytest.mark.parametrize('kind', ['vector', 'batch-vector', 'full-text'])
 @pytest.mark.parametrize('phase', ['scan', 'read'])
-@pytest.mark.parametrize('native', [False, True])
-def test_search_factories_keep_captured_configuration(tmp_path, kind, phase, native):
-    from pypaimon.table.source.search_dispatch import python_search_reader
-
-    table = _search_table(tmp_path, native)
+def test_search_factories_keep_captured_configuration(tmp_path, kind, phase):
+    table = _search_table(tmp_path)
+    native = isinstance(table, RustTable)
     query = [1.0, 2.0]
     if kind == 'vector':
         builder = (VectorSearchBuilderImpl(table).with_vector_column('embedding')
@@ -59,14 +57,22 @@ def test_search_factories_keep_captured_configuration(tmp_path, kind, phase, nat
     family = 'full_text' if kind == 'full-text' else 'vector'
     python_name = ('new_batch_vector_read' if kind == 'batch-vector' and phase == 'read'
                    else 'new_' + family + '_' + phase)
-    native_name = 'native_' + family + '_' + phase
-    python_execution, native_execution = Mock(), Mock()
-    with patch('pypaimon.execution.python.read.search.factories.' + python_name,
-               return_value=python_execution) as python_factory, \
+    native_name = python_name
+    from copy import copy
+    from pypaimon.execution.python.read.search import factories
+    copies = []
+
+    def capture(value):
+        copied = copy(value)
+        if value is builder:
+            copies.append(copied)
+        return copied
+
+    native_execution = Mock()
+    with patch.object(factories, python_name, wraps=getattr(factories, python_name)) as python_factory, \
+            patch.object(factories, 'copy', side_effect=capture), \
             patch('pypaimon.execution.native.read.native_search_plan.' + native_name,
-                  return_value=native_execution) as native_factory, \
-            patch('pypaimon.execution.native.read.native_vector_search._filesystem_vector_search_supported',
-                  return_value=False):
+                  return_value=native_execution) as native_factory:
         if phase == 'scan':
             selected = (builder.new_full_text_scan() if kind == 'full-text'
                         else builder.new_vector_search_scan())
@@ -85,13 +91,14 @@ def test_search_factories_keep_captured_configuration(tmp_path, kind, phase, nat
         else:
             query[0] = 99.0
             builder.with_option('ivf.nprobe', '9')
-        if phase == 'scan':
-            native_execution.available.return_value = False
-            assert selected.scan() is python_execution.scan.return_value
+        if native:
+            assert selected is native_execution
         else:
-            assert python_search_reader(selected) is python_execution
-        python_factory.assert_called_once()
-    captured = python_factory.call_args[0][0]
+            python_factory.assert_called_once()
+    if native:
+        # The native factory captures its own configuration before returning.
+        return
+    captured, = copies
     assert captured is not builder and captured._limit == 2
     if kind == 'full-text':
         assert captured._query == 'term'
@@ -101,7 +108,7 @@ def test_search_factories_keep_captured_configuration(tmp_path, kind, phase, nat
             assert (captured._query_vector if kind == 'vector' else captured._query_vectors[0]) == [1.0, 2.0]
 
 
-def test_native_search_factories_do_not_import_python_execution(tmp_path):
+def test_search_factories_do_not_import_python_execution(tmp_path):
     source = r"""
 import importlib.abc
 import sys
@@ -115,33 +122,31 @@ class RejectPythonExecution(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, RejectPythonExecution())
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.source.vector_search_builder import VectorSearchBuilderImpl
-from pypaimon.table.source.batch_vector_search_builder import BatchVectorSearchBuilderImpl
-from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
+from pypaimon.execution.common.search_builders import VectorSearchBuilderImpl
+from pypaimon.execution.common.search_builders import BatchVectorSearchBuilderImpl
+from pypaimon.execution.common.search_builders import FullTextSearchBuilderImpl
 from pypaimon.execution.native.read import native_search_plan
+from pypaimon.execution.native.rust_table import RustTable
 
-catalog = CatalogFactory.create({'warehouse': sys.argv[1]})
+catalog = CatalogFactory.create({'warehouse': sys.argv[1], 'native.enabled': True})
 catalog.create_database('default', True)
 catalog.create_table('default.search', Schema.from_pyarrow_schema(
     pa.schema([('embedding', pa.list_(pa.float32())), ('body', pa.string())]),
-    options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-             'read.native.enabled': 'true'}), False)
+    options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}), False)
 table = catalog.get_table('default.search')
+assert isinstance(table, RustTable)
 vector = (VectorSearchBuilderImpl(table).with_vector_column('embedding')
           .with_query_vector([1., 2.]).with_limit(2))
 batch = (BatchVectorSearchBuilderImpl(table).with_vector_column('embedding')
          .with_query_vectors([[1., 2.]]).with_limit(2))
 text = FullTextSearchBuilderImpl(table).with_query('body', 'term').with_limit(2)
 native = Mock()
-native.available.return_value = True
 expected = object()
 for name in ['scan', 'read_plan', 'read_batch_plan']:
     getattr(native, name).return_value = expected
 constructors = {name: Mock(return_value=native) for name in [
-    'native_vector_scan', 'native_vector_read', 'native_full_text_scan', 'native_full_text_read']}
-with patch.multiple(native_search_plan, **constructors), \
-        patch('pypaimon.execution.native.read.native_vector_search._filesystem_vector_search_supported',
-              return_value=False):
+    'new_vector_scan', 'new_vector_read', 'new_batch_vector_read', 'new_full_text_scan', 'new_full_text_read']}
+with patch.multiple(native_search_plan, **constructors):
     operations = [
         lambda: vector.new_vector_search_scan().scan(),
         lambda: vector.new_vector_search_read().read_plan(object()),
@@ -170,6 +175,7 @@ assert not any(name.startswith('pypaimon.execution.python') for name in sys.modu
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.python_only
 @pytest.mark.parametrize('bucket,primary_keys,expected', [
     ('2', ['id', 'p'], 'FixedBucketRowKeyExtractor'),
     ('-1', [], 'UnawareBucketRowKeyExtractor'),
@@ -184,8 +190,7 @@ def test_python_row_key_factory_preserves_per_row_contract(tmp_path, bucket, pri
     arrow_schema = pa.schema([('id', pa.int32()), ('p', pa.string())])
     catalog.create_table('default.keys', Schema.from_pyarrow_schema(
         arrow_schema, primary_keys=primary_keys, partition_keys=['p'], options={
-            'bucket': bucket, 'write.native.enabled': 'true', 'read.native.enabled': 'false',
-            'scan.native-plan.enabled': 'false', 'commit.native.enabled': 'false'}), False)
+            'bucket': bucket}), False)
     table = catalog.get_table('default.keys')
     rows = pa.record_batch([pa.array([1, 2], pa.int32()), pa.array(['a', 'a'])], schema=arrow_schema)
     with patch('pypaimon.execution.native.runtime.native_runtime_available',
@@ -200,29 +205,13 @@ def test_python_row_key_factory_preserves_per_row_contract(tmp_path, bucket, pri
         assert buckets == [-2 if bucket == '-2' else 0] * 2
 
 
-def test_shared_merge_condition_helpers_do_not_load_execution():
-    if sys.version_info < (3, 10):
-        pytest.skip('Python MERGE conditions require Python 3.10')
+def test_python_merge_condition_filters_preserve_schema():
     pytest.importorskip('datafusion')
-    source = r'''
-import importlib.abc
-import sys
-import pyarrow as pa
+    import pyarrow as pa
+    from pypaimon.execution.python.write.merge_condition import apply_condition, filter_batch, rewrite_condition
 
-class RejectExecution(importlib.abc.MetaPathFinder):
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname.startswith(('pypaimon.execution', 'pypaimon_rust')):
-            raise AssertionError('Shared condition helper selected execution: ' + fullname)
-
-sys.meta_path.insert(0, RejectExecution())
-from pypaimon.ray.merge_condition import apply_condition, filter_batch, rewrite_condition
-rows = pa.table({'s.id': pa.chunked_array([[1, 2], [3]]), 't.id': [2, 1, 2]})
-assert filter_batch(rows, 's.id > t.id').column('s.id').to_pylist() == [2, 3]
-schema = pa.schema([('s.id', pa.int64())])
-empty = apply_condition(rows, rewrite_condition('s.id < 0'), schema)
-assert empty.num_rows == 0 and empty.schema == schema
-assert not any(name.startswith(('pypaimon.execution', 'pypaimon_rust')) for name in sys.modules)
-'''
-    result = subprocess.run([sys.executable, '-c', source], stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
-    assert result.returncode == 0, result.stdout + result.stderr
+    rows = pa.table({'s.id': pa.chunked_array([[1, 2], [3]]), 't.id': [2, 1, 2]})
+    assert filter_batch(rows, 's.id > t.id').column('s.id').to_pylist() == [2, 3]
+    schema = pa.schema([('s.id', pa.int64())])
+    empty = apply_condition(rows, rewrite_condition('s.id < 0'), schema)
+    assert empty.num_rows == 0 and empty.schema == schema

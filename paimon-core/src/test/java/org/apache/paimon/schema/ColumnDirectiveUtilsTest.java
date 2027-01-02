@@ -60,6 +60,68 @@ public class ColumnDirectiveUtilsTest {
     }
 
     @Test
+    public void testDecimalFieldDirective() {
+        Schema schema =
+                Schema.newBuilder()
+                        .column(
+                                "amount",
+                                DataTypes.STRING().notNull(),
+                                " __DECIMAL_FIELD; 76, 38 ; price; in USD ",
+                                "12.30")
+                        .column("tiny", DataTypes.STRING(), "__DECIMAL_FIELD;76,76")
+                        .column("units", DataTypes.STRING(), "__DECIMAL_FIELD;39,0; ")
+                        .column("note", DataTypes.STRING(), "ordinary comment")
+                        .build();
+        Schema converted = ColumnDirectiveUtils.applyDirectives(schema);
+        DataField amount = converted.fields().get(0);
+        assertThat(amount.type()).isEqualTo(DataTypes.DECIMAL(76, 38).notNull());
+        assertThat(amount.description()).isEqualTo("price; in USD");
+        assertThat(amount.defaultValue()).isEqualTo("12.30");
+        assertThat(ColumnDirectiveUtils.columnCommentForSql(amount))
+                .isEqualTo("__DECIMAL_FIELD;76,38; price; in USD");
+        assertThat(converted.fields().get(1).type()).isEqualTo(DataTypes.DECIMAL(76, 76));
+        assertThat(converted.fields().get(1).description()).isNull();
+        assertThat(converted.fields().get(2).type()).isEqualTo(DataTypes.DECIMAL(39, 0));
+        assertThat(converted.fields().get(2).description()).isNull();
+        assertThat(converted.fields().get(3)).isEqualTo(schema.fields().get(3));
+        assertThat(converted.options()).isEmpty();
+        assertThat(ColumnDirectiveUtils.applyDirectives(converted)).isSameAs(converted);
+    }
+
+    @Test
+    public void testInvalidDecimalFieldDirective() {
+        for (String directive :
+                new String[] {
+                    "__DECIMAL_UNKNOWN;76,38",
+                    "__DECIMAL_FIELD",
+                    "__DECIMAL_FIELD;76",
+                    "__DECIMAL_FIELD;76,",
+                    "__DECIMAL_FIELD;76,0,1",
+                    "__DECIMAL_FIELD;p,s",
+                    "__DECIMAL_FIELD;38,0",
+                    "__DECIMAL_FIELD;77,38",
+                    "__DECIMAL_FIELD;76,-1",
+                    "__DECIMAL_FIELD;39,40"
+                }) {
+            assertThatThrownBy(() -> ColumnDirectiveUtils.parseAddColumnComment(directive))
+                    .as(directive)
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        for (DataType source :
+                new DataType[] {DataTypes.INT(), DataTypes.VARCHAR(10), DataTypes.DECIMAL(38, 2)}) {
+            assertThatThrownBy(
+                            () ->
+                                    ColumnDirectiveUtils.applyAddColumnDirective(
+                                            "__DECIMAL_FIELD;76,38",
+                                            "amount",
+                                            source,
+                                            Collections.emptyMap()))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("must be of STRING type");
+        }
+    }
+
+    @Test
     public void testVideoFrameFieldDirective() {
         for (DataType type :
                 new DataType[] {DataTypes.BYTES(), DataTypes.BINARY(8), DataTypes.BLOB()}) {

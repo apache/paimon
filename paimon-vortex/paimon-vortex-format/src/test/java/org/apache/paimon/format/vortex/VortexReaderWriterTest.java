@@ -68,6 +68,7 @@ import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Test read write for Vortex file format. */
@@ -97,7 +98,8 @@ public class VortexReaderWriterTest {
 
         InternalRowSerializer internalRowSerializer = new InternalRowSerializer(rowType);
         // Read data and check
-        FormatReaderFactory readerFactory = format.createReaderFactory(rowType, rowType, null);
+        FormatReaderFactory readerFactory =
+                format.createReaderFactory(() -> rowType, rowType, null);
         try (RecordReader<InternalRow> reader =
                         readerFactory.createReader(
                                 new FormatReaderContext(
@@ -123,8 +125,31 @@ public class VortexReaderWriterTest {
     }
 
     @Test
-    public void testScanWithZeroLimitAndOpenEndedRange(@TempDir java.nio.file.Path tempDir)
-            throws Exception {
+    public void testPartitionOwnership(@TempDir java.nio.file.Path tempDir) throws Exception {
+        Path path = writeScanFile(tempDir);
+        try (RootAllocator allocator = new RootAllocator();
+                DataSource source =
+                        DataSource.open(
+                                VortexSessions.shared(), path.toString(), Collections.emptyMap());
+                Scan scan = source.scan(ImmutableScanOptions.builder().build());
+                Partition partition = scan.next()) {
+            scan.close();
+            source.close();
+            assertThrows(IllegalStateException.class, scan::hasNext);
+            assertThrows(IllegalStateException.class, source::rowCount);
+
+            // A returned partition outlives the scan. Only the stream owns it after transfer.
+            try (ArrowBatchStream stream = partition.scanArrow(allocator)) {
+                partition.close();
+                assertThrows(IllegalStateException.class, () -> partition.scanArrow(allocator));
+                try (ArrowBatch batch = stream.next()) {
+                    assertEquals(3, batch.rowCount());
+                }
+            }
+        }
+    }
+
+    private static Path writeScanFile(java.nio.file.Path tempDir) throws Exception {
         RowType rowType = RowType.of(DataTypes.INT());
         VortexFileFormat format =
                 new VortexFileFormatFactory()
@@ -137,7 +162,13 @@ public class VortexReaderWriterTest {
             writer.addElement(GenericRow.of(2));
             writer.addElement(GenericRow.of(3));
         }
+        return path;
+    }
 
+    @Test
+    public void testScanWithZeroLimitAndOpenEndedRange(@TempDir java.nio.file.Path tempDir)
+            throws Exception {
+        Path path = writeScanFile(tempDir);
         try (RootAllocator allocator = new RootAllocator();
                 DataSource source =
                         DataSource.open(
@@ -204,7 +235,7 @@ public class VortexReaderWriterTest {
         RowType projectedRowType = RowType.builder().field("f_string", DataTypes.STRING()).build();
         serializer = new InternalRowSerializer(projectedRowType);
         FormatReaderFactory readerFactory =
-                format.createReaderFactory(fullRowType, projectedRowType, null);
+                format.createReaderFactory(() -> fullRowType, projectedRowType, null);
         try (RecordReader<InternalRow> reader =
                         readerFactory.createReader(
                                 new FormatReaderContext(
@@ -258,7 +289,8 @@ public class VortexReaderWriterTest {
 
         InternalRowSerializer serializer = new InternalRowSerializer(rowType);
         // Read data and check
-        FormatReaderFactory readerFactory = format.createReaderFactory(rowType, rowType, null);
+        FormatReaderFactory readerFactory =
+                format.createReaderFactory(() -> rowType, rowType, null);
         try (RecordReader<InternalRow> reader =
                         readerFactory.createReader(
                                 new FormatReaderContext(
@@ -315,7 +347,8 @@ public class VortexReaderWriterTest {
         assertTrue(fileIO.getFileSize(testFile) > 0);
 
         InternalRowSerializer serializer = new InternalRowSerializer(rowType);
-        FormatReaderFactory readerFactory = format.createReaderFactory(rowType, rowType, null);
+        FormatReaderFactory readerFactory =
+                format.createReaderFactory(() -> rowType, rowType, null);
         try (RecordReader<InternalRow> reader =
                         readerFactory.createReader(
                                 new FormatReaderContext(
@@ -388,7 +421,8 @@ public class VortexReaderWriterTest {
         }
 
         InternalRowSerializer serializer = new InternalRowSerializer(rowType);
-        FormatReaderFactory readerFactory = format.createReaderFactory(rowType, rowType, null);
+        FormatReaderFactory readerFactory =
+                format.createReaderFactory(() -> rowType, rowType, null);
         try (RecordReader<InternalRow> reader =
                         readerFactory.createReader(
                                 new FormatReaderContext(
@@ -448,7 +482,8 @@ public class VortexReaderWriterTest {
         }
 
         InternalRowSerializer serializer = new InternalRowSerializer(rowType);
-        FormatReaderFactory readerFactory = format.createReaderFactory(rowType, rowType, null);
+        FormatReaderFactory readerFactory =
+                format.createReaderFactory(() -> rowType, rowType, null);
         try (RecordReader<InternalRow> reader =
                         readerFactory.createReader(
                                 new FormatReaderContext(
@@ -502,7 +537,7 @@ public class VortexReaderWriterTest {
 
         InternalRowSerializer serializer = new InternalRowSerializer(writerType);
         FormatReaderFactory readerFactory =
-                format.createReaderFactory(writerType, writerType, null);
+                format.createReaderFactory(() -> writerType, writerType, null);
         try (RecordReader<InternalRow> reader =
                         readerFactory.createReader(
                                 new FormatReaderContext(
@@ -547,7 +582,8 @@ public class VortexReaderWriterTest {
 
         // Read with selection: only rows 1 and 3
         RoaringBitmap32 selection = RoaringBitmap32.bitmapOf(1, 3);
-        FormatReaderFactory readerFactory = format.createReaderFactory(rowType, rowType, null);
+        FormatReaderFactory readerFactory =
+                format.createReaderFactory(() -> rowType, rowType, null);
         try (RecordReader<InternalRow> reader =
                         readerFactory.createReader(
                                 new FormatReaderContext(
@@ -606,7 +642,7 @@ public class VortexReaderWriterTest {
         }
 
         FormatReaderFactory readerFactory =
-                format.createReaderFactory(rowType, projectedRowType, null);
+                format.createReaderFactory(() -> rowType, projectedRowType, null);
         try (RecordReader<InternalRow> reader =
                         readerFactory.createReader(
                                 new FormatReaderContext(
@@ -658,7 +694,8 @@ public class VortexReaderWriterTest {
         PredicateBuilder builder = new PredicateBuilder(rowType);
         Predicate predicate = builder.greaterThan(0, 2);
         FormatReaderFactory readerFactory =
-                format.createReaderFactory(rowType, rowType, Collections.singletonList(predicate));
+                format.createReaderFactory(
+                        () -> rowType, rowType, Collections.singletonList(predicate));
         try (RecordReader<InternalRow> reader =
                         readerFactory.createReader(
                                 new FormatReaderContext(
@@ -705,7 +742,8 @@ public class VortexReaderWriterTest {
 
         // Read with selection: rows at indices 2, 5, 8
         RoaringBitmap32 selection = RoaringBitmap32.bitmapOf(2, 5, 8);
-        FormatReaderFactory readerFactory = format.createReaderFactory(rowType, rowType, null);
+        FormatReaderFactory readerFactory =
+                format.createReaderFactory(() -> rowType, rowType, null);
         try (RecordReader<InternalRow> reader =
                 readerFactory.createReader(
                         new FormatReaderContext(
@@ -792,7 +830,8 @@ public class VortexReaderWriterTest {
         }
 
         // Read without selection — positions should be 0, 1, 2, 3, 4
-        FormatReaderFactory readerFactory = format.createReaderFactory(rowType, rowType, null);
+        FormatReaderFactory readerFactory =
+                format.createReaderFactory(() -> rowType, rowType, null);
         try (RecordReader<InternalRow> reader =
                 readerFactory.createReader(
                         new FormatReaderContext(

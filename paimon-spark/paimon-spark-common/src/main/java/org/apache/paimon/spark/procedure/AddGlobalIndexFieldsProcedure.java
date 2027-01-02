@@ -19,7 +19,7 @@
 package org.apache.paimon.spark.procedure;
 
 import org.apache.paimon.partition.PartitionPredicate;
-import org.apache.paimon.spark.globalindex.CentroidBitmapFieldAppender;
+import org.apache.paimon.spark.globalindex.CentroidIndexFieldAppender;
 import org.apache.paimon.spark.utils.SparkProcedureUtils;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.CommitMessage;
@@ -37,13 +37,14 @@ import org.apache.spark.sql.types.StructType;
 
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
 
 import static org.apache.paimon.spark.procedure.CreateGlobalIndexProcedure.parseExtraFields;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.spark.sql.types.DataTypes.StringType;
 
-/** Appends Bitmap filter fields to existing centroid vector indexes. */
+/** Appends scalar index fields to existing centroid vector indexes. */
 public class AddGlobalIndexFieldsProcedure extends BaseProcedure {
 
     private static final ProcedureParameter[] PARAMETERS = {
@@ -76,7 +77,7 @@ public class AddGlobalIndexFieldsProcedure extends BaseProcedure {
 
     @Override
     public String description() {
-        return "Add Bitmap fields to existing centroid vector indexes.";
+        return "Add scalar index fields to existing centroid vector indexes.";
     }
 
     @Override
@@ -102,10 +103,10 @@ public class AddGlobalIndexFieldsProcedure extends BaseProcedure {
                             SparkProcedureUtils.convertPartitionsToPartitionPredicate(
                                     partitions, table, spark());
                     try {
-                        List<DataField> fields =
+                        Map<DataField, String> fields =
                                 parseExtraFields(extraFields, rowType, vectorField);
                         List<CommitMessage> messages =
-                                CentroidBitmapFieldAppender.build(
+                                CentroidIndexFieldAppender.build(
                                         spark(),
                                         table,
                                         indexType,

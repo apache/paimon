@@ -70,6 +70,14 @@ def _result_of(*row_ids):
 
 class GlobalIndexEvaluatorTest(unittest.TestCase):
 
+    def test_integer_index_requires_representable_literals(self):
+        for name, bits in [('TINYINT', 8), ('SMALLINT', 16), ('INT', 32), ('INTEGER', 32), ('BIGINT', 64)]:
+            field = DataField(0, 'v', AtomicType(name))
+            evaluator = GlobalIndexEvaluator([field], lambda field: self.fail('Unsafe index lookup'))
+            for value in (2.5, Decimal('-1.5'), True, 1 << (bits - 1), -(1 << (bits - 1)) - 1):
+                for method in ('in', 'notIn', 'between'):
+                    self.assertIsNone(evaluator.evaluate(Predicate(method, 0, 'v', [1, value])))
+
     def test_decimal_literals_cannot_round_to_an_index_key(self):
         for precision in [10, 38]:
             field = DataField(0, 'amount', AtomicType('DECIMAL(%d,2)' % precision))
@@ -515,6 +523,8 @@ class GlobalIndexEvaluatorTest(unittest.TestCase):
         lock = threading.Lock()
 
         executor = ThreadPoolExecutor(max_workers=4)
+        # All 3 calls must be in flight together, otherwise the barrier times out.
+        barrier = threading.Barrier(3, timeout=10)
 
         class ConcurrencyDetectingReader(GlobalIndexReader):
             def __init__(self, result):
@@ -525,7 +535,7 @@ class GlobalIndexEvaluatorTest(unittest.TestCase):
                     with lock:
                         concurrency[0] += 1
                         max_concurrency[0] = max(max_concurrency[0], concurrency[0])
-                    time.sleep(0.05)
+                    barrier.wait()
                     with lock:
                         concurrency[0] -= 1
                     return self._result
@@ -552,11 +562,12 @@ class GlobalIndexEvaluatorTest(unittest.TestCase):
             ],
         )
 
-        evaluator.evaluate(predicate)
-
-        self.assertGreater(max_concurrency[0], 1)
-        evaluator.close()
-        executor.shutdown(wait=False)
+        try:
+            evaluator.evaluate(predicate)
+            self.assertGreater(max_concurrency[0], 1)
+        finally:
+            evaluator.close()
+            executor.shutdown(wait=False)
 
     def test_mixed_nested_same_field_accessed_concurrently(self):
         fields = _make_fields()
@@ -566,6 +577,8 @@ class GlobalIndexEvaluatorTest(unittest.TestCase):
         lock = threading.Lock()
 
         executor = ThreadPoolExecutor(max_workers=4)
+        # Both calls must be in flight together, otherwise the barrier times out.
+        barrier = threading.Barrier(2, timeout=10)
 
         class ConcurrencyDetectingReader(GlobalIndexReader):
             def __init__(self, result):
@@ -576,7 +589,7 @@ class GlobalIndexEvaluatorTest(unittest.TestCase):
                     with lock:
                         concurrency_a[0] += 1
                         max_concurrency_a[0] = max(max_concurrency_a[0], concurrency_a[0])
-                    time.sleep(0.05)
+                    barrier.wait()
                     with lock:
                         concurrency_a[0] -= 1
                     return self._result
@@ -618,11 +631,12 @@ class GlobalIndexEvaluatorTest(unittest.TestCase):
             ],
         )
 
-        evaluator.evaluate(predicate)
-
-        self.assertGreater(max_concurrency_a[0], 1)
-        evaluator.close()
-        executor.shutdown(wait=False)
+        try:
+            evaluator.evaluate(predicate)
+            self.assertGreater(max_concurrency_a[0], 1)
+        finally:
+            evaluator.close()
+            executor.shutdown(wait=False)
 
     def test_internally_locked_reader_serializes_access(self):
         fields = _make_fields()

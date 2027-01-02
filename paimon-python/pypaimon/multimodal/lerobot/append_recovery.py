@@ -33,7 +33,7 @@ def _identity(snapshot):
 
 
 def _latest(table):
-    return table.snapshot_manager().get_latest_snapshot()
+    return table.latest_snapshot()
 
 
 def _properties(state):
@@ -45,6 +45,9 @@ def _state(snapshot):
     if _APPEND not in props:
         return {}
     state = json.loads(props[_APPEND])
+    # An empty commit prepared against a stale snapshot cannot authorize rollback.
+    if state.pop("snapshot", snapshot.id) != snapshot.id:
+        raise RuntimeError("LeRobot snapshot changed during recovery. Check Dataset IDs before retrying.")
     if state["status"] not in ("pending", "published", "written", "restored") or not state["id"]:
         raise RuntimeError("Invalid LeRobot append state.")
     return state
@@ -59,20 +62,17 @@ def _tag(state):
     return "__paimon_lerobot_" + str(uuid.UUID(state["id"]))
 
 
-def _record(table, properties, expected):
-    from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-    from pypaimon.write.backend_dispatch import python_commit
+def _record(table, state, expected):
+    from pypaimon.multimodal.lerobot.loader import _commit_messages
 
-    # Recheck on every attempt so a retry cannot overwrite a late publication.
-    def check_base(latest):
-        if _identity(latest) != _identity(expected):
-            raise RuntimeError("LeRobot snapshot changed during recovery.")
-        return []
-
-    with closing(table.new_batch_write_builder().new_commit()) as commit:
-        python_commit(commit).file_store_commit._try_commit(
-            commit_kind="APPEND", commit_identifier=BATCH_COMMIT_IDENTIFIER,
-            commit_entries_plan=check_base, allow_empty_commit=True, snapshot_properties=properties)
+    target = table.copy({"snapshot.ignore-empty-commit": "false", "commit.max-retries": "0"})
+    if _identity(_latest(target)) != _identity(expected):
+        raise RuntimeError("LeRobot snapshot changed during recovery.")
+    properties = _properties(dict(state, snapshot=expected.id + 1)) if state else {}
+    with closing(target.new_batch_write_builder().new_commit()) as commit:
+        recorded = _commit_messages(commit, [], snapshot_properties=properties)
+    if recorded != expected.id + 1:
+        raise RuntimeError("LeRobot snapshot changed during recovery.")
 
 
 def _pin(catalog, components, state):
@@ -101,7 +101,7 @@ def begin(catalog, components, ranges):
              "base": {k: _identity(v) for k, v in snapshots.items()}}
     if snapshots["frames"].next_row_id != ranges[-1][4] or snapshots["episodes"].next_row_id != ranges[-1][2]:
         raise RuntimeError("LeRobot components changed during preparation.")
-    _record(components["datasets"], _properties(state), _latest(components["datasets"]))
+    _record(components["datasets"], state, _latest(components["datasets"]))
     _pin(catalog, components, state)
     return state
 
@@ -163,18 +163,22 @@ def _check_rollback(catalog, table, base_id):
             return
 
 
-def restore(catalog, components, current):
+def restore(catalog, components, current, *, before_append=False):
     datasets = components["datasets"]
     state = pending(current)
     if not state:
         raise RuntimeError("Missing pending LeRobot append.")
     # Compete for the same snapshot as a delayed Dataset commit.
     try:
-        _record(datasets, _properties(state), current)
+        _record(datasets, state, current)
     except Exception:
         if pending(_latest(datasets)) == state:
             raise
-        return _check_publication(catalog, components, state)
+        _check_publication(catalog, components, state)
+        if before_append:
+            raise RuntimeError("The previous LeRobot append committed during recovery. "
+                               "Check Dataset IDs before retrying.") from None
+        return []
     # Validate both targets before changing either table. A retry can skip a completed rollback.
     targets = {}
     restored = {"status": "restored", "id": state["id"]}
@@ -208,7 +212,7 @@ def restore(catalog, components, current):
         if _identity(latest) != state["base"][name]:
             raise RuntimeError("LeRobot %s changed during recovery. Retry recovery." % name)
         # Rollback restores the old UUID. Advance it before admitting another append.
-        _record(table, _properties(restored), latest)
+        _record(table, restored, latest)
     _cleanup(catalog, components, state)
     _record(datasets, {}, _latest(datasets))
     return list(targets)
@@ -219,14 +223,13 @@ def _check_publication(catalog, components, state):
     if published.get("status") != "published" or published["id"] != state["id"]:
         raise RuntimeError("LeRobot Dataset changed during recovery.")
     _cleanup(catalog, components, published)
-    return []
 
 
 def restore_legacy(catalog, components, sources, ranges, current):
     state = {"status": "pending", "id": str(uuid.uuid4()),
              "base": _legacy_targets(catalog, components, sources, ranges),
              "legacy": {name: _identity(_latest(components[name])) for name in _COMPONENTS}}
-    _record(components["datasets"], _properties(state), current)
+    _record(components["datasets"], state, current)
     _pin(catalog, components, state)
     return restore(catalog, components, _latest(components["datasets"]))
 
@@ -235,7 +238,7 @@ def _legacy_targets(catalog, components, sources, ranges):
     """Validate an interrupted pre-tag Dataset append before rolling back either table."""
     from collections import Counter
 
-    datasets = components["datasets"].snapshot_manager().get_latest_snapshot()
+    datasets = components["datasets"].latest_snapshot()
     if _state(datasets).get("status") == "published":
         raise RuntimeError("LeRobot append is missing snapshot tags after a tagged publication.")
     targets = {}

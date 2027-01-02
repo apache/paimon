@@ -32,6 +32,9 @@ daft = pytest.importorskip("daft")
 
 from daft import col
 
+from pypaimon.tests.split_utils import split_raw
+from pypaimon.table.source.split import split_files
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.daft import explain_paimon_scan, read_paimon, write_paimon
 from pypaimon.daft.daft_paimon import _timestamp_scan_option
 from pypaimon.schema.data_types import AtomicType
@@ -143,7 +146,7 @@ def test_read_paimon_data_evolution_merges_column_fragments(catalog_options):
         score_write.write_arrow(pa.table({
             "score": pa.array([1.1, 2.2, 3.3], pa.float64()),
         }))
-        commit_messages = id_name_write.prepare_commit() + score_write.prepare_commit()
+        commit_messages = python_messages(id_name_write.prepare_commit() + score_write.prepare_commit())
         # Both files are column fragments for the same logical row range.
         for message in commit_messages:
             for data_file in message.new_files:
@@ -156,7 +159,7 @@ def test_read_paimon_data_evolution_merges_column_fragments(catalog_options):
 
     splits = table.new_read_builder().new_scan().plan().splits()
     assert len(splits) == 1
-    assert splits[0].raw_convertible is False
+    assert split_raw(splits[0]) is False
 
     result = read_paimon(identifier, catalog_options).to_pydict()
 
@@ -193,12 +196,12 @@ def test_read_paimon_renamed_column_from_old_schema_file(catalog_options):
     table = catalog.get_table(identifier)
     splits = table.new_read_builder().new_scan().plan().splits()
 
-    assert all(split.raw_convertible for split in splits)
+    assert all(split_raw(split) for split in splits)
     assert table.table_schema.id != old_schema_id
     assert {
         data_file.schema_id
         for split in splits
-        for data_file in split.files
+        for data_file in split_files(split)
     } == {old_schema_id}
 
     projected_result = (
@@ -312,7 +315,7 @@ def test_read_paimon_drop_readd_same_column_isolates_field_ids(
     }
 
 
-def test_native_read_handles_name_aligned_schema_evolution(catalog_options):
+def test_read_handles_name_aligned_schema_evolution(catalog_options):
     old_schema = pa.schema([
         pa.field("id", pa.int32(), nullable=False),
         pa.field("value", pa.string()),
@@ -360,7 +363,7 @@ def test_native_read_handles_name_aligned_schema_evolution(catalog_options):
     assert filtered_result == {"id": [2]}
 
 
-def test_native_read_handles_nested_type_widening(catalog_options):
+def test_read_handles_nested_type_widening(catalog_options):
     old_schema = pa.schema([
         ("id", pa.int64()),
         ("payload", pa.struct([
@@ -586,6 +589,7 @@ def test_read_paimon_filter_pruning_matches_explain(catalog_options, monkeypatch
         pa_schema,
         options={
             "bucket": "1",
+            "bucket-key": "id",
             "file.format": "parquet",
             "metadata.stats-mode": "full",
         },
@@ -683,6 +687,18 @@ def test_read_paimon_with_timestamp(catalog_options):
     assert latest["id"] == [1, 2]
     assert at_millis == {"id": [1], "name": ["first"]}
     assert at_datetime == {"id": [1], "name": ["first"]}
+
+
+def test_timestamp_scan_option_exact_millis():
+    local = datetime.datetime.fromtimestamp(1).replace(microsecond=1000)
+    assert _timestamp_scan_option(local) == {"scan.timestamp-millis": "1001"}
+    offset = datetime.timezone(datetime.timedelta(hours=8))
+    assert _timestamp_scan_option(
+        datetime.datetime(1970, 1, 1, 8, 0, 1, 1000, tzinfo=offset)
+    ) == {"scan.timestamp-millis": "1001"}
+    assert _timestamp_scan_option(
+        datetime.datetime(1969, 12, 31, 23, 59, 59, 999999, tzinfo=datetime.timezone.utc)
+    ) == {"scan.timestamp-millis": "-1"}
 
 
 def test_timestamp_scan_option_mapping():

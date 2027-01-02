@@ -1,0 +1,184 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+"""Configuration remains available when RowKind filtering wrote no rows."""
+
+from contextlib import ExitStack
+from unittest.mock import Mock, patch
+
+import pyarrow as pa
+import pytest
+
+from pypaimon import Schema
+from pypaimon.tests.commit_utils import is_native_writer, writer_with_core
+from pypaimon.execution.native.rust_table import RustTable
+from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
+from pypaimon.table.row.blob import BlobDescriptor
+from pypaimon.tests.write.blob_uri_reader_test import Factory
+from pypaimon.tests.write.write_routing_test import _table, _writer_table
+
+
+@pytest.mark.parametrize('setter', ['type', 'consumer', 'consumer-none', 'factory', 'factory-none'])
+def test_setters_delegate_written_state_without_permitting_fallback(tmp_path, setter):
+    table = _writer_table(tmp_path).copy({'rowkind.field': 'value', 'ignore-delete': 'true'})
+    core = Mock()
+    writer = writer_with_core(table, core)
+    try:
+        writer.write_arrow(pa.table({'id': pa.array([1], pa.int64()), 'pt': ['a'], 'value': ['-D']}))
+        if setter == 'type':
+            assert writer.with_write_type(['id']) is writer
+            core.with_write_type.assert_called_once_with(['id'])
+        elif setter.startswith('consumer'):
+            callback = None if setter.endswith('none') else lambda name, value: True
+            assert writer.with_blob_consumer(callback) is writer
+            core.with_blob_consumer.assert_called_once()
+        else:
+            factory = None if setter.endswith('none') else Factory()
+            assert writer.with_blob_uri_reader_factory(factory) is writer
+            core.with_blob_uri_reader_factory.assert_called_once_with(factory)
+        assert writer._execution is not None
+    finally:
+        writer.close()
+
+
+@pytest.mark.parametrize('setter', ['consumer', 'factory'])
+@pytest.mark.parametrize('clear', [False, True])
+@pytest.mark.parametrize('state_error', [False, True])
+def test_blob_setters_preserve_python_state_errors_without_replaying(tmp_path, setter, clear, state_error):
+    core = Mock()
+    writer = writer_with_core(_writer_table(tmp_path), core)
+    previous = (lambda name, value: True) if setter == 'consumer' else Factory()
+    replacement = None if clear else ((lambda name, value: False) if setter == 'consumer' else Factory())
+    method = 'with_blob_' + ('consumer' if setter == 'consumer' else 'uri_reader_factory')
+    message = (method + ' must be called before any write operation' if state_error
+               else method + ' requires a Paimon table')
+    error = RuntimeError(message) if state_error else ValueError(message)
+    try:
+        getattr(writer, method)(previous)
+        getattr(core, method).reset_mock()
+        getattr(core, method).side_effect = error
+        with patch('pypaimon.execution.python.write.builder.new_writer',
+                   side_effect=AssertionError('Python fallback')):
+            with pytest.raises(RuntimeError if state_error else ValueError, match=message) as raised:
+                getattr(writer, method)(replacement)
+        assert raised.value is error
+        getattr(core, method).assert_called_once()
+        assert writer._execution is not None
+    finally:
+        writer.close()
+
+
+def _blob_table(catalog):
+    fields = [DataField(0, 'id', AtomicType('INT')), DataField(1, 'op', AtomicType('STRING')),
+              DataField(2, 'payload', AtomicType('BLOB'))]
+    catalog.create_table('default.t', Schema(fields=fields, options={
+        'rowkind.field': 'op', 'ignore-delete': 'true', 'row-tracking.enabled': 'true',
+        'data-evolution.enabled': 'true',
+    }), False)
+    return catalog.get_table('default.t')
+
+
+@pytest.mark.parametrize('setter', ['consumer', 'factory'])
+@pytest.mark.execution_defaults
+def test_core_rejection_does_not_change_live_blob_configuration(rest_catalog, setter):
+    catalog, _ = rest_catalog
+    table = _blob_table(catalog)
+    core = Mock()
+    writer = writer_with_core(table, core)
+    previous = (lambda name, value: True) if setter == 'consumer' else Factory()
+    method = 'with_blob_' + ('consumer' if setter == 'consumer' else 'uri_reader_factory')
+    try:
+        getattr(writer, method)(previous)
+        getattr(core, method).reset_mock()
+        getattr(core, method).side_effect = RuntimeError(method + ' must be called before any write operation')
+        with pytest.raises(RuntimeError, match='before any write'):
+            getattr(writer, method)(None)
+        getattr(core, method).assert_called_once_with(None)
+    finally:
+        writer.close()
+
+
+@pytest.mark.parametrize('kind', [None, '-D', '-U'])
+@pytest.mark.parametrize('stream', [False, True])
+def test_filtered_blob_batches_allow_configuration_and_real_writes_capture_it(rest_catalog, kind, stream):
+    catalog, _ = rest_catalog
+    table = _blob_table(catalog)
+    schema = PyarrowFieldParser.from_paimon_schema(table.fields)
+    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    received = []
+    factory = Factory()
+    try:
+        assert is_native_writer(writer) == isinstance(table, RustTable)
+        writer.with_blob_consumer(lambda name, value: pytest.fail('replaced consumer called'))
+        bad_factory = Factory()
+        bad_factory.errors['create'] = AssertionError('replaced factory called')
+        writer.with_blob_uri_reader_factory(bad_factory)
+        data = [] if kind is None else [dict(id=1, op=kind, payload=b'ignored')]
+        writer.write_arrow(pa.Table.from_pylist(data, schema=schema))
+        writer.with_write_type(['id', 'payload'])
+        writer.with_blob_consumer(None)
+        writer.with_blob_uri_reader_factory(None)
+        writer.with_blob_consumer(lambda name, value: received.append((name, value)) or True)
+        writer.with_blob_uri_reader_factory(factory)
+        with ExitStack() as guards:
+            if isinstance(table, RustTable):
+                guards.enter_context(patch(
+                    'pypaimon.execution.python.write.builder.new_writer',
+                    side_effect=AssertionError('Python writer fallback')))
+            writer.write_arrow(pa.Table.from_pylist([
+                dict(id=2, op='+I', payload=BlobDescriptor('custom://source', 6, 7).serialize()),
+            ], schema=schema))
+            # Consumers can change for future buckets; the writer's ordered
+            # column selection remains fixed after an accepted write.
+            writer.with_blob_consumer(None)
+            with pytest.raises(RuntimeError, match='before.*writ'):
+                writer.with_write_type(['id'])
+            with pytest.raises(RuntimeError, match='before.*writ'):
+                writer.with_blob_uri_reader_factory(None)
+            messages = writer.prepare_commit(7) if stream else writer.prepare_commit()
+            commit.commit(messages, 7) if stream else commit.commit(messages)
+        assert len(received) == 1
+        assert received[0][0] == 'payload'
+        assert received[0][1].length == 7
+        assert factory.opened == factory.closed == ['custom://source']
+    finally:
+        writer.close()
+        commit.close()
+    reader = table.new_read_builder()
+    assert reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pylist() == [
+        dict(id=2, op=None, payload=b'PAYLOAD')]
+
+
+def test_filtered_primary_key_batch_keeps_complete_write_type_a_noop(rest_catalog):
+    catalog, _ = rest_catalog
+    table = _table(catalog, 'fixed').copy({
+        'rowkind.field': 'value', 'ignore-delete': 'true'})
+    builder = table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        writer.write_arrow(pa.table({'id': pa.array([1], pa.int64()), 'pt': ['a'], 'value': ['-D']}))
+        assert writer.with_write_type(reversed(table.field_names)) is writer
+        writer.write_arrow(pa.table({'id': pa.array([2], pa.int64()), 'pt': ['a'], 'value': ['+I']}))
+        assert writer.with_write_type(table.field_names) is writer
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+    reader = table.new_read_builder()
+    assert reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pylist() == [
+        dict(id=2, pt='a', value='+I')]

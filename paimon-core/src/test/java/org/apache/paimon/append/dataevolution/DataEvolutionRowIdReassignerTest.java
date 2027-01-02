@@ -84,6 +84,7 @@ import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.SegmentsCache;
 import org.apache.paimon.utils.SnapshotManager;
+import org.apache.paimon.utils.ThrowingConsumer;
 import org.apache.paimon.utils.UriReader;
 
 import org.junit.jupiter.api.Test;
@@ -98,6 +99,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -115,6 +117,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 import java.util.zip.CRC32;
 
 import static org.apache.paimon.append.dataevolution.SerializationAssignment.PLAN_FILE_PROPERTY;
@@ -814,6 +817,126 @@ public class DataEvolutionRowIdReassignerTest extends TableTestBase {
     }
 
     @Test
+    public void testReassignAfterCompactionAcrossPlannedRange() throws Exception {
+        FileStoreTable table = createTableWithInterleavedPartitions();
+        createBTreeIndex(table);
+        DataEvolutionRowIdReassigner.Result result =
+                reassignWithConcurrentWrites(table, t -> appendAndCompactLastRange(t, 5));
+
+        assertThat(result.reassigned).isTrue();
+        assertThat(expandedRowIdsByPartition(table))
+                .containsEntry("pt=a/", Arrays.asList(6L, 7L, 8L, 9L))
+                .containsEntry("pt=b/", Arrays.asList(10L, 11L));
+        assertThat(readTableRows(table))
+                .containsExactly("0|a|v0", "1|b|v1", "2|a|v2", "3|b|v3", "4|a|v4", "5|a|v5");
+        // Only the five rows present before the append have BTree entries.
+        assertThat(globalIndexRangesByPartition(table))
+                .containsEntry(
+                        "pt=a/", Arrays.asList(new Range(6, 6), new Range(7, 7), new Range(8, 8)))
+                .containsEntry("pt=b/", Arrays.asList(new Range(10, 10), new Range(11, 11)));
+        assertPersistedPlan(table);
+    }
+
+    @Test
+    public void testReassignAfterRepeatedCompactionsAcrossPlannedRange() throws Exception {
+        FileStoreTable table = createTableWithInterleavedPartitions();
+        DataEvolutionRowIdReassigner.Result result =
+                reassignWithConcurrentWrites(
+                        table,
+                        t -> {
+                            appendAndCompactLastRange(t, 5);
+                            // The second compaction deletes [4, 5] and adds [4, 6] before retry.
+                            appendAndCompactLastRange(t, 6);
+                        });
+
+        assertThat(result.reassigned).isTrue();
+        assertThat(expandedRowIdsByPartition(table))
+                .containsEntry("pt=a/", Arrays.asList(7L, 8L, 9L, 10L, 11L))
+                .containsEntry("pt=b/", Arrays.asList(12L, 13L));
+        assertThat(readTableRows(table))
+                .containsExactly(
+                        "0|a|v0", "1|b|v1", "2|a|v2", "3|b|v3", "4|a|v4", "5|a|v5", "6|a|v6");
+        assertPersistedPlan(table);
+    }
+
+    @Test
+    public void testReassignAbortsForOverlappingAppendAfterCompaction() throws Exception {
+        FileStoreTable table = createTableWithInterleavedPartitions();
+        assertThatThrownBy(
+                        () ->
+                                reassignWithConcurrentWrites(
+                                        table,
+                                        t -> {
+                                            appendAndCompactLastRange(t, 5);
+                                            writePartialPayload(
+                                                    t, "a", 4L, "updated-4", "updated-5");
+                                        }))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("partially overlaps planned range");
+        assertThat(table.snapshotManager().latestSnapshot().commitKind())
+                .isEqualTo(Snapshot.CommitKind.APPEND);
+    }
+
+    @Test
+    public void testReplanSkipsWhenCompactionLeavesNoFragmentedRanges() throws Exception {
+        // Excluding the new contiguous run [4, 5] leaves only row 2 in partition a.
+        FileStoreTable table =
+                createTableWithPartiallyOverlappedPartitions()
+                        .copy(
+                                Collections.singletonMap(
+                                        CoreOptions
+                                                .DATA_EVOLUTION_REASSIGN_SKIP_CONTIGUOUS_ROW_COUNT
+                                                .key(),
+                                        "1"));
+        DataEvolutionRowIdReassigner.Result result =
+                reassignWithConcurrentWrites(table, t -> appendAndCompactLastRange(t, 5));
+
+        assertThat(result.reassigned).isFalse();
+        Snapshot latest = table.snapshotManager().latestSnapshot();
+        assertThat(latest.commitKind()).isEqualTo(Snapshot.CommitKind.COMPACT);
+        assertThat(result.newSnapshotId).isEqualTo(latest.id());
+        assertThat(expandedRowIdsByPartition(table).get("pt=a/")).containsExactly(2L, 4L, 5L);
+    }
+
+    private DataEvolutionRowIdReassigner.Result reassignWithConcurrentWrites(
+            FileStoreTable table, ThrowingConsumer<FileStoreTable, Exception> writes) {
+        AtomicBoolean written = new AtomicBoolean();
+        return new DataEvolutionRowIdReassigner(
+                        table,
+                        null,
+                        () -> {
+                            if (written.compareAndSet(false, true)) {
+                                try {
+                                    writes.accept(table);
+                                } catch (Exception e) {
+                                    throw new RuntimeException(e);
+                                }
+                            }
+                        })
+                .reassign("test-reassign-compacted-append");
+    }
+
+    private void appendAndCompactLastRange(FileStoreTable table, int id) throws Exception {
+        // Row 4 belongs to the original plan. Each append extends its contiguous range.
+        writeOneRow(table, "a", id);
+        List<ManifestEntry> inputs =
+                currentEntries(table).stream()
+                        .filter(entry -> entry.file().nonNullFirstRowId() >= 4)
+                        .sorted(Comparator.comparingLong(entry -> entry.file().nonNullFirstRowId()))
+                        .collect(Collectors.toList());
+        assertThat(inputs).hasSize(2);
+        DataEvolutionNormalCompactTask task =
+                new DataEvolutionNormalCompactTask(
+                        inputs.get(0).partition(),
+                        inputs.stream().map(ManifestEntry::file).collect(Collectors.toList()),
+                        Collections.emptyList(),
+                        false);
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.commit(Collections.singletonList(task.doCompact(table, "compact-worker")));
+        }
+    }
+
+    @Test
     public void testReassignRetriesAfterConcurrentAppendMergesPlannedManifests() throws Exception {
         FileStoreTable originalTable = createTableWithPartiallyOverlappedPartitions();
         List<String> plannedManifestFiles = dataManifestFileNames(originalTable);
@@ -1227,8 +1350,9 @@ public class DataEvolutionRowIdReassignerTest extends TableTestBase {
                 .containsEntry("pt=c/", Arrays.asList(0L, 1L, 5L));
     }
 
-    @Test
-    public void testReassignAbortsAfterConcurrentOverwrite() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testReassignAbortsAfterConcurrentOverwrite(boolean compact) throws Exception {
         FileStoreTable table = createTableWithInterleavedPartitions();
         Snapshot before = table.snapshotManager().latestSnapshot();
 
@@ -1241,6 +1365,9 @@ public class DataEvolutionRowIdReassignerTest extends TableTestBase {
                                                 () -> {
                                                     if (overwritten.compareAndSet(false, true)) {
                                                         try {
+                                                            if (compact) {
+                                                                appendAndCompactLastRange(table, 5);
+                                                            }
                                                             overwriteOneRow(table, "c", 100);
                                                         } catch (Exception e) {
                                                             throw new RuntimeException(e);
@@ -1251,7 +1378,8 @@ public class DataEvolutionRowIdReassignerTest extends TableTestBase {
                 .isInstanceOf(RuntimeException.class)
                 .hasMessageContaining("OVERWRITE snapshot");
 
-        assertThat(table.snapshotManager().latestSnapshot().id()).isEqualTo(before.id() + 1);
+        assertThat(table.snapshotManager().latestSnapshot().id())
+                .isEqualTo(before.id() + (compact ? 3 : 1));
         assertThat(table.snapshotManager().latestSnapshot().commitKind())
                 .isEqualTo(Snapshot.CommitKind.OVERWRITE);
     }

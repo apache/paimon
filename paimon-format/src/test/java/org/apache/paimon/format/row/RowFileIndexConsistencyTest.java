@@ -187,7 +187,7 @@ class RowFileIndexConsistencyTest {
         LocalFileIO fileIO = new LocalFileIO();
         FormatReaderFactory readerFactory =
                 FileFormat.fromIdentifier("row", new Options())
-                        .createReaderFactory(ROW_TYPE, ROW_TYPE, new ArrayList<>());
+                        .createReaderFactory(() -> ROW_TYPE, ROW_TYPE, new ArrayList<>());
         readerFactory.createReader(
                 new FormatReaderContext(fileIO, path, fileIO.getFileSize(path), null, null));
     }

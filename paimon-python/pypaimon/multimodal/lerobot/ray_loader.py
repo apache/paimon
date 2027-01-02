@@ -25,7 +25,7 @@ from pathlib import Path
 
 from pyarrow.fs import FileType
 
-from pypaimon.common.options import CoreOptions
+from pypaimon.multimodal import video_options
 from pypaimon.multimodal.lerobot.loader import (
     _abort_messages, _prepare_dataset,
 )
@@ -234,7 +234,7 @@ def _task_groups(info, episodes, video_fields, parallelism, *, source=None, data
     return [list(range(begin, end)) for begin, end in zip(boundaries, boundaries[1:])]
 
 
-def _prepare_group(table, source_path, source_options, info, schema,
+def _prepare_group(table, source_path, open_source, info, schema,
                    batch_size, metadata, video_fields, episode_indices, transform=None):
     messages = None
     owner = metadata.get("_prepared_files")
@@ -242,7 +242,7 @@ def _prepare_group(table, source_path, source_options, info, schema,
                            (metadata["_source_ordinal"], episode_indices[0]))
                    if owner is not None else None)
     try:
-        with _resolved_source(source_path, source_options) as (source, current_info):
+        with _resolved_source(source_path, open_source) as (source, current_info):
             if current_info != info:
                 raise ValueError("LeRobot source metadata changed during import.")
             dataset = _RemoteLeRobotDataset(source, info, worker_index=metadata.get("_worker_index"))
@@ -269,23 +269,23 @@ def _prepare_group(table, source_path, source_options, info, schema,
         raise
 
 
-def _prepare_merged_source(table, source_path, source_options, info, schema,
+def _prepare_merged_source(table, source_path, open_source, info, schema,
                            batch_size, metadata, video_fields, mapping, episode_indices):
     from functools import partial
     from pypaimon.multimodal.lerobot.aggregate import _transform_frames
 
     mapping = dict(mapping, control_stats={})
     messages = _prepare_group(
-        table, source_path, source_options, info, schema, batch_size,
+        table, source_path, open_source, info, schema, batch_size,
         metadata, video_fields, episode_indices, partial(_transform_frames, mapping))
     return messages, mapping["control_stats"]
 
 
-def _prepare_sources_ray(table, plans, source_options, batch_size, parallelism, max_parallelism=None):
+def _prepare_sources_ray(table, plans, open_source, batch_size, parallelism, max_parallelism=None):
     ray = _require_ray()
     automatic = parallelism == "auto"
     limit = (max_parallelism or _AUTO_MAX_PARALLELISM) if automatic else parallelism
-    remux_episodes = table.options.options.get(CoreOptions.WRITE_LEROBOT_REMUX_EPISODES)
+    remux_episodes = table.options.get(video_options.WRITE_LEROBOT_REMUX_EPISODES)
     table_ref = ray.put(table)
     owner = ray.remote(num_cpus=0)(_PreparedFiles).remote(table_ref)
     prepare = ray.remote(num_cpus=1, max_retries=0)(_prepare_merged_source)
@@ -317,7 +317,7 @@ def _prepare_sources_ray(table, plans, source_options, batch_size, parallelism, 
                 "dataset_id", "frame_offset", "episode_offset",
                 "task_index", "subtask_index") if key in plan})
             for group in groups:
-                args = (table_ref, plan["source"].path, source_options,
+                args = (table_ref, plan["source"].path, open_source,
                         info_ref, plan["schema"], batch_size, metadata_ref,
                         videos, mapping_ref, group)
                 yield (ordinal, group[0]), args

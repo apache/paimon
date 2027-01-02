@@ -48,7 +48,7 @@ catalog_options = {
 catalog = CatalogFactory.create(catalog_options)
 ```
 
-For an S3 warehouse, install `pypaimon[s3]` and pass S3 authentication options with the filesystem catalog options:
+For an S3 warehouse, pass the endpoint and credentials as catalog options.
 
 ```python
 from pypaimon import CatalogFactory
@@ -66,49 +66,43 @@ catalog_options = {
 catalog = CatalogFactory.create(catalog_options)
 ```
 
-For an HDFS warehouse with Kerberos authentication:
+For HDFS or ViewFS, set `warehouse` to an `hdfs://` or `viewfs://` URI.
+If your cluster uses Hadoop configuration files, point `hdfs.conf-dir` to
+the directory containing `core-site.xml` and `hdfs-site.xml`.
 
 ```python
 from pypaimon import CatalogFactory
 
-catalog_options = {
-    'warehouse': 'hdfs://namenode:8020/path/to/warehouse',
-    # Keytab mode: automatic kinit
-    'security.kerberos.login.principal': 'user@YOUR.REALM',
-    'security.kerberos.login.keytab': '/path/to/user.keytab',
-}
-catalog = CatalogFactory.create(catalog_options)
+catalog = CatalogFactory.create({
+    'warehouse': 'hdfs://ns1/warehouse',
+    'hdfs.conf-dir': '/etc/hadoop/conf',
+})
 ```
 
-If you have already run `kinit` externally, you can omit `principal` and `keytab`.
-PyPaimon will automatically pick up the ticket from `KRB5CCNAME` environment variable
-or the default `/tmp/krb5cc_<uid>`:
+</TabItem>
+
+<TabItem value="hive-catalog" label="Hive">
+
+Reading Hive tables requires Python 3.10+ and a Hive-enabled `pypaimon-rust` wheel.
+The catalog supports plain Thrift and does not support DDL.
 
 ```python
 from pypaimon import CatalogFactory
 
-catalog_options = {
-    'warehouse': 'hdfs://namenode:8020/path/to/warehouse',
-    # Ticket cache mode: uses existing Kerberos ticket
-}
-catalog = CatalogFactory.create(catalog_options)
-```
-
-To disable ticket cache auto-detection and force SIMPLE authentication, set:
-
-```python
-catalog_options = {
-    'warehouse': 'hdfs://namenode:8020/path/to/warehouse',
-    'security.kerberos.login.use-ticket-cache': 'false',
-}
+catalog = CatalogFactory.create({
+    'metastore': 'hive',
+    'warehouse': 'file:///path/to/warehouse',
+    'uri': 'thrift://metastore:9083',
+})
+table = catalog.get_table('db.table')
 ```
 
 </TabItem>
 
 <TabItem value="jdbc-catalog" label="JDBC">
 
-PyPaimon keeps the catalog type `jdbc` for compatibility with Paimon catalog options,
-but connects with native Python DB-API drivers instead of JVM JDBC drivers.
+The Rust backend supports SQLite, MySQL and PostgreSQL catalogs.
+Use a `jdbc:` URI. No JVM connector JARs are required.
 
 ```python
 from pypaimon import CatalogFactory
@@ -123,25 +117,6 @@ catalog_options = {
 }
 catalog = CatalogFactory.create(catalog_options)
 ```
-
-For MySQL or PostgreSQL, install the corresponding Python DB-API driver and use the same Paimon
-JDBC catalog options:
-
-```python
-catalog_options = {
-  'metastore': 'jdbc',
-  'warehouse': 's3://bucket/path/to/warehouse',
-  'uri': 'jdbc:mysql://<host>:<port>/<databaseName>',
-  'jdbc.user': '...',
-  'jdbc.password': '...',
-  'catalog-key': 'jdbc',
-}
-```
-
-Unlike Flink or Spark, PyPaimon does not use JVM JDBC drivers or load JDBC connector jars.
-It keeps the `metastore='jdbc'` and `jdbc:` URI format for compatibility with Paimon's
-JDBC catalog configuration, but the database connection is created through native Python DB-API
-drivers such as `pymysql`, `mysql-connector-python`, `psycopg2`, or `psycopg`.
 
 </TabItem>
 
@@ -168,24 +143,50 @@ token paths, and inline AK/STS credentials take precedence over this environment
 variable. The discovered file uses the existing local-file loader, including
 credential refresh according to its `Expiration` field.
 
+To list permissions, specify one resource or scope in the request. For a
+table, supply the database and table names. The server returns permissions
+granted directly on that target. To query another target, create a new request.
+The [REST Management API](../concepts/rest/management-api#permission-model)
+defines the resource fields and valid access types.
+
+For example, to list direct `SELECT` grants on an existing `sales.orders` table,
+pass a request to the catalog's permission manager.
+
+```python
+from pypaimon.management.list_permissions_request import ListPermissionsRequest
+from pypaimon.management.resource_type import ResourceType
+
+permissions = catalog.permission_management()
+request = ListPermissionsRequest(ResourceType.TABLE, "sales", table="orders", access="SELECT")
+page = permissions.list_permissions(request)
+for grant in page.elements:
+    print(grant.get_principal(), grant.get_access())
+```
+
+If `page.next_page_token` is present, pass
+`request.with_page_token(page.next_page_token)` to `list_permissions` for the next page.
+
+Use `ListPermissionsRequest` and `ListPoliciesRequest` from
+`pypaimon.management` submodules with either execution backend. Both requests
+support `with_page_token()`, which keeps the filters and page size and leaves
+the original request unchanged. Omit `max_results` or pass an integer from 1
+to 1000. Booleans and floats raise `ValueError`.
+
+Permission listings preserve the access string and expiration timestamp
+returned by the server. For new grants, use UTC (`Z`) with at most millisecond
+precision for the optional expiration time.
+
+For a column grant, set exactly one of `columnNames` or `excludedColumnNames`
+in the REST `columns` object to a nonempty array. For example, use
+`{"columns": {"columnNames": ["id", "region"]}}` to limit the grant to those
+two columns.
+
 </TabItem>
 
 </Tabs>
 
-PyPaimon supports filesystem, JDBC, and REST catalogs. See [Catalog](../concepts/catalog).
-
-Use this catalog for the database and table operations below.
-
-## OSS and custom S3 checksums
-
-OSS rejects PyArrow 22+ optional checksum trailers (checksums sent after the data).
-For PyArrow-backed OSS and explicit S3 endpoints (including AWS), PyPaimon sets
-`AWS_REQUEST_CHECKSUM_CALCULATION=WHEN_REQUIRED` to disable optional checksums.
-This also affects later AWS clients in the process. Explicit environment values take
-precedence; required checksums and older PyArrow versions are unchanged.
-
-Set `fs.s3.checksum-compatibility.auto-configure=false` on all relevant catalogs before
-creating clients to disable this setup. Existing process settings are not cleared.
+Use the catalog you created above for the following database and table
+operations. See [Catalog](../concepts/catalog) for more background.
 
 ## Create Database
 
@@ -328,3 +329,7 @@ catalog.alter_table(
 ```
 
 Other supported changes: `SchemaChange.rename_column`, `update_column_type`, `update_column_comment`, `set_option`, `remove_option`, `update_comment`.
+
+For a map column `m`, use `["m", "value"]` to change the value type. The filesystem catalog
+with `native.enabled=false` rejects changes to `["m", "key"]` without committing a new schema.
+If the value is a row with a field named `key`, use `["m", "value", "key"]` to change that field.

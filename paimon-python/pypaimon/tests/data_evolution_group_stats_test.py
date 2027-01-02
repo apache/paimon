@@ -23,14 +23,15 @@ import pyarrow as pa
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.execution.python.read.scanner.data_evolution_split_generator import (DataEvolutionSplitGenerator)
 from pypaimon.execution.python.read.scanner.data_evolution_stats import (DataEvolutionGroupStatsFilter)
 from pypaimon.schema.data_types import AtomicType, DataField, VectorType
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.utils.file_store_path_factory import FileStorePathFactory
+from pypaimon.common.options import CoreOptions
+from pypaimon.execution.python.table_paths import PythonTablePaths
 
 
 def _empty_stats():
@@ -115,6 +116,9 @@ class DataEvolutionGroupStatsFilterTest(unittest.TestCase):
         self.assertFalse(self._filter(
             builder.equal('right_value', 500),
             {0: fields}, 0).may_match([base, delta]))
+
+        for predicate, expected in [(builder.always_true(), True), (builder.always_false(), False)]:
+            self.assertEqual(self._filter(predicate, {0: fields}, 0).may_match([base, delta]), expected)
 
     def test_missing_or_corrupt_stats_fail_open(self):
         fields = [DataField(0, 'value', AtomicType('INT'))]
@@ -408,20 +412,14 @@ class DataEvolutionGroupStatsPlanningTest(unittest.TestCase):
             file=file,
         ) for file in files]
 
-        class _Options:
-            options = {}
-
-            def data_file_path_directory(self, default=None):
-                return default
-
         class _Table:
             table_path = '/tmp/table'
-            options = _Options()
+            options = CoreOptions.from_dict({})
+
+            partition_keys_fields = []
 
             def path_factory(self):
-                return FileStorePathFactory(
-                    self.table_path, [], '__DEFAULT_PARTITION__', 'parquet',
-                    'data-', 'changelog-', False, False, 'zstd')
+                return PythonTablePaths(self)
 
         predicate = PredicateBuilder(fields).equal('id', 5)
         group_filter = DataEvolutionGroupStatsFilter(

@@ -231,7 +231,8 @@ public class ArrowSchemaMetadataCompatibilityTest {
                                                         DataTypes.FIELD(
                                                                 27, "score", DataTypes.INT())))))),
                 DataTypes.FIELD(28, "vector_field", DataTypes.VECTOR(3, DataTypes.FLOAT())),
-                DataTypes.FIELD(29, "variant_field", DataTypes.VARIANT()));
+                DataTypes.FIELD(29, "variant_field", DataTypes.VARIANT()),
+                DataTypes.FIELD(30, "decimal256_field", DataTypes.DECIMAL(76, 38)));
     }
 
     private static Map<String, String> tagsMetadata() {

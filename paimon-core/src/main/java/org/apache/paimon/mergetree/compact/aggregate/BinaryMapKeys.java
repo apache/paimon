@@ -54,16 +54,13 @@ final class BinaryMapKeys {
                 DataTypeRoot.GEOGRAPHY);
     }
 
-    /** Wrap a key for storage in a hash collection; a no-op for every non-binary key type. */
-    static Object hashKey(boolean binaryKey, Object key) {
-        return binaryKey && key != null ? new ByteArrayKey((byte[]) key) : key;
+    /** Wrap a binary key for storage in a hash collection. */
+    static Object hashKey(Object key) {
+        return key == null ? null : new ByteArrayKey((byte[]) key);
     }
 
     /** Build the result map, restoring the original {@code byte[]} of any wrapped key. */
-    static GenericMap toGenericMap(boolean binaryKey, Map<Object, Object> map) {
-        if (!binaryKey) {
-            return new GenericMap(map);
-        }
+    static GenericMap toGenericMap(Map<Object, Object> map) {
         Map<Object, Object> unwrapped = new HashMap<>(map.size());
         map.forEach(
                 (key, value) ->

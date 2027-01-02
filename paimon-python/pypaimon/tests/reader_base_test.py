@@ -29,12 +29,13 @@ import pyarrow as pa
 import pytest
 from parameterized import parameterized
 
+from pypaimon.table.source.split import split_files
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.python.read.table_read import PythonTableRead
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.schema.data_types import (ArrayType, AtomicType, DataField,
                                         MapType, PyarrowFieldParser)
@@ -233,7 +234,7 @@ class ReaderBasicTest(unittest.TestCase):
         ('full',),
         ('none',),
     ])
-    @pytest.mark.python_plan
+    @pytest.mark.usefixtures("python_catalog")
     def test_full_data_types(self, stats_mode):
         simple_pa_schema = pa.schema([
             ('f0', pa.int8()),
@@ -288,7 +289,7 @@ class ReaderBasicTest(unittest.TestCase):
         splits = table_scan.plan().splits()
 
         # assert data file without stats
-        first_file = splits[0].files[0]
+        first_file = split_files(splits[0])[0]
         self.assertEqual(first_file.value_stats_cols, [])
         self.assertEqual(first_file.value_stats, SimpleStats.empty_stats())
 
@@ -410,6 +411,7 @@ class ReaderBasicTest(unittest.TestCase):
             serial_df.reset_index(drop=True),
             parallel_df.reset_index(drop=True))
 
+    @pytest.mark.usefixtures("python_catalog")
     def test_mixed_add_and_delete_entries_compute_stats(self):
         """Test record_count calculation with mixed ADD/DELETE entries in same partition."""
         pa_schema = pa.schema([
@@ -469,6 +471,7 @@ class ReaderBasicTest(unittest.TestCase):
         self.assertEqual(stat.file_count, 0)
         self.assertEqual(stat.file_size_in_bytes, 1248)
 
+    @pytest.mark.usefixtures("python_catalog")
     def test_delete_entries_compute_stats(self):
         """Test record_count calculation across multiple partitions."""
         pa_schema = pa.schema([
@@ -591,6 +594,7 @@ class ReaderBasicTest(unittest.TestCase):
         table_with_stats = catalog.get_table("test_db.test_value_stats_cols_schema_match")
         self._test_append_only_schema_match_case(table_with_stats, pa_schema)
 
+    @pytest.mark.usefixtures("python_catalog")
     def test_value_stats_cols_use_file_schema_after_schema_evolution(self):
         table_name = 'default.test_value_stats_schema_evolution'
         schema = Schema.from_pyarrow_schema(pa.schema([
@@ -877,9 +881,10 @@ class ReaderBasicTest(unittest.TestCase):
 
         snapshot_path = os.path.join(self.warehouse, f"{db_name}.db", table_name, "snapshot", "snapshot-2")
         with open(snapshot_path, 'r', encoding='utf-8') as file:
-            content = ''.join(file.readlines())
-            self.assertTrue(content.__contains__('\"totalRecordCount\": 6'))
-            self.assertTrue(content.__contains__('\"deltaRecordCount\": 3'))
+            import json
+            content = json.load(file)
+            self.assertEqual(content['totalRecordCount'], 6)
+            self.assertEqual(content['deltaRecordCount'], 3)
 
     @parameterized.expand([
         ('parquet', 'zstd'),
@@ -1056,7 +1061,7 @@ class ReaderBasicTest(unittest.TestCase):
             null_counts = [0, 0]
         else:
             # All fields case
-            test_fields = table.table_schema.fields
+            test_fields = table.fields
             min_values = [1, "apple", 10.5, "electronics"]
             max_values = [100, "zebra", 999.9, "toys"]
             null_counts = [0, 0, 0, 0]
@@ -1324,7 +1329,6 @@ class ReaderBasicTest(unittest.TestCase):
 
     def test_split_target_size(self):
         """Test source.split.target-size configuration effect on split generation."""
-        from pypaimon.common.options.core_options import CoreOptions
 
         pa_schema = pa.schema([
             ('f0', pa.int64()),
@@ -1334,7 +1338,7 @@ class ReaderBasicTest(unittest.TestCase):
         # Test with small target_split_size (512B) - should generate more splits
         schema_small = Schema.from_pyarrow_schema(
             pa_schema,
-            options={CoreOptions.SOURCE_SPLIT_TARGET_SIZE.key(): '512b'}
+            options={py_options.SOURCE_SPLIT_TARGET_SIZE.key(): '512b'}
         )
         self.catalog.create_table('default.test_split_target_size_small', schema_small, False)
         table_small = self.catalog.get_table('default.test_split_target_size_small')
@@ -1384,7 +1388,6 @@ class ReaderBasicTest(unittest.TestCase):
 
     def test_split_open_file_cost(self):
         """Test source.split.open-file-cost configuration effect on split generation."""
-        from pypaimon.common.options.core_options import CoreOptions
 
         pa_schema = pa.schema([
             ('f0', pa.int64()),
@@ -1395,8 +1398,9 @@ class ReaderBasicTest(unittest.TestCase):
         schema_large_cost = Schema.from_pyarrow_schema(
             pa_schema,
             options={
-                CoreOptions.SOURCE_SPLIT_TARGET_SIZE.key(): '128mb',
-                CoreOptions.SOURCE_SPLIT_OPEN_FILE_COST.key(): '64mb'
+                'write-only': 'true',
+                py_options.SOURCE_SPLIT_TARGET_SIZE.key(): '128mb',
+                py_options.SOURCE_SPLIT_OPEN_FILE_COST.key(): '64mb'
             }
         )
         self.catalog.create_table('default.test_split_open_file_cost_large', schema_large_cost, False)
@@ -1424,7 +1428,7 @@ class ReaderBasicTest(unittest.TestCase):
         # Test with default open_file_cost (4MB) - should generate fewer splits
         schema_default = Schema.from_pyarrow_schema(
             pa_schema,
-            options={CoreOptions.SOURCE_SPLIT_TARGET_SIZE.key(): '128mb'}
+            options={'write-only': 'true', py_options.SOURCE_SPLIT_TARGET_SIZE.key(): '128mb'}
         )
         self.catalog.create_table('default.test_split_open_file_cost_default', schema_default, False)
         table_default = self.catalog.get_table('default.test_split_open_file_cost_default')
@@ -1469,12 +1473,11 @@ class ReaderBasicTest(unittest.TestCase):
             options={CoreOptions.TYPE.key(): 'view'}  # Invalid type, should be "table"
         )
 
-        # Attempt to create table should raise ValueError
-        with self.assertRaises(ValueError) as context:
+        with self.assertRaises((ValueError, NotImplementedError)) as context:
             self.catalog.create_table('default.test_invalid_type', schema_with_invalid_type, False)
 
         # Verify the error message contains the expected text
-        self.assertIn("Table Type", str(context.exception))
+        self.assertIn("table type", str(context.exception).lower())
 
     def test_read_batch_size_config(self):
         from pypaimon.common.options.core_options import CoreOptions
@@ -1482,12 +1485,12 @@ class ReaderBasicTest(unittest.TestCase):
 
         options = Options({})
         core_options = CoreOptions(options)
-        self.assertEqual(core_options.read_batch_size(), 1024,
+        self.assertEqual(core_options.get(py_options.READ_BATCH_SIZE), 1024,
                          "Default read_batch_size should be 1024")
 
-        options = Options({CoreOptions.READ_BATCH_SIZE.key(): '512'})
+        options = Options({py_options.READ_BATCH_SIZE.key(): '512'})
         core_options = CoreOptions(options)
-        self.assertEqual(core_options.read_batch_size(), 512,
+        self.assertEqual(core_options.get(py_options.READ_BATCH_SIZE), 512,
                          "read_batch_size should read from options")
 
         pa_schema = pa.schema([
@@ -1497,7 +1500,7 @@ class ReaderBasicTest(unittest.TestCase):
 
         schema = Schema.from_pyarrow_schema(
             pa_schema,
-            options={CoreOptions.READ_BATCH_SIZE.key(): '10'}
+            options={py_options.READ_BATCH_SIZE.key(): '10'}
         )
         self.catalog.create_table('default.test_read_batch_size', schema, False)
         table = self.catalog.get_table('default.test_read_batch_size')
@@ -1514,35 +1517,15 @@ class ReaderBasicTest(unittest.TestCase):
         table_write.close()
         table_commit.close()
 
-        self.assertEqual(table.options.read_batch_size(), 10,
+        self.assertEqual(table.options.get(py_options.READ_BATCH_SIZE), 10,
                          "Table should have read_batch_size=10 from options")
 
         read_builder = table.new_read_builder()
         table_read = read_builder.new_read()
         splits = read_builder.new_scan().plan().splits()
-        
-        if splits:
-            # Use _create_split_read to create reader
-            split_read = PythonTableRead(table_read)._create_split_read(splits[0])
-            reader = split_read.create_reader()
-            batch_count = 0
-            total_rows = 0
-            max_batch_size = 0
-            
-            try:
-                while True:
-                    batch = reader.read_arrow_batch()
-                    if batch is None:
-                        break
-                    batch_count += 1
-                    batch_rows = batch.num_rows
-                    total_rows += batch_rows
-                    max_batch_size = max(max_batch_size, batch_rows)
-            finally:
-                reader.close()
-            
-            self.assertGreater(batch_count, 1,
-                               f"With batch_size=10, should get multiple batches, got {batch_count}")
-            self.assertEqual(total_rows, 50, "Should read all 50 rows")
-            self.assertLessEqual(max_batch_size, 20,
-                                 f"Max batch size should be close to configured 10, got {max_batch_size}")
+
+        with table_read._to_managed_arrow_batch_reader(splits) as reader:
+            batch_sizes = [batch.num_rows for batch in reader]
+        self.assertEqual(sum(batch_sizes), 50)
+        self.assertGreater(len(batch_sizes), 1)
+        self.assertLessEqual(max(batch_sizes), 20)

@@ -21,13 +21,15 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.execution.python.read.reader.deduplicate_merge_function import (DeduplicateMergeFunction)
 from pypaimon.execution.python.read.reader.sparse_update_merge_function import sparse_update_metadata
-from pypaimon.common.options.core_options import ChangelogProducer, MergeEngine
+from pypaimon.execution.python.common.table_options import ChangelogProducer, MergeEngine
 from pypaimon.schema.data_types import PyarrowFieldParser
-from pypaimon.schema.default_value import convert_default_value
-from pypaimon.table.row.key_value import KeyValue
+from pypaimon.execution.python.schema.default_value import convert_default_value
+from pypaimon.execution.python.table.row.key_value import KeyValue
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.execution.python.write.writer.data_writer import DataWriter
 from pypaimon.execution.python.write.writer.write_buffer import WriteBuffer
@@ -54,8 +56,9 @@ class KeyValueDataWriter(DataWriter):
         # paths that don't go through FileStoreWrite) don't accidentally
         # skip the merge step entirely.
         self._merge_function = merge_function or DeduplicateMergeFunction()
-        self._sparse_value_schema = (PyarrowFieldParser.from_paimon_schema(table.fields)
-                                     if self.options.merge_engine() == MergeEngine.SPARSE_UPDATE else None)
+        self._sparse_value_schema = (
+            PyarrowFieldParser.from_paimon_schema(table.fields)
+            if self.options.get(py_options.MERGE_ENGINE) == MergeEngine.SPARSE_UPDATE else None)
         # Java's INPUT producer records every accepted input before the merge
         # engine folds equal keys. Changelog files have their own rolling and
         # metadata, independent of the data files produced by that fold.
@@ -297,7 +300,8 @@ class KeyValueDataWriter(DataWriter):
 
     def _add_system_fields(self, data: pa.RecordBatch) -> pa.RecordBatch:
         """Add system fields: _KEY_{pk_key}, _SEQUENCE_NUMBER, _VALUE_KIND."""
-        from pypaimon.write.row_kind import row_kinds, write_value_schema
+        from pypaimon.execution.python.write.row_kind import row_kinds
+        from pypaimon.execution.python.write.row_kind import write_value_schema
 
         value_kind_column = row_kinds(self.options, data)
         if self._sparse_value_schema is not None:
@@ -340,7 +344,7 @@ class KeyValueDataWriter(DataWriter):
             if field.name in supplied:
                 field_ids.append(field.id)
                 column = data.column(field.name)
-                arrays.append(column if column.type == arrow_field.type else column.cast(arrow_field.type))
+                arrays.append(column if column.type == arrow_field.type else cast_arrow(column, arrow_field.type))
             else:
                 default = convert_default_value(field.type, field.default_value)
                 if default is None and not arrow_field.nullable:
@@ -359,9 +363,9 @@ class KeyValueDataWriter(DataWriter):
         # and the buffer-wide sort path (used by ``_flush_all``).
         sort_columns = [data.column(key) for key in self.trimmed_primary_keys]
         sort_orders = ['ascending'] * len(sort_columns)
-        sequence_fields = self.options.sequence_field()
+        sequence_fields = py_options.sequence_field(self.options)
         if sequence_fields:
-            sequence_order = ('ascending' if self.options.sequence_field_sort_order_is_ascending()
+            sequence_order = ('ascending' if py_options.sequence_field_sort_order_is_ascending(self.options)
                               else 'descending')
             for field in sequence_fields:
                 column = data.column(field)

@@ -145,6 +145,27 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
             @Nullable byte[] filterBytes,
             BatchVectorRangeSearch.Consumer consumer)
             throws IOException {
+        return searchRange(search, queries, filterBytes, null, consumer::accept);
+    }
+
+    @Override
+    public boolean visitBatchVectorRangeSearchWithDistances(
+            BatchVectorRangeSearch search,
+            String metric,
+            BatchVectorRangeSearch.DistanceConsumer consumer)
+            throws IOException {
+        checkArgument(metric != null, "Distance metric must be set.");
+        return searchRange(search, new RangeQueries(search.vectors()), null, metric, consumer);
+    }
+
+    // A null distance metric requests the original scored results, including for routed shards.
+    private boolean searchRange(
+            BatchVectorRangeSearch search,
+            RangeQueries queries,
+            @Nullable byte[] filterBytes,
+            @Nullable String distanceMetric,
+            BatchVectorRangeSearch.DistanceConsumer consumer)
+            throws IOException {
         if (multiVector) {
             return false;
         }
@@ -157,6 +178,11 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
             return false;
         }
         String metric = nativeMeta.metric();
+        checkArgument(
+                distanceMetric == null || metric.equals(distanceMetric),
+                "Index metric %s differs from requested distance metric %s.",
+                metric,
+                distanceMetric);
         VectorDistanceRange distanceRange = search.distanceRange();
         VectorDistanceBand band = rawDistanceBand(metric, distanceRange);
         if (band == null) {
@@ -198,10 +224,13 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
                                                         + " computed for row "
                                                         + id));
                             }
-                            if (distanceRange.contains(rangeDistance(metric, rawDistance))) {
-                                float score = convertDistanceToScore(rawDistance, metric);
+                            float distance = rangeDistance(metric, rawDistance);
+                            if (distanceRange.contains(distance)) {
                                 labels[size] = id;
-                                distances[size++] = score;
+                                distances[size++] =
+                                        distanceMetric == null
+                                                ? convertDistanceToScore(rawDistance, metric)
+                                                : distance;
                             }
                         }
                         if (size > 0) {
@@ -377,7 +406,9 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
         for (int i = 0; i < n; i++) {
             Optional<ScoredGlobalIndexResult> found =
                     buildScoredResult(
-                            batchResult.idsForQuery(i), batchResult.distancesForQuery(i), metric);
+                            batchResult.idsForQuery(i),
+                            topKDistances(batchResult.distancesForQuery(i)),
+                            metric);
             if (joint && incomplete(found, batchVectorSearch.limit())) {
                 found = Optional.ofNullable(search(batchVectorSearch.forIndex(i), false, scope));
             }
@@ -403,7 +434,7 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
                         queryVector, searchParams(options, scope.effectiveK), scope.filterBytes);
 
         Optional<ScoredGlobalIndexResult> found =
-                buildScoredResult(result.ids(), result.distances(), metric);
+                buildScoredResult(result.ids(), topKDistances(result.distances()), metric);
         return joint && incomplete(found, limit)
                 ? search(vectorSearch, false, scope)
                 : found.orElse(null);
@@ -503,6 +534,19 @@ public class NativeVectorGlobalIndexReader extends AbstractVectorGlobalIndexRead
         Map<String, String> widened = new HashMap<>(options);
         widened.put(NPROBE_PARAMETER, String.valueOf(JOINT_INNER_PROBES));
         return widened;
+    }
+
+    // Native IVF-PQ top-K search returns the squared L2 distance of normalized vectors for
+    // cosine, which is twice the cosine distance returned by range search and other index types.
+    private float[] topKDistances(float[] distances) {
+        if (!"cosine".equals(nativeMeta.metric()) || !"ivf_pq".equals(nativeMeta.indexType())) {
+            return distances;
+        }
+        float[] cosineDistances = new float[distances.length];
+        for (int i = 0; i < distances.length; i++) {
+            cosineDistances[i] = 0.5f * distances[i];
+        }
+        return cosineDistances;
     }
 
     static Optional<ScoredGlobalIndexResult> buildScoredResult(

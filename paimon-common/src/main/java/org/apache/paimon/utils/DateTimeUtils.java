@@ -28,6 +28,7 @@ import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
+import java.time.format.DateTimeParseException;
 import java.time.temporal.TemporalAccessor;
 import java.util.TimeZone;
 
@@ -66,7 +67,7 @@ public class DateTimeUtils {
 
     private static final DateTimeFormatter DEFAULT_TIMESTAMP_FORMATTER =
             new DateTimeFormatterBuilder()
-                    .appendPattern("yyyy-[MM][M]-[dd][d]")
+                    .appendPattern("uuuu-[MM][M]-[dd][d]")
                     .optionalStart()
                     .appendPattern(" [HH][H]:[mm][m]:[ss][s]")
                     .appendFraction(NANO_OF_SECOND, 0, 9, true)
@@ -556,16 +557,13 @@ public class DateTimeUtils {
 
     public static Timestamp parseTimestampData(String dateStr, int precision)
             throws DateTimeException {
-        return Timestamp.fromLocalDateTime(
-                fromTemporalAccessor(DEFAULT_TIMESTAMP_FORMATTER.parse(dateStr), precision));
+        return Timestamp.fromLocalDateTime(toLocalDateTime(dateStr, precision));
     }
 
     public static Timestamp parseTimestampData(String dateStr, int precision, TimeZone timeZone)
             throws DateTimeException {
         return Timestamp.fromInstant(
-                fromTemporalAccessor(DEFAULT_TIMESTAMP_FORMATTER.parse(dateStr), precision)
-                        .atZone(timeZone.toZoneId())
-                        .toInstant());
+                toLocalDateTime(dateStr, precision).atZone(timeZone.toZoneId()).toInstant());
     }
 
     public static LocalDateTime toLocalDateTime(long timeMills) {
@@ -577,7 +575,14 @@ public class DateTimeUtils {
     }
 
     public static LocalDateTime toLocalDateTime(String dateStr, int precision) {
-        return fromTemporalAccessor(DEFAULT_TIMESTAMP_FORMATTER.parse(dateStr), precision);
+        TemporalAccessor accessor = DEFAULT_TIMESTAMP_FORMATTER.parse(dateStr);
+        // Check the year as written because resolving 24:00 can advance the date.
+        if (dateStr.startsWith("-")
+                || (dateStr.startsWith("+")
+                        && dateStr.substring(1, dateStr.indexOf('-')).matches("0+"))) {
+            throw new DateTimeParseException("Signed years must be positive", dateStr, 0);
+        }
+        return fromTemporalAccessor(accessor, precision);
     }
 
     /**

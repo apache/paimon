@@ -62,7 +62,7 @@ public class AlignedSourceReader extends FileStoreSourceReader
             IOManager ioManager,
             @Nullable Long limit,
             @Nullable NestedProjectedRowData rowData,
-            @Nullable RowType readType,
+            RowType readType,
             boolean blobAsDescriptor) {
         super(
                 readerContext,

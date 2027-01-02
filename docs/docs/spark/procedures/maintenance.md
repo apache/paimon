@@ -78,6 +78,100 @@ CALL sys.compact(
 );
 ```
 
+## plan_compaction
+
+Preview the first planning batch of `sys.compact` for a bucket-unaware append table in Spark.
+The procedure supports ordinary append tables and normal-column compaction on Data Evolution
+tables. It reads table metadata and, when needed for ordinary append estimates, deletion vector
+(DV) indexes. It returns one row per partition with candidate tasks and makes no changes to the
+table.
+
+**Arguments**
+
+| Argument | Type | Description |
+| --- | --- | --- |
+| `table` | `STRING` | Required. The target table identifier. |
+| `partitions` | `STRING` | Optional. Partition specifications in the same format as `sys.compact`, using commas for AND and semicolons for OR. Mutually exclusive with `where`. |
+| `where` | `STRING` | Optional. A SQL predicate over partition columns, with the same validation as `sys.compact`. Mutually exclusive with `partitions`. |
+| `partition_idle_time` | `STRING` | Optional. Include only partitions that have received no new data for this duration, for example `'60s'`. Uses the same filter as `sys.compact`. |
+| `options_map` | `MAP<STRING, STRING>` | Optional. Table option overrides for this call, such as `target-file-size`. |
+
+**Result**
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `snapshot_id` | `BIGINT` | The snapshot used to plan the tasks. |
+| `partition` | `STRING` | The partition in the same format as the `$files` system table. |
+| `task_count` | `BIGINT` | Number of candidate compaction tasks. |
+| `input_file_count` | `BIGINT` | Number of candidate data files across those tasks. |
+| `input_bytes` | `BIGINT` | Total size in bytes of the candidate data files. |
+| `estimated_output_file_count` | `BIGINT` | Estimated number of output data files for ordinary append tables, or the number of planned normal output files for Data Evolution tables. |
+| `estimated_output_bytes` | `BIGINT` | Estimated total size in bytes of the rewritten data files for ordinary append tables. SQL `NULL` for Data Evolution tables. |
+| `partition_spec` | `MAP<STRING, STRING>` | Partition column names and values. Null partition values are SQL `NULL`. An unpartitioned table returns an empty map. |
+
+```sql
+CALL sys.plan_compaction(
+  table => 'default.events',
+  partitions => 'dt=2026-12-20;dt=2026-12-21',
+  options_map => map('target-file-size', '128 MB')
+);
+```
+
+| snapshot_id | partition | task_count | input_file_count | input_bytes | estimated_output_file_count | estimated_output_bytes | partition_spec |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 42 | `{2026-12-20}` | 1 | 20 | 100000000 | 1 | 90000000 | `{dt -> 2026-12-20}` |
+| 42 | `{2026-12-21}` | 1 | 5 | 120000000 | 1 | 120000000 | `{dt -> 2026-12-21}` |
+
+Use `input_bytes` to compare the amount of data each partition would rewrite. Subtract
+`estimated_output_file_count` from `input_file_count` to compare the expected file count reduction.
+In the example, the first partition has fewer input bytes and an estimated reduction of 19 files,
+compared to 4 files in the second partition.
+
+Use `partition_spec` to identify a partition when display strings coincide. Binary values are
+hexadecimal, and timestamps with local time zone are ISO 8601 instants in UTC. When a partition
+value contains a comma or semicolon, use a `where` predicate with a SQL literal to select that
+partition in `sys.compact`. Use `IS NULL` for a null partition value.
+
+### Limitations
+
+- **Supported tables.** The procedure supports Spark SQL append tables with `bucket=-1` and
+  incremental clustering disabled. For Data Evolution, it previews normal-column compaction
+  and requires both `blob-compaction.enabled` and `vector-compaction.enabled` to be false
+  after applying option overrides. It requires `query-auth.enabled=false` because it reports raw
+  partition values and file statistics.
+- **Branch selection.** Use the same branch-qualified table name in both calls, for example
+  ``table => 'default.`events$branch_dev`'``. The branch determines the schema, table options,
+  and query authorization settings used for planning. `sys.plan_compaction` rejects `branch`
+  in `options_map`. Branch names follow the Spark catalog's resolution rules. A REST catalog
+  may fail to resolve `events$branch_main`. To preview `main`, use the base table name
+  (`default.events`) in a session with no other branch selected. Data Evolution preview requires
+  the current branch head and rejects time travel options such as `scan.snapshot-id`.
+- **One batch.** For ordinary append tables, `compaction.file-num-limit` limits the candidate
+  coverage of each call. Data Evolution uses the coordinator's target of 100,000 candidate
+  files per batch. The planner keeps candidate row-ID ranges together, and legacy manifests
+  without row-ID bounds can also exceed that target. The preview returns only the first
+  planning batch, even when that batch is empty. Data Evolution `sys.compact` can process
+  later batches and replan on the snapshots it commits. Zero rows means no snapshot exists
+  or the first batch has no tasks after filtering.
+- **Snapshot freshness.** The result describes the returned `snapshot_id`. When `sys.compact`
+  runs, it plans again. Writes or compaction between the calls can change the candidates.
+  The preview checks `partition_idle_time` at the planning snapshot. Execution checks it after
+  planning, so a new write during planning can cause `sys.compact` to skip a partition.
+- **Estimated output file count.** For ordinary append tasks with surviving rows, the procedure
+  divides estimated output bytes by the effective `target-file-size` and rounds up to at least one
+  file. Tasks with no surviving rows contribute zero. Actual file counts can vary with file
+  rolling and compression. Data Evolution normal tasks plan one output file per output row-ID
+  range, taking large-file splitting, dedicated-file ranges, and partial rewrites into account.
+  The result sums output file counts per partition.
+- **Estimated output bytes.** For each ordinary append input file, the estimate is its size
+  multiplied by the fraction of rows that survive, using deletion counts from the planning
+  snapshot. Files with no surviving rows or zero rows contribute zero. The procedure rounds the
+  partition total to a whole byte. The model assumes that deleted and surviving rows have
+  similar average byte sizes. If no rows were deleted, a nonempty file contributes its full
+  input size. Data Evolution normal compaction preserves row IDs and logical deletions, so
+  the byte estimate is SQL `NULL`. Actual storage reclamation depends on when the old files
+  cease to be referenced by retained snapshots and are cleaned up.
+
 ## sort_data_evolution
 
 Sort a Data Evolution append table within an inclusive range of input row IDs. Pass `range` as a
@@ -172,6 +266,7 @@ Compact manifest files.
 
 - `table` (`STRING`, required): the target table identifier.
 - `options` (`STRING`, optional): the additional dynamic options of the table. These override stored table properties and are overridden by explicit procedure arguments.
+- `distributed` (`BOOLEAN`, optional): defaults to false. Set to true to read and merge manifests on Spark executors with a spillable shuffle. Set `parallelism` in `options` to a positive integer to control shuffle tasks (default: Spark default parallelism). Partitioned tables shuffle by partition to keep each partition together. Non-partitioned tables shuffle by bucket, allowing multiple buckets to use multiple merge tasks. A single-bucket non-partitioned table still uses one merge task. Within each partition and bucket, the merge preserves the relative order of surviving ADD entries. Each task holds the DELETE identifiers for one bucket at a time in memory. Distributed compaction does not support manifest sort or postpone-bucket tables (`bucket=-2`), whose read precedence depends on manifest scan order. If there are no DELETE entries, Spark skips compaction when there is only one manifest or every manifest is at least `manifest.target-file-size` in size.
 - `dry_run` (`BOOLEAN`, optional): when true, logs manifest metadata statistics without actually compacting. When manifest sort is enabled, the log also contains the number of manifest files in each level built by manifest sort. The result is printed to the application log; the SQL return value is still `true`.
 - `manifest_sort_enabled` (`BOOLEAN`, optional): whether to use manifest sort rewrite for this invocation.
 - `manifest_sort_partition_field` (`STRING`, optional): partition field used to sort manifest entries. Defaults to the first partition field.
@@ -182,6 +277,9 @@ amount of manifest data rewritten in one invocation.
 
 ```sql
 CALL sys.compact_manifest(`table` => 'default.T');
+
+CALL sys.compact_manifest(
+  `table` => 'default.T', distributed => true, options => 'parallelism=16');
 
 CALL sys.compact_manifest(`table` => 'default.T', dry_run => true);
 
@@ -252,9 +350,9 @@ CALL sys.expire_snapshots(table => 'default.T', retain_max => 10, options => 'sn
 ## expire_changelogs
 
 Expire separated changelog files. Unspecified arguments fall back to table properties
-(`changelog.num-retained.max` / `changelog.num-retained.min` / `changelog.time-retained`, or the
-corresponding `snapshot.*` options when changelog options are not set, and `snapshot.expire.limit`
-for `max_deletes`). `retain_min` and `retain_max` are applied against the latest snapshot id, not
+(`changelog.num-retained.max` / `changelog.num-retained.min` / `changelog.time-retained` /
+`changelog.expire.limit`, or the corresponding `snapshot.*` options when changelog options are not set). 
+`retain_min` and `retain_max` are applied against the latest snapshot id, not
 the long-lived changelog count. The procedure returns `deleted_changelogs_count`, the number of
 changelogs successfully deleted. A missing changelog, one skipped after a file-skipper failure, or
 one whose changelog file is still present after a failed deletion, is not included.

@@ -35,6 +35,7 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 /** Test class for {@link SortedFileMetaSelector}. */
@@ -190,6 +191,28 @@ public class SortedFileMetaSelectorTest {
     }
 
     @Test
+    public void testInDeserializesBoundsOncePerFile() {
+        FieldRef ref = new FieldRef(1, "testField", new IntType());
+        AtomicInteger deserializations = new AtomicInteger();
+        KeySerializer serializer =
+                new KeySerializer.IntSerializer() {
+                    @Override
+                    public Object deserialize(MemorySlice slice) {
+                        deserializations.incrementAndGet();
+                        return super.deserialize(slice);
+                    }
+                };
+        SortedFileMetaSelector selector = new SortedFileMetaSelector(files, serializer);
+
+        List<GlobalIndexIOMeta> selected =
+                selector.visitIn(ref, Arrays.asList(31, null, 0, 20)).get();
+
+        assertFiles(selected, Arrays.asList("file2", "file5"));
+        // Two bounds for each of the five files with non-null keys.
+        Assertions.assertThat(deserializations.get()).isEqualTo(10);
+    }
+
+    @Test
     public void testReaderSelectorBudgetUsesSelectedFiles() {
         FieldRef ref = new FieldRef(1, "testField", new IntType());
         KeySerializer serializer = KeySerializer.create(ref.type());
@@ -214,6 +237,30 @@ public class SortedFileMetaSelectorTest {
         assertFiles(
                 new SortedFileIndexPlanner(files, serializer, 4).visitNotBetween(ref, 8, 22).get(),
                 Arrays.asList("file1", "file3", "file4", "file5"));
+    }
+
+    @Test
+    void testRangePrunesExclusiveEndpointsBeforeCheckingBudget() {
+        FieldRef ref = new FieldRef(1, "testField", new IntType());
+        KeySerializer serializer = KeySerializer.create(ref.type());
+        SortedFileMetaSelector selector = new SortedFileIndexPlanner(files, serializer, 1);
+
+        // File 1 ends at 10 and file 2 starts at 15. Only one file fits the budget.
+        Assertions.assertThat(selector.visitBetween(ref, 10, 15)).isEmpty();
+        Assertions.assertThat(selector.selectRange(10, 15, true, false).get())
+                .containsExactly(files.get(0));
+        Assertions.assertThat(selector.selectRange(10, 15, false, true).get())
+                .containsExactly(files.get(1));
+        Assertions.assertThat(selector.selectRange(10, 15, false, false))
+                .hasValue(java.util.Collections.emptyList());
+        Assertions.assertThat(selector.selectRange(10, 10, true, true).get())
+                .containsExactly(files.get(0));
+        Assertions.assertThat(selector.selectRange(null, 15, false, true)).isEmpty();
+        Assertions.assertThat(selector.selectRange(10, null, true, false)).isEmpty();
+        Assertions.assertThat(
+                        new SortedFileIndexPlanner(files, serializer, 0)
+                                .selectRange(10, 15, true, false))
+                .isEmpty();
     }
 
     @Test

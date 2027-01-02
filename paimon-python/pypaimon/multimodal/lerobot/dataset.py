@@ -38,16 +38,25 @@ from types import SimpleNamespace
 import pyarrow as pa
 import pyarrow.compute as pc
 
+if sys.version_info >= (3, 7):
+    from contextvars import ContextVar
+
+    _TEMPORAL_READER = ContextVar("paimon_temporal_reader", default=(None, None))
+
+from pypaimon.multimodal import video_options
 from pypaimon.data.generic_variant import GenericVariant
+from pypaimon.multimodal._video_decoder import iter_indexed_frames
 from pypaimon.multimodal.lerobot.aggregate import (
     _CONTROLS, _READ_CONTROL_STATS_COLUMN, _READ_CONTROL_STATS_DESCRIPTION,
-    _append_stats_arrays, _merge_stats, _merge_stats_arrays,
+    _append_stats_arrays, _batch_stats, _merge_stats, _merge_stats_arrays,
 )
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.multimodal.lerobot.metadata import (
     _EPISODE_CONTROL_COLUMNS,
     _dataset_fps,
     _positive_integer,
+    _COMPANION_OPTION_KEYS,
+    _companion_identifier,
     _companion_table_identifiers,
     _tag_snapshot_id,
     _validate_tag_name,
@@ -115,6 +124,8 @@ class PaimonDatasetReader(ABC):
     ``torch.uint8`` representation instead of normalizing them to float32.
     Higher-bit-depth images retain the existing float32 behavior.
     """
+
+    _padding_key_format = "%s_is_pad"
 
     def __init__(
             self,
@@ -302,32 +313,17 @@ class PaimonDatasetReader(ABC):
             raise ValueError(
                 "A video-backed PaimonDatasetReader must expose file_io.")
         table_options = getattr(self._read_table, "options", None)
-        cache_size = (
-            table_options.read_video_max_open_decoders()
-            if isinstance(table_options, CoreOptions)
-            else CoreOptions.READ_VIDEO_MAX_OPEN_DECODERS.default_value()
-        )
-        self._video_decode_parallelism = (
-            table_options.read_video_decode_parallelism()
-            if isinstance(table_options, CoreOptions)
-            else CoreOptions.READ_VIDEO_DECODE_PARALLELISM.default_value()
-        )
-        self._video_decoders_per_payload = (
-            table_options.read_video_decoders_per_payload()
-            if isinstance(table_options, CoreOptions)
-            else CoreOptions.READ_VIDEO_DECODERS_PER_PAYLOAD.default_value()
-        )
-        codec_threads = (
-            table_options.read_video_codec_threads()
-            if isinstance(table_options, CoreOptions)
-            else CoreOptions.READ_VIDEO_CODEC_THREADS.default_value()
-        )
-        prefetch_max_bytes = (
-            table_options.read_video_prefetch_max_bytes()
-            if isinstance(table_options, CoreOptions)
-            else CoreOptions.READ_VIDEO_PREFETCH_MAX_BYTES.default_value()
-        )
-        video_source = SimpleNamespace(file_io=self._file_io, options=table_options)
+        self._descriptor_fields = (
+            table_options.blob_descriptor_fields() if isinstance(table_options, CoreOptions) else ())
+        cache_size = video_options.decoder_limit(table_options, video_options.READ_VIDEO_MAX_OPEN_DECODERS)
+        self._video_decode_parallelism = video_options.decoder_limit(
+            table_options, video_options.READ_VIDEO_DECODE_PARALLELISM)
+        self._video_decoders_per_payload = video_options.decoder_limit(
+            table_options, video_options.READ_VIDEO_DECODERS_PER_PAYLOAD)
+        codec_threads = video_options.decoder_limit(table_options, video_options.READ_VIDEO_CODEC_THREADS)
+        prefetch_max_bytes = video_options.decoder_limit(table_options, video_options.READ_VIDEO_PREFETCH_MAX_BYTES)
+        video_source = SimpleNamespace(
+            file_io=self._file_io, options=table_options)
         self._video_decode_pool = _VideoDecodePool()
         self._video_collators = [
             VideoFrameCollator(
@@ -438,19 +434,47 @@ class PaimonDatasetReader(ABC):
                 relative += 1
         return result
 
+    def get_raw_item(self, idx):
+        """Read the stored frame columns, using relative positions like get_item."""
+        if isinstance(idx, slice):
+            idx = range(*idx.indices(len(self)))
+        batch = isinstance(idx, (list, tuple, range))
+        positions = idx if batch else [idx]
+        indices = [self._global_index(_normalize_index(i, len(self))) for i in positions]
+        # LeRobot keeps videos outside the raw tabular data.
+        columns = [key for key in self._projection if key not in self._video_keys]
+        rows = self._read_rows(sorted(set(indices)), columns)
+        self._load_images([rows], return_uint8=False)
+        if not batch:
+            return _torch_row(rows[indices[0]], self._features)
+
+        duplicates = _duplicate_indices(indices)
+        result = {key: [] for key in columns}
+        for index in indices:
+            item = _torch_row(rows[index], self._features)
+            if index in duplicates:
+                item = _clone_tensors(item)
+            for key in columns:
+                result[key].append(item[key])
+        return result
+
     def get_item(self, index):
         """Return one fully assembled frame."""
         return self.get_items([index])[0]
 
     def get_items(self, indices):
         """Return fully assembled frames for one batch."""
-        return self._get_items(indices, return_batch=False, share_memory=False)
-
-    def _get_batch(self, indices, share_memory):
+        reader, padding_format = _TEMPORAL_READER.get()
         return self._get_items(
-            indices, return_batch=True, share_memory=share_memory)
+            indices, return_batch=False, share_memory=False,
+            padding_key_format=padding_format if reader is self else self._padding_key_format)
 
-    def _get_items(self, indices, return_batch, share_memory):
+    def _get_batch(self, indices, share_memory, *, padding_key_format=_padding_key_format):
+        return self._get_items(
+            indices, return_batch=True, share_memory=share_memory, padding_key_format=padding_key_format)
+
+    def _get_items(self, indices, return_batch, share_memory, *, excluded=(),
+                   padding_key_format=_padding_key_format):
         dataset_indices = [
             _normalize_index(index, len(self)) for index in indices
         ]
@@ -471,7 +495,10 @@ class PaimonDatasetReader(ABC):
             if position not in unique_frame_index_set
         })
         lookup_indices = sorted(unique_frame_index_set.union(delta_indices))
-        rows = self._read_rows(lookup_indices, self._projection)
+        projection = self._projection
+        if excluded:
+            projection = [name for name in projection if name not in excluded]
+        rows = self._read_rows(lookup_indices, projection)
         base_rows = {
             index: rows[index] for index in unique_frame_indices
         }
@@ -485,36 +512,7 @@ class PaimonDatasetReader(ABC):
         _attach_task_labels(
             base_rows, self._task_names, self._subtask_names)
         row_groups = [base_rows, delta_rows]
-        if self._file_io is not None:
-            image_sources = _image_blob_sources(
-                row_groups, self._image_keys)
-            for attempt in range(_IMAGE_READ_ATTEMPTS):
-                if attempt:
-                    _restore_image_blob_sources(image_sources)
-                try:
-                    _resolve_image_blobs(
-                        self._file_io,
-                        row_groups,
-                        self._image_keys,
-                        self.blob_parallelism,
-                    )
-                    _decode_image_rows(
-                        row_groups,
-                        self._image_keys,
-                        self._features,
-                        self.return_uint8,
-                    )
-                    break
-                except OSError:
-                    if attempt + 1 == _IMAGE_READ_ATTEMPTS:
-                        raise
-        else:
-            _decode_image_rows(
-                row_groups,
-                self._image_keys,
-                self._features,
-                self.return_uint8,
-            )
+        self._load_images(row_groups, self.return_uint8)
 
         # Transforms may shrink frames; assemble those windows one sample at a time.
         video_windows = {} if self.image_transforms is not None else _decode_video_windows(
@@ -523,11 +521,11 @@ class PaimonDatasetReader(ABC):
             return_batch=return_batch, share_memory=share_memory,
             decoders_per_payload=getattr(
                 self, "_video_decoders_per_payload",
-                CoreOptions.READ_VIDEO_DECODERS_PER_PAYLOAD.default_value()),
+                video_options.READ_VIDEO_DECODERS_PER_PAYLOAD.default_value()),
             decode_pool=getattr(self, "_video_decode_pool", None),
             decode_parallelism=getattr(
                 self, "_video_decode_parallelism",
-                CoreOptions.READ_VIDEO_DECODE_PARALLELISM.default_value()))
+                video_options.READ_VIDEO_DECODE_PARALLELISM.default_value()))
         for group in row_groups:
             for row in group.values():
                 for key in video_windows:
@@ -537,7 +535,7 @@ class PaimonDatasetReader(ABC):
             decode_pool=getattr(self, "_video_decode_pool", None),
             decode_parallelism=getattr(
                 self, "_video_decode_parallelism",
-                CoreOptions.READ_VIDEO_DECODE_PARALLELISM.default_value()))
+                video_options.READ_VIDEO_DECODE_PARALLELISM.default_value()))
         converted = {
             position: _torch_row(
                 row, self._features, self.return_uint8)
@@ -558,15 +556,15 @@ class PaimonDatasetReader(ABC):
                                if key not in video_windows]
         ) if self.image_transforms is None and plans[0]["windows"] else {}
         visual_windows.update(video_windows)
-        duplicates = _duplicate_indices(plans)
+        duplicates = _duplicate_indices(frame_indices)
+        depth_units = getattr(self, "_image_depth_units", {})
+        if depth_units:
+            from lerobot.datasets.video_utils import convert_image_depth_units
         result = []
         for offset, plan in enumerate(plans):
             item = dict(converted[plan["index"]])
             if plan["index"] in duplicates:
-                item = {
-                    key: value.clone() if torch.is_tensor(value) else value
-                    for key, value in item.items()
-                }
+                item = _clone_tensors(item)
             for key, positions in plan["windows"].items():
                 if key in visual_windows:
                     item[key] = visual_windows[key][offset]
@@ -577,11 +575,25 @@ class PaimonDatasetReader(ABC):
                                      and all(value is None for value in values) else values)
                     else:
                         item[key] = torch.stack(values)
-            item.update(plan["padding"])
+            for key, mask in plan["padding"].items():
+                item[padding_key_format % key] = mask
             if self.image_transforms is not None:
                 for key in self._visual_keys:
-                    if item[key] is not None:
+                    if item.get(key) is not None and key not in getattr(self, "_depth_keys", ()):
                         item[key] = self.image_transforms(item[key])
+            if depth_units:
+                for key, unit in depth_units.items():
+                    value = item.get(key)
+                    if isinstance(value, list):
+                        converted_values = []
+                        for frame in value:
+                            entry = {key: frame}
+                            if frame is not None:
+                                convert_image_depth_units(entry, {key: unit}, self._depth_output_unit)
+                            converted_values.append(entry[key])
+                        item[key] = converted_values
+                    elif value is not None:
+                        convert_image_depth_units(item, {key: unit}, self._depth_output_unit)
             result.append(item)
         if return_batch:
             return _collate_lerobot_batch(result, video_windows)
@@ -638,6 +650,25 @@ class PaimonDatasetReader(ABC):
             self._features,
         )
 
+    def _load_images(self, row_groups, return_uint8):
+        if self._file_io is None:
+            _decode_image_rows(row_groups, self._image_keys, self._features, return_uint8)
+            return
+
+        image_sources = _image_blob_sources(row_groups, self._image_keys)
+        for attempt in range(_IMAGE_READ_ATTEMPTS):
+            if attempt:
+                _restore_image_blob_sources(image_sources)
+            try:
+                _resolve_image_blobs(
+                    self._file_io, row_groups, self._image_keys,
+                    self.blob_parallelism, self._descriptor_fields)
+                _decode_image_rows(row_groups, self._image_keys, self._features, return_uint8)
+                return
+            except OSError:
+                if attempt + 1 == _IMAGE_READ_ATTEMPTS:
+                    raise
+
     def set_image_transforms(self, image_transforms):
         if image_transforms is not None and not callable(image_transforms):
             raise TypeError("image_transforms must be callable or None.")
@@ -666,7 +697,7 @@ class PaimonDatasetReader(ABC):
                     min(max(index + delta, begin), end - 1)
                     for delta in deltas
                 ]
-                padding["%s_is_pad" % key] = torch.BoolTensor([
+                padding[key] = torch.BoolTensor([
                     not begin <= index + delta < end for delta in deltas
                 ])
         return {"index": index, "windows": windows, "padding": padding}
@@ -680,6 +711,10 @@ class PaimonDatasetReader(ABC):
 
 class _PaimonTableDatasetReader(PaimonDatasetReader):
 
+    @staticmethod
+    def _load_metadata(table, tag_name, dataset_index, dataset_id):
+        return _load_source_dataset(table, tag_name, dataset_index, dataset_id)
+
     def __init__(
             self,
             table,
@@ -687,23 +722,25 @@ class _PaimonTableDatasetReader(PaimonDatasetReader):
             tag_name=None,
             episodes=None,
             dataset_index=None,
+            dataset_id=None,
             image_transforms=None,
             delta_timestamps=None,
             tolerance_s=1e-4,
             blob_parallelism=16,
             video_backend=None,
             video_metadata_cache=None,
-            return_uint8=False):
-        if dataset_index is not None:
-            if episodes is not None:
-                raise ValueError("Select either dataset_index or episodes.")
-            if isinstance(dataset_index, bool) or not isinstance(dataset_index, int) \
-                    or dataset_index < 0:
-                raise ValueError("dataset_index must be a non-negative integer.")
-        self._frames_table, meta = _load_dataset(table, tag_name, dataset_index)
-        if dataset_index is not None:
-            begin, end = _source_dataset_ranges(meta.datasets)[dataset_index][1:3]
-            episodes = range(begin, end)
+            return_uint8=False,
+            _source_group=None,
+            _source_episodes=None,
+            _shared_rows=None):
+        self._shared_rows = _shared_rows
+        if _source_group is None:
+            self._frames_table, meta = self._load_metadata(table, tag_name, dataset_index, dataset_id)
+        else:
+            self._frames_table, meta = _load_source_dataset(
+                table, tag_name, dataset_index, dataset_id, _group=_source_group,
+                _episodes=_source_episodes)
+        self.dataset_id = getattr(meta, "dataset_id", None)
         self.tag_name = tag_name
         super().__init__(
             meta,
@@ -718,6 +755,9 @@ class _PaimonTableDatasetReader(PaimonDatasetReader):
             return_uint8=return_uint8,
             _resolved_meta=True,
         )
+        if "dataset_id" in self.meta.__dict__:
+            self.meta._stats_loader = partial(
+                self.meta._stats_loader, frames_table=self._read_table)
 
     def read_indices(self, indices, columns):
         return self._frame_rows.read_indices(indices, columns)
@@ -726,17 +766,62 @@ class _PaimonTableDatasetReader(PaimonDatasetReader):
         return True
 
     def _open_frame_rows(self, projection):
-        rows = _PaimonTableFrameReader(
-            self._frames_table, columns=projection)
-        if rows.num_rows != self._total_frames:
+        rows = self._shared_rows
+        if rows is None:
+            rows = _PaimonTableFrameReader(self._frames_table, columns=projection)
+        table_total_frames = getattr(self.meta, "_table_total_frames", self._total_frames)
+        if rows.num_rows != table_total_frames:
             raise ValueError(
                 "Paimon table has %d rows but metadata declares %d frames."
-                % (rows.num_rows, self._total_frames))
+                % (rows.num_rows, table_total_frames))
+        return self._wrap_frame_rows(rows)
+
+    def _wrap_frame_rows(self, rows):
+        if self.meta.datasets is not None:
+            return _SourceFrameReader(rows, self.dataset_id, self._total_frames,
+                                      owns_reader=self._shared_rows is None)
+        return rows
+
+
+class _PaimonMultiTableDatasetReader(_PaimonTableDatasetReader):
+
+    @staticmethod
+    def _load_metadata(table, tag_name, dataset_index, dataset_id):
+        return _load_dataset(table, tag_name)
+
+    def _wrap_frame_rows(self, rows):
         if self.meta.datasets is not None:
             rows = _SourceEpisodeFrameReader(
                 rows, self.meta.datasets,
                 getattr(self.meta, "_source_vocabulary_maps", None))
         return rows
+
+
+class _SourceFrameReader:
+    """Read one source's physical keys without translating its local IDs."""
+
+    def __init__(self, reader, dataset_id, num_rows, *, owns_reader=True):
+        self._owns_reader = owns_reader
+        self._reader = reader
+        self._dataset_id = dataset_id
+        self.num_rows = num_rows
+        self.file_io = reader.file_io
+        self.snapshot_id = reader.snapshot_id
+        self._table = reader._table
+        self._locator = reader._locator
+
+    def read_indices(self, indices, columns):
+        keys = [(self._dataset_id, index) for index in indices]
+        data = self._reader.read_keys(keys, columns)
+        expected = set(keys)
+        actual = list(zip(data["dataset_id"].to_pylist(), data["index"].to_pylist()))
+        if len(actual) != len(expected) or set(actual) != expected:
+            raise ValueError("LeRobot frame keys are missing or duplicated.")
+        return data.select(columns)
+
+    def close(self):
+        if self._owns_reader:
+            self._reader.close()
 
 
 class _SourceEpisodeFrameReader:
@@ -850,8 +935,34 @@ class _SourceEpisodeFrameReader:
         self._reader.close()
 
 
-class PaimonLeRobotDataset:
-    """Map-style Dataset facade backed by :class:`PaimonDatasetReader`."""
+def _official_dataset_type(name):
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        installed = version("lerobot")
+    except PackageNotFoundError:
+        return None
+
+    from packaging.version import Version
+    if Version(installed).release < (0, 7):
+        return None
+    from pypaimon.multimodal.lerobot import dataset_adapter
+
+    return getattr(dataset_adapter, name)
+
+
+class _LeRobotDataset:
+    """Map-style facade shared by the single-source and combined readers."""
+
+    _padding_key_format = PaimonDatasetReader._padding_key_format
+
+    def __new__(cls, *args, **kwargs):
+        _require_dataset_python()
+        if cls is PaimonLeRobotDataset:
+            official = _official_dataset_type(cls.__name__)
+            if official is not None:
+                return object.__new__(official)
+        return object.__new__(cls)
 
     def __init__(
             self,
@@ -860,6 +971,7 @@ class PaimonLeRobotDataset:
             tag_name=None,
             episodes=None,
             dataset_index=None,
+            dataset_id=None,
             image_transforms=None,
             delta_timestamps=None,
             tolerance_s=1e-4,
@@ -873,6 +985,7 @@ class PaimonLeRobotDataset:
                 tag_name is not None
                 or episodes is not None
                 or dataset_index is not None
+                or dataset_id is not None
                 or image_transforms is not None
                 or delta_timestamps is not None
                 or tolerance_s != 1e-4
@@ -885,11 +998,12 @@ class PaimonLeRobotDataset:
                     "Configure Dataset options on PaimonDatasetReader.")
             self.reader = table
         else:
-            self.reader = _PaimonTableDatasetReader(
+            self.reader = self._reader_class(
                 table,
                 tag_name=tag_name,
                 episodes=episodes,
                 dataset_index=dataset_index,
+                dataset_id=dataset_id,
                 image_transforms=image_transforms,
                 delta_timestamps=delta_timestamps,
                 tolerance_s=tolerance_s,
@@ -913,7 +1027,7 @@ class PaimonLeRobotDataset:
         collate_fn = kwargs.pop("collate_fn", None)
         if collate_fn is not None:
             raise ValueError(
-                "PaimonLeRobotDataset.to_dataloader manages collate_fn.")
+                "%s.to_dataloader manages collate_fn." % type(self).__name__)
         from torch.utils.data import DataLoader
         num_workers = kwargs.get("num_workers", 0)
         batched = _LeRobotDataLoaderAdapter(
@@ -960,6 +1074,57 @@ class PaimonLeRobotDataset:
             self.reader.__class__.__name__, self.__class__.__name__, 1)
 
 
+class PaimonLeRobotDataset(_LeRobotDataset):
+    """Read one source dataset, retaining its local indices and statistics.
+
+    Select ``dataset_id`` (the stored UUID) or ``dataset_index`` (UUID order)
+    when the table group contains multiple sources. ``episodes`` is local to
+    that source. A group with one source needs no selector.
+    """
+
+    _reader_class = _PaimonTableDatasetReader
+
+
+class PaimonMultiLeRobotDataset:
+    """Combine stored sources with MultiLeRobotDataset on LeRobot 0.7.
+
+    Samples retain source-local IDs and include ``dataset_index``. LeRobot
+    0.4 retains the legacy combined view.
+    """
+
+    def __new__(cls, *args, **kwargs):
+        _require_dataset_python()
+        if cls is PaimonMultiLeRobotDataset:
+            cls = _official_dataset_type(cls.__name__) or _LegacyPaimonMultiLeRobotDataset
+        return object.__new__(cls)
+
+
+class _LegacyPaimonMultiLeRobotDataset(_LeRobotDataset, PaimonMultiLeRobotDataset):
+    """LeRobot 0.4 compatibility for the combined training view."""
+
+    _reader_class = _PaimonMultiTableDatasetReader
+
+    def __init__(
+            self,
+            table,
+            *,
+            tag_name=None,
+            episodes=None,
+            image_transforms=None,
+            delta_timestamps=None,
+            tolerance_s=1e-4,
+            blob_parallelism=16,
+            video_backend=None,
+            video_metadata_cache=None,
+            return_uint8=False):
+        super().__init__(
+            table, tag_name=tag_name, episodes=episodes,
+            image_transforms=image_transforms, delta_timestamps=delta_timestamps,
+            tolerance_s=tolerance_s, blob_parallelism=blob_parallelism,
+            video_backend=video_backend, video_metadata_cache=video_metadata_cache,
+            return_uint8=return_uint8)
+
+
 class _LeRobotDataLoaderAdapter:
 
     def __init__(self, dataset, share_memory):
@@ -973,7 +1138,11 @@ class _LeRobotDataLoaderAdapter:
         return self.dataset[index]
 
     def __getitems__(self, indices):
-        return self.dataset.reader._get_batch(indices, self.share_memory)
+        # The fused batch path would skip a custom reader's per-sample processing.
+        if type(self.dataset.reader).get_items is not PaimonDatasetReader.get_items:
+            return _collate_lerobot_batch(self.dataset.__getitems__(indices), video_windows={})
+        return self.dataset.reader._get_batch(
+            indices, self.share_memory, padding_key_format=self.dataset._padding_key_format)
 
     @property
     def return_uint8(self):
@@ -1050,6 +1219,10 @@ class _PaimonLeRobotMetadata:
             raise AttributeError(name) from error
 
     @property
+    def storage_format(self):
+        return "paimon"
+
+    @property
     def image_keys(self):
         return [
             name for name, feature in self.features.items()
@@ -1122,6 +1295,17 @@ def _reader_metadata(metadata):
     )
 
 
+def _source_metadata_columns(datasets_table):
+    columns = ["id", "name", "info", "tasks", "subtasks", "stats"]
+    schema = _target_schema(datasets_table)
+    if _READ_CONTROL_STATS_COLUMN in schema.names:
+        field = schema.field(_READ_CONTROL_STATS_COLUMN)
+        if (field.metadata or {}).get(b"description") == \
+                _READ_CONTROL_STATS_DESCRIPTION.encode("utf-8"):
+            columns.append(_READ_CONTROL_STATS_COLUMN)
+    return columns
+
+
 def _load_dataset(table, tag_name, dataset_index=None):
     raw_table = getattr(table, "raw_table", None)
     if raw_table is None:
@@ -1136,13 +1320,7 @@ def _load_dataset(table, tag_name, dataset_index=None):
     source_local_layout = "dataset_id" in _target_schema(episodes_table).names
     datasets_table = _component_table(
         catalog, catalog.get_table(identifiers["datasets"]), tag_name)
-    source_columns = ["id", "name", "info", "tasks", "subtasks", "stats"]
-    datasets_schema = _target_schema(datasets_table)
-    if _READ_CONTROL_STATS_COLUMN in datasets_schema.names:
-        field = datasets_schema.field(_READ_CONTROL_STATS_COLUMN)
-        if (field.metadata or {}).get(b"description") == \
-                _READ_CONTROL_STATS_DESCRIPTION.encode("utf-8"):
-            source_columns.append(_READ_CONTROL_STATS_COLUMN)
+    source_columns = _source_metadata_columns(datasets_table)
     source_rows = _read_arrow(datasets_table, source_columns).sort_by("id").to_pylist()
     datasets = ([{key: value for key, value in row.items()
                   if key not in ("tasks", "subtasks", "stats", _READ_CONTROL_STATS_COLUMN)}
@@ -1153,7 +1331,7 @@ def _load_dataset(table, tag_name, dataset_index=None):
             row["stats"] is not None and not row.get(_READ_CONTROL_STATS_COLUMN)
             for row in source_rows):
         # Legacy control statistics are read from Episodes on demand.
-        snapshot = episodes_table.snapshot_manager().get_latest_snapshot()
+        snapshot = episodes_table.latest_snapshot()
         if snapshot is not None:
             episodes_table = _time_travel_table(episodes_table, snapshot_id=snapshot.id)
     episodes = _episode_dataset(episodes_table, datasets)
@@ -1198,6 +1376,176 @@ def _load_dataset(table, tag_name, dataset_index=None):
     metadata._source_vocabulary_maps = source_vocabulary_maps
     metadata._compress_episodes = True
     return frames, metadata
+
+
+def _resolve_group_tables(catalog, frames, tag_name, *, snapshot_ids=None, prefix=None):
+    """Resolve managed links on the selected frame snapshot before opening companions."""
+
+    if tag_name is not None:
+        _validate_tag_name(tag_name)
+
+    def pin(table, name):
+        if snapshot_ids is not None:
+            table = _time_travel_table(table, snapshot_id=snapshot_ids[name])
+        table = _component_table(catalog, table, tag_name)
+        return table.pin_read_view()
+
+    frames = pin(frames, "frames")
+    if tag_name is not None or snapshot_ids is not None:
+        # Time travel retains current runtime options. Resolve only the companion
+        # links from the stored schema, including their absence in legacy groups.
+        snapshot = frames.resolve_snapshot()
+        schema = frames.schema_manager.get_schema(snapshot.schema_id)
+        if schema is None:
+            raise ValueError(f"Missing schema {snapshot.schema_id} for LeRobot frames snapshot {snapshot.id}.")
+        frames = frames.copy_without_time_travel({
+            key: schema.options.get(key) for key in _COMPANION_OPTION_KEYS.values()
+        })
+    if prefix is None or any(k in frames.options() for k in _COMPANION_OPTION_KEYS.values()):
+        identifiers = _companion_table_identifiers(frames)
+    else:
+        identifiers = {key: _companion_identifier(prefix, "_" + key) for key in ("episodes", "datasets")}
+    episodes = pin(catalog.get_table(identifiers["episodes"]), "episodes")
+    datasets = pin(catalog.get_table(identifiers["datasets"]), "datasets")
+    return frames, episodes, datasets
+
+
+def _load_source_group(table, tag_name):
+    raw_table = getattr(table, "raw_table", None)
+    if raw_table is None:
+        raise TypeError("table must be a MultimodalTable.")
+    frames, episodes_table, datasets_table = _resolve_group_tables(table.catalog, raw_table, tag_name)
+    source_rows = _read_arrow(datasets_table, _source_metadata_columns(datasets_table)).sort_by("id").to_pylist()
+    if not source_rows:
+        raise ValueError("LeRobot Dataset metadata is required.")
+    ranges = _source_dataset_ranges(source_rows)
+    return frames, episodes_table, source_rows, ranges
+
+
+def _load_source_dataset(table, tag_name, dataset_index, dataset_id, _group=None, _episodes=None):
+    frames, episodes_table, source_rows, ranges = (
+        _load_source_group(table, tag_name) if _group is None else _group)
+    table_total_frames = ranges[-1][4]
+    source = _select_source(source_rows, dataset_index, dataset_id)
+    source_ordinal = dataset_index if dataset_index is not None else source_rows.index(source)
+    _, episode_offset, _, frame_offset, _ = ranges[source_ordinal]
+    source_local_layout = "dataset_id" in _target_schema(episodes_table).names
+    datasets = [{key: source[key] for key in ("id", "name", "info")}] if source_local_layout else None
+    episodes = _episode_dataset(
+        episodes_table, datasets, dataset_id=source["id"] if source_local_layout else None,
+        _data=_episodes)
+    tasks, task_maps = _source_vocabulary([source], "task")
+    if isinstance(task_maps[0], dict):
+        tasks["task_index"] = tasks["task_index"].map(
+            {combined: local for local, combined in task_maps[0].items()})
+    subtasks, _ = _source_vocabulary([source], "subtask")
+    info = json.loads(source["info"])
+    for field in _target_schema(frames):
+        feature = info["features"].get(field.name)
+        if feature is not None:
+            _widen_frame_feature(feature, field)
+    for feature in info.get("features", {}).values():
+        feature["shape"] = tuple(feature["shape"])
+    stats = json.loads(source["stats"]) if source["stats"] is not None else None
+    control_offsets = {"index": frame_offset, "episode_index": episode_offset}
+    if stats is not None and source.get(_READ_CONTROL_STATS_COLUMN):
+        for singular in ("task", "subtask"):
+            name, kind = singular + "_index", singular + "s"
+            if name in stats or not source.get(kind):
+                continue
+            by_text = {}
+            for previous in source_rows[:source_ordinal + 1]:
+                for entry in sorted(previous.get(kind) or (), key=lambda row: row[name]):
+                    by_text.setdefault(entry[singular], len(by_text))
+            offsets = {by_text[entry[singular]] - entry[name] for entry in source[kind]}
+            if len(offsets) == 1:
+                control_offsets[name] = offsets.pop()
+    metadata = _PaimonLeRobotMetadata(
+        str(table.identifier), tag_name, info, None, episodes, tasks, subtasks, datasets)
+    metadata.dataset_id = source["id"]
+    metadata._stats_loader = partial(
+        _local_source_stats, source, episodes_table,
+        control_offsets=control_offsets)
+    metadata._table_total_frames = table_total_frames
+    metadata._compress_episodes = True
+    return frames, metadata
+
+
+def _local_source_stats(source, episodes_table, control_offsets=None, frames_table=None):
+    if source["stats"] is None:
+        return None
+    stats = json.loads(source["stats"])
+    features = json.loads(source["info"])["features"]
+    missing = [name for name in _CONTROLS if name in features and name not in stats]
+    summaries = json.loads(source.get(_READ_CONTROL_STATS_COLUMN) or "{}")
+    for name, offset in (control_offsets or {}).items():
+        if name in missing and name in summaries:
+            # Only constant ID shifts can be undone from summary statistics.
+            summary = dict(summaries[name])
+            for metric in ("min", "max", "mean", "q01", "q10", "q50", "q90", "q99"):
+                if summary.get(metric) is not None:
+                    summary[metric] = [value - offset for value in summary[metric]]
+            stats[name] = summary
+            missing.remove(name)
+    if "subtask_index" in missing and source.get("subtasks") is None:
+        # Unresolved subtask summaries already use the source's original IDs.
+        summary = summaries.get("subtask_index")
+        if summary is not None:
+            stats["subtask_index"] = summary
+            missing.remove("subtask_index")
+    if missing:
+        original = dict(source)
+        original.pop(_READ_CONTROL_STATS_COLUMN, None)
+        selected = 0 if "dataset_id" in _target_schema(episodes_table).names else None
+        derived = _merged_source_stats([original], episodes_table, dataset_index=selected)
+        for name in missing:
+            if name in derived:
+                stats[name] = derived[name]
+        missing = [name for name in missing if name not in stats]
+    if missing and frames_table is not None:
+        stats.update(_local_frame_control_stats(frames_table, source["id"], missing))
+    return _numpy_stats(stats)
+
+
+def _local_frame_control_stats(table, dataset_id, columns):
+    builder = table.new_read_builder()
+    if "dataset_id" in _target_schema(table).names:
+        builder.with_filter(builder.new_predicate_builder().equal("dataset_id", dataset_id))
+    builder.with_projection(columns)
+    plan = builder.new_scan().plan()
+    stats = {}
+    with builder.new_read().to_arrow_batch_reader(plan) as batches:
+        for batch in batches:
+            for name in columns:
+                values = pc.drop_null(batch[name])
+                if len(values):
+                    summary = _batch_stats(values.to_numpy(zero_copy_only=False))
+                    stats[name] = (_merge_stats([stats[name], summary])
+                                   if name in stats else summary)
+    return stats
+
+
+def _select_source(sources, dataset_index, dataset_id):
+    if dataset_index is not None and dataset_id is not None:
+        raise ValueError("Select either dataset_id or dataset_index.")
+    if dataset_id is not None:
+        if not isinstance(dataset_id, str):
+            raise ValueError("dataset_id must be a stored Dataset UUID string.")
+        for source in sources:
+            if source["id"] == dataset_id:
+                return source
+        raise ValueError("LeRobot source dataset_id %r does not exist." % dataset_id)
+    if dataset_index is None:
+        if len(sources) != 1:
+            raise ValueError(
+                "Multiple LeRobot sources: select dataset_id or dataset_index, "
+                "or use PaimonMultiLeRobotDataset to combine them.")
+        return sources[0]
+    if isinstance(dataset_index, bool) or not isinstance(dataset_index, int) or dataset_index < 0:
+        raise ValueError("dataset_index must be a non-negative integer.")
+    if dataset_index >= len(sources):
+        raise ValueError("LeRobot source dataset_index %d does not exist." % dataset_index)
+    return sources[dataset_index]
 
 
 def _source_vocabulary(sources, singular):
@@ -1396,7 +1744,7 @@ def _merged_source_stats(sources, episodes_table, *, dataset_index=None):
         if legacy_ids:
             builder = episodes_table.new_read_builder().with_projection(["dataset_id", "stats"])
             builder.with_filter(builder.new_predicate_builder().is_in("dataset_id", sorted(legacy_ids)))
-            legacy_rows = builder.new_read().to_arrow(builder.new_scan().plan().splits()).to_pylist()
+            legacy_rows = builder.new_read().to_arrow(builder.new_scan().plan()).to_pylist()
             for row in legacy_rows:
                 if row["dataset_id"] not in legacy_ids or not row["stats"]:
                     continue
@@ -1438,9 +1786,12 @@ def _merged_source_stats(sources, episodes_table, *, dataset_index=None):
         if all(field in columns for field in fields):
             fields_by_name[name] = fields
     projection = [field for fields in fields_by_name.values() for field in fields]
+    predicate = None
     if projection and dataset_index is not None:
         projection.append("dataset_id")
-    episode_stats = _read_arrow(episodes_table, projection) if projection else None
+        predicate = episodes_table.new_read_builder().new_predicate_builder().equal(
+            "dataset_id", selected[0]["id"])
+    episode_stats = _read_arrow(episodes_table, projection, predicate) if projection else None
     if episode_stats is not None and dataset_index is not None:
         episode_stats = episode_stats.filter(
             pc.equal(episode_stats["dataset_id"], selected[0]["id"]))
@@ -1467,15 +1818,17 @@ def _component_table(catalog, table, tag_name):
     return _time_travel_table(table, tag_name=tag_name)
 
 
-def _read_arrow(table, projection=None):
+def _read_arrow(table, projection=None, predicate=None):
     builder = table.new_read_builder()
     if projection is not None:
         builder = builder.with_projection(projection)
+    if predicate is not None:
+        builder = builder.with_filter(predicate)
     plan = builder.new_scan().plan()
-    return builder.new_read().to_arrow(plan.splits())
+    return builder.new_read().to_arrow(plan)
 
 
-def _episode_dataset(table, datasets=None):
+def _episode_dataset(table, datasets=None, dataset_id=None, _data=None):
     try:
         from datasets import Dataset
     except ImportError as error:
@@ -1489,7 +1842,15 @@ def _episode_dataset(table, datasets=None):
     else:
         projection = [name for name in _target_schema(table).names
                       if not name.startswith("stats/") and name != "stats"]
-    data = _read_arrow(table, projection)
+    if _data is not None:
+        data = _data
+        if dataset_id is not None:
+            data = data.filter(pc.equal(data["dataset_id"], dataset_id))
+    elif dataset_id is None:
+        data = _read_arrow(table, projection)
+    else:
+        predicate = table.new_read_builder().new_predicate_builder().equal("dataset_id", dataset_id)
+        data = _read_arrow(table, projection, predicate)
     if datasets is not None:
         physical_ids = [dataset["id"] for dataset in datasets]
         ordinals = pc.index_in(data["dataset_id"],
@@ -1700,7 +2061,8 @@ def _validate_component_metadata(features, total_tasks, tasks, subtasks):
 
 def _build_frame_validation_context(
         metadata, episode_ranges, episode_fps, tasks, subtasks, timestamp_type):
-    task_names = _index_names(tasks, "task_index")
+    task_names = _index_names(
+        tasks, "task_index", allow_sparse=_metadata_member(metadata, "dataset_id") is not None)
     subtask_names = _index_names(subtasks, "subtask_index")
     episode_tasks = _episode_tasks(metadata) \
         if episode_ranges is not None else None
@@ -1729,7 +2091,7 @@ def _build_frame_validation_context(
     }
 
 
-def _index_names(values, index_field):
+def _index_names(values, index_field, *, allow_sparse=False):
     if values is None:
         return None
     if len(values) == 0:
@@ -1757,10 +2119,10 @@ def _index_names(values, index_field):
                 "LeRobot %s metadata contains duplicate index %d."
                 % (index_field, index))
         result[index] = str(name)
-    if sorted(result) != list(range(len(result))):
+    if any(index < 0 for index in result) or (not allow_sparse and sorted(result) != list(range(len(result)))):
         raise ValueError(
-            "LeRobot %s metadata indices must be contiguous."
-            % index_field)
+            "LeRobot %s metadata indices must be %s."
+            % (index_field, "non-negative" if allow_sparse else "contiguous"))
     return result
 
 
@@ -1780,7 +2142,7 @@ def _episode_tasks(metadata):
     return tuple(result)
 
 
-def _selected_episodes(episodes, total_episodes):
+def _selected_episodes(episodes, total_episodes=None):
     if episodes is None:
         return None
     selected = []
@@ -1791,7 +2153,10 @@ def _selected_episodes(episodes, total_episodes):
         except TypeError as error:
             raise ValueError(
                 "episodes must contain integer indices.") from error
-        if index < 0 or index >= total_episodes:
+        if total_episodes is None:
+            if isinstance(value, bool) or index < 0:
+                raise ValueError("episodes must contain non-negative integer indices.")
+        elif index < 0 or index >= total_episodes:
             raise ValueError(
                 "episodes must contain indices in [0, %d)." % total_episodes)
         if index in seen:
@@ -2022,11 +2387,17 @@ def _control_index(row, name, index):
             % (name, index)) from error
 
 
-def _duplicate_indices(plans):
+def _clone_tensors(item):
+    import torch
+
+    return {key: value.clone() if torch.is_tensor(value) else value
+            for key, value in item.items()}
+
+
+def _duplicate_indices(indices):
     seen = set()
     duplicates = set()
-    for plan in plans:
-        index = plan["index"]
+    for index in indices:
         if index in seen:
             duplicates.add(index)
         seen.add(index)
@@ -2034,7 +2405,7 @@ def _duplicate_indices(plans):
 
 
 def _resolve_image_blobs(
-        file_io, row_groups, image_keys, parallelism):
+        source, row_groups, image_keys, parallelism, descriptor_cols=()):
     from pypaimon.multimodal.blob_read import fetch_blob_bodies
 
     values = {key: [] for key in image_keys}
@@ -2049,7 +2420,7 @@ def _resolve_image_blobs(
     if not used:
         return
     bodies = fetch_blob_bodies(
-        file_io, values, used, parallelism)
+        source, values, used, parallelism, descriptor_cols=descriptor_cols)
     for key in used:
         for row, body in zip(targets[key], bodies[key]):
             row[key] = body
@@ -2912,43 +3283,15 @@ class _PyAVVideoDecoder:
             anchor,
             targets,
             decoded):
-        anchor_ordinal, anchor_pts, unused_position = (
-            self._keyframe_index.keyframes[anchor])
-        if isinstance(self._keyframe_index, ContainerFrameIndex):
-            if self._keyframe_index.scale * stream.time_base != 1:
-                raise ValueError("MP4 time base differs from the decoder.")
-        container.seek(
-            int(anchor_pts), backward=True, any_frame=False, stream=stream)
-        ordinal = anchor_ordinal
-        found_anchor = False
-        remaining = set(targets)
+        wanted = set(targets)
         found = {}
-        for frame in container.decode(stream):
-            if not found_anchor:
-                if frame.pts != anchor_pts or not frame.key_frame:
-                    continue
-                found_anchor = True
-            if isinstance(self._keyframe_index, ContainerFrameIndex):
-                timeline = self._keyframe_index.pts
-                if (ordinal >= len(timeline) or frame.pts is None
-                        or frame.pts != timeline[int(ordinal)]):
-                    raise ValueError("Decoded PTS differs from the MP4 sample table.")
-            if ordinal in remaining:
+        for ordinal, frame in iter_indexed_frames(
+                container, stream, self._keyframe_index, anchor, targets[-1]):
+            if ordinal in wanted:
                 found[ordinal] = self._tensor(frame)
-                remaining.remove(ordinal)
-                if not remaining:
-                    decoded.update(found)
-                    for index, tensor in found.items():
-                        self._remember(index, tensor)
-                    return
-            ordinal += 1
-            if ordinal > targets[-1]:
-                break
-        missing = min(remaining) if remaining else targets[-1]
-        raise ValueError(
-            "Cannot decode indexed video frame %d from keyframe %d."
-            % (missing, anchor_ordinal)
-        )
+        decoded.update(found)
+        for index, tensor in found.items():
+            self._remember(index, tensor)
 
     def _video_length(self):
         length = getattr(self._source, "video_length", None)

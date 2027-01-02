@@ -18,20 +18,26 @@
 
 package org.apache.paimon.rest;
 
+import org.apache.paimon.catalog.Identifier;
+
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 /** Stable, deadlock-ordered locks for table-name lifecycle operations in the test server. */
 final class TableLifecycleLocks {
 
-    private final Map<String, Object> locks = new ConcurrentHashMap<>();
+    private final Map<Identifier, Object> locks = new ConcurrentHashMap<>();
 
-    Object lock(String tableName) {
+    Object lock(Identifier tableName) {
         return locks.computeIfAbsent(tableName, ignored -> new Object());
     }
 
-    Object[] ordered(String left, String right) {
-        return left.compareTo(right) <= 0
+    Object[] ordered(Identifier left, Identifier right) {
+        int cmp = left.getDatabaseName().compareTo(right.getDatabaseName());
+        if (cmp == 0) {
+            cmp = left.getObjectName().compareTo(right.getObjectName());
+        }
+        return cmp <= 0
                 ? new Object[] {lock(left), lock(right)}
                 : new Object[] {lock(right), lock(left)};
     }

@@ -23,6 +23,7 @@ import tempfile
 import unittest
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+from unittest.mock import patch
 
 import pandas as pd
 import pyarrow as pa
@@ -31,6 +32,9 @@ import pyarrow.dataset as ds
 from dateutil.tz import gettz
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.source.split import split_files, split_partition
+from pypaimon.execution.python.read.predicate import (
+    AlwaysFalse, AlwaysTrue, TESTERS, evaluate, matches_stats, predicate_to_arrow)
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.manifest.schema.simple_stats import SimpleStats
@@ -38,12 +42,12 @@ from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, Pyarrow
 from pypaimon.table.row.binary_row import BinaryRow
 from pypaimon.table.row.generic_row import GenericRow, GenericRowDeserializer, GenericRowSerializer
 from pypaimon.table.row.offset_row import OffsetRow
-from pypaimon.table.row.projected_row import ProjectedRow
+from pypaimon.execution.python.table.row.projected_row import ProjectedRow
 
 
 def _filter_array(predicate, column):
     from pypaimon.execution.python.read.reader.filter_record_batch_reader import FilterRecordBatchReader
-    from pypaimon.read.reader.iface.record_batch_reader import EmptyRecordBatchReader
+    from pypaimon.execution.python.read.reader.iface.record_batch_reader import EmptyRecordBatchReader
 
     batch = pa.RecordBatch.from_arrays([pa.array(range(len(column))), column], names=['id', predicate.field])
     reader = FilterRecordBatchReader(EmptyRecordBatchReader(), predicate)
@@ -80,8 +84,8 @@ def test_array_element_equality(element, stored, candidate, expected):
     for pred in (pb.array_contains('a', candidate), pb.arrays_overlap('a', [None, candidate]),
                  pb.array_contains_all('a', [candidate, candidate])):
         assert _filter_array(pred, column) == ([0] if expected else [])
-        assert pred.test(OffsetRow(([stored, None],), 0, 1)) == expected
-        assert pred.test_by_simple_stats(None, 3)
+        assert evaluate(pred, OffsetRow(([stored, None],), 0, 1)) == expected
+        assert matches_stats(pred, None, 3)
 
 
 @pytest.mark.parametrize('arrow_literal', [False, True])
@@ -97,8 +101,8 @@ def test_array_timestamp_ltz_repeated_local_time(arrow_literal):
         for pred in (pb.array_contains('a', candidate), pb.arrays_overlap('a', [candidate]),
                      pb.array_contains_all('a', [candidate])):
             assert _filter_array(pred, column) == [fold, 2]
-            assert pred.test(OffsetRow(([local[fold]],), 0, 1))
-            assert not pred.test(OffsetRow(([local[1 - fold]],), 0, 1))
+            assert evaluate(pred, OffsetRow(([local[fold]],), 0, 1))
+            assert not evaluate(pred, OffsetRow(([local[1 - fold]],), 0, 1))
     assert _filter_array(pb.array_contains_all('a', candidates), column) == [2]
 
 
@@ -115,16 +119,16 @@ def test_array_builder_validation_and_rebinding():
     pred = builder.array_contains_all('a', candidates)
     candidates.append(2)
     row = OffsetRow((None, [1]), 0, 2)
-    assert pred.to_arrow() is None
-    assert builder.or_predicates([pred, builder.equal('s', 'x')]).to_arrow() is None
-    assert pred.new_index(1).test(row)
-    assert not pred.new_literals([2]).new_index(1).test(row)
+    assert predicate_to_arrow(pred) is None
+    assert predicate_to_arrow(builder.or_predicates([pred, builder.equal('s', 'x')])) is None
+    assert evaluate(pred.new_index(1), row)
+    assert not evaluate(pred.new_literals([2]).new_index(1), row)
     floats = PredicateBuilder([DataField(0, 'a', ArrayType(True, AtomicType('FLOAT')))])
     column = pa.array([[0.1], [0.2]], type=pa.list_(pa.float32()))
     assert _filter_array(floats.array_contains('a', 0.2).new_literals([0.1]), column) == [0]
     for pred in (builder.array_contains('a', None), builder.arrays_overlap('a', []),
                  builder.array_contains_all('a', [None])):
-        assert not pred.new_index(1).test(row)
+        assert not evaluate(pred.new_index(1), row)
 
 
 def _check_filtered_result(read_builder, expected_df):
@@ -137,6 +141,38 @@ def _check_filtered_result(read_builder, expected_df):
 
 def _random_format():
     return random.choice(['parquet', 'avro', 'orc'])
+
+
+@pytest.mark.parametrize('value', [True, False])
+def test_constant_predicate(value):
+    from pypaimon.common.predicate_utils import predicate_field_names
+
+    pred = PredicateBuilder.always_true() if value else PredicateBuilder.always_false()
+    assert isinstance(TESTERS[pred.method], AlwaysTrue if value else AlwaysFalse)
+    assert predicate_field_names(pred) == set()
+    assert evaluate(pred, GenericRow([], [])) is value
+    assert matches_stats(pred, SimpleStats.empty_stats(), 3) is value
+    data = pa.table({'id': [1, 2, None]})
+    for source in (data, data.slice(0, 0)):
+        result = ds.dataset(source).to_table(filter=predicate_to_arrow(pred))
+        assert result.equals(source if value else source.slice(0, 0))
+
+
+@pytest.mark.parametrize('combine,neutral,decisive', [
+    (PredicateBuilder.and_predicates, PredicateBuilder.always_true(), PredicateBuilder.always_false()),
+    (PredicateBuilder.or_predicates, PredicateBuilder.always_false(), PredicateBuilder.always_true()),
+])
+def test_combine_constant_predicates(combine, neutral, decisive):
+    pb = PredicateBuilder([DataField(0, 'id', AtomicType('INT'))])
+    first, second = pb.equal('id', 1), pb.equal('id', 2)
+    children = [first, neutral, second]
+    assert combine(children).literals == [first, second]
+    assert children == [first, neutral, second]
+    assert combine([neutral, first]) is first
+    assert combine([first, decisive]) == decisive
+    assert combine([decisive, first]) == decisive
+    assert combine([neutral, neutral]) == neutral
+    assert combine([]) is None
 
 
 @pytest.mark.parametrize('data_type', ['FLOAT', 'DOUBLE'])
@@ -160,10 +196,10 @@ def test_by_simple_stats_with_nan(data_type, method, arity, finite_result):
             BinaryRow(GenericRowSerializer.to_bytes(GenericRow([v], fields)), fields) for v in values[:2])
         stats = SimpleStats(min_row, max_row, [0])
         predicate = Predicate(method, 0, 'd', values[2:])
-        assert predicate.test_by_simple_stats(stats, 1) == expected, values
+        assert matches_stats(predicate, stats, 1) == expected, values
 
 
-@pytest.mark.python_plan
+@pytest.mark.python_only
 @pytest.mark.parametrize('upper_bound', [3.0, float('nan')])
 def test_append_read_with_nan_stats(tmp_path, upper_bound):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
@@ -194,7 +230,7 @@ def test_append_read_with_nan_stats(tmp_path, upper_bound):
 
     read.with_filter(read.new_predicate_builder().is_nan('d'))
     splits = read.new_scan().plan().splits()
-    assert sum(len(split.files) for split in splits) == 1
+    assert sum(len(split_files(split)) for split in splits) == 1
     values = read.new_read().to_arrow(splits).column('d').to_pylist()
     assert len(values) == 1 and math.isnan(values[0])
 
@@ -253,7 +289,7 @@ def test_not_like_and_is_nan_read(tmp_path, mode, score_type):
         builder = table.new_read_builder().with_filter(predicate).with_projection(['id'])
         splits = builder.new_scan().plan().splits()
         if mode == 'append' and ids:
-            assert sum(len(split.files) for split in splits) == 1
+            assert sum(len(split_files(split)) for split in splits) == 1
         assert sorted(builder.new_read().to_arrow(splits).column('id').to_pylist()) == ids
         assert sorted(row.get_field(0) for row in builder.new_read().to_iterator(all_splits)) == ids
 
@@ -277,20 +313,18 @@ def test_integer_arrow_filter_with_wide_literals(data_type, method):
         for literals in cases:
             predicate = Predicate(method, 0, 'n', literals)
             expected = [index for index, value in enumerate(values)
-                        if predicate.test(OffsetRow([value], 0, 1))]
-            actual = ds.dataset(table).to_table(filter=predicate.to_arrow(table.schema))
+                        if evaluate(predicate, OffsetRow([value], 0, 1))]
+            actual = ds.dataset(table).to_table(filter=predicate_to_arrow(predicate, table.schema))
             assert actual.column('id').to_pylist() == expected, (data_type, method, literals)
 
 
 def test_wide_integer_membership_rejects_boolean_literal():
     predicate = Predicate('in', 0, 'n', [True, 2 ** 63])
     with pytest.raises(pa.ArrowInvalid):
-        predicate.to_arrow(pa.schema([('n', pa.int64())]))
+        predicate_to_arrow(predicate, pa.schema([('n', pa.int64())]))
 
 
-@pytest.mark.python_plan
-@pytest.mark.python_read
-@pytest.mark.python_write
+@pytest.mark.python_only
 @pytest.mark.parametrize('source', ['equal-sdk', 'equal-sql', 'like-sdk', 'like-sql'])
 @pytest.mark.parametrize('combine', ['and', 'or'])
 def test_append_numeric_compound_filters(tmp_path, source, combine):
@@ -340,16 +374,9 @@ class PredicateTest(unittest.TestCase):
             def __or__(self, other):
                 return Expression(max(self.depth, other.depth) + 1)
 
-        predicates = []
-        for _ in range(2000):
-            predicate = Predicate('equal', 0, 'id', [1])
-            predicate.to_arrow = lambda: Expression()
-            predicates.append(predicate)
-
-        expression = Predicate(
-            'or', None, None, predicates,
-        ).to_arrow()
-
+        children = [Predicate('alwaysTrue', None, None) for _ in range(2000)]
+        with patch.object(ds, 'scalar', side_effect=lambda _: Expression()):
+            expression = predicate_to_arrow(Predicate('or', None, None, children))
         self.assertLessEqual(expression.depth, 12)
 
     @classmethod
@@ -403,8 +430,25 @@ class PredicateTest(unittest.TestCase):
             predicate_builder.equal('f2', 'a')
         self.assertEqual(str(e.exception), "The field f2 is not in field list ['f0', 'f1'].")
 
+    def test_constant_reader_on_unfiltered_splits(self):
+        for name in ('default.test_append', 'default.test_pk'):
+            table = self.catalog.get_table(name)
+            for columns in (['f1'], []):
+                rb = table.new_read_builder().with_projection(columns)
+                splits = rb.new_scan().plan().splits()
+                self.assertTrue(splits)
+                expected = rb.new_read().to_arrow(splits)
+                expected_rows = sum(1 for _ in rb.new_read().to_iterator(splits))
+                for value in (True, False):
+                    predicate = PredicateBuilder.always_true() if value else PredicateBuilder.always_false()
+                    read = rb.with_filter(predicate).new_read()
+                    result = expected if value else expected.slice(0, 0)
+                    self.assertTrue(read.to_arrow(splits).equals(result))
+                    self.assertEqual(sum(1 for _ in read.to_iterator(splits)), expected_rows if value else 0)
+                    self.assertTrue(read.to_arrow_batch_reader(splits).read_all().equals(result))
+
     def test_exclude_predicate_with_fields(self):
-        from pypaimon.read.push_down_utils import exclude_predicate_with_fields
+        from pypaimon.execution.python.read.push_down import exclude_predicate_with_fields
         pb = self.catalog.get_table('default.test_append').new_read_builder().new_predicate_builder()
         f0 = pb.is_null('f0')
         f1 = pb.is_null('f1')
@@ -676,6 +720,11 @@ class PredicateTest(unittest.TestCase):
         predicate = predicate_builder.is_not_in('f0', [1, 2])
         _check_filtered_result(table.new_read_builder().with_filter(predicate), self.df.loc[2:4])
 
+    def test_is_not_in_empty_string_list(self):
+        read = self.catalog.get_table('default.test_append').new_read_builder()
+        predicate = read.new_predicate_builder().is_not_in('f1', [])
+        _check_filtered_result(read.with_filter(predicate), self.df.iloc[:4])
+
     def test_is_not_in_with_null_literal_append(self):
         table = self.catalog.get_table('default.test_append')
         predicate_builder = table.new_read_builder().new_predicate_builder()
@@ -719,13 +768,12 @@ class PredicateTest(unittest.TestCase):
         predicate = predicate_builder.like('f1', 'ab%')
         _check_filtered_result(table.new_read_builder().with_filter(predicate), self.df.loc[0:1])
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_like_prefix_file_pruning(self):
         schema = pa.schema([('dt', pa.string()), ('id', pa.int32()), ('name', pa.string())])
         self.catalog.create_table('default.like_prefix', Schema.from_pyarrow_schema(
             schema, partition_keys=['dt'], options={
                 'file.format': 'parquet', 'write-only': 'true',
-                'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
             }), False)
         table = self.catalog.get_table('default.like_prefix')
         for dt, ids, names in [
@@ -743,13 +791,13 @@ class PredicateTest(unittest.TestCase):
                 commit.close()
 
         splits = table.new_read_builder().new_scan().plan().splits()
-        self.assertEqual(sum(len(split.files) for split in splits), 3)
+        self.assertEqual(sum(len(split_files(split)) for split in splits), 3)
         pb = table.new_read_builder().new_predicate_builder()
         for condition in ("name LIKE 'pro-%'", pb.like('name', 'pro-%'), pb.startswith('name', 'pro-')):
             with self.subTest(condition=condition):
                 read = table.new_read_builder().with_filter(condition).with_projection(['id'])
                 splits = read.new_scan().plan().splits()
-                self.assertEqual(sum(len(split.files) for split in splits), 2)
+                self.assertEqual(sum(len(split_files(split)) for split in splits), 2)
                 ids = read.new_read().to_arrow(splits).column('id').to_pylist()
                 self.assertEqual(sorted(ids), [1, 2, 7, 8])
 
@@ -772,17 +820,17 @@ class PredicateTest(unittest.TestCase):
                 (None, '%', False), ('misc', None, False), (42, 'pro-%', False)]:
             with self.subTest(value=value, pattern=pattern):
                 predicate = pb.not_like('f1', pattern)
-                self.assertEqual(predicate.test(GenericRow([1, value], table.fields)), expected)
+                self.assertEqual(evaluate(predicate, GenericRow([1, value], table.fields)), expected)
         with self.assertRaisesRegex(ValueError, 'Invalid escape sequence'):
-            pb.not_like('f1', r'x\q').test(GenericRow([1, 'xq'], table.fields))
+            evaluate(pb.not_like('f1', r'x\q'), GenericRow([1, 'xq'], table.fields))
 
     def test_is_nan_values(self):
         fields = [DataField(0, 'score', AtomicType('DOUBLE'))]
         predicate = Predicate('isNaN', 0, 'score')
         for value in (None, 0.0, float('-inf'), float('inf'), 'NaN'):
             with self.subTest(value=value):
-                self.assertFalse(predicate.test(GenericRow([value], fields)))
-        self.assertTrue(predicate.test(GenericRow([float('nan')], fields)))
+                self.assertFalse(evaluate(predicate, GenericRow([value], fields)))
+        self.assertTrue(evaluate(predicate, GenericRow([float('nan')], fields)))
 
     def test_like_pk(self):
         table = self.catalog.get_table('default.test_pk')
@@ -790,13 +838,12 @@ class PredicateTest(unittest.TestCase):
         predicate = predicate_builder.like('f1', '%bc')
         _check_filtered_result(table.new_read_builder().with_filter(predicate), self.df.loc[0:2])
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_like_newline_pk_merge(self):
         pa_schema = pa.schema([('f0', pa.int64()), ('f1', pa.string())])
         self.catalog.create_table('default.test_like_newline', Schema.from_pyarrow_schema(
             pa_schema, primary_keys=['f0'], options={
                 'bucket': '1', 'file.format': 'parquet',
-                'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
             }), False)
         table = self.catalog.get_table('default.test_like_newline')
         df = pd.DataFrame({
@@ -877,10 +924,10 @@ class PredicateTest(unittest.TestCase):
             predicate = Predicate(method=method, index=0, field='f0', literals=literals)
             with self.subTest(method=method):
                 # like must not read a null pattern as the string 'None'
-                self.assertFalse(predicate.test(record))
-                self.assertFalse(predicate.test_by_simple_stats(stats, 10))
+                self.assertFalse(evaluate(predicate, record))
+                self.assertFalse(matches_stats(predicate, stats, 10))
                 self.assertEqual(0, ds.dataset(batch).to_table(
-                    filter=predicate.to_arrow(batch.schema)).num_rows)
+                    filter=predicate_to_arrow(predicate, batch.schema)).num_rows)
 
     def test_and_predicates(self):
         table = self.catalog.get_table('default.test_append')
@@ -907,7 +954,7 @@ class PredicateTest(unittest.TestCase):
         )
         pred = Predicate(method="isNull", index=0, field="c", literals=None)
         self.assertTrue(
-            pred.test_by_simple_stats(stat_no_count, 10),
+            matches_stats(pred, stat_no_count, 10),
             "isNull must keep file when null_count is missing",
         )
         # null_count == 0 -> can prune
@@ -916,14 +963,14 @@ class PredicateTest(unittest.TestCase):
             max_values=GenericRow([], []),
             null_counts=[0],
         )
-        self.assertFalse(pred.test_by_simple_stats(stat_zero, 10))
+        self.assertFalse(matches_stats(pred, stat_zero, 10))
         # null_count > 0 -> keep
         stat_positive = SimpleStats(
             min_values=GenericRow([], []),
             max_values=GenericRow([], []),
             null_counts=[3],
         )
-        self.assertTrue(pred.test_by_simple_stats(stat_positive, 10))
+        self.assertTrue(matches_stats(pred, stat_positive, 10))
 
     def test_by_simple_stats_with_incomplete_fields(self):
         fields = [DataField(0, 'f0', 'INT'), DataField(1, 'f1', 'INT')]
@@ -948,7 +995,7 @@ class PredicateTest(unittest.TestCase):
 
         for stat in stats:
             with self.subTest(stat=stat):
-                self.assertTrue(predicate.test_by_simple_stats(stat, 10))
+                self.assertTrue(matches_stats(predicate, stat, 10))
 
     def test_by_simple_stats_without_null_counts(self):
         fields = [DataField(0, 'f0', 'INT')]
@@ -960,7 +1007,7 @@ class PredicateTest(unittest.TestCase):
                 null_counts=null_counts,
             )
             with self.subTest(null_counts=null_counts):
-                self.assertFalse(predicate.test_by_simple_stats(stat, 10))
+                self.assertFalse(matches_stats(predicate, stat, 10))
 
     def test_by_simple_stats_with_invalid_index(self):
         fields = [DataField(0, 'f0', 'INT')]
@@ -973,7 +1020,7 @@ class PredicateTest(unittest.TestCase):
             predicate = Predicate(
                 method='equal', index=index, field='_ROW_ID', literals=[5])
             with self.subTest(index=index):
-                self.assertTrue(predicate.test_by_simple_stats(stat, 10))
+                self.assertTrue(matches_stats(predicate, stat, 10))
 
     def test_by_simple_stats_null_predicate_without_null_counts(self):
         fields = [DataField(0, 'f0', 'INT')]
@@ -985,7 +1032,7 @@ class PredicateTest(unittest.TestCase):
         for method in ('isNull', 'isNotNull'):
             predicate = Predicate(method=method, index=0, field='f0')
             with self.subTest(method=method):
-                self.assertTrue(predicate.test_by_simple_stats(stat, 10))
+                self.assertTrue(matches_stats(predicate, stat, 10))
 
     def test_by_simple_stats_with_projected_rows(self):
         fields = [DataField(0, 'f0', 'INT'), DataField(1, 'f1', 'INT')]
@@ -996,7 +1043,7 @@ class PredicateTest(unittest.TestCase):
         predicate = Predicate(method='equal', index=1, field='f1', literals=[2])
 
         self.assertEqual(len(min_values), 1)
-        self.assertTrue(predicate.test_by_simple_stats(stat, 10))
+        self.assertTrue(matches_stats(predicate, stat, 10))
 
     def test_filter_with_null_and_or(self):
         p_gt = Predicate(method='greaterThan', index=1, field='score', literals=[10])
@@ -1004,49 +1051,49 @@ class PredicateTest(unittest.TestCase):
         predicate = Predicate(method='or', index=None, field=None, literals=[p_gt, p_null])
 
         record_null = OffsetRow([1, None], 0, 2)  # id=1, score=None
-        self.assertTrue(predicate.test(record_null))
+        self.assertTrue(evaluate(predicate, record_null))
 
         record_ok = OffsetRow([1, 15], 0, 2)
-        self.assertTrue(predicate.test(record_ok))
+        self.assertTrue(evaluate(predicate, record_ok))
 
         predicate_safe = Predicate(method='or', index=None, field=None, literals=[p_null, p_gt])
-        self.assertTrue(predicate_safe.test(record_null))
+        self.assertTrue(evaluate(predicate_safe, record_null))
 
     def test_like_pattern_matching(self):
         predicate = Predicate(method='like', index=0, field='name', literals=['a%c'])
-        self.assertTrue(predicate.test(OffsetRow(['abc'], 0, 1)))
-        self.assertTrue(predicate.test(OffsetRow(['aXYZc'], 0, 1)))
-        self.assertFalse(predicate.test(OffsetRow(['aXYZd'], 0, 1)))
+        self.assertTrue(evaluate(predicate, OffsetRow(['abc'], 0, 1)))
+        self.assertTrue(evaluate(predicate, OffsetRow(['aXYZc'], 0, 1)))
+        self.assertFalse(evaluate(predicate, OffsetRow(['aXYZd'], 0, 1)))
 
         underscore_pred = Predicate(method='like', index=0, field='name', literals=['a_c'])
-        self.assertTrue(underscore_pred.test(OffsetRow(['abc'], 0, 1)))
-        self.assertFalse(underscore_pred.test(OffsetRow(['aXYc'], 0, 1)))
+        self.assertTrue(evaluate(underscore_pred, OffsetRow(['abc'], 0, 1)))
+        self.assertFalse(evaluate(underscore_pred, OffsetRow(['aXYc'], 0, 1)))
 
     def test_like_single_character_wildcard_matches_line_terminators(self):
         predicate = Predicate(method='like', index=0, field='name', literals=['a_c'])
         for terminator in ('\n', '\r', '\u0085', '\u2028', '\u2029'):
             with self.subTest(terminator=terminator):
-                self.assertTrue(predicate.test(OffsetRow(['a' + terminator + 'c'], 0, 1)))
+                self.assertTrue(evaluate(predicate, OffsetRow(['a' + terminator + 'c'], 0, 1)))
 
-        self.assertFalse(predicate.test(OffsetRow(['a\r\nc'], 0, 1)))
+        self.assertFalse(evaluate(predicate, OffsetRow(['a\r\nc'], 0, 1)))
         two_characters = predicate.new_literals(['a__c'])
-        self.assertTrue(two_characters.test(OffsetRow(['a\r\nc'], 0, 1)))
+        self.assertTrue(evaluate(two_characters, OffsetRow(['a\r\nc'], 0, 1)))
         escaped = predicate.new_literals([r'a\_c'])
-        self.assertTrue(escaped.test(OffsetRow(['a_c'], 0, 1)))
-        self.assertFalse(escaped.test(OffsetRow(['a\nc'], 0, 1)))
+        self.assertTrue(evaluate(escaped, OffsetRow(['a_c'], 0, 1)))
+        self.assertFalse(evaluate(escaped, OffsetRow(['a\nc'], 0, 1)))
 
     def test_not_between_value(self):
         predicate = Predicate(method='notBetween', index=0, field='val', literals=[3, 7])
-        self.assertTrue(predicate.test(OffsetRow([1], 0, 1)))
-        self.assertTrue(predicate.test(OffsetRow([10], 0, 1)))
-        self.assertFalse(predicate.test(OffsetRow([5], 0, 1)))
-        self.assertFalse(predicate.test(OffsetRow([3], 0, 1)))
-        self.assertFalse(predicate.test(OffsetRow([None], 0, 1)))
+        self.assertTrue(evaluate(predicate, OffsetRow([1], 0, 1)))
+        self.assertTrue(evaluate(predicate, OffsetRow([10], 0, 1)))
+        self.assertFalse(evaluate(predicate, OffsetRow([5], 0, 1)))
+        self.assertFalse(evaluate(predicate, OffsetRow([3], 0, 1)))
+        self.assertFalse(evaluate(predicate, OffsetRow([None], 0, 1)))
 
     def test_not_in_arrow_filter_excludes_nulls(self):
         predicate = Predicate(method='notIn', index=0, field='val', literals=[1, 2])
         table = pa.table({"val": [None, 1, 3]})
-        scanner = ds.InMemoryDataset(table).scanner(filter=predicate.to_arrow())
+        scanner = ds.InMemoryDataset(table).scanner(filter=predicate_to_arrow(predicate))
 
         self.assertEqual(scanner.to_table().to_pydict(), {"val": [3]})
 
@@ -1056,15 +1103,15 @@ class PredicateTest(unittest.TestCase):
         in_predicate = Predicate(
             method='in', index=0, field='val', literals=[1, None])
         scanner = ds.InMemoryDataset(table).scanner(
-            filter=in_predicate.to_arrow())
+            filter=predicate_to_arrow(in_predicate))
         self.assertEqual(scanner.to_table().to_pydict(), {"val": [1]})
 
         not_in_predicate = Predicate(
             method='notIn', index=0, field='val', literals=[1, None])
         scanner = ds.InMemoryDataset(table).scanner(
-            filter=not_in_predicate.to_arrow())
+            filter=predicate_to_arrow(not_in_predicate))
         self.assertEqual(scanner.to_table().to_pydict(), {"val": []})
-        self.assertFalse(not_in_predicate.test(OffsetRow([2], 0, 1)))
+        self.assertFalse(evaluate(not_in_predicate, OffsetRow([2], 0, 1)))
 
         fields = [DataField(0, 'val', 'INT')]
         stats = SimpleStats(
@@ -1072,12 +1119,12 @@ class PredicateTest(unittest.TestCase):
             max_values=GenericRow([2], fields),
             null_counts=[0],
         )
-        self.assertFalse(Predicate(
+        self.assertFalse(matches_stats(Predicate(
             method='in', index=0, field='val', literals=[None]
-        ).test_by_simple_stats(stats, 2))
-        self.assertFalse(not_in_predicate.test_by_simple_stats(stats, 2))
+        ), stats, 2))
+        self.assertFalse(matches_stats(not_in_predicate, stats, 2))
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_pk_reader_with_filter(self):
         pa_schema = pa.schema([
             pa.field('key1', pa.int32(), nullable=False),
@@ -1135,8 +1182,8 @@ class PredicateTest(unittest.TestCase):
         read_builder = table.new_read_builder().with_filter(g1)
         splits = read_builder.new_scan().plan().splits()
         self.assertEqual(len(splits), 2)
-        self.assertEqual(splits[0].partition.to_dict()["dt2"], 2)
-        self.assertEqual(splits[1].partition.to_dict()["dt2"], 2)
+        self.assertEqual(split_partition(splits[0]).to_dict()["dt2"], 2)
+        self.assertEqual(split_partition(splits[1]).to_dict()["dt2"], 2)
 
         # test filter by stats
         predicate_builder = table.new_read_builder().new_predicate_builder()
@@ -1157,29 +1204,31 @@ class PredicateTest(unittest.TestCase):
         # expect to filter out `p1, 2 -> 2g, 2g` and `p2, 1 -> 3f, 3f`
         count = 0
         for split in splits:
-            if split.partition.values == ["p1", 2]:
+            partition = split_partition(split).values
+            files = split_files(split)
+            if partition == ["p1", 2]:
                 count += 1
-                self.assertEqual(len(split.files), 1)
-                min_values = GenericRowDeserializer.from_bytes(split.files[0].key_stats.min_values.data,
+                self.assertEqual(len(files), 1)
+                min_values = GenericRowDeserializer.from_bytes(files[0].key_stats.min_values.data,
                                                                table.primary_keys_fields).to_dict()
-                max_values = GenericRowDeserializer.from_bytes(split.files[0].key_stats.max_values.data,
+                max_values = GenericRowDeserializer.from_bytes(files[0].key_stats.max_values.data,
                                                                table.primary_keys_fields).to_dict()
                 self.assertTrue(min_values["key1"] == 1 and min_values["key2"] == "e"
                                 and max_values["key1"] == 4 and max_values["key2"] == "h")
-            elif split.partition.values == ["p2", 2]:
+            elif partition == ["p2", 2]:
                 count += 1
-                min_values = GenericRowDeserializer.from_bytes(split.files[0].key_stats.min_values.data,
+                min_values = GenericRowDeserializer.from_bytes(files[0].key_stats.min_values.data,
                                                                table.primary_keys_fields).to_dict()
-                max_values = GenericRowDeserializer.from_bytes(split.files[0].key_stats.max_values.data,
+                max_values = GenericRowDeserializer.from_bytes(files[0].key_stats.max_values.data,
                                                                table.primary_keys_fields).to_dict()
                 self.assertTrue(min_values["key1"] == 5 and min_values["key2"] == "a"
                                 and max_values["key1"] == 8 and max_values["key2"] == "d")
-            elif split.partition.values == ["p1", 1]:
+            elif partition == ["p1", 1]:
                 count += 1
-                min_values = GenericRowDeserializer.from_bytes(split.files[0].key_stats.min_values.data,
+                min_values = GenericRowDeserializer.from_bytes(files[0].key_stats.min_values.data,
                                                                table.primary_keys_fields).to_dict()
-                max_values = GenericRowDeserializer.from_bytes(split.files[0].key_stats.max_values.data,
+                max_values = GenericRowDeserializer.from_bytes(files[0].key_stats.max_values.data,
                                                                table.primary_keys_fields).to_dict()
                 self.assertTrue(min_values["key1"] == max_values["key1"] == 7
-                                and max_values["key2"] == max_values["key2"] == "b")
+                                and min_values["key2"] == max_values["key2"] == "b")
         self.assertEqual(count, 3)

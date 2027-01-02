@@ -41,6 +41,7 @@ import org.apache.spark.sql.catalyst.CatalystTypeConverters;
 import org.apache.spark.sql.catalyst.expressions.GenericInternalRow;
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils;
 import org.apache.spark.sql.types.StructType;
+import org.apache.spark.unsafe.types.UTF8String;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -71,6 +72,47 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 public class SparkInternalRowTest {
 
     @TempDir java.nio.file.Path tempPath;
+
+    @Test
+    public void testWideDecimalFromString() {
+        StructType schema = SparkTypeUtils.fromPaimonRowType(RowType.of(DataTypes.DECIMAL(39, 2)));
+        SparkInternalRowWrapper row =
+                new SparkInternalRowWrapper(schema, 1)
+                        .replace(
+                                new GenericInternalRow(new Object[] {UTF8String.fromString("10")}));
+        assertThat(row.getDecimal(0, 39, 2).toString()).isEqualTo("10.00");
+        assertThatThrownBy(() -> row.getDecimal(0, 39, 38))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("overflows DECIMAL(39, 38)");
+    }
+
+    @Test
+    public void testCompactDecimalRead() {
+        SparkInternalRow sparkRow = SparkInternalRow.create(RowType.of(DataTypes.DECIMAL(18, 2)));
+        for (long value : new long[] {0L, -1L, 1230L, 999999999999999999L, -999999999999999999L}) {
+            sparkRow.replace(GenericRow.of(Decimal.fromUnscaledLong(value, 18, 2)));
+            org.apache.spark.sql.types.Decimal result = sparkRow.getDecimal(0, 18, 2);
+            assertThat(result.toJavaBigDecimal()).isEqualTo(BigDecimal.valueOf(value, 2));
+            assertThat(result.precision()).isEqualTo(18);
+            assertThat(result.scale()).isEqualTo(2);
+        }
+    }
+
+    @Test
+    public void testDecimalReadFallback() {
+        SparkInternalRow row =
+                SparkInternalRow.create(
+                        RowType.of(DataTypes.DECIMAL(18, 2), DataTypes.DECIMAL(38, 2)));
+        BigDecimal wide = new BigDecimal("1234567890123456789012345678.90");
+        row.replace(
+                GenericRow.of(
+                        Decimal.fromUnscaledLong(123L, 10, 1),
+                        Decimal.fromBigDecimal(wide, 38, 2)));
+
+        // A generic row can supply a decimal with a different scale. Do not reinterpret its bits.
+        assertThat(row.getDecimal(0, 18, 2).toJavaBigDecimal()).isEqualTo(new BigDecimal("12.3"));
+        assertThat(row.getDecimal(1, 38, 2).toJavaBigDecimal()).isEqualTo(wide);
+    }
 
     @Test
     public void test() {

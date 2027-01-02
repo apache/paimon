@@ -20,10 +20,10 @@ from typing import List, Optional
 import pyarrow
 from pyarrow import RecordBatch
 
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
-from pypaimon.read.reader.iface.record_iterator import RecordIterator
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.iface.record_iterator import RecordIterator
 from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
-from pypaimon.read.reader.iface.record_reader import RecordReader
+from pypaimon.execution.python.read.reader.iface.record_reader import RecordReader
 
 
 class PositionMappedDeletionVector:

@@ -552,6 +552,61 @@ public class NestedSubfieldMergeIntoActionITCase extends ActionITCaseBase {
                 .hasMessageContaining("one level");
     }
 
+    @Test
+    public void testRejectsNonexistentNestedSubfieldAlongsideValidSubfield() throws Exception {
+        prepareNestedTarget(true);
+        prepareSubFieldSource();
+
+        assertThatThrownBy(
+                        () ->
+                                builder(warehouse, database, "T")
+                                        .withMergeCondition("T.id=S.id")
+                                        .withMatchedUpdateSet("nest.a=S.newa,nest.missing=S.newa")
+                                        .withSourceTable("S")
+                                        .withSinkParallelism(2)
+                                        .build()
+                                        .run())
+                .hasMessageContaining("Invalid column reference 'nest.missing'");
+
+        testBatchRead(
+                "SELECT id, nest.a, nest.b FROM T ORDER BY id",
+                Arrays.asList(changelogRow("+I", 1, 10, "x"), changelogRow("+I", 2, 20, "y")));
+    }
+
+    @Test
+    public void testRejectsSingleNonexistentNestedSubfield() throws Exception {
+        prepareNestedTarget(true);
+        prepareSubFieldSource();
+
+        assertThatThrownBy(
+                        () ->
+                                builder(warehouse, database, "T")
+                                        .withMergeCondition("T.id=S.id")
+                                        .withMatchedUpdateSet("nest.missing=S.newa")
+                                        .withSourceTable("S")
+                                        .withSinkParallelism(2)
+                                        .build()
+                                        .run())
+                .hasMessageContaining("Invalid column reference 'nest.missing'");
+    }
+
+    @Test
+    public void testRejectsNestedSubfieldOnNonStructColumn() throws Exception {
+        prepareNestedTarget(true);
+        prepareSubFieldSource();
+
+        assertThatThrownBy(
+                        () ->
+                                builder(warehouse, database, "T")
+                                        .withMergeCondition("T.id=S.id")
+                                        .withMatchedUpdateSet("id.a=S.newa")
+                                        .withSourceTable("S")
+                                        .withSinkParallelism(2)
+                                        .build()
+                                        .run())
+                .hasMessageContaining("Invalid column reference 'id.a'");
+    }
+
     /** The write columns of every data file in the latest snapshot of {@code tableName}. */
     private List<List<String>> deltaWriteCols(String tableName) throws Exception {
         FileStoreTable table = getFileStoreTable(tableName);

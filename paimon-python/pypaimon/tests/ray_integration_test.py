@@ -26,7 +26,8 @@ import pyarrow as pa
 import ray
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.catalog.catalog_environment import CatalogEnvironment
+from pypaimon.tests.split_utils import python_split
+from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 
 
@@ -205,9 +206,9 @@ class RayIntegrationTest(unittest.TestCase):
 
     def test_ray_named_variant_projection_uses_resolved_read_type(self):
         from pypaimon.data.generic_variant import GenericVariant
-        from pypaimon.read.datasource.ray_datasource import RayDatasource
-        from pypaimon.read.datasource.split_provider import CatalogSplitProvider
-        from pypaimon.execution.native.runtime import (native_runtime_available)
+        from pypaimon.ray.datasource import RayDatasource
+        from pypaimon.ray.split_provider import CatalogSplitProvider
+        from pypaimon.execution.native.runtime import native_runtime_available
         from pypaimon.ray import read_paimon
 
         variant_type = pa.struct([
@@ -219,18 +220,18 @@ class RayIntegrationTest(unittest.TestCase):
             'test_ray_named_variant_read_type', schema,
             {'id': [1], 'payload': GenericVariant.to_arrow_array([
                 GenericVariant.from_python({'x': 1.25})])},
-            options={'read.native.enabled': 'true'},
         )
         expressions = {
             'identifier': 'id',
             'x': "try_variant_get(payload, '$.x', 'float')",
         }
-        table = CatalogFactory.create(self.catalog_options).get_table(identifier)
+        catalog_options = {**self.catalog_options, 'native.enabled': native_runtime_available()}
+        table = CatalogFactory.create(catalog_options).get_table(identifier)
         batch_type = table.new_read_builder().with_projection(expressions).read_type()
         stream_type = table.new_stream_read_builder().with_projection(
             expressions).read_type()
         provider = CatalogSplitProvider(
-            identifier, self.catalog_options, projection=expressions)
+            identifier, catalog_options, projection=expressions)
         datasource = RayDatasource(provider)
         self.assertEqual(batch_type, stream_type)
         self.assertEqual(batch_type, provider.read_type())
@@ -242,7 +243,7 @@ class RayIntegrationTest(unittest.TestCase):
         self.assertEqual(datasource._schema.field('x').type, pa.float32())
         if native_runtime_available():
             rows = read_paimon(
-                identifier, self.catalog_options,
+                identifier, catalog_options,
                 projection=expressions).take_all()
             self.assertEqual(rows, [{'identifier': 1, 'x': 1.25}])
 
@@ -268,16 +269,17 @@ class RayIntegrationTest(unittest.TestCase):
                 # Replace only the catalog authorization response; filtering runs in Ray workers.
                 with patch.object(CatalogEnvironment, 'table_query_auth',
                                   return_value=lambda select: auth):
-                    ds = read_paimon(identifier, self.catalog_options, override_num_blocks=2)
+                    ds = read_paimon(identifier, {**self.catalog_options, 'native.enabled': False},
+                                     override_num_blocks=2)
                     # Count before materialization exercises the datasource metadata path.
                     self.assertEqual(ds.count(), len(expected_ids))
                     self.assertEqual(sorted(row['id'] for row in ds.take_all()), expected_ids)
 
     def test_ray_datasource_logical_row_count_metadata(self):
-        from pypaimon.read.datasource.ray_datasource import RayDatasource
-        from pypaimon.read.datasource.split_provider import PreResolvedSplitProvider
-        from pypaimon.read.query_auth_split import QueryAuthSplit
-        from pypaimon.read.split import DataSplit
+        from pypaimon.ray.datasource import RayDatasource
+        from pypaimon.ray.split_provider import PreResolvedSplitProvider
+        from pypaimon.table.source.query_auth_split import QueryAuthSplit
+        from pypaimon.table.source.split import DataSplit
 
         identifier = self._create_and_populate_table(
             'test_count_metadata', pa.schema([('id', pa.int64()), ('part', pa.string())]),
@@ -293,6 +295,7 @@ class RayIntegrationTest(unittest.TestCase):
             'function': 'EQUAL', 'literals': [1],
         })], None)
         masked = TableQueryAuthResult(None, {'id': json.dumps({'name': 'NULL'})})
+        splits = [python_split(s) for s in splits]
         empty = DataSplit([], splits[0].partition, splits[0].bucket, raw_convertible=True)
         cases = [
             ('known', splits, 4),

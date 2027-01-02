@@ -64,6 +64,7 @@ class BitmapIndexReader:
     _FOOTER_LENGTH = 48
     _MAGIC = 0x42474958
     _VERSION = 1
+    _MAX_BITMAP_READ_BYTES = 1024 * 1024
 
     def __init__(
         self,
@@ -141,7 +142,7 @@ class BitmapIndexReader:
             offset = data_input.read_var_len_long()
             length = data_input.read_var_len_int()
             blocks.append(_DictionaryBlockMeta(offset, length, first_key))
-        return sorted(blocks, key=lambda block: block.first_key)
+        return blocks
 
     def _read_dictionary_block(self, block: _DictionaryBlockMeta) -> List[_DictionaryEntry]:
         data_input = MemorySliceInput(self._read_compressible_block(block))
@@ -191,13 +192,13 @@ class BitmapIndexReader:
                     self._dictionary_block_cache[meta] = block
         return block
 
-    def _find_dictionary_block_index(self, key: bytes) -> int:
+    def _find_dictionary_block_index(self, at_most: Callable[[bytes], bool]) -> int:
         blocks = self._get_dictionary_blocks()
         low = 0
         high = len(blocks) - 1
         while low <= high:
             mid = (low + high) >> 1
-            if blocks[mid].first_key <= key:
+            if at_most(blocks[mid].first_key):
                 low = mid + 1
             else:
                 high = mid - 1
@@ -208,24 +209,53 @@ class BitmapIndexReader:
         if not blocks:
             return None
 
-        index = self._find_dictionary_block_index(key)
-        if index < 0:
-            return None
+        literal = self._key_serializer.deserialize(key)
 
-        for entry in self._get_dictionary_block(blocks[index]):
-            if entry.key == key:
-                return entry.bitmap_block
-            if entry.key > key:
-                return None
+        def at_most(first):
+            return self._comparator(self._key_serializer.deserialize(first), literal) <= 0
+
+        # Old Python files used byte order without a distinct format version.
+        # On a miss, check that candidate too. Either order can occur inside
+        # one block, so only an exact key match can end the scan early.
+        checked = -1
+        for compare in (at_most, lambda first: first <= key):
+            index = self._find_dictionary_block_index(compare)
+            if index < 0 or index == checked:
+                continue
+            checked = index
+            for entry in self._get_dictionary_block(blocks[index]):
+                if entry.key == key:
+                    return entry.bitmap_block
         return None
+
+    def _union_bitmap_run(self, blocks: List[_BlockInfo], result: RoaringBitmap64) -> None:
+        """Read adjacent postings together, keeping their serialization boundaries."""
+        start = blocks[0].offset
+        length = blocks[-1].offset + blocks[-1].length - start
+        data = self._read_from(start, length)
+        if len(data) != length:
+            raise EOFError("Truncated bitmap index data.")
+        for block in blocks:
+            offset = block.offset - start
+            result.or_inplace(RoaringBitmap64.deserialize(data[offset:offset + block.length]))
 
     def _scan_dictionary(self, predicate: Callable[[object], bool]) -> RoaringBitmap64:
         result = RoaringBitmap64()
+        run: List[_BlockInfo] = []
         for block_meta in self._get_dictionary_blocks():
             for entry in self._get_dictionary_block(block_meta):
                 key = self._key_serializer.deserialize(entry.key)
-                if predicate(key):
-                    result = RoaringBitmap64.or_(result, self._read_bitmap(entry.bitmap_block))
+                if not predicate(key):
+                    continue
+                block = entry.bitmap_block
+                # Never fetch unselected gaps. A single large bitmap still needs a full read.
+                if run and (run[-1].offset + run[-1].length != block.offset
+                            or block.offset + block.length - run[0].offset > self._MAX_BITMAP_READ_BYTES):
+                    self._union_bitmap_run(run, result)
+                    run.clear()
+                run.append(block)
+        if run:
+            self._union_bitmap_run(run, result)
         return result
 
     def _scan_serialized_dictionary(self, predicate: Callable[[bytes], bool]) -> RoaringBitmap64:
@@ -264,7 +294,7 @@ class BitmapIndexReader:
             lambda key: infix in key))
 
     def visit_like(self, literal: object) -> Optional[GlobalIndexResult]:
-        from pypaimon.common.predicate import Like
+        from pypaimon.execution.python.read.predicate import Like
         return GlobalIndexResult.create(
             self.like(lambda key: Like().test_by_value(key, [literal])))
 

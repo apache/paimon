@@ -30,6 +30,7 @@ import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
@@ -44,11 +45,44 @@ import static org.apache.paimon.CoreOptions.BUCKET;
 import static org.apache.paimon.CoreOptions.BUCKET_KEY;
 import static org.assertj.core.api.Assertions.assertThat;
 
-/**
- * Tests bucket filtering with compound predicates on a partitioned, fixed-bucket, append-only
- * table.
- */
+/** Tests bucket pruning for append-only and primary-key tables. */
 public class BucketFilterScanTest extends TableTestBase {
+
+    @Test
+    public void testBucketLocalPrimaryKeyStats() throws Exception {
+        Identifier id = identifier("pk_in");
+        catalog.createTable(
+                id,
+                Schema.newBuilder()
+                        .column("payload", DataTypes.INT())
+                        .column("id", DataTypes.INT().notNull())
+                        .primaryKey("id")
+                        .option(BUCKET.key(), "2")
+                        .option("bucket-function.type", "mod")
+                        .build(),
+                false);
+        Table table = catalog.getTable(id);
+        // Both buckets have a low and a high file. Query only low even and high odd keys.
+        List<Object> keys = new ArrayList<>();
+        GenericRow[] low = new GenericRow[32];
+        GenericRow[] high = new GenericRow[32];
+        for (int i = 0; i < low.length; i++) {
+            low[i] = GenericRow.of(i, i);
+            high[i] = GenericRow.of(i, 100 + i);
+            keys.add(i % 2 == 0 ? i : 100 + i);
+        }
+        write(table, low);
+        write(table, high);
+
+        Predicate filter = new PredicateBuilder(table.rowType()).in(1, keys);
+        ReadBuilder read = table.newReadBuilder().withFilter(filter).dropStats();
+        TableScan.Plan plan = read.newScan().plan();
+        assertThat(plan.splits()).hasSize(2);
+        plan.splits().forEach(split -> assertThat(((DataSplit) split).dataFiles()).hasSize(1));
+        List<Object> actual = new ArrayList<>();
+        read.newRead().createReader(plan).forEachRemaining(row -> actual.add(row.getInt(1)));
+        assertThat(actual).containsExactlyInAnyOrderElementsOf(keys);
+    }
 
     @Test
     public void testBucketFilterWithCompoundPredicateOnAppendTable() throws Exception {

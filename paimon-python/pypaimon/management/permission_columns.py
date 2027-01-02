@@ -14,39 +14,27 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-from typing import Any, Dict, Iterable, Optional, Tuple
+from typing import Iterable, Optional, Tuple
 
-from pypaimon.management.java_string import is_blank
+from pypaimon.common.java_string import is_blank
 
 
 class PermissionColumns:
-    FIELD_COLUMN_NAMES = "columnNames"
-    FIELD_EXCLUDED_COLUMN_NAMES = "excludedColumnNames"
-
     def __init__(self,
                  column_names: Optional[Iterable[str]] = None,
                  excluded_column_names: Optional[Iterable[str]] = None):
         if (column_names is None) == (excluded_column_names is None):
             raise ValueError(
                 "columns must contain exactly one of columnNames or excludedColumnNames.")
-        self._column_names = _immutable_non_empty(column_names, self.FIELD_COLUMN_NAMES)
+        self._column_names = _immutable_non_empty(column_names, "columnNames")
         self._excluded_column_names = _immutable_non_empty(
-            excluded_column_names, self.FIELD_EXCLUDED_COLUMN_NAMES)
+            excluded_column_names, "excludedColumnNames")
 
     def get_column_names(self) -> Optional[Tuple[str, ...]]:
         return self._column_names
 
     def get_excluded_column_names(self) -> Optional[Tuple[str, ...]]:
         return self._excluded_column_names
-
-    def to_dict(self) -> Dict[str, Any]:
-        if self._column_names is not None:
-            return {self.FIELD_COLUMN_NAMES: list(self._column_names)}
-        return {self.FIELD_EXCLUDED_COLUMN_NAMES: list(self._excluded_column_names)}
-
-    @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "PermissionColumns":
-        return cls(data.get(cls.FIELD_COLUMN_NAMES), data.get(cls.FIELD_EXCLUDED_COLUMN_NAMES))
 
     def __eq__(self, other):
         if not isinstance(other, PermissionColumns):

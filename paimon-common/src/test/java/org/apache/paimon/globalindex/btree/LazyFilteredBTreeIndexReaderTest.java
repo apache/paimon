@@ -20,6 +20,7 @@ package org.apache.paimon.globalindex.btree;
 
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
@@ -43,6 +44,7 @@ import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.IntType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Pair;
+import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.SemaphoredDelegatingExecutor;
 
 import org.junit.jupiter.api.Assertions;
@@ -172,7 +174,10 @@ public class LazyFilteredBTreeIndexReaderTest extends AbstractIndexReaderTest {
                             }
                             assertResult(result.result(), expected);
                             assertThat(result.contributingFieldIds()).containsExactly(1);
-                            if (comparator.compare(bounds[0], bounds[1]) <= 0) {
+                            // File pruning skips empty ranges before reaching the BTree reader.
+                            int boundsOrder = comparator.compare(bounds[0], bounds[1]);
+                            if (boundsOrder < 0
+                                    || (boundsOrder == 0 && lowerInclusive && upperInclusive)) {
                                 verify(btreeReader)
                                         .visitRange(
                                                 bounds[0],
@@ -375,8 +380,12 @@ public class LazyFilteredBTreeIndexReaderTest extends AbstractIndexReaderTest {
                                 Pair.of(literal, 1L),
                                 Pair.of(null, 2L),
                                 Pair.of(literal, 3L)));
+        // a separate file, so it is not served by blocks cached while reading the sparse one
+        GlobalIndexIOMeta sparseCopy =
+                writeData(Arrays.asList(Pair.of(literal, 1L), Pair.of(literal, 3L)));
         GlobalIndexIOMeta unknownCount =
-                new GlobalIndexIOMeta(sparse.filePath(), sparse.fileSize(), sparse.metadata());
+                new GlobalIndexIOMeta(
+                        sparseCopy.filePath(), sparseCopy.fileSize(), sparseCopy.metadata());
         for (GlobalIndexIOMeta meta : Arrays.asList(sparse, withNulls, unknownCount)) {
             CountingGlobalIndexFileReader countingReader = new CountingGlobalIndexFileReader();
             try (GlobalIndexReader reader =
@@ -409,6 +418,37 @@ public class LazyFilteredBTreeIndexReaderTest extends AbstractIndexReaderTest {
             assertRows(reader.visitEqual(ref, min).join().get(), 0L);
             assertRows(reader.visitLessThan(ref, max).join().get(), 0L);
             assertThat(countingReader.openedFiles).containsExactly(written.get(0).filePath());
+        }
+    }
+
+    @TestTemplate
+    public void testRowRangesClippedToTotalRowCountForAllMatchAndComplement() throws Exception {
+        Object literal = data.get(dataNum / 2).getKey();
+        List<GlobalIndexIOMeta> written =
+                Arrays.asList(
+                        writeData(Arrays.asList(Pair.of(literal, 0L), Pair.of(literal, 2L))),
+                        writeData(Arrays.asList(Pair.of(literal, 1L), Pair.of(literal, 3L))));
+        FieldRef ref = new FieldRef(1, "testField", dataType);
+        List<Range> wideRanges = Arrays.asList(new Range(1, 2), new Range(10, 20));
+        try (GlobalIndexReader reader =
+                globalIndexer.createReader(
+                        fileReader, written, 4, wideRanges, newDirectExecutorService())) {
+            assertRows(reader.visitEqual(ref, literal).join().get(), 1L, 2L);
+            assertRows(reader.visitIsNotNull(ref).join().get(), 1L, 2L);
+            assertRows(reader.visitNotEqual(ref, literal).join().get());
+            assertRows(reader.visitNotIn(ref, Collections.singletonList(literal)).join().get());
+        }
+        try (GlobalIndexReader reader =
+                globalIndexer.createReader(
+                        fileReader, written, 4, wideRanges, newDirectExecutorService())) {
+            Object other = data.get(0).getKey();
+            if (comparator.compare(other, literal) != 0) {
+                assertRows(reader.visitNotEqual(ref, other).join().get(), 1L, 2L);
+                assertRows(
+                        reader.visitNotIn(ref, Collections.singletonList(other)).join().get(),
+                        1L,
+                        2L);
+            }
         }
     }
 
@@ -465,9 +505,10 @@ public class LazyFilteredBTreeIndexReaderTest extends AbstractIndexReaderTest {
 
         Map<Object, Set<Long>> actualMap = new TreeMap<>(nullComparator);
 
+        GlobalIndexCache cache = new GlobalIndexCache();
         for (GlobalIndexIOMeta index : written) {
             try (BTreeIndexReader reader =
-                    new BTreeIndexReader(keySerializer, fileReader, index, CACHE_MANAGER, null)) {
+                    new BTreeIndexReader(keySerializer, fileReader, index, cache, null)) {
 
                 TreeSet<Long> nullRowIds = new TreeSet<>();
                 reader.scanNullRowIds(nullRowIds::add);
@@ -508,28 +549,14 @@ public class LazyFilteredBTreeIndexReaderTest extends AbstractIndexReaderTest {
     }
 
     /**
-     * Stress-test thread safety of {@link LazyFilteredBTreeReader} under concurrent access with
-     * aggressive cache eviction. Uses small block size (4KB) to create many cache blocks per file,
-     * tiny cache (64KB) to force frequent evictions, 20 index files sharing one CacheManager, and
-     * 16 concurrent threads each running 15 random queries of all types. This exercises:
-     *
-     * <ul>
-     *   <li>ConcurrentHashMap reader cache in LazyFilteredBTreeReader
-     *   <li>Shared block loading under eviction pressure
-     *   <li>CacheManager eviction callbacks racing with concurrent reads
-     *   <li>Concurrent BTreeIndexReader queries
-     *   <li>LazyField initialization race for null bitmaps
-     *   <li>Concurrent access to the shared file cache index
-     * </ul>
+     * Exercise concurrent queries, lazy null bitmaps and block loading while twenty files compete
+     * for small metadata and content caches.
      */
     @TestTemplate
     public void testConcurrentAccess() throws Exception {
-        // Small block size → many blocks per file → more cache entries
-        // Tiny cache → aggressive eviction under concurrent load
         Options stressOptions = new Options();
         stressOptions.set(BTreeIndexOptions.BTREE_INDEX_BLOCK_SIZE, MemorySize.ofKibiBytes(4));
-        stressOptions.set(BTreeIndexOptions.BTREE_INDEX_CACHE_SIZE, MemorySize.ofKibiBytes(64));
-        stressOptions.set(BTreeIndexOptions.BTREE_INDEX_HIGH_PRIORITY_POOL_RATIO, 0.1);
+        GlobalIndexCache cache = new GlobalIndexCache(8 << 10, 56 << 10);
         BTreeGlobalIndexer stressIndexer =
                 new BTreeGlobalIndexer(
                         Collections.singletonList(new DataField(1, "testField", dataType)),
@@ -540,7 +567,6 @@ public class LazyFilteredBTreeIndexReaderTest extends AbstractIndexReaderTest {
             data.get(i).setLeft(null);
         }
 
-        // Split into 20 files → 20 BTreeIndexReader instances sharing one CacheManager
         int fileNum = 20;
         List<GlobalIndexIOMeta> written = new ArrayList<>(fileNum);
         int currentStart = 0;
@@ -554,7 +580,8 @@ public class LazyFilteredBTreeIndexReaderTest extends AbstractIndexReaderTest {
         // Real multi-threaded executor for the reader's internal file-level parallelism
         ExecutorService readerExecutor = Executors.newFixedThreadPool(8);
         try (GlobalIndexReader reader =
-                stressIndexer.createReader(fileReader, written, dataNum, null, readerExecutor)) {
+                stressIndexer.createReader(
+                        fileReader, written, dataNum, null, readerExecutor, cache)) {
             FieldRef ref = new FieldRef(1, "testField", dataType);
 
             int concurrency = 16;
@@ -584,6 +611,8 @@ public class LazyFilteredBTreeIndexReaderTest extends AbstractIndexReaderTest {
             for (Future<?> f : futures) {
                 f.get(120, TimeUnit.SECONDS);
             }
+            assertThat(cache.metadata().retainedBytes()).isBetween(1L, cache.metadata().maxBytes());
+            assertThat(cache.content().retainedBytes()).isBetween(1L, cache.content().maxBytes());
         } finally {
             readerExecutor.shutdown();
         }

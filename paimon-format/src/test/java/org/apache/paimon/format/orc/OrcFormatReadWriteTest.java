@@ -63,6 +63,11 @@ public class OrcFormatReadWriteTest extends FormatReadWriteTest {
         testArrayBlobDescriptorRoundTrip();
     }
 
+    @Test
+    public void testReusedStringBuffers() throws Exception {
+        testReusedStringBuffersRoundTrip();
+    }
+
     private final FileFormat legacyFormat =
             new OrcFileFormat(
                     new FileFormatFactory.FormatContext(
@@ -165,7 +170,7 @@ public class OrcFormatReadWriteTest extends FormatReadWriteTest {
 
         RecordReader<InternalRow> reader =
                 legacyFormat
-                        .createReaderFactory(rowType, rowType, new ArrayList<>())
+                        .createReaderFactory(() -> rowType, rowType, new ArrayList<>())
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, file, fileIO.getFileSize(file), null, null));
@@ -193,7 +198,7 @@ public class OrcFormatReadWriteTest extends FormatReadWriteTest {
 
         RecordReader<InternalRow> reader =
                 newFormat
-                        .createReaderFactory(rowType, rowType, new ArrayList<>())
+                        .createReaderFactory(() -> rowType, rowType, new ArrayList<>())
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, file, fileIO.getFileSize(file), null, null));
@@ -232,7 +237,7 @@ public class OrcFormatReadWriteTest extends FormatReadWriteTest {
             filters.add(predicate);
             try (RecordReader<InternalRow> reader =
                     fileFormat()
-                            .createReaderFactory(rowType, rowType, filters)
+                            .createReaderFactory(() -> rowType, rowType, filters)
                             .createReader(
                                     new FormatReaderContext(
                                             fileIO, file, fileIO.getFileSize(file), null, null))) {
@@ -267,7 +272,7 @@ public class OrcFormatReadWriteTest extends FormatReadWriteTest {
 
         RecordReader<InternalRow> reader =
                 legacyFormat
-                        .createReaderFactory(rowType, rowType, new ArrayList<>())
+                        .createReaderFactory(() -> rowType, rowType, new ArrayList<>())
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, file, fileIO.getFileSize(file), null, null));
@@ -300,7 +305,7 @@ public class OrcFormatReadWriteTest extends FormatReadWriteTest {
 
         RecordReader<InternalRow> reader =
                 newFormat
-                        .createReaderFactory(rowType, rowType, new ArrayList<>())
+                        .createReaderFactory(() -> rowType, rowType, new ArrayList<>())
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, file, fileIO.getFileSize(file), null, null));

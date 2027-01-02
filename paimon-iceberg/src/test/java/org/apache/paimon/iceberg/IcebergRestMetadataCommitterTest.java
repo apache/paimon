@@ -73,6 +73,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import javax.annotation.Nullable;
 
+import java.io.IOException;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -85,6 +86,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -1911,6 +1914,93 @@ public class IcebergRestMetadataCommitterTest {
         return localMetadata(localTable, 1);
     }
 
+    @Test
+    public void testCloseClosesRestCatalog() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.INT()}, new String[] {"k", "v"});
+        FileStoreTable table =
+                createPaimonTable(
+                        rowType,
+                        Collections.emptyList(),
+                        Collections.singletonList("k"),
+                        1,
+                        "avro",
+                        Collections.emptyMap());
+
+        AtomicBoolean closed = new AtomicBoolean(false);
+        RESTCatalog trackingCatalog =
+                new RESTCatalog() {
+                    @Override
+                    public void close() throws IOException {
+                        closed.set(true);
+                        super.close();
+                    }
+                };
+
+        java.lang.reflect.Field catalogField =
+                IcebergRestMetadataCommitter.class.getDeclaredField("restCatalog");
+        catalogField.setAccessible(true);
+
+        try (IcebergCommitCallback callback =
+                new IcebergCommitCallback(table, UUID.randomUUID().toString())) {
+            java.lang.reflect.Method getOrCreateMethod =
+                    IcebergCommitCallback.class.getDeclaredMethod("getOrCreateMetadataCommitter");
+            getOrCreateMethod.setAccessible(true);
+            IcebergRestMetadataCommitter committer =
+                    (IcebergRestMetadataCommitter) getOrCreateMethod.invoke(callback);
+            RESTCatalog originalCatalog = (RESTCatalog) catalogField.get(committer);
+            if (originalCatalog != null) {
+                originalCatalog.close();
+            }
+            catalogField.set(committer, trackingCatalog);
+        }
+
+        assertThat(closed).isTrue();
+    }
+
+    @Test
+    public void testNewCommitAndCloseWithNoTagActivityDoesNotLeakCatalogs() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.INT()}, new String[] {"k", "v"});
+        FileStoreTable table =
+                createPaimonTable(
+                        rowType,
+                        Collections.emptyList(),
+                        Collections.singletonList("k"),
+                        1,
+                        "avro",
+                        Collections.emptyMap());
+
+        AtomicInteger opened = new AtomicInteger();
+        AtomicInteger closed = new AtomicInteger();
+        IcebergRestMetadataCommitter.onCatalogOpen = opened::incrementAndGet;
+        IcebergRestMetadataCommitter.onCatalogClose = closed::incrementAndGet;
+        try {
+            // Creating and closing a commit without any commits or tag activity opens 0 catalogs.
+            try (TableCommitImpl emptyCommit = table.newCommit(UUID.randomUUID().toString())) {
+                assertThat(opened.get()).isZero();
+            }
+            assertThat(opened.get()).isZero();
+            assertThat(closed.get()).isZero();
+
+            // A regular data commit with no tag activity opens only the commit-path catalog and
+            // closes it on TableCommitImpl.close(); the tag-only callback stays uninitialized.
+            String commitUser = UUID.randomUUID().toString();
+            try (TableWriteImpl<?> write = table.newWrite(commitUser);
+                    TableCommitImpl commit = table.newCommit(commitUser)) {
+                write.write(GenericRow.of(1, 10));
+                commit.commit(0, write.prepareCommit(false, 0));
+            }
+            assertThat(opened.get()).isEqualTo(1);
+            assertThat(closed.get()).isEqualTo(1);
+        } finally {
+            IcebergRestMetadataCommitter.onCatalogOpen = null;
+            IcebergRestMetadataCommitter.onCatalogClose = null;
+        }
+    }
+
     private static class TestingIcebergRestMetadataCommitter extends IcebergRestMetadataCommitter {
 
         private int failuresRemaining;
@@ -2052,6 +2142,75 @@ public class IcebergRestMetadataCommitterTest {
         }
         result.close();
         return actual;
+    }
+
+    @Test
+    public void testAllPartitionKeyTableMatchingBaseSchemaAndEvolution() throws Exception {
+        Path warehouse = new Path(tempDir.toString(), "all_pt_warehouse");
+        FileSystemCatalog paimonCatalog = new FileSystemCatalog(LocalFileIO.create(), warehouse);
+        paimonCatalog.createDatabase("all_pt_db", false);
+        Identifier tableId = Identifier.create("all_pt_db", "t_all_pt");
+
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.FILE_FORMAT.key(), "parquet");
+        options.put(
+                IcebergOptions.METADATA_ICEBERG_STORAGE.key(),
+                IcebergOptions.StorageType.REST_CATALOG.toString());
+        options.put(
+                IcebergOptions.REST_CONFIG_PREFIX + CatalogProperties.URI,
+                restCatalog.properties().get(CatalogProperties.URI));
+        options.put(
+                IcebergOptions.REST_CONFIG_PREFIX + CatalogProperties.WAREHOUSE_LOCATION,
+                restCatalog.properties().get(CatalogProperties.WAREHOUSE_LOCATION));
+
+        // Schema with only a partition column at field ID 1 causes createTable() to build base
+        // schema 0 identical to shifted schema 1.
+        org.apache.paimon.schema.Schema schema =
+                new org.apache.paimon.schema.Schema(
+                        Collections.singletonList(new DataField(1, "pt", DataTypes.STRING())),
+                        Collections.singletonList("pt"),
+                        Collections.emptyList(),
+                        options,
+                        null);
+        paimonCatalog.createTable(tableId, schema, false);
+
+        for (String pt : Arrays.asList("p1", "p2")) {
+            FileStoreTable t = (FileStoreTable) paimonCatalog.getTable(tableId);
+            String user = UUID.randomUUID().toString();
+            try (TableWriteImpl<?> write = t.newWrite(user);
+                    TableCommitImpl commit = t.newCommit(user)) {
+                write.write(GenericRow.of(BinaryString.fromString(pt)));
+                commit.commit(1, write.prepareCommit(false, 1));
+            }
+        }
+
+        paimonCatalog.alterTable(
+                tableId,
+                Collections.singletonList(SchemaChange.addColumn("v", DataTypes.INT())),
+                false);
+        FileStoreTable evolved = (FileStoreTable) paimonCatalog.getTable(tableId);
+        String user = UUID.randomUUID().toString();
+        try (TableWriteImpl<?> write = evolved.newWrite(user);
+                TableCommitImpl commit = evolved.newCommit(user)) {
+            write.write(GenericRow.of(BinaryString.fromString("p3"), 99));
+            commit.commit(1, write.prepareCommit(false, 1));
+        }
+
+        Table icebergTable = restCatalog.loadTable(TableIdentifier.of("all_pt_db", "t_all_pt"));
+        assertThat(icebergTable.schemas()).hasSize(2);
+        assertThat(icebergTable.snapshots())
+                .hasSize(3)
+                .allSatisfy(s -> assertThat(icebergTable.schemas()).containsKey(s.schemaId()));
+
+        List<String> rows = new ArrayList<>();
+        try (CloseableIterable<Record> records = IcebergGenerics.read(icebergTable).build()) {
+            for (Record r : records) {
+                rows.add(r.toString());
+            }
+        }
+        assertThat(rows)
+                .containsExactlyInAnyOrder(
+                        "Record(p1, null)", "Record(p2, null)", "Record(p3, 99)");
     }
 
     private String randomFormat() {

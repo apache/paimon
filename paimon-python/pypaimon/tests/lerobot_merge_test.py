@@ -537,7 +537,7 @@ def test_merge_checks_sampled_image_statistics_against_episodes(tmp_path, incomp
 
 def test_merge_failure_preserves_commit_after_empty_snapshot_check(tmp_path):
     from pypaimon.multimodal.lerobot.metadata import _append_arrow
-    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+    from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 
     conn, _, _ = stored(tmp_path)
     row = rows(conn, "stored_frames").slice(0, 1)
@@ -663,7 +663,7 @@ def test_merge_rejects_null_sampled_episode_statistics_before_creation(tmp_path)
     assert set(conn.catalog.list_tables("default")) == before
 
 
-@pytest.mark.python_write
+@pytest.mark.python_only
 def test_merge_aborts_prepared_files_after_read_failure(tmp_path):
     conn, ids, _ = stored(tmp_path)
     original = _PaimonTableFrameReader.read_keys
@@ -691,7 +691,7 @@ def test_merge_aborts_prepared_files_after_read_failure(tmp_path):
 
 @pytest.mark.parametrize("prepared", [False, True])
 def test_merge_abort_failure_preserves_original_error(tmp_path, monkeypatch, caplog, prepared):
-    from pypaimon.write.table_commit import TableCommit
+    from pypaimon.execution.common.commit import Commit as TableCommit
 
     conn, _, _ = stored(tmp_path)
     copy_frames = merge_module._copy_frames
@@ -789,12 +789,19 @@ def test_merge_training_samples_match_source(tmp_path):
     pytest.importorskip("datasets")
     conn, _, _ = stored(tmp_path, video=True)
     conn.merge_lerobot_datasets("merged", "stored", batch_size=2)
-    source_reader = pm.PaimonLeRobotDataset(conn.get_table("stored_frames"), video_backend="pyav")
+    source_reader = pm.PaimonMultiLeRobotDataset(conn.get_table("stored_frames"), video_backend="pyav")
     result = pm.PaimonLeRobotDataset(conn.get_table("merged_frames"), video_backend="pyav")
     try:
         for index in (0, 4, 5, 9):
-            for name in ("camera", "observation.state", "action", "index", "episode_index", "task_index"):
-                np.testing.assert_array_equal(result[index][name], source_reader[index][name])
+            original = source_reader[index]
+            merged = result[index]
+            for name in ("camera", "observation.state", "action"):
+                np.testing.assert_array_equal(merged[name], original[name])
+            assert merged["index"].item() == index
+            episode_offset = (sum(child.num_episodes for child in source_reader._datasets[
+                :original["dataset_index"].item()]) if "dataset_index" in original else 0)
+            assert merged["episode_index"].item() == original["episode_index"].item() + episode_offset
+            assert merged["task_index"].item() == result.meta.get_task_index(original["task"])
     finally:
         source_reader.close()
         result.close()
@@ -1203,8 +1210,7 @@ def test_merge_without_source_stats_allows_later_append(tmp_path):
     assert rows(conn, "merged_frames").num_rows == 15
 
 
-@pytest.mark.python_read
-@pytest.mark.python_write
+@pytest.mark.python_only
 @pytest.mark.parametrize("wide", [False, True])
 def test_merge_reuses_decoded_parquet_row_groups(tmp_path, wide):
     from pypaimon.execution.python.read.reader.format_pyarrow_reader import FormatPyArrowReader

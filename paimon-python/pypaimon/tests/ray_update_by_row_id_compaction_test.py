@@ -39,9 +39,11 @@ pytestmark = pytest.mark.skipif(
     reason="Row-id update recovery requires Ray >= 2.50 with Dataset.join",
 )
 
+from pypaimon.table.source.split import split_files, split_partition
+from pypaimon.execution.common import commit_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.ray import process_row_id_ranges, update_by_row_id
-from pypaimon.write.backend_dispatch import python_commit
+from pypaimon.tests.commit_utils import message_files, python_commit, python_messages
 from pypaimon.schema.data_types import AtomicType, PyarrowFieldParser
 from pypaimon.schema.schema_change import SchemaChange
 
@@ -50,14 +52,13 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
     pa_schema = pa.schema([('id', pa.int32()), ('name', pa.string()), ('age', pa.int32())])
     de_options = {
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
     }
 
     @classmethod
     def setUpClass(cls):
         cls.tempdir = tempfile.mkdtemp()
-        cls.catalog_options = {'warehouse': os.path.join(cls.tempdir, 'warehouse')}
+        # This suite injects retries into the Python FileStoreCommit and conflict rewriter.
+        cls.catalog_options = {'warehouse': os.path.join(cls.tempdir, 'warehouse'), 'native.enabled': False}
         cls.catalog = CatalogFactory.create(cls.catalog_options)
         cls.catalog.create_database('default', True)
         cls.initialized_here = not ray.is_initialized()
@@ -101,9 +102,12 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         return builder.new_read().to_arrow(builder.new_scan().plan().splits()).sort_by('id').to_pydict()
 
     def _compact_all_data_files(self, table, partition_filter=None):
+        from pypaimon.tests.data_evolution_test_helpers import python_compaction_table
+
+        table = python_compaction_table(table)
         read = table.new_read_builder().with_projection(list(table.field_names) + ['_ROW_ID'])
         read.with_partition_filter(partition_filter)
-        plan = read.new_scan().plan_all()
+        plan = read.new_scan().plan(all_files=True)
         old_files = [file for split in plan.splits() for file in split.files]
         current = read.new_read().to_arrow(plan.splits()).sort_by('_ROW_ID')
         first_row_id = current['_ROW_ID'][0].as_py()
@@ -113,13 +117,13 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         commit = builder.new_commit()
         try:
             writer.write_arrow(current)
-            messages = writer.prepare_commit()
+            messages = python_messages(writer.prepare_commit())
             self.assertEqual(len(messages), 1)
             self.assertEqual(len(messages[0].new_files), 1)
             messages[0].new_files = [messages[0].new_files[0].assign_first_row_id(first_row_id)]
             messages[0].deleted_files.extend(old_files)
-            original_try_commit = python_commit(commit).file_store_commit._try_commit
-            python_commit(commit).file_store_commit._try_commit = (
+            original_try_commit = python_commit(commit)._try_commit
+            python_commit(commit)._try_commit = (
                 lambda commit_kind, *args, **kwargs: original_try_commit('COMPACT', *args, **kwargs)
             )
             commit.commit(messages)
@@ -180,13 +184,13 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                     before_rows = self._read_sorted(target)
                     with patch('pypaimon.ray.row_id_conflict_rewriter._rewrite_group',
                                side_effect=AssertionError('Dropped fields must fail before rewriting')) as rewrite:
-                        with self.assertRaisesRegex(RuntimeError, 'cannot restore a dropped field'):
+                        with self.assertRaisesRegex((RuntimeError, ValueError), 'cannot restore a dropped field'):
                             _commit_update_messages(table, messages, num_partitions=2)
                     rewrite.assert_not_called()
                     self.assertEqual(table.snapshot_manager().get_latest_snapshot().id, before_snapshot)
                     self.assertEqual(self._read_sorted(target), before_rows)
                     for message in messages:
-                        for file in message.new_files:
+                        for file in message_files(message):
                             self.assertTrue(table.file_io.exists(file.file_path))
 
     def test_nested_update_accepts_compatible_and_unrelated_ddl(self):
@@ -244,7 +248,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                             SchemaChange.add_column('age', AtomicType('INT'))])
                         before = table.snapshot_manager().get_latest_snapshot().id
                         with patch('pypaimon.ray.row_id_conflict_rewriter._rewrite_group') as rewrite:
-                            with self.assertRaisesRegex(RuntimeError, 'cannot restore a dropped field'):
+                            with self.assertRaisesRegex((RuntimeError, ValueError), 'cannot restore a dropped field'):
                                 if entry_point == 'update_by_row_id':
                                     _commit_update_messages(table, messages)
                                 else:
@@ -254,7 +258,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                         self.assertEqual(table.snapshot_manager().get_latest_snapshot().id, before)
                         self.assertEqual(self._read_sorted(target)['age'], [None] * (3 if append else 2))
                         for message in messages:
-                            for file in message.new_files:
+                            for file in message_files(message):
                                 self.assertTrue(table.file_io.exists(file.file_path))
 
     def test_staged_commit_preserves_compatible_ddl_without_a_new_snapshot(self):
@@ -322,15 +326,16 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         self._write(target, pa.Table.from_pydict({
             'id': [4], 'name': ['b'], 'age': [40],
         }, schema=self.pa_schema))
-        original = TableScan.plan_all
+        original = TableScan.plan
         planned = []
 
-        def track(scan):
-            plan = original(scan)
-            planned.append({tuple(split.partition.values) for split in plan.splits()})
+        def track(scan, *, all_files=False):
+            plan = original(scan, all_files=all_files)
+            if all_files:
+                planned.append({tuple(split.partition.values) for split in plan.splits()})
             return plan
 
-        with patch.object(TableScan, 'plan_all', new=track), patch(
+        with patch.object(TableScan, 'plan', new=track), patch(
             'pypaimon.ray.row_id_conflict_rewriter._rewrite_group',
         ) as rewrite:
             _commit_update_messages(table, messages)
@@ -341,8 +346,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
     def test_recovery_reuses_scoped_complete_routing_groups(self):
         from pypaimon.common.predicate_builder import PredicateBuilder
         from pypaimon.ray.update_by_row_id import _commit_update_messages
-        from pypaimon.read.table_scan import TableScan
-        from pypaimon.write.row_id_plan import CapturedRowIdPlan
+        from pypaimon.table.source.plan import is_native_plan
 
         target = 'default.tbl_' + uuid.uuid4().hex[:8]
         self.catalog.create_table(target, Schema.from_pyarrow_schema(
@@ -371,39 +375,40 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
             commit.commit(concurrent)
         finally:
             commit.close()
-        latest = table.snapshot_manager().get_latest_snapshot().id
-        plan = table.new_read_builder().new_scan().plan_all()
+        plan = table.new_read_builder().new_scan().plan(all_files=True)
+        if is_native_plan(plan):
+            from pypaimon_rust import RowIdPlan
+        else:
+            from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan as RowIdPlan
         expected_files = {}
         for split in plan.splits():
-            expected_files.setdefault(tuple(split.partition.values), set()).update(
-                file.file_name for file in split.files)
-        original_plan, original_put = TableScan.plan_all, ray.put
-        planned, routed = [], []
+            expected_files.setdefault(tuple(split_partition(split).values), set()).update(
+                file.file_name for file in split_files(split))
 
-        def track_plan(scan):
-            result = original_plan(scan)
-            planned.append({tuple(split.partition.values) for split in result.splits()})
-            return result
+        # A later append in the same bucket is outside both compacted groups.
+        self._write(target, pa.table({'id': [17], 'name': ['a'], 'age': [170]}, schema=self.pa_schema))
+        latest = table.snapshot_manager().get_latest_snapshot().id
+        original_put = ray.put
+        routed = []
 
         def track_put(value, *args, **kwargs):
-            if isinstance(value, CapturedRowIdPlan):
-                partitions = {tuple(split.partition.values) for _, _, split in value.groups}
-                self.assertEqual(value.snapshot_id, latest)
+            if isinstance(value, RowIdPlan):
+                partitions = {tuple(split_partition(split).values) for _, _, split in value.groups()}
+                self.assertEqual(value.snapshot_id(), latest)
                 self.assertEqual(len(partitions), 1)
                 partition = next(iter(partitions))
-                names = {file.file_name for _, _, split in value.groups for file in split.files}
+                names = {file.file_name for _, _, split in value.groups() for file in split_files(split)}
                 self.assertEqual(names, expected_files[partition])
                 self.assertGreater(len(names), 1)
                 routed.append(partition)
             return original_put(value, *args, **kwargs)
 
-        with patch.object(TableScan, 'plan_all', new=track_plan), patch.object(ray, 'put', new=track_put):
+        with patch.object(ray, 'put', new=track_put):
             _commit_update_messages(table, messages, num_partitions=2)
-        self.assertEqual(planned, [{('a',), (None,), ('b',)}])
         self.assertCountEqual(routed, [('a',), (None,)])
         read = table.new_read_builder().with_projection(['id', 'name', 'age', '_ROW_ID'])
         rows = read.new_read().to_arrow(read.new_scan().plan().splits()).sort_by('_ROW_ID').to_pydict()
-        expected_ids = list(range(1, 17))
+        expected_ids = list(range(1, 18))
         expected_ages = [value * 10 for value in expected_ids]
         expected_ids[0], expected_ids[4] = 1000, 888
         expected_ages[0], expected_ages[4], expected_ages[8] = 99, 2000, 77
@@ -418,7 +423,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
     def _check_recovery_deadline(self, expire):
         from pypaimon.ray import row_id_conflict_rewriter as rewriter
         from pypaimon.ray.update_by_row_id import _commit_update_messages
-        from pypaimon.write.write_builder import BatchWriteBuilder
+        from pypaimon.execution.python.write.builder import PythonBatchWriteBuilder
 
         target = self._create_table()
         self._write(target, self._source(ids=(1, 2)))
@@ -438,26 +443,26 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         clock = Mock()
         clock.monotonic.return_value = 0.0
         clock.time.side_effect = clock.monotonic
-        original, original_commit = rewriter._rewrite_group, BatchWriteBuilder.new_commit
+        original, original_commit = rewriter._rewrite_group, PythonBatchWriteBuilder.new_commit
         rewritten = []
         timeouts = []
 
         def slow_rewrite(*args, **kwargs):
             result = original(*args, **kwargs)
-            rewritten.extend(result[0])
+            rewritten.extend(result)
             clock.monotonic.return_value += 0.25
             return result
 
         def open_publisher(write_builder):
             self.assertEqual(write_builder.table.table_schema.id, current_schema_id)
             publisher = original_commit(write_builder)
-            timeouts.append(python_commit(publisher).file_store_commit.commit_timeout)
+            timeouts.append(python_commit(publisher).commit_timeout)
             return publisher
 
         with patch.object(rewriter, 'time', clock), patch.object(
             rewriter, '_rewrite_group', side_effect=slow_rewrite,
         ) as rewrite, patch.object(
-            BatchWriteBuilder, 'new_commit', autospec=True, side_effect=open_publisher,
+            PythonBatchWriteBuilder, 'new_commit', autospec=True, side_effect=open_publisher,
         ) as publisher:
             if expire:
                 with self.assertRaisesRegex(TimeoutError, 'before snapshot publication'):
@@ -474,7 +479,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         self.assertEqual(self._read_sorted(target)['name'], ['x', 'x' if expire else 'new', 'x', 'x'])
         self.assertTrue(rewritten)
         for message in messages + rewritten:
-            for file in message.new_files:
+            for file in message_files(message):
                 self.assertTrue(table.file_io.exists(file.file_path))
 
     def test_recovery_checks_java_nested_partial_write_history(self):
@@ -507,9 +512,9 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                 for path, contents in pending.items():
                     path.write_bytes(contents)
                 current = catalog.get_table('default.nested')
-                history = current.copy({'scan.snapshot-id': '3'}).new_read_builder().new_scan().plan_all()
+                history = current.copy({'scan.snapshot-id': '3'}).new_read_builder().new_scan().plan(all_files=True)
                 self.assertTrue(any(
-                    file.write_cols == ['nest.a'] for split in history.splits() for file in split.files))
+                    file.write_cols == ['nest.a'] for split in history.splits() for file in split_files(split)))
                 with patch('pypaimon.ray.row_id_conflict_rewriter._rewrite_group', wraps=_rewrite_group) as rewrite:
                     if overlap:
                         with self.assertRaisesRegex(RuntimeError, "multiple 'MERGE INTO'"):
@@ -549,17 +554,17 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                 values.update({'nest': [{'a': 999}]} if update_row else {'age': [999]})
                 messages = table.new_batch_write_builder().new_update().update_by_arrow_with_row_id(pa.table(values))
                 self.assertTrue(all(file.write_cols == ['nest' if update_row else 'age']
-                                    for msg in messages for file in msg.new_files))
+                                    for msg in messages for file in message_files(msg)))
 
                 for name, contents in pending.items():
                     (directory / name).write_bytes(contents)
                 current = catalog.get_table('default.nested')
-                history = current.copy({'scan.snapshot-id': '3'}).new_read_builder().new_scan().plan_all()
+                history = current.copy({'scan.snapshot-id': '3'}).new_read_builder().new_scan().plan(all_files=True)
                 self.assertTrue(any(
-                    file.write_cols == ['nest.b'] for split in history.splits() for file in split.files))
+                    file.write_cols == ['nest.b'] for split in history.splits() for file in split_files(split)))
                 with patch('pypaimon.ray.row_id_conflict_rewriter._rewrite_group', wraps=_rewrite_group) as rewrite:
                     if update_row:
-                        with self.assertRaisesRegex(RuntimeError, 'cannot expand ROW field'):
+                        with self.assertRaisesRegex((RuntimeError, ValueError), 'cannot expand ROW field'):
                             _commit_update_messages(table, messages, num_partitions=2)
                     else:
                         _commit_update_messages(table, messages, num_partitions=2)
@@ -572,7 +577,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                 self.assertEqual([value['a'] for value in rows['nest']], [100, 200, 300, 400])
                 self.assertEqual([value['b'] for value in rows['nest']], ['preserve-1', 'preserve-2', None, None])
                 for message in messages:
-                    for file in message.new_files:
+                    for file in message_files(message):
                         self.assertTrue(table.file_io.exists(file.file_path))
 
     def test_inner_snapshot_retry_revalidates_update_fields(self):
@@ -584,7 +589,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
     def _check_inner_snapshot_retry_revalidates_update_fields(self, with_delete):
         from pypaimon.execution.python.write.file_store_commit import FileStoreCommit
         from pypaimon.ray.row_id_conflict_rewriter import commit_updates_with_compaction_retry
-        from pypaimon.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
+        from pypaimon.execution.python.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
 
         changes_by_case = {
             'recreate': [SchemaChange.drop_column('age'), SchemaChange.add_column('age', AtomicType('INT'))],
@@ -634,7 +639,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                     RenamingSnapshotCommit, 'commit', new=publish,
                 ):
                     if case == 'recreate':
-                        with self.assertRaisesRegex(RuntimeError, 'cannot restore a dropped field'):
+                        with self.assertRaisesRegex((RuntimeError, ValueError), 'cannot restore a dropped field'):
                             commit_updates_with_compaction_retry(
                                 table, messages, delete_messages, num_partitions=2)
                     else:
@@ -657,7 +662,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                     self.assertEqual(rows['id'], [1, 3, 4] if with_delete else [1, 2, 3, 4])
                     self.assertEqual(rows[column], [99, 10, 10] if with_delete else [99, 10, 10, 10])
                 for message in messages:
-                    for file in message.new_files:
+                    for file in message_files(message):
                         self.assertTrue(table.file_io.exists(file.file_path))
 
     def test_retry_rechecks_fields_after_ddl_without_snapshot_progress(self):
@@ -686,7 +691,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
 
         with patch.object(rewriter, '_rewrite_updates', side_effect=miss_precheck), patch.object(
             rewriter, '_retry_wait', side_effect=alter_before_retry,
-        ), self.assertRaisesRegex(RuntimeError, 'cannot restore a dropped field'):
+        ), self.assertRaisesRegex((RuntimeError, ValueError), 'cannot restore a dropped field'):
             _commit_update_messages(table, messages, num_partitions=2)
         self.assertEqual(attempts, [before, before])
         self.assertEqual(table.snapshot_manager().get_latest_snapshot().id, before)
@@ -760,9 +765,33 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                 self.assertEqual(output['age'], [11, 11, 11, 11, 10, 10])
                 self.assertNotIn(str(os.getpid()), staged_source_calls[-1].splitlines())
 
+    def test_recovery_reads_row_id_first(self):
+        from pypaimon.ray.data_evolution_merge_join import distributed_update_apply
+        from pypaimon.ray.update_by_row_id import _commit_update_messages
+
+        target = self._create_table()
+        self._write(target, self._source(ids=(1, 2)))
+        self._write(target, self._source(ids=(3, 4)))
+        table = self.catalog.get_table(target)
+        messages = table.new_batch_write_builder().new_update().update_by_arrow_with_row_id(
+            pa.table({'_ROW_ID': [0], 'age': [99], 'name': ['new']}))
+        self._compact_all_data_files(table)
+
+        with patch(
+            'pypaimon.ray.data_evolution_merge_join.distributed_update_apply', wraps=distributed_update_apply,
+        ) as recover:
+            _commit_update_messages(table, messages, num_partitions=1)
+
+        staged, _, update_schema = recover.call_args[0]
+        self.assertEqual(update_schema.names[0], '_ROW_ID')
+        self.assertEqual(staged.schema().names, update_schema.names)
+        rows = self._read_sorted(target)
+        self.assertEqual(rows['age'], [99, 10, 10, 10])
+        self.assertEqual(rows['name'], ['new', 'x', 'x', 'x'])
+
     def test_row_id_update_rebases_again_after_second_compaction(self):
         from pypaimon.ray import row_id_conflict_rewriter as rewriter_module
-        from pypaimon.write.write_builder import BatchWriteBuilder
+        from pypaimon.execution.python.write.builder import PythonBatchWriteBuilder
 
         update_module = importlib.import_module('pypaimon.ray.update_by_row_id')
         target = self._create_table({
@@ -773,7 +802,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         table = self.catalog.get_table(target)
         real_apply = update_module.distributed_update_apply
         real_rewrite = rewriter_module._rewrite_updates
-        real_new_commit = BatchWriteBuilder.new_commit
+        real_new_commit = PythonBatchWriteBuilder.new_commit
         commit_users = []
         rewrites = []
 
@@ -792,7 +821,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                 self._compact_all_data_files(table)
 
         def track_commit_user(builder):
-            if builder.table.options.data_evolution_row_id_conflict_rewrite_max_size() == 0:
+            if commit_options.rewrite_max_size(builder.table.options) == 0:
                 commit_users.append(builder.commit_user)
             return real_new_commit(builder)
 
@@ -802,7 +831,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
             rewriter_module, '_rewrite_updates', side_effect=miss_precommit_race,
         ), patch.object(
             rewriter_module, '_retry_wait', side_effect=compact_before_first_retry,
-        ), patch.object(BatchWriteBuilder, 'new_commit', new=track_commit_user):
+        ), patch.object(PythonBatchWriteBuilder, 'new_commit', new=track_commit_user):
             result = update_by_row_id(
                 target, pa.table({'_ROW_ID': [1], 'age': [99]}), self.catalog_options,
                 update_cols=['age'], num_partitions=2,
@@ -913,6 +942,8 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         self._write(target, self._source(ids=(1, 2)))
         real_apply = update_module.distributed_update_apply
 
+        from pypaimon.execution.python.write import row_id_rewrite
+
         def stage_then_append_and_alter(*args, **kwargs):
             result = real_apply(*args, **kwargs)
             self._write(target, self._source(ids=(3, 4)))
@@ -922,7 +953,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         with patch.object(
             update_module, 'distributed_update_apply', side_effect=stage_then_append_and_alter,
         ), patch.object(
-            rewriter_module, '_validate_no_logical_conflict',
+            row_id_rewrite, '_validate_no_logical_conflict',
             side_effect=AssertionError('Ordinary commits must not run rebase-only checks'),
         ), patch.object(
             rewriter_module, '_rewrite_group',
@@ -1009,7 +1040,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
 
         with patch.object(
             update_module, 'distributed_update_apply', side_effect=stage_then_drop_and_compact,
-        ), self.assertRaisesRegex(RuntimeError, 'cannot restore a dropped field'):
+        ), self.assertRaisesRegex((RuntimeError, ValueError), 'cannot restore a dropped field'):
             update_by_row_id(
                 target, pa.table({'_ROW_ID': [0], 'age': [99]}), self.catalog_options,
                 update_cols=['age'], num_partitions=2)

@@ -125,8 +125,8 @@ public class ExpireChangelogImpl implements ExpireSnapshots {
         maxExclusive =
                 Math.min(maxExclusive, consumerManager.minNextSnapshot().orElse(Long.MAX_VALUE));
 
-        // protected by 'snapshot.expire.limit'
-        // (the maximum number of snapshots allowed to expire at a time)
+        // protected by 'changelog.expire.limit'
+        // (the maximum number of changelogs allowed to expire at a time)
         maxExclusive = Math.min(maxExclusive, earliestChangelogId + maxDeletes);
 
         // Only clean the snapshot in changelog dir

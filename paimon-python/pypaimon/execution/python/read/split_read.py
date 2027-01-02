@@ -21,9 +21,15 @@ from copy import copy
 from functools import partial
 from typing import Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple, TypeVar
 
+import pyarrow as pa
+
+from pypaimon.execution.python.schema.data_file import data_file_fields
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.merge_engine_dispatch import build_merge_function
+from pypaimon.execution.python.read.predicate import predicate_to_arrow
 from pypaimon.execution.python.read.reader.sparse_update_merge_function import SparseUpdateMergeFunction
-from pypaimon.common.options.core_options import CoreOptions, MergeEngine
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common.table_options import MergeEngine
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.deletionvectors import (
@@ -38,18 +44,16 @@ from pypaimon.data.map_shared_shredding import (
 )
 from pypaimon.globalindex import Range
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.read.blob_read_support import deferred_blob_field_names
+from pypaimon.execution.python.read.blob_read_support import deferred_blob_field_names
+from pypaimon.utils.path import format_identifier
 from pypaimon.execution.python.read.interval_partition import IntervalPartition, SortedRun
-from pypaimon.read.partition_info import PartitionInfo
-from pypaimon.read.push_down_utils import (
+from pypaimon.execution.python.read.partition_info import PartitionInfo
+from pypaimon.execution.python.read.push_down import predicate_supports_arrow_filter, trim_predicate_by_fields
+from pypaimon.common.predicate_utils import (
     predicate_field_names,
     predicate_for_physical_fields,
     predicate_matches_physical_names,
-    predicate_supports_arrow_filter,
-    rewrite_predicate_indices,
-    trim_predicate_by_fields,
-    vortex_pushdown_loses_rows,
-)
+    rewrite_predicate_indices)
 from pypaimon.execution.python.read.reader.concat_batch_reader import (
     BlobFallbackBatchReader, ConcatBatchReader,
     MergeAllBatchReader, DataEvolutionMergeReader, DataEvolutionRangeMergeReader)
@@ -62,7 +66,7 @@ from pypaimon.execution.python.read.reader.deferred_blob_resolve_reader import \
 from pypaimon.execution.python.read.reader.drop_delete_reader import DropDeleteRecordReader
 from pypaimon.execution.python.read.reader.empty_record_reader import EmptyFileRecordReader
 from pypaimon.execution.python.read.reader.field_bunch import BlobBunch, DataBunch, FieldBunch, VectorBunch
-from pypaimon.read.reader.field_indices import (
+from pypaimon.common.read_projection import (
     blob_field_indices, descriptor_field_indices_for_table,
     descriptor_field_names_for_table, vector_field_indices)
 from pypaimon.execution.python.read.reader.filter_record_reader import FilterRecordReader
@@ -75,27 +79,30 @@ from pypaimon.execution.python.read.reader.filter_record_batch_reader import Fil
 from pypaimon.execution.python.read.reader.limited_record_reader import LimitedRecordBatchReader, LimitedRecordReader
 from pypaimon.execution.python.read.reader.row_range_filter_record_reader import RowIdFilterRecordBatchReader
 from pypaimon.execution.python.read.reader.format_blob_reader import FormatBlobReader
-from pypaimon.execution.python.read.reader.format_pyarrow_reader import FormatPyArrowReader
+from pypaimon.execution.python.read.reader.format_pyarrow_reader import FormatPyArrowReader, _PointLookupCache
 from pypaimon.execution.python.read.reader.format_row_reader import FormatRowReader
 from pypaimon.execution.python.read.reader.format_mosaic_reader import FormatMosaicReader
 from pypaimon.execution.python.read.reader.format_vortex_reader import FormatVortexReader
-from pypaimon.read.reader.iface.record_batch_reader import (RecordBatchReader,
-                                                            RowPositionReader, EmptyRecordBatchReader)
-from pypaimon.read.reader.iface.record_reader import RecordReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import (
+    RecordBatchReader, RowPositionReader, EmptyRecordBatchReader)
+from pypaimon.execution.python.read.reader.iface.record_reader import RecordReader
 from pypaimon.execution.python.read.reader.key_value_unwrap_reader import \
     KeyValueUnwrapRecordReader
 from pypaimon.execution.python.read.reader.key_value_wrap_reader import KeyValueWrapReader
 from pypaimon.execution.python.read.reader.shard_batch_reader import ShardBatchReader
 from pypaimon.execution.python.read.reader.aggregation_merge_function import (
     AggregateMergeFunction, build_field_aggregators)
+from pypaimon.execution.python.read.reader.reducer_merge_function_wrapper import \
+    ReducerMergeFunctionWrapper
 from pypaimon.execution.python.read.reader.sort_merge_reader import (
     SortMergeReaderWithMinHeap, builtin_seq_comparator)
-from pypaimon.read.split import Split
-from pypaimon.read.sliced_split import SlicedSplit
+from pypaimon.table.source.split import DataSplit, Split
+from pypaimon.table.source.sliced_split import SlicedSplit
+from pypaimon.execution.python.read.scan_distribution import slice_row_ranges
 from pypaimon.schema.data_types import DataField, MapType, PyarrowFieldParser
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.utils.data_evolution_utils import retrieve_anchor_file
+from pypaimon.table.source.indexed_split import IndexedSplit
+from pypaimon.execution.python.utils.data_evolution_utils import is_dedicated, retrieve_anchor_file, row_id_groups
 
 KEY_PREFIX = "_KEY_"
 # Match Java's reserved key-field range without overlapping valid user IDs.
@@ -103,22 +110,21 @@ KEY_FIELD_ID_START = SpecialFields.SYSTEM_FIELD_ID_START
 NULL_FIELD_INDEX = -1
 
 
-ROW_SIDECAR_FORMAT = CoreOptions.FILE_FORMAT_ROW
+ROW_SIDECAR_FORMAT = py_options.FILE_FORMAT_ROW
 
 _RangeItem = TypeVar("_RangeItem")
 
-_COMPRESS_EXTENSIONS = frozenset(['gz', 'bz2', 'deflate', 'snappy', 'lz4', 'zst'])
 
+class _PreloadedDeletionVectorSplit(DataSplit):
+    """A temporary single-file split for in-process reads only.
 
-def format_identifier(file_name):
-    idx = file_name.rfind('.')
-    assert idx != -1, "%s is not a legal file name." % file_name
-    ext = file_name[idx + 1:]
-    if ext.lower() in _COMPRESS_EXTENSIONS:
-        second_idx = file_name.rfind('.', 0, idx)
-        assert second_idx != -1, "%s is not a legal file name." % file_name
-        return file_name[second_idx + 1:idx]
-    return ext
+    Reuse the deletion vector loaded to track physical row positions when
+    filtering the corresponding data rows.
+    """
+
+    def __init__(self, data_file, partition, bucket, deletion_file, deletion_vector, raw_convertible=True):
+        super().__init__([data_file], partition, bucket, raw_convertible, [deletion_file])
+        self.deletion_vector = deletion_vector
 
 
 class SplitRead(ABC):
@@ -133,21 +139,20 @@ class SplitRead(ABC):
             row_tracking_enabled: bool,
             nested_name_paths: Optional[List[List[str]]] = None,
             limit: Optional[int] = None):
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.execution.python.file_store_table import FileStoreTable
 
         self.table: FileStoreTable = table
         self.predicate = predicate
         self.push_down_predicate = self._push_down_predicate()
         self._arrow_filter_pushdown_enabled = predicate_supports_arrow_filter(
             self.push_down_predicate) and not self._has_row_tracking_predicate()
-        self._vortex_pushdown_safe = not vortex_pushdown_loses_rows(
-            self.push_down_predicate, self.table.fields)
         self.split = split
         self.row_tracking_enabled = row_tracking_enabled
         self.value_arity = len(read_type)
         self.nested_name_paths = nested_name_paths
         self.limit = limit
         self._blob_parallelism = 1
+        self._validate_blob_descriptors = None
         self._parquet_row_group_cache = None
         # Snapshot the raw value-side schema before _create_key_value_fields
         # wraps it, so MergeFileSplitRead can hand per-value-field nullable
@@ -192,6 +197,7 @@ class SplitRead(ABC):
             reader,
             self.table,
             prescan_reader_factory=lambda names: self._create_blob_view_prescan_reader(names),
+            validate_descriptors=self._validate_blob_descriptors,
             blob_parallelism=self._blob_parallelism,
         )
 
@@ -250,7 +256,7 @@ class SplitRead(ABC):
         return any(f.name == SpecialFields.ROW_ID.name for f in self.read_fields)
 
     def _has_row_tracking_predicate(self) -> bool:
-        return (self.table.options.row_tracking_enabled()
+        return (self.table.options.get(CoreOptions.ROW_TRACKING_ENABLED)
                 and self.predicate is not None
                 and bool(predicate_field_names(self.predicate) & {
                     SpecialFields.ROW_ID.name, SpecialFields.SEQUENCE_NUMBER.name}))
@@ -293,7 +299,7 @@ class SplitRead(ABC):
         file_path = file.physical_path()
         file_format = format_identifier(os.path.basename(file_path))
 
-        batch_size = self.table.options.read_batch_size()
+        batch_size = self.table.options.get(py_options.READ_BATCH_SIZE)
 
         effective_row_ranges = None
         row_range_base = file.first_row_id
@@ -313,7 +319,7 @@ class SplitRead(ABC):
         row_sidecar_selected = False
         row_sidecar_file = self._row_sidecar_file_name(file)
         descriptor_projection = (
-            CoreOptions.blob_as_descriptor(self.table.options)
+            self.table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR)
             and any(self.read_fields[index].name in read_fields
                     for index in blob_field_indices(self.read_fields)))
         if (physical_row_ranges is None
@@ -323,8 +329,8 @@ class SplitRead(ABC):
                     file,
                     effective_row_ranges,
                     row_sidecar_file,
-                    self.table.options.data_evolution_row_sidecar_max_selected_rows(),
-                    self.table.options.data_evolution_row_sidecar_max_selection_ratio())):
+                    py_options.data_evolution_row_sidecar_max_selected_rows(self.table.options),
+                    py_options.data_evolution_row_sidecar_max_selection_ratio(self.table.options))):
             file_path = self._aligned_extra_file_path(file, row_sidecar_file)
             file_format = ROW_SIDECAR_FORMAT
             row_sidecar_selected = True
@@ -335,17 +341,17 @@ class SplitRead(ABC):
         row_indices = None
         parquet_row_ranges = None
         if effective_row_ranges is not None:
-            row_index_formats = (CoreOptions.FILE_FORMAT_BLOB,
-                                 CoreOptions.FILE_FORMAT_VIDEO,
-                                 CoreOptions.FILE_FORMAT_VORTEX,
-                                 CoreOptions.FILE_FORMAT_ROW)
+            row_index_formats = (py_options.FILE_FORMAT_BLOB,
+                                 py_options.FILE_FORMAT_VIDEO,
+                                 py_options.FILE_FORMAT_VORTEX,
+                                 py_options.FILE_FORMAT_ROW)
             if file_format in row_index_formats:
                 row_indices = [
                     row_id - row_range_base
                     for row_range in effective_row_ranges
                     for row_id in range(row_range.from_, row_range.to + 1)
                 ]
-            elif (file_format == CoreOptions.FILE_FORMAT_PARQUET
+            elif (file_format == py_options.FILE_FORMAT_PARQUET
                   and read_arrow_predicate is None):
                 parquet_row_ranges = []
                 merged_ranges = Range.sort_and_merge_overlap(
@@ -360,6 +366,12 @@ class SplitRead(ABC):
                         parquet_row_ranges.append((start, end))
                 if not parquet_row_ranges:
                     return EmptyRecordBatchReader()
+        elif (isinstance(self._parquet_row_group_cache, _PointLookupCache)
+              and file_format == py_options.FILE_FORMAT_PARQUET
+              and read_arrow_predicate is None and file.row_count > 0):
+            # Select complete row groups without changing logical row ranges.
+            # Data Evolution still merges columns and applies the predicate.
+            parquet_row_ranges = [(0, file.row_count - 1)]
 
         # Map nested paths into the order the format reader will see.
         nested_path_by_name = self._nested_path_by_name()
@@ -388,7 +400,7 @@ class SplitRead(ABC):
                 name_to_field.setdefault(f.name, f)
 
         format_reader: RecordBatchReader
-        if file_format == CoreOptions.FILE_FORMAT_AVRO:
+        if file_format == py_options.FILE_FORMAT_AVRO:
             avro_nested_paths = (
                 [nested_path_by_name[name] for name in read_file_fields]
                 if has_nested else None
@@ -402,8 +414,8 @@ class SplitRead(ABC):
                 read_arrow_predicate, batch_size=batch_size,
                 nested_name_paths=avro_nested_paths)
         elif file_format in (
-                CoreOptions.FILE_FORMAT_BLOB,
-                CoreOptions.FILE_FORMAT_VIDEO):
+                py_options.FILE_FORMAT_BLOB,
+                py_options.FILE_FORMAT_VIDEO):
             if has_nested:
                 raise NotImplementedError(
                     "Nested-field projection is not supported on BLOB files")
@@ -416,7 +428,7 @@ class SplitRead(ABC):
                                              blob_parallelism=blob_parallelism,
                                              file_size=file.file_size,
                                              index_cache=self.table.catalog_environment.blob_index_cache())
-        elif file_format == CoreOptions.FILE_FORMAT_VORTEX:
+        elif file_format == py_options.FILE_FORMAT_VORTEX:
             if has_nested:
                 raise NotImplementedError(
                     "Nested-field projection is not supported on Vortex files")
@@ -424,15 +436,14 @@ class SplitRead(ABC):
             predicate_fields = (
                 predicate_field_names(self.push_down_predicate)
                 if self.push_down_predicate else set())
-            # A Vortex filter is best effort: the row filter after the scan removes the
-            # extra rows, see create_reader. A filter that can drop rows is not pushed.
-            vortex_predicate = read_arrow_predicate if self._vortex_pushdown_safe else None
+            # Vortex translates Arrow comparisons with IEEE semantics and uses bitwise
+            # float membership for is_in. The residual filter still handles unsupported expressions.
             format_reader = FormatVortexReader(self.table.file_io, file_path, ordered_read_fields,
-                                               vortex_predicate, batch_size=batch_size,
+                                               read_arrow_predicate, batch_size=batch_size,
                                                row_indices=row_indices,
                                                shard_range=shard_range,
                                                predicate_fields=predicate_fields)
-        elif file_format == CoreOptions.FILE_FORMAT_MOSAIC:
+        elif file_format == py_options.FILE_FORMAT_MOSAIC:
             if has_nested:
                 raise NotImplementedError(
                     "Nested-field projection is not supported on Mosaic files")
@@ -444,7 +455,7 @@ class SplitRead(ABC):
             format_reader = FormatMosaicReader(self.table.file_io, file_path, ordered_read_fields,
                                                read_arrow_predicate, batch_size=batch_size,
                                                row_group_predicate=row_group_predicate)
-        elif file_format == CoreOptions.FILE_FORMAT_PARQUET or file_format == CoreOptions.FILE_FORMAT_ORC:
+        elif file_format == py_options.FILE_FORMAT_PARQUET or file_format == py_options.FILE_FORMAT_ORC:
             ordered_read_fields = [name_to_field[n] for n in read_file_fields if n in name_to_field]
             ordered_nested_paths = (
                 [nested_path_by_name[f.name] for f in ordered_read_fields]
@@ -462,7 +473,7 @@ class SplitRead(ABC):
                 row_ranges=parquet_row_ranges,
                 row_group_cache=self._parquet_row_group_cache,
                 file_size=file.file_size)
-        elif file_format == CoreOptions.FILE_FORMAT_ROW:
+        elif file_format == py_options.FILE_FORMAT_ROW:
             if has_nested:
                 raise NotImplementedError(
                     "Nested-field projection is not supported on ROW files")
@@ -475,7 +486,7 @@ class SplitRead(ABC):
                 row_full_fields = self._key_value_storage_fields(
                     file_schema.fields)
             else:
-                row_full_fields = file_schema.data_file_fields(None)
+                row_full_fields = data_file_fields(file_schema)
             format_reader = FormatRowReader(
                 self.table.file_io, file_path, read_file_fields,
                 row_full_fields,
@@ -510,7 +521,7 @@ class SplitRead(ABC):
         # starting from shard_range[0], so _ROW_ID must be offset accordingly.
         effective_first_row_id = file.first_row_id
         if (shard_range is not None and file.first_row_id is not None
-                and file_format == CoreOptions.FILE_FORMAT_VORTEX):
+                and file_format == py_options.FILE_FORMAT_VORTEX):
             effective_first_row_id = file.first_row_id + shard_range[0]
 
         if for_merge_read:
@@ -560,13 +571,13 @@ class SplitRead(ABC):
                 reader, row_range_base, effective_row_ranges)
 
         # For formats without native shard support, wrap with ShardBatchReader
-        if shard_range is not None and file_format != CoreOptions.FILE_FORMAT_VORTEX:
+        if shard_range is not None and file_format != py_options.FILE_FORMAT_VORTEX:
             reader = ShardBatchReader(reader, shard_range[0], shard_range[1])
 
         return reader
 
     def _read_blob_as_descriptor(self, field_names: List[str]) -> bool:
-        if CoreOptions.blob_as_descriptor(self.table.options):
+        if self.table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR):
             return True
         video_fields = CoreOptions.video_frame_fields(self.table.options)
         if video_fields.intersection(field_names):
@@ -630,7 +641,7 @@ class SplitRead(ABC):
             if self.table.is_primary_key_table:
                 schema_field_names.add('_SEQUENCE_NUMBER')
                 schema_field_names.add('_VALUE_KIND')
-                if self.table.options.merge_engine() == MergeEngine.SPARSE_UPDATE:
+                if self.table.options.get(py_options.MERGE_ENGINE) == MergeEngine.SPARSE_UPDATE:
                     schema_field_names.add(SpecialFields.SPARSE_UPDATE.name)
 
             def _is_reachable(name: str) -> bool:
@@ -652,9 +663,7 @@ class SplitRead(ABC):
             read_predicate = (trim_predicate_by_fields(self.push_down_predicate, read_file_fields)
                               if schema_id == self.table.table_schema.id else None)
             read_arrow_predicate = (
-                read_predicate.to_arrow(
-                    PyarrowFieldParser.from_paimon_schema(schema_fields)
-                )
+                predicate_to_arrow(read_predicate, PyarrowFieldParser.from_paimon_schema(schema_fields))
                 if read_predicate and self._arrow_filter_pushdown_enabled
                 else None
             )
@@ -748,7 +757,7 @@ class SplitRead(ABC):
 
     def _key_value_storage_fields(self, value_fields: List[DataField]):
         fields = self._create_key_value_fields(value_fields)
-        if self.table.options.merge_engine() == MergeEngine.SPARSE_UPDATE:
+        if self.table.options.get(py_options.MERGE_ENGINE) == MergeEngine.SPARSE_UPDATE:
             fields.append(SpecialFields.SPARSE_UPDATE)
         return fields
 
@@ -884,10 +893,14 @@ class SplitRead(ABC):
 
     def _has_vortex_files(self) -> bool:
         return any(
-            format_identifier(os.path.basename(file.physical_path())) == CoreOptions.FILE_FORMAT_VORTEX
+            format_identifier(os.path.basename(file.physical_path())) == py_options.FILE_FORMAT_VORTEX
             for file in self.split.files)
 
     def _genarate_deletion_file_readers(self):
+        if isinstance(self.split, _PreloadedDeletionVectorSplit):
+            vector = self.split.deletion_vector
+            self.deletion_file_readers = {self.split.files[0].file_name: lambda: vector}
+            return
         self.deletion_file_readers = {}
         if self.split.data_deletion_files:
             for data_file, deletion_file in zip(self.split.files, self.split.data_deletion_files):
@@ -1150,6 +1163,12 @@ class MergeFileSplitRead(SplitRead):
         if isinstance(split, IndexedSplit):
             self.row_ranges = split.row_ranges()
             split = split.data_split()
+        elif isinstance(split, SlicedSplit):
+            if split.shard_file_idx_map():
+                self.row_ranges = slice_row_ranges(split, False)
+            split = split.data_split()
+        if self.row_ranges and len(split.files) > 1:
+            raise NotImplementedError("Split-wide row ranges are unsupported for a multi-file primary-key merge")
         # Merge functions need full ROW sub-structures, so nested paths
         # are not pushed down here; sub-path extraction happens above
         # the merge via OuterProjectionRecordReader.
@@ -1171,29 +1190,29 @@ class MergeFileSplitRead(SplitRead):
         # the file-level sequence number.
         self.seq_comparator = builtin_seq_comparator(
             self.value_fields,
-            self.table.options.sequence_field(),
-            self.table.options.sequence_field_sort_order_is_ascending(),
+            py_options.sequence_field(self.table.options),
+            py_options.sequence_field_sort_order_is_ascending(self.table.options),
         )
 
     def kv_reader_supplier(self, file: DataFileMeta, dv_factory: Optional[Callable] = None) -> RecordReader:
-        file_batch_reader = self.file_reader_supplier(file, True, self._get_final_read_data_fields(), False)
-        selected_positions = None
-        if self.row_ranges is not None:
-            selected_positions = [
-                position
-                for row_range in self.row_ranges
-                for position in range(row_range.from_, row_range.to + 1)
-            ]
-            file_batch_reader = RowIdFilterRecordBatchReader(
-                file_batch_reader, 0, self.row_ranges)
+        physical_ranges = None
+        if (self.row_ranges and dv_factory is None
+                and format_identifier(os.path.basename(file.physical_path())) == py_options.FILE_FORMAT_PARQUET):
+            physical_ranges = self.row_ranges
+        file_batch_reader = self.file_reader_supplier(
+            file, True, self._get_final_read_data_fields(), False, physical_row_ranges=physical_ranges)
+        # A Parquet range read already returns just the selected physical rows.
+        if self.row_ranges is not None and physical_ranges is None:
+            file_batch_reader = RowIdFilterRecordBatchReader(file_batch_reader, 0, self.row_ranges)
         dv = dv_factory() if dv_factory else None
         key_arity = len(self.trimmed_primary_key)
         file_value_arity = len(self.read_fields) - key_arity - 2
         kv_reader = KeyValueWrapReader(file_batch_reader, key_arity, file_value_arity)
         if dv:
-            if selected_positions is not None:
+            if self.row_ranges is not None:
                 dv = PositionMappedDeletionVector(
-                    dv, row_positions=selected_positions)
+                    dv, row_positions=[position for r in Range.sort_and_merge_overlap(self.row_ranges)
+                                       for position in range(r.from_, r.to + 1)])
             return ApplyDeletionVectorReader(kv_reader, dv)
         return kv_reader
 
@@ -1223,7 +1242,7 @@ class MergeFileSplitRead(SplitRead):
         the same aggregator builder for writer-side folding and validation.
         Sparse updates use stable field IDs to interpret the on-disk versions.
         """
-        engine = self.table.options.merge_engine()
+        engine = self.table.options.get(py_options.MERGE_ENGINE)
         if engine == MergeEngine.SPARSE_UPDATE:
             return SparseUpdateMergeFunction(
                 len(self.trimmed_primary_key), [f.id for f in self.value_fields],
@@ -1240,14 +1259,14 @@ class MergeFileSplitRead(SplitRead):
                 self.table.primary_keys,
                 self.table.options,
             )
-            return AggregateMergeFunction(
+            return ReducerMergeFunctionWrapper(AggregateMergeFunction(
                 key_arity=len(self.trimmed_primary_key),
                 value_arity=self.value_arity,
                 field_aggregators=field_aggregators,
-            )
+            ))
         return build_merge_function(
             engine=engine,
-            raw_options=self.table.options.options.to_map(),
+            raw_options=self.table.options.to_map(),
             key_arity=len(self.trimmed_primary_key),
             value_arity=self.value_arity,
             value_field_nullables=[f.type.nullable for f in self.value_fields],
@@ -1272,7 +1291,7 @@ class MergeFileSplitRead(SplitRead):
         prescan_fields = [f for f in self.value_fields if f.name in field_names]
         if not prescan_fields:
             return []
-        seq_names = self.table.options.sequence_field()
+        seq_names = py_options.sequence_field(self.table.options)
         if not seq_names:
             return prescan_fields
         present = {f.name for f in prescan_fields}
@@ -1344,7 +1363,7 @@ class MergeFileSplitRead(SplitRead):
             reader = LimitedRecordReader(reader, self.limit)
         if self._needs_blob_inline_convert() and not self._blob_view_prescan:
             reader = wrap_record_reader_with_blob_inline_convert(
-                reader, self, value_fields)
+                reader, self, value_fields, validate_descriptors=self._validate_blob_descriptors)
         if self.outer_extract_name_paths:
             from pypaimon.execution.python.read.reader.outer_projection_record_reader import \
                 OuterProjectionRecordReader
@@ -1418,6 +1437,54 @@ class DataEvolutionSplitRead(SplitRead):
         self._eager_blob_fields = set(eager_blob_fields or [])
         self._deferred_blob_fields = self._deferred_blob_field_names()
 
+    @classmethod
+    def video_indexes(cls, table, split, names):
+        """Return per-column row-ID indexes in request order, or None for a regular read.
+
+        Direct lookup must never skip authorization, version merging or column
+        resolution. Only use isolated, non-overlapping video file providers.
+        """
+        from pypaimon.execution.python.read.reader.video_format_reader import VideoColumnIndex
+
+        if (not names or not table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
+            or not table.options.get(CoreOptions.ROW_TRACKING_ENABLED)
+                or table.options.query_auth_enabled or not isinstance(split, (DataSplit, IndexedSplit))
+                or not set(names).issubset(table.options.video_frame_fields())):
+            return None
+        fields = {field.name: field for field in table.fields}
+        if not set(names).issubset(fields):
+            return None
+        ids = {fields[name].id: name for name in names}
+        planner = cls(table, None, [fields[n] for n in names], split, True)
+        by_name = {name: [] for name in names}
+        # Resolve renamed columns by field ID against the file schema.
+        if any(f.first_row_id is None for f in planner.split.files):
+            return None
+        for group in planner._split_by_row_id(planner.split.files):
+            if is_dedicated(group[0]):
+                return None
+            for bunch in planner._split_field_bunches(group, group[0].non_null_row_id_range()):
+                selected = ids.keys() & set(planner._bunch_field_ids(bunch, []))
+                if not selected:
+                    continue
+                if not isinstance(bunch, BlobBunch) or len(selected) != 1:
+                    return None
+                files = bunch.files()
+                if any(not f.file_name.endswith(".video") for f in files):
+                    return None
+                by_name[ids[selected.pop()]].extend(files)
+
+        indexes = []
+        for files in by_name.values():
+            if not files:
+                return None
+            index = VideoColumnIndex(table.file_io, files)
+            # The fallback reader resolves overlapping versions and placeholders.
+            if any(a.first_row_id + a.row_count > b.first_row_id for a, b in zip(index.files, index.files[1:])):
+                return None
+            indexes.append(index)
+        return indexes
+
     def _push_down_predicate(self) -> Optional[Predicate]:
         # Data evolution: files may have different schemas, so we don't push predicate
         # to file readers; filtering is done in FilterRecordBatchReader after merge.
@@ -1474,10 +1541,14 @@ class DataEvolutionSplitRead(SplitRead):
 
         for need_merge_files in split_by_row_id:
             deletion_vector = self._read_deletion_vector(need_merge_files)
-            if len(need_merge_files) == 1 or not self.read_fields:
-                # No need to merge fields, just create a single file reader
+            first = need_merge_files[0]
+            # A normal file covers the entire group. Dedicated updates can have gaps.
+            is_blob = DataFileMeta.is_blob_file(first.file_name)
+            is_normal = not is_blob and not DataFileMeta.is_vector_file(first.file_name)
+            if (first.first_row_id is None or (len(need_merge_files) == 1 and not is_blob)
+                    or (not self.read_fields and is_normal)):
                 suppliers.append(
-                    lambda f=need_merge_files[0], dv=deletion_vector: self._create_file_reader(
+                    lambda f=first, dv=deletion_vector: self._create_file_reader(
                         f, self._get_final_read_data_fields(), dv)
                 )
             else:
@@ -1523,7 +1594,7 @@ class DataEvolutionSplitRead(SplitRead):
         return reader
 
     def _read_deletion_vector(self, need_merge_files: List[DataFileMeta]):
-        if not getattr(self, "deletion_file_readers", None):
+        if not getattr(self, "deletion_file_readers", None) or is_dedicated(need_merge_files[0]):
             return None
 
         anchor = retrieve_anchor_file(need_merge_files)
@@ -1575,11 +1646,11 @@ class DataEvolutionSplitRead(SplitRead):
     def _create_prescan_reader(self, field_names):
         """Create a prescan reader by constructing a new DataEvolutionSplitRead
         instance that only projects the specified field names.
-        
+
         Align with Java's configureBlobViewPrescanRead: pass limit to prescan reader
         to avoid scanning entire split when there's a LIMIT clause.
         """
-        from pypaimon.read.reader.iface.record_batch_reader import EmptyRecordBatchReader
+        from pypaimon.execution.python.read.reader.iface.record_batch_reader import EmptyRecordBatchReader
 
         prescan_fields = [f for f in self.read_fields if f.name in field_names]
         if not prescan_fields:
@@ -1597,52 +1668,26 @@ class DataEvolutionSplitRead(SplitRead):
         return prescan_read._create_raw_reader()
 
     def _split_by_row_id(self, files: List[DataFileMeta]) -> List[List[DataFileMeta]]:
-        """Split files by firstRowId for data evolution."""
-
-        # Sort files by firstRowId and then by maxSequenceNumber
-        def sort_key(file: DataFileMeta) -> tuple:
-            first_row_id = file.first_row_id if file.first_row_id is not None else float('-inf')
-            is_special = 1 if (DataFileMeta.is_blob_file(file.file_name)
-                               or DataFileMeta.is_vector_file(file.file_name)) else 0
-            max_seq = file.max_sequence_number
-            return (first_row_id, is_special, -max_seq)
-
-        sorted_files = sorted(files, key=sort_key)
-
-        # Split files by firstRowId
-        split_by_row_id = []
-        last_row_id = -1
-        check_row_id_start = 0
-        current_split = []
-
-        for file in sorted_files:
-            first_row_id = file.first_row_id
-            if first_row_id is None:
-                split_by_row_id.append([file])
-                continue
-
-            if (not DataFileMeta.is_blob_file(file.file_name)
-                    and not DataFileMeta.is_vector_file(file.file_name)
-                    and first_row_id != last_row_id):
-                if current_split:
-                    split_by_row_id.append(current_split)
-                if first_row_id < check_row_id_start:
-                    raise ValueError(
-                        f"There are overlapping files in the split: {files}, "
-                        f"the wrong file is: {file}"
-                    )
-                current_split = []
-                last_row_id = first_row_id
-                check_row_id_start = first_row_id + file.row_count
-            current_split.append(file)
-
-        if current_split:
-            split_by_row_id.append(current_split)
-
-        return split_by_row_id
+        groups = row_id_groups(files)
+        for group in groups:
+            group.sort(key=lambda f: (f.first_row_id, is_dedicated(f), -f.max_sequence_number))
+            for file in group[1:]:
+                if not is_dedicated(file) and file.first_row_id != group[0].first_row_id:
+                    raise ValueError(f"There are overlapping files in the split: {files}, the wrong file is: {file}")
+        return groups
 
     def _create_union_reader(self, need_merge_files: List[DataFileMeta], deletion_vector=None) -> RecordReader:
-        fields_files = self._split_field_bunches(need_merge_files)
+        # _split_by_row_id puts the normal file first when present. Otherwise every
+        # dedicated update contributes rows, even if its columns are not projected.
+        first = need_merge_files[0]
+        dedicated = is_dedicated(first)
+        if dedicated:
+            selected = Range.merge_sorted_as_possible([f.non_null_row_id_range() for f in need_merge_files])
+            logical_range = Range(selected[0].from_, selected[-1].to)
+        else:
+            logical_range = first.non_null_row_id_range()
+            selected = [logical_range]
+        fields_files = self._split_field_bunches(need_merge_files, logical_range)
         read_ids = {field.id for field in self.read_fields}
         vector_files = []
         for file in need_merge_files:
@@ -1653,7 +1698,7 @@ class DataEvolutionSplitRead(SplitRead):
                 if field_ids:
                     vector_files.append((file, field_ids))
 
-        if vector_files:
+        if vector_files or dedicated:
             vector_ids = set().union(*(ids for _, ids in vector_files))
             # Changing the vector storage option can put versions of the same field in normal files.
             inline_files = []
@@ -1663,8 +1708,6 @@ class DataEvolutionSplitRead(SplitRead):
                     ids = vector_ids.intersection(self._get_field_ids_from_write_cols(file))
                     if ids:
                         inline_files.append((file, ids))
-            logical_range = fields_files[0].files()[0].non_null_row_id_range()
-            selected = [logical_range]
             if self.row_ranges is not None:
                 selected = Range.and_(selected, Range.merge_sorted_as_possible(self.row_ranges))
             # Apply LIMIT to live rows before choosing the merge path only if no filter can reject them.
@@ -1672,6 +1715,26 @@ class DataEvolutionSplitRead(SplitRead):
                 selected = self._live_row_prefix(selected, self.limit, deletion_vector)
             if not selected:
                 return EmptyRecordBatchReader()
+            if dedicated:
+                system_columns = {}
+                if SpecialFields.ROW_ID.id in read_ids:
+                    system_columns[SpecialFields.ROW_ID.name] = (
+                        i for r in selected for i in range(r.from_, r.to + 1))
+                seq = SpecialFields.SEQUENCE_NUMBER
+                if seq.id in read_ids and (not fields_files or len(need_merge_files) == 1):
+                    # A lone file supplies its own sequence. With multiple BLOB
+                    # versions the fallback reader must resolve placeholders first.
+                    sequence_plan = self._vector_read_ranges(
+                        [(f, {seq.id}) for f in need_merge_files], logical_range,
+                        preferred=self._tracking_vectors(need_merge_files, vector_files))
+                    system_columns[seq.name] = (
+                        providers[0][0].max_sequence_number
+                        for ranges, providers in self._distribute_row_ranges(sequence_plan, selected)
+                        for r in ranges for _ in range(r.count()))
+                plan = self._vector_read_ranges(vector_files, logical_range)
+                return self._create_range_merge_reader(
+                    fields_files, list(self._distribute_row_ranges(plan, selected)), vector_ids,
+                    deletion_vector, system_columns=system_columns)
             vector_bunches = self._candidate_vector_bunches(vector_files)
             if inline_files or not self._vector_bunches_are_aligned(vector_bunches, logical_range, selected):
                 plan = self._vector_read_ranges(vector_files + inline_files, logical_range)
@@ -1773,12 +1836,35 @@ class DataEvolutionSplitRead(SplitRead):
     def _vector_file_order(file: DataFileMeta) -> Tuple[int, str]:
         return -file.max_sequence_number, file.file_name
 
-    @staticmethod
+    def _tracking_vectors(self, files, projected):
+        """Select the vector providers for row tracking as in DataEvolutionVectorReadPlanner."""
+        if len(files) == 1:
+            return None
+        groups = {}
+        providers = {}
+        for file in files:
+            names = set(file.write_cols)
+            fields = [f for f in self._resolve_schema(file.schema_id).fields if f.name in names]
+            columns = tuple(f.name.encode('utf-16-be') for f in fields)
+            key = file.schema_id, format_identifier(file.file_name), columns
+            for field in fields:
+                if providers.setdefault(field.id, key) != key:
+                    # The same column occurs in different bunches. Prefer the
+                    # newest projected provider, or the newest file if unprojected.
+                    return {f.file_name for f, _ in projected}
+            groups.setdefault(key, set()).add(file.file_name)
+        # Independent bunches are ordered by Java's VectorStoreBunchKey.
+        return groups[min(groups)]
+
     def _vector_read_ranges(
-            vector_files: List[Tuple[DataFileMeta, Set[int]]],
-            logical_range: Range) -> List[Tuple[Range, List[Tuple[DataFileMeta, Set[int]]]]]:
+            self, vector_files: List[Tuple[DataFileMeta, Set[int]]],
+            logical_range: Range, preferred=None) -> List[Tuple[Range, List[Tuple[DataFileMeta, Set[int]]]]]:
         """Plan row ranges over which each vector field has the same newest file."""
-        candidates = sorted(vector_files, key=lambda entry: DataEvolutionSplitRead._vector_file_order(entry[0]))
+        def priority(entry):
+            file = entry[0]
+            return (preferred is not None and file.file_name not in preferred, self._vector_file_order(file))
+
+        candidates = sorted(vector_files, key=priority)
         projected_ids = set().union(*(field_ids for _, field_ids in candidates))
         boundaries = {logical_range.from_: [], logical_range.to + 1: []}
         for i, (file, _) in enumerate(candidates):
@@ -1816,11 +1902,15 @@ class DataEvolutionSplitRead(SplitRead):
     def _create_range_merge_reader(
             self, bunches: List[FieldBunch],
             selected_plan: List[Tuple[List[Range], List[Tuple[DataFileMeta, Set[int]]]]],
-            vector_ids: Set[int], deletion_vector: Optional[Tuple[Range, DeletionVector]]) -> RecordBatchReader:
+            vector_ids: Set[int], deletion_vector: Optional[Tuple[Range, DeletionVector]],
+            system_columns: Optional[Dict[str, Iterator[int]]] = None) -> RecordBatchReader:
         read_ids = {field.id for field in self.read_fields}
         partition_ids = [field.id for field in self.table.fields if field.name in self.table.partition_keys]
         file_bunches = {}
         fixed_sources = {}
+        seq = SpecialFields.SEQUENCE_NUMBER
+        if system_columns is not None and seq.id in read_ids and seq.name not in system_columns:
+            fixed_sources[seq.id] = bunches[0]
         for bunch in bunches:
             if isinstance(bunch, DataBunch):
                 file_bunches[bunch.files()[0].file_name] = bunch
@@ -1832,6 +1922,15 @@ class DataEvolutionSplitRead(SplitRead):
         else:
             dv_range, dv = deletion_vector
             dv_start, deleted = dv_range.from_, dv.bit_map()
+
+        # Dedicated files have no normal reader to materialize partition columns.
+        schema = read_arrow_schema(self.read_fields)
+        partition_values = {}
+        if system_columns is not None and partition_ids:
+            for field in schema:
+                if field.name in self.table.partition_keys:
+                    index = self.table.partition_keys.index(field.name)
+                    partition_values[field.name] = pa.scalar(self.split.partition.get_field(index), type=field.type)
 
         source_projections = {}
         source_ranges = {}
@@ -1849,6 +1948,8 @@ class DataEvolutionSplitRead(SplitRead):
                 for field_id in field_ids:
                     sources[field_id] = bunch
             for field in self.read_fields:
+                if field.name in partition_values or (system_columns and field.name in system_columns):
+                    continue
                 if field.id not in sources and not field.type.nullable:
                     raise ValueError(f"Field {field} is not null but can't find any file contains it.")
             for field_id, source in sources.items():
@@ -1879,8 +1980,8 @@ class DataEvolutionSplitRead(SplitRead):
             for count, sources in segments
         ]
         return DataEvolutionRangeMergeReader(
-            suppliers, columns_by_range, read_arrow_schema(self.read_fields),
-            self.table.options.read_batch_size())
+            suppliers, columns_by_range, schema, self.table.options.get(py_options.READ_BATCH_SIZE),
+            system_columns=system_columns, partition_values=partition_values)
 
     @staticmethod
     def _live_row_prefix(
@@ -2021,10 +2122,12 @@ class DataEvolutionSplitRead(SplitRead):
         reader.read_fields = read_fields
         names = self._remove_partition_fields(read_fields)
         files = bunch.files()
-        batch_size = self.table.options.read_batch_size()
-        if isinstance(bunch, BlobBunch) and (len(files) != 1 or not bunch.sequential_read_optimize()):
+        batch_size = self.table.options.get(py_options.READ_BATCH_SIZE)
+        include_sequence = read_fields[-1].id == SpecialFields.SEQUENCE_NUMBER.id
+        if isinstance(bunch, BlobBunch) and (
+                include_sequence or len(files) != 1 or not bunch.sequential_read_optimize()):
             return BlobFallbackBatchReader(
-                [(file, partial(reader._create_raw_blob_file_reader, file, names)) for file in files],
+                [(file, partial(reader._create_raw_blob_file_reader, file, names[:1])) for file in files],
                 read_fields[0].name,
                 PyarrowFieldParser.from_paimon_schema([read_fields[0]]).field(0).type,
                 self.row_ranges,
@@ -2033,6 +2136,7 @@ class DataEvolutionSplitRead(SplitRead):
                 batch_size=batch_size,
                 blob_parallelism=self._blob_parallelism,
                 logical_ranges=[bunch.logical_range()],
+                include_sequence=include_sequence,
             )
 
         if isinstance(bunch, VectorBunch) and len(files) > 1 and self.row_ranges is not None:
@@ -2082,25 +2186,32 @@ class DataEvolutionSplitRead(SplitRead):
             read_fields,
             self.read_fields,
             None,
-            self._read_blob_as_descriptor(read_fields),
-            batch_size=self.table.options.read_batch_size(),
+            # Metadata-only tracking needs the placeholder markers in the
+            # BLOB index, never the payload.
+            read_fields == [SpecialFields.SEQUENCE_NUMBER.name] or self._read_blob_as_descriptor(read_fields),
+            batch_size=self.table.options.get(py_options.READ_BATCH_SIZE),
             row_indices=row_indices,
             blob_parallelism=blob_parallelism,
             file_size=file.file_size,
             index_cache=self.table.catalog_environment.blob_index_cache(),
         )
 
-    def _split_field_bunches(self, need_merge_files: List[DataFileMeta]) -> List[FieldBunch]:
+    def _split_field_bunches(self, need_merge_files: List[DataFileMeta],
+                             row_range: Range) -> List[FieldBunch]:
         """Split normal and blob files into field bunches."""
 
         fields_files = []
         blob_bunch_map = {}
+        capacity = 16
         row_count = -1
-        row_range = None
         row_id_push_down = self.row_ranges is not None
 
         for file in need_merge_files:
             if DataFileMeta.is_blob_file(file.file_name):
+                # Java HashMap.computeIfAbsent checks for growth before
+                # every lookup, including another file of an existing column.
+                if len(blob_bunch_map) > capacity * 3 // 4:
+                    capacity *= 2
                 field_id = self._get_field_id_from_write_cols(file)
                 if field_id not in blob_bunch_map:
                     blob_bunch_map[field_id] = BlobBunch(
@@ -2111,6 +2222,15 @@ class DataEvolutionSplitRead(SplitRead):
                 row_count = file.row_count
                 row_range = file.row_id_range()
 
+        if not fields_files and len(blob_bunch_map) > 1:
+            # The first BLOB bunch supplies tracking for a dedicated-only
+            # group. Java prepends new fields within each hash bucket.
+            def bucket(field_id):
+                return (field_id ^ (field_id >> 16)) & (capacity - 1)
+
+            first = min(reversed(list(blob_bunch_map)), key=bucket)
+            fields_files.append(blob_bunch_map.pop(first))
+            fields_files[0].finish()
         for bunch in blob_bunch_map.values():
             bunch.finish()
             fields_files.append(bunch)
@@ -2139,7 +2259,7 @@ class DataEvolutionSplitRead(SplitRead):
         # them there so a rename cannot hide a newer column version, or rebind a
         # dropped/re-added name to a different field ID.
         file_schema = self._resolve_schema(file.schema_id)
-        return [field.id for field in file_schema.data_file_fields(file.write_cols or None)]
+        return [field.id for field in data_file_fields(file_schema, file.write_cols or None)]
 
     def _all_data_fields_from(self, fields):
         return SpecialFields.row_type_with_row_tracking(fields)

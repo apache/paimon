@@ -38,6 +38,7 @@ import unittest
 
 import pyarrow as pa
 
+from pypaimon.table.source.split import split_files
 from pypaimon import CatalogFactory, Schema
 
 
@@ -238,7 +239,7 @@ class ProjectionPredicateIndexTest(unittest.TestCase):
         for tag_type, tag in ((pa.string(), 'zzz'), (pa.int32(), 42)):
             schema = pa.schema([('tag', tag_type), ('name', pa.string())])
             identifier = 'default.projected_stats_{}'.format(tag_type)
-            options = {'file.format': 'parquet', 'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'}
+            options = {'file.format': 'parquet'}
             self.catalog.create_table(identifier, Schema.from_pyarrow_schema(schema, options=options), False)
             table = self.catalog.get_table(identifier)
             for name in ('pro-1', 'other'):
@@ -249,7 +250,7 @@ class ProjectionPredicateIndexTest(unittest.TestCase):
                 writer.close()
 
             all_splits = table.new_read_builder().new_scan().plan().splits()
-            self.assertEqual(sum(len(split.files) for split in all_splits), 2)
+            self.assertEqual(sum(len(split_files(split)) for split in all_splits), 2)
             for projection, output in (({'name': 'name'}, 'name'), ({'chosen': 'name'}, 'chosen'), (None, 'name')):
                 builder = table.new_read_builder()
                 if projection is None:
@@ -262,7 +263,7 @@ class ProjectionPredicateIndexTest(unittest.TestCase):
                     with self.subTest(tag=tag, projection=projection, method=method.__name__, literal=literal):
                         builder.with_filter(method('name', literal))
                         splits = builder.new_scan().plan().splits()
-                        self.assertEqual(sum(len(split.files) for split in splits), 1)
+                        self.assertEqual(sum(len(split_files(split)) for split in splits), 1)
                         self.assertEqual(builder.new_read().to_arrow(splits).to_pydict(), {output: ['pro-1']})
 
     def test_append_only_filter_column_outside_projection_still_filters(self):
@@ -317,7 +318,7 @@ class RewritePredicateIndicesUnitTest(unittest.TestCase):
             shutil.rmtree(tempdir, ignore_errors=True)
 
     def test_remaps_leaf_index_to_position_in_read_fields(self):
-        from pypaimon.read.push_down_utils import rewrite_predicate_indices
+        from pypaimon.common.predicate_utils import rewrite_predicate_indices
         from pypaimon.schema.data_types import AtomicType, DataField
 
         pb = self._build_predicate()
@@ -335,7 +336,7 @@ class RewritePredicateIndicesUnitTest(unittest.TestCase):
         self.assertEqual(rewritten.index, 0)
 
     def test_remaps_inside_and_or(self):
-        from pypaimon.read.push_down_utils import rewrite_predicate_indices
+        from pypaimon.common.predicate_utils import rewrite_predicate_indices
         from pypaimon.schema.data_types import AtomicType, DataField
 
         pb = self._build_predicate()
@@ -365,13 +366,20 @@ class RewritePredicateIndicesUnitTest(unittest.TestCase):
         self.assertEqual((eq_b.field, eq_b.index), ('b', 1))
         self.assertEqual((eq_c.field, eq_c.index), ('c', 0))
 
+    def test_preserves_constant_predicates(self):
+        from pypaimon.common.predicate_builder import PredicateBuilder
+        from pypaimon.common.predicate_utils import rewrite_predicate_indices
+
+        for predicate in (PredicateBuilder.always_true(), PredicateBuilder.always_false()):
+            self.assertIs(rewrite_predicate_indices(predicate, []), predicate)
+
     def test_returns_none_for_none_input(self):
-        from pypaimon.read.push_down_utils import rewrite_predicate_indices
+        from pypaimon.common.predicate_utils import rewrite_predicate_indices
 
         self.assertIsNone(rewrite_predicate_indices(None, []))
 
     def test_arrow_filter_support_marks_only_unsafe_string_predicates(self):
-        from pypaimon.read.push_down_utils import predicate_supports_arrow_filter
+        from pypaimon.execution.python.read.push_down import predicate_supports_arrow_filter
 
         pb = self._build_predicate()
         safe = pb.greater_than('c', 1)
@@ -383,7 +391,7 @@ class RewritePredicateIndicesUnitTest(unittest.TestCase):
         self.assertFalse(predicate_supports_arrow_filter(mixed))
 
     def test_arrow_filter_support_rejects_large_boolean_expression(self):
-        from pypaimon.read.push_down_utils import predicate_supports_arrow_filter
+        from pypaimon.execution.python.read.push_down import predicate_supports_arrow_filter
 
         pb = self._build_predicate()
         large = pb.or_predicates([
@@ -416,7 +424,7 @@ class RewritePredicateIndicesUnitTest(unittest.TestCase):
         self.assertEqual(actual.column(0).to_pylist(), [None, None])
 
     def test_raises_when_leaf_field_missing(self):
-        from pypaimon.read.push_down_utils import rewrite_predicate_indices
+        from pypaimon.common.predicate_utils import rewrite_predicate_indices
         from pypaimon.schema.data_types import AtomicType, DataField
 
         pb = self._build_predicate()

@@ -29,7 +29,7 @@ import pyarrow as pa
 
 from pypaimon.common.file_io import FileIO
 from pypaimon.execution.python.write.format_file_writer import write_vortex_file
-from pypaimon.filesystem import vortex_utils
+from pypaimon.execution.python.filesystem import vortex_utils
 
 
 class _FailingVortexOutput(io.BytesIO):
@@ -64,6 +64,26 @@ class VortexUtilsTest(unittest.TestCase):
             result = second.to_arrow(schema=table.schema).read_all()
         self.assertEqual(result.to_pydict(), table.to_pydict())
 
+    def test_streams_arrow_batches(self):
+        path = os.path.join(self.temp_dir, 'batches.vortex')
+        table = pa.table({'id': [1, 2, 3], 'name': ['one', None, 'three']})
+        with table.to_reader(max_chunksize=1) as batches:
+            vortex_utils.write_vortex_file(self.file_io, path, batches)
+        with vortex_utils.open_vortex_file(self.file_io, path) as source:
+            self.assertTrue(source.to_arrow(schema=table.schema).read_all().equals(table))
+
+    def test_rejected_edition_preserves_input_and_destination(self):
+        path = os.path.join(self.temp_dir, 'existing.vortex')
+        with open(path, 'wb') as output:
+            output.write(b'original')
+        table = pa.table({'duration': pa.array([1, 2], type=pa.duration('us'))})
+        with table.to_reader() as batches:
+            with self.assertRaisesRegex(RuntimeError, 'vortex.duration'):
+                vortex_utils.write_vortex_file(self.file_io, path, batches, edition='core2025.10.0')
+            self.assertTrue(batches.read_all().equals(table))
+        with open(path, 'rb') as source:
+            self.assertEqual(source.read(), b'original')
+
     def test_viewfs_round_trip_uses_file_io_streams(self):
         path = 'viewfs://cluster/warehouse/vector.vortex'
         local_path = os.path.join(self.temp_dir, 'vector.vortex')
@@ -85,8 +105,8 @@ class VortexUtilsTest(unittest.TestCase):
 
     def test_schemeless_hdfs_paths_use_streams_and_isolate_footer_cache(self):
         from pypaimon.common.options import Options
-        from pypaimon.filesystem.caching_file_io import CachingFileIO
-        from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
+        from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import HdfsNativeFileIO
 
         path = os.path.join(self.temp_dir, 'same-path.vortex')
         local_table = pa.table({'local': [99]})
@@ -181,7 +201,7 @@ class VortexUtilsTest(unittest.TestCase):
         from pypaimon import CatalogFactory, Schema
         from pypaimon.execution.python.write.writer.data_writer import DataWriter
 
-        catalog = CatalogFactory.create({'warehouse': os.path.join(self.temp_dir, 'wh')})
+        catalog = CatalogFactory.create({'warehouse': os.path.join(self.temp_dir, 'wh'), 'native.enabled': False})
         catalog.create_database('db', True)
         data = pa.table({'id': [1], 'embedding': pa.array([[1, 2]], type=pa.list_(pa.float32(), 2))})
         catalog.create_table('db.t', Schema.from_pyarrow_schema(data.schema, options={'file.format': 'vortex'}),
@@ -280,7 +300,7 @@ class VortexUtilsTest(unittest.TestCase):
     def test_table_option_selects_compact_encodings(self):
         from pypaimon import CatalogFactory, Schema
 
-        catalog = CatalogFactory.create({'warehouse': os.path.join(self.temp_dir, 'wh')})
+        catalog = CatalogFactory.create({'warehouse': os.path.join(self.temp_dir, 'wh'), 'native.enabled': False})
         catalog.create_database('db', True)
         pa_schema = pa.schema([('id', pa.int64())])
         catalog.create_table('db.t', Schema.from_pyarrow_schema(
@@ -321,7 +341,7 @@ class VortexUtilsTest(unittest.TestCase):
         """Writes a table with ``options`` and returns the edition that the writer was given."""
         from pypaimon import CatalogFactory, Schema
 
-        catalog = CatalogFactory.create({'warehouse': os.path.join(self.temp_dir, 'wh')})
+        catalog = CatalogFactory.create({'warehouse': os.path.join(self.temp_dir, 'wh'), 'native.enabled': False})
         catalog.create_database('db', True)
         pa_schema = pa.schema([('id', pa.int64())])
         catalog.create_table('db.t', Schema.from_pyarrow_schema(

@@ -18,6 +18,7 @@
 
 package org.apache.paimon.operation;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.CoreOptions.ChangelogProducer;
 import org.apache.paimon.CoreOptions.MergeEngine;
 import org.apache.paimon.KeyValueFileStore;
@@ -66,7 +67,10 @@ public class KeyValueFileStoreScan extends AbstractFileStoreScan {
     private final ChangelogProducer changelogProducer;
     private final boolean fileIndexReadEnabled;
     private final boolean fileIndexReadIgnoreUnknownType;
+    private final boolean pkClusteringOverride;
 
+    @Nullable private BucketSelector keySelector;
+    @Nullable private volatile KeyTupleFilter keyTupleFilter;
     private Predicate keyFilter;
     private Predicate valueFilter;
     private boolean valueFilterForceEnabled = false;
@@ -95,6 +99,41 @@ public class KeyValueFileStoreScan extends AbstractFileStoreScan {
             boolean fileIndexReadEnabled,
             boolean fileIndexReadIgnoreUnknownType,
             String tableName) {
+        this(
+                manifestsReader,
+                bucketSelectConverter,
+                snapshotManager,
+                schemaManager,
+                schema,
+                keyValueFieldsExtractor,
+                manifestFileFactory,
+                scanManifestParallelism,
+                deletionVectorsEnabled,
+                mergeEngine,
+                changelogProducer,
+                fileIndexReadEnabled,
+                fileIndexReadIgnoreUnknownType,
+                schema.options() != null
+                        && CoreOptions.fromMap(schema.options()).pkClusteringOverride(),
+                tableName);
+    }
+
+    public KeyValueFileStoreScan(
+            ManifestsReader manifestsReader,
+            BucketSelectConverter bucketSelectConverter,
+            SnapshotManager snapshotManager,
+            SchemaManager schemaManager,
+            TableSchema schema,
+            KeyValueFieldsExtractor keyValueFieldsExtractor,
+            ManifestFile.Factory manifestFileFactory,
+            Integer scanManifestParallelism,
+            boolean deletionVectorsEnabled,
+            MergeEngine mergeEngine,
+            ChangelogProducer changelogProducer,
+            boolean fileIndexReadEnabled,
+            boolean fileIndexReadIgnoreUnknownType,
+            boolean pkClusteringOverride,
+            String tableName) {
         super(
                 manifestsReader,
                 snapshotManager,
@@ -118,16 +157,36 @@ public class KeyValueFileStoreScan extends AbstractFileStoreScan {
         this.changelogProducer = changelogProducer;
         this.fileIndexReadEnabled = fileIndexReadEnabled;
         this.fileIndexReadIgnoreUnknownType = fileIndexReadIgnoreUnknownType;
+        this.pkClusteringOverride =
+                pkClusteringOverride
+                        || (schema.options() != null
+                                && CoreOptions.fromMap(schema.options()).pkClusteringOverride());
     }
 
     public KeyValueFileStoreScan withKeyFilter(Predicate predicate) {
+        keySelector = null;
+        notEvolvedKeyFilterMapping.clear();
         this.keyFilter = predicate;
+        this.keyTupleFilter =
+                pkClusteringOverride || predicate == null
+                        ? null
+                        : KeyTupleFilter.create(predicate, schema);
         return this;
     }
 
     @Override
     public FileStoreScan withCompleteFilter(Predicate predicate) {
-        this.bucketSelectConverter.convert(predicate).ifPresent(this::withTotalAwareBucketFilter);
+        boolean routeKeyStats =
+                keyFilter != null
+                        && scanMode == ScanMode.ALL
+                        && schema.bucketKeys().size() == 1
+                        && schema.bucketKeys().equals(schema.trimmedPrimaryKeys());
+        BucketSelector selector =
+                bucketSelectConverter.createSelector(predicate, routeKeyStats ? keyFilter : null);
+        keySelector = routeKeyStats ? selector : null;
+        if (selector != null) {
+            withTotalAwareBucketFilter(selector);
+        }
         return this;
     }
 
@@ -149,6 +208,15 @@ public class KeyValueFileStoreScan extends AbstractFileStoreScan {
             return false;
         }
 
+        if (keyFilter == null) {
+            return true;
+        }
+
+        KeyTupleFilter tupleFilter = this.keyTupleFilter;
+        if (tupleFilter != null && !tupleFilter.test(entry)) {
+            return false;
+        }
+
         Predicate notEvolvedFilter =
                 notEvolvedKeyFilterMapping.computeIfAbsent(
                         entry.file().schemaId(),
@@ -162,6 +230,11 @@ public class KeyValueFileStoreScan extends AbstractFileStoreScan {
         }
 
         DataFileMeta file = entry.file();
+        if (keySelector != null && scanMode == ScanMode.ALL && file.schemaId() == schema.id()) {
+            notEvolvedFilter =
+                    keySelector.keyFilterForBucket(
+                            entry.bucket(), entry.totalBuckets(), notEvolvedFilter);
+        }
         SimpleStatsEvolution.Result stats =
                 fieldKeyStatsConverters
                         .getOrCreate(file.schemaId())

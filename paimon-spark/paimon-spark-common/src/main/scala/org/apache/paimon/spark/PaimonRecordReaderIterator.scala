@@ -36,7 +36,8 @@ case class PaimonRecordReaderIterator(
     reader: RecordReader[PaimonInternalRow],
     metadataColumns: Seq[PaimonMetadataColumn],
     split: Split,
-    readType: RowType = null)
+    readType: RowType = null,
+    scoredBatches: Boolean = false)
   extends CloseableIterator[PaimonInternalRow] {
 
   private val partitionRow = metadataColumns
@@ -66,8 +67,9 @@ case class PaimonRecordReaderIterator(
   private val needMetadata = metadataColumns.nonEmpty
   private val needPathAndIndexMetadata =
     metadataColumns.exists(c => PATH_AND_INDEX_META_COLUMNS.contains(c.name))
-  private val needVectorSearchMetadata = reader.isInstanceOf[ScoreRecordReader[_]] &&
-    metadataColumns.exists(c => VECTOR_SEARCH_META_COLUMN_NAMES.contains(c.name))
+  private val needVectorSearchMetadata =
+    (scoredBatches || reader.isInstanceOf[ScoreRecordReader[_]]) &&
+      metadataColumns.exists(c => VECTOR_SEARCH_META_COLUMN_NAMES.contains(c.name))
 
   Preconditions.checkArgument(
     !needVectorSearchMetadata ||
@@ -148,8 +150,12 @@ case class PaimonRecordReaderIterator(
           val dataRow = currentIterator.next()
           if (dataRow != null) {
             if (needVectorSearchMetadata) {
-              updateScoreMetadata(
-                currentIterator.asInstanceOf[ScoreRecordIterator[PaimonInternalRow]])
+              currentIterator match {
+                case scores: ScoreRecordIterator[_] =>
+                  updateScoreMetadata(scores)
+                case _ =>
+                  throw new IllegalStateException("Vector search metadata requires a scored batch.")
+              }
               currentResult = joinedRow.replace(dataRow, metadataRow)
             } else if (needMetadata) {
               updateMetadataRow(currentIterator, dataRow)
@@ -200,8 +206,7 @@ case class PaimonRecordReaderIterator(
     }
   }
 
-  private def updateScoreMetadata(
-      fileRecordIterator: ScoreRecordIterator[PaimonInternalRow]): Unit = {
+  private def updateScoreMetadata(fileRecordIterator: ScoreRecordIterator[_]): Unit = {
     metadataColumns.zipWithIndex.foreach {
       case (metadataColumn, index) =>
         metadataColumn.name match {

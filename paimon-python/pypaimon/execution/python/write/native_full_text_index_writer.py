@@ -21,7 +21,7 @@ from typing import List, Mapping
 
 from pypaimon.execution.python.globalindex.index_file_utils import new_global_index_file_name
 from pypaimon.execution.python.globalindex.result_entry import ResultEntry
-from pypaimon.globalindex.full_text_options import NativeFullTextIndexOptions
+from pypaimon.execution.python.globalindex.full_text_options import NativeFullTextIndexOptions
 from pypaimon.schema.data_types import AtomicType, DataType
 
 
@@ -118,7 +118,7 @@ class NativeFullTextIndexWriter:
         except ImportError as e:
             raise ImportError(
                 "paimon-ftindex is required to build full-text indexes. "
-                "Install paimon-ftindex==0.1.0 or pypaimon[full-text]."
+                "Install paimon-ftindex==0.3.0 or pypaimon[full-text]."
             ) from e
 
         self._native_writer = FullTextIndexWriter(

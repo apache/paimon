@@ -16,20 +16,21 @@
 # under the License.
 
 import collections
-from typing import Callable, Dict, List, Optional, Tuple
+from itertools import islice
+from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
 import pyarrow as pa
 from pyarrow import RecordBatch
 
 from pypaimon.execution.python.read.reader.field_bunch import FieldBunch
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.utils.arrow_utils import as_blob_data, is_blob_data, zero_column_batch
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
-from pypaimon.schema.data_types import DataField, PyarrowFieldParser
+from pypaimon.execution.python.utils.arrow_utils import as_blob_data, is_blob_data, zero_column_batch
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.table.row.blob import Blob
+from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.range import Range
 
-from pypaimon.read.read_support import _MAX_ARROW_OFFSET, _batch_offset_usage
+from pypaimon.execution.python.read.batches import _MAX_ARROW_OFFSET, _batch_offset_usage
 
 
 class _BlobFileState:
@@ -246,7 +247,11 @@ class DataEvolutionRangeMergeReader(RecordBatchReader):
 
     def __init__(self, suppliers: Dict[FieldBunch, Callable[[], RecordBatchReader]],
                  ranges: List[Tuple[int, List[Optional[Tuple[FieldBunch, int]]]]],
-                 schema: pa.Schema, batch_size: int):
+                 schema: pa.Schema, batch_size: int,
+                 system_columns: Optional[Dict[str, Iterator[int]]] = None,
+                 partition_values: Optional[Dict[str, pa.Scalar]] = None):
+        self._partition_values = partition_values or {}
+        self._system_columns = system_columns or {}
         self._suppliers = suppliers
         self._ranges = iter(ranges)
         self._schema = schema
@@ -282,7 +287,11 @@ class DataEvolutionRangeMergeReader(RecordBatchReader):
         fields = list(self._schema)
         arrays = []
         for i, column in enumerate(self._columns):
-            if column is None:
+            if fields[i].name in self._system_columns:
+                arrays.append(pa.array(islice(self._system_columns[fields[i].name], count), type=fields[i].type))
+            elif fields[i].name in self._partition_values:
+                arrays.append(pa.repeat(self._partition_values[fields[i].name], count))
+            elif column is None:
                 arrays.append(pa.nulls(count, type=fields[i].type))
             else:
                 source, position = column
@@ -299,6 +308,8 @@ class DataEvolutionRangeMergeReader(RecordBatchReader):
             elif count < batch.num_rows:
                 self._buffers[source] = batch.slice(count)
         self._remaining -= count
+        if not fields:
+            return zero_column_batch(count, self._schema.metadata)
         return pa.RecordBatch.from_arrays(arrays, schema=pa.schema(fields, metadata=self._schema.metadata))
 
     def close(self) -> None:
@@ -323,7 +334,7 @@ class BlobFallbackBatchReader(RecordBatchReader):
                  field_name: str, output_type, row_ranges: Optional[List[Range]] = None,
                  blob_as_descriptor: bool = False, deletion_vector=None, batch_size: int = 1024,
                  blob_parallelism: int = 1,
-                 logical_ranges: Optional[List[Range]] = None):
+                 logical_ranges: Optional[List[Range]] = None, include_sequence: bool = False):
         self._file_reader_suppliers = file_reader_suppliers
         self._field_name = field_name
         self._output_type = output_type
@@ -335,11 +346,8 @@ class BlobFallbackBatchReader(RecordBatchReader):
         self._blob_as_descriptor = blob_as_descriptor
         self._is_array_blob = pa.types.is_list(output_type) or pa.types.is_large_list(output_type)
         self._is_map_blob = pa.types.is_map(output_type)
-        self._data_field = DataField(
-            0,
-            field_name,
-            PyarrowFieldParser.to_paimon_type(output_type, True),
-        )
+        self._include_sequence = include_sequence
+        self._sequence_only = include_sequence and field_name == SpecialFields.SEQUENCE_NUMBER.name
         if deletion_vector is None:
             self._deletion_vector_range = None
             self._deletion_vector = None
@@ -379,7 +387,7 @@ class BlobFallbackBatchReader(RecordBatchReader):
         resolve_blobs_concurrently = (
             self._blob_parallelism > 1 and not self._blob_as_descriptor
         )
-        groups: Dict[int, Dict[int, Tuple[object, bool]]] = {}
+        groups: Dict[int, Dict[int, Optional[Tuple[object, int]]]] = {}
 
         batch_first = batch_row_ids[0]
         batch_last = batch_row_ids[-1]
@@ -398,8 +406,8 @@ class BlobFallbackBatchReader(RecordBatchReader):
                 continue
             # Disjoint files have no competing versions. A single group avoids
             # looking through unrelated sequences for every output row.
-            sequence = 0 if self._disjoint else state.file.max_sequence_number
-            group = groups.setdefault(sequence, {})
+            sequence = state.file.max_sequence_number
+            group = groups.setdefault(0 if self._disjoint else sequence, {})
             if resolve_blobs_concurrently and self._file_io is None:
                 self._file_io = state.reader._file_io
             for row_id, blob in blob_values.items():
@@ -407,34 +415,26 @@ class BlobFallbackBatchReader(RecordBatchReader):
                     raise ValueError(
                         "Blob files within the same max sequence should not overlap."
                     )
-                if blob is None:
-                    group[row_id] = (None, False)
-                elif (
-                    blob is Blob.PLACE_HOLDER
-                    or blob is Blob.ARRAY_PLACE_HOLDER
-                    or blob is Blob.MAP_PLACE_HOLDER
-                ):
-                    group[row_id] = (None, True)
+                if blob is Blob.PLACE_HOLDER or blob is Blob.ARRAY_PLACE_HOLDER or blob is Blob.MAP_PLACE_HOLDER:
+                    # A placeholder inherits the older value and its sequence.
+                    group[row_id] = None
+                elif blob is None or self._sequence_only:
+                    group[row_id] = (None, sequence)
                 elif self._is_map_blob:
-                    if resolve_blobs_concurrently:
-                        group[row_id] = (blob, False)
-                    else:
-                        group[row_id] = (self._map_value_for_arrow(blob), False)
+                    group[row_id] = (blob if resolve_blobs_concurrently else self._map_value_for_arrow(blob), sequence)
                 elif self._is_array_blob:
-                    if resolve_blobs_concurrently:
-                        group[row_id] = (blob, False)
-                    else:
-                        group[row_id] = (self._array_value_for_arrow(blob), False)
+                    value = blob if resolve_blobs_concurrently else self._array_value_for_arrow(blob)
+                    group[row_id] = (value, sequence)
                 else:
                     if self._blob_as_descriptor:
-                        group[row_id] = (blob.to_descriptor().serialize(), False)
+                        group[row_id] = (blob.to_descriptor().serialize(), sequence)
                     elif resolve_blobs_concurrently:
                         # Keep values lazy until fallback selects the newest
                         # non-placeholder version for each row. Otherwise older
                         # overridden BLOB versions would be read unnecessarily.
-                        group[row_id] = (blob, False)
+                        group[row_id] = (blob, sequence)
                     else:
-                        group[row_id] = (blob.to_data(), False)
+                        group[row_id] = (blob.to_data(), sequence)
             if state.selected_range_index >= len(state.selected_ranges):
                 self._close_state_reader(state)
 
@@ -443,27 +443,30 @@ class BlobFallbackBatchReader(RecordBatchReader):
             for sequence in sorted(groups.keys(), reverse=True)
         ]
         result = []
+        sequences = []
         for row_id in batch_row_ids:
-            found = False
             for group in groups_by_sequence:
                 candidate = group.get(row_id)
-                if candidate is None:
-                    continue
-                value, is_placeholder = candidate
-                if not is_placeholder:
-                    result.append(value)
-                    found = True
+                if candidate is not None:
+                    value, sequence = candidate
                     break
-            if not found:
-                result.append(None)
+            else:
+                value, sequence = None, -1
+            if not self._sequence_only:
+                result.append(value)
+            if self._include_sequence:
+                sequences.append(sequence)
 
-        if resolve_blobs_concurrently:
-            result = self._resolve_selected_blobs(result)
-
-        return pa.RecordBatch.from_arrays(
-            [pa.array(result, type=self._output_type)],
-            names=[self._field_name],
-        )
+        arrays, names = [], []
+        if not self._sequence_only:
+            if resolve_blobs_concurrently:
+                result = self._resolve_selected_blobs(result)
+            arrays.append(pa.array(result, type=self._output_type))
+            names.append(self._field_name)
+        if self._include_sequence:
+            arrays.append(pa.array(sequences, type=pa.int64()))
+            names.append(SpecialFields.SEQUENCE_NUMBER.name)
+        return pa.RecordBatch.from_arrays(arrays, names=names)
 
     def _array_value_for_arrow(self, blob_array):
         result = []

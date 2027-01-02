@@ -25,6 +25,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.deletionvectors.DeletionVector;
 import org.apache.paimon.deletionvectors.ExposeDeletionKeyValueReader;
 import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.reader.FileRecordReader;
 import org.apache.paimon.reader.ReadBatchSizer;
@@ -39,7 +40,6 @@ import java.io.IOException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 
 /** A specific implementation about {@link KeyValueFileReaderFactory} for chain read. */
 public class ChainKeyValueFileReaderFactory extends KeyValueFileReaderFactory {
@@ -62,7 +62,8 @@ public class ChainKeyValueFileReaderFactory extends KeyValueFileReaderFactory {
             DeletionVector.Factory dvFactory,
             ChainReadContext chainReadContext,
             CoreOptions coreOptions,
-            @Nullable ReadBatchSizer readBatchSizer) {
+            @Nullable ReadBatchSizer readBatchSizer,
+            @Nullable FileReadCache fileFormatMetadataCache) {
         super(
                 fileIO,
                 schemaManager,
@@ -74,7 +75,8 @@ public class ChainKeyValueFileReaderFactory extends KeyValueFileReaderFactory {
                 partition,
                 dvFactory,
                 coreOptions,
-                readBatchSizer);
+                readBatchSizer,
+                fileFormatMetadataCache);
         this.chainReadContext = chainReadContext;
         CoreOptions options = new CoreOptions(schema.options());
         this.currentBranch = options.branch();
@@ -113,9 +115,9 @@ public class ChainKeyValueFileReaderFactory extends KeyValueFileReaderFactory {
     protected FileRecordReader<KeyValue> createRecordReader(
             DataFileMeta file,
             FileRecordReader<InternalRow> fileRecordReader,
-            boolean overrideSequenceWithSnapshotId)
+            boolean overrideSequenceWithSnapshotId,
+            @Nullable DeletionVector deletionVector)
             throws IOException {
-        Optional<DeletionVector> deletionVector = dvFactory.create(file.fileName());
         KeyValueDataFileRecordReader reader =
                 new KeyValueDataFileRecordReader(
                         fileRecordReader,
@@ -125,11 +127,17 @@ public class ChainKeyValueFileReaderFactory extends KeyValueFileReaderFactory {
                         overrideSequenceWithSnapshotId,
                         file.minSequenceNumber());
 
-        if (deletionVector.isPresent() && !deletionVector.get().isEmpty()) {
-            return new ExposeDeletionKeyValueReader(reader, deletionVector.get());
+        if (deletionVector != null && !deletionVector.isEmpty()) {
+            return new ExposeDeletionKeyValueReader(reader, deletionVector);
         }
 
         return reader;
+    }
+
+    @Override
+    protected boolean skipFullyDeletedFile(DataFileMeta file, DeletionVector deletionVector) {
+        // deleted rows are exposed as deletes, so the file is still read
+        return false;
     }
 
     public static Builder newBuilder(KeyValueFileReaderFactory.Builder wrapped) {
@@ -165,7 +173,8 @@ public class ChainKeyValueFileReaderFactory extends KeyValueFileReaderFactory {
                     dvFactory,
                     chainReadContext,
                     wrapped.options,
-                    wrapped.readBatchSizer);
+                    wrapped.readBatchSizer,
+                    wrapped.fileFormatMetadataCache);
         }
     }
 }

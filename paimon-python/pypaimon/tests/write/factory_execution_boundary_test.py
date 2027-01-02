@@ -23,13 +23,12 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.write.table_delete import TableDeleteByRowId
-from pypaimon.write.table_update import ShardTableUpdator
-from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+from pypaimon.execution.common.row_id import capture_row_id_plan
+from pypaimon.execution.common.row_id import create_shard_update_execution
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 @pytest.fixture
@@ -39,8 +38,7 @@ def table(tmp_path):
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
     catalog.create_table('default.data', Schema.from_pyarrow_schema(schema, options={
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
-        'deletion-vectors.enabled': 'true', 'write.native.enabled': 'false',
-        'commit.native.enabled': 'false', 'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
+        'deletion-vectors.enabled': 'true',
     }), False)
     table = catalog.get_table('default.data')
     builder = table.new_batch_write_builder()
@@ -51,32 +49,29 @@ def table(tmp_path):
     finally:
         writer.close()
         commit.close()
-    return table.copy({'write.native.enabled': 'true'})
+    return table
 
 
 @pytest.mark.parametrize('operation', ['row-id', 'delete', 'shard'])
 def test_explicit_python_factory_keeps_captured_state_and_committable_results(table, operation):
-    with patch('pypaimon.write.backend_dispatch.prepare_native_write_operation',
+    with patch('pypaimon.execution.native.write.builder.prepare_native',
                side_effect=AssertionError('Selected Python operation reopened Native')):
         if operation == 'row-id':
-            updater = TableUpdateByRowId._from_python(table, 'writer', BATCH_COMMIT_IDENTIFIER)
-            captured = updater._snapshot_files_info()
+            captured = capture_row_id_plan(table)
+            updater = table._write.create_row_id_update(table, 'writer', BATCH_COMMIT_IDENTIFIER, captured)
             messages = updater.update_columns(pa.table({'_ROW_ID': [0], 'value': [11]}), ['value'])
             # Different columns of the same file group share the captured
             # snapshot and append to the same executor's accumulated messages.
             assert updater.update_columns(pa.table({'_ROW_ID': [1], 'id': [3]}), ['id']) is messages
-            assert updater._snapshot_files_info().snapshot_id == captured.snapshot_id
-            assert all(message.check_from_snapshot == captured.snapshot_id for message in messages)
+            assert all(message.check_from_snapshot == captured.snapshot_id() for message in messages)
             expected = [{'id': 1, 'value': 11}, {'id': 3, 'value': 20}]
         elif operation == 'delete':
-            coordinator = TableDeleteByRowId._from_python(table)
-            captured = coordinator._snapshot_anchor_ranges()
-            worker = TableDeleteByRowId._from_python(table, captured)
-            messages = worker.delete([0, 0])
-            assert all(message.check_from_snapshot == captured.snapshot_id for message in messages)
+            captured = capture_row_id_plan(table)
+            messages = table._write.delete_planned_rows(table, captured, [0, 0])
+            assert all(message.check_from_snapshot == captured.snapshot_id() for message in messages)
             expected = [{'id': 2, 'value': 20}]
         else:
-            shard = ShardTableUpdator._from_python(table, ['value'], ['value'], 'writer', 0, 1)
+            shard = create_shard_update_execution(table, ['value'], ['value'], 'writer', 0, 1)
             try:
                 reader = shard.arrow_reader()
                 for batch in reader:
@@ -97,20 +92,18 @@ def test_explicit_python_factory_keeps_captured_state_and_committable_results(ta
     assert read.new_read().to_arrow(read.new_scan().plan().splits()).sort_by('id').to_pylist() == expected
 
 
-@pytest.mark.parametrize('selection', ['explicit-python', 'preparation-fallback'])
+@pytest.mark.parametrize('selection', ['explicit-python', 'unsupported-table'])
 def test_selected_python_writer_keeps_dynamic_metadata_in_python(tmp_path, selection):
     from pypaimon.execution.python.write.table_write import PythonTableWrite
-    from pypaimon.write import backend_dispatch
-    from pypaimon.write.table_write import BatchTableWrite
+    from pypaimon.execution.native.write import builder as native_builder
+    from pypaimon.execution.python.write import builder as table_write
 
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': selection == 'unsupported-table'})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('value', pa.string())])
     catalog.create_table('default.dynamic', Schema.from_pyarrow_schema(
         schema, primary_keys=['id'], options={
             'bucket': '-1', 'dynamic-bucket.target-row-num': '1',
-            'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-            'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
         }), False)
     table = catalog.get_table('default.dynamic')
     builder = table.new_batch_write_builder()
@@ -123,21 +116,24 @@ def test_selected_python_writer_keeps_dynamic_metadata_in_python(tmp_path, selec
         commit.close()
     snapshot = table.snapshot_manager().get_latest_snapshot()
     assert snapshot is not None
-    table = table.copy({
-        'write.native.enabled': 'true', 'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'})
 
-    with patch.object(backend_dispatch, 'try_prepare_native',
-                      wraps=backend_dispatch.try_prepare_native) as native_preparation, \
-            patch('pypaimon.execution.native.write.native_write.create_native_write',
-                  side_effect=RuntimeError('ordinary Native preparation failure')) as native_writer, \
-            patch('pypaimon.execution.native.read.plan.native_plan',
-                  side_effect=AssertionError('Selected Python writer entered Native')) as native_plan:
+    with patch.object(native_builder, 'prepare_native',
+                      wraps=native_builder.prepare_native) as native_preparation, \
+            patch('pypaimon.execution.native.write.builder.create_native_write',
+                  side_effect=NotImplementedError) as native_writer, \
+            patch('pypaimon.execution.native.read.create_scan',
+                  side_effect=AssertionError('Selected Python writer entered Native')) as native_scan:
         if selection == 'explicit-python':
-            writer = backend_dispatch.create_python_write(table, 'selected-python')
+            writer = table_write.new_writer(table, 'selected-python')
         else:
-            writer = BatchTableWrite(table, 'selected-python')
-        assert isinstance(writer._execution, PythonTableWrite)
-        assert table.options.native_write_enabled()
+            with pytest.raises(NotImplementedError, match='native.enabled=false'):
+                table.new_batch_write_builder().with_commit_user('selected-python').new_write()
+            native_writer.assert_called_once()
+            native_scan.assert_not_called()
+            return
+        assert isinstance(writer, PythonTableWrite)
+        assert not hasattr(writer, '_execution')
+        assert not is_rust_table(table)
         try:
             # Restoring the existing key must use the historical HASH index;
             # assigning a new key also validates all live data buckets.
@@ -145,15 +141,14 @@ def test_selected_python_writer_keeps_dynamic_metadata_in_python(tmp_path, selec
             messages = writer.prepare_commit()
         finally:
             writer.close()
-        expected_preparations = int(selection == 'preparation-fallback')
-        assert native_preparation.call_count == expected_preparations
-        assert native_writer.call_count == expected_preparations
-        native_plan.assert_not_called()
+        native_preparation.assert_not_called()
+        native_writer.assert_not_called()
+        native_scan.assert_not_called()
     commit = table.new_batch_write_builder().new_commit()
     try:
         commit.commit(messages)
     finally:
         commit.close()
-    read = table.copy({'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'}).new_read_builder()
+    read = table.new_read_builder()
     assert read.new_read().to_arrow(read.new_scan().plan().splits()).sort_by('id').to_pylist() == [
         {'id': 1, 'value': 'new'}, {'id': 2, 'value': 'other'}]

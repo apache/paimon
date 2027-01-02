@@ -29,9 +29,11 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.split_utils import split_bucket
+from pypaimon.table.source.split import split_files
 from pypaimon.common.predicate import Predicate
-from pypaimon.read.explain import ExplainResult
-from pypaimon.read.explain_render import render_predicate
+from pypaimon.diagnostics.explain import ExplainResult
+from pypaimon.diagnostics.explain_render import render_predicate
 
 
 def _write(table, rows: List[Dict], pa_schema: pa.Schema) -> None:
@@ -52,7 +54,7 @@ class ReadBuilderExplainTest(unittest.TestCase):
     def setUpClass(cls):
         cls.tempdir = tempfile.mkdtemp()
         cls.warehouse = os.path.join(cls.tempdir, 'warehouse')
-        cls.catalog = CatalogFactory.create({'warehouse': cls.warehouse})
+        cls.catalog = CatalogFactory.create({'warehouse': cls.warehouse, 'native.enabled': False})
         cls.catalog.create_database('default', False)
 
     @classmethod
@@ -130,14 +132,21 @@ class ReadBuilderExplainTest(unittest.TestCase):
         self.assertIsNone(result.bucket_pruning)
         self.assertIsNone(result.file_skipping)
         self.assertIsNone(result.predicate)
+        self.assertIsNone(result.projection)
+        self.assertIn('<all columns>', str(result))
+
+        empty = rb.with_projection([]).explain()
+        self.assertEqual([], empty.projection)
+        self.assertRegex(str(empty), r'Projection:\s+\[\]')
 
         read = rb.with_projection(['val', 'id']).new_read()
-        self.assertIsNone(read.output_projection)
+        self.assertEqual(['val', 'id'], read._output_arrow_schema().names)
+        self.assertEqual(['val', 'id'], read.to_arrow(plan_splits).column_names)
         self.assertEqual(['val', 'id'], rb.explain().projection)
 
     # ---- 2. PK + partition + bucket pruning ----------------------------
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_explain_pk_table_with_partition_and_bucket_predicate(self):
         table, pa_schema = self._pk_partitioned_bucketed_table(
             'explain_pk_pruning', num_buckets=4)
@@ -213,9 +222,9 @@ class ReadBuilderExplainTest(unittest.TestCase):
 
         plan_splits = rb.new_scan().plan().splits()
         for explained, actual in zip(result.splits, plan_splits):
-            self.assertEqual(explained.bucket, actual.bucket)
-            self.assertEqual(explained.file_count, len(actual.files))
-            self.assertEqual(set(explained.file_paths), set(actual.file_paths))
+            self.assertEqual(explained.bucket, split_bucket(actual))
+            self.assertEqual(explained.file_count, len(split_files(actual)))
+            self.assertEqual(set(explained.file_paths), {f.file_path for f in split_files(actual)})
 
     # ---- 5. empty snapshot path ----------------------------------------
 
@@ -274,7 +283,7 @@ class ReadBuilderExplainTest(unittest.TestCase):
         self.assertTrue(result.has_auth)
 
         plan_splits = rb.new_scan().plan().splits()
-        from pypaimon.read.query_auth_split import QueryAuthSplit
+        from pypaimon.table.source.query_auth_split import QueryAuthSplit
         self.assertTrue(all(isinstance(s, QueryAuthSplit) for s in plan_splits))
 
     # ---- 9. pretty-print smoke -----------------------------------------

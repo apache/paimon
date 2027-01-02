@@ -23,7 +23,7 @@ from unittest import mock
 
 import numpy as np
 
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.execution.python.globalindex.vindex.vindex_vector_index_writer import (
     VindexVectorIndexWriter, _iter_training_batches,
 )
@@ -73,7 +73,7 @@ class VindexTrainingTest(unittest.TestCase):
                 paths = [writer._vector_temp_path, writer._row_id_temp_path]
             writer.close()
 
-    def test_native_streamed_build_matches_one_shot(self):
+    def test_streamed_build_matches_one_shot(self):
         try:
             from paimon_vindex import VectorIndexTrainer, VectorIndexWriter
         except ImportError:

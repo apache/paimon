@@ -27,7 +27,8 @@ import pytest
 
 from pypaimon import Schema
 from pypaimon.common.predicate import Predicate
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.read.predicate import predicate_to_arrow
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.execution.python.read.reader.format_pyarrow_reader import (FormatPyArrowReader)
 from pypaimon.execution.python.read.reader.filter_record_batch_reader import (FilterRecordBatchReader)
 
@@ -82,7 +83,7 @@ def test_decimal_comparison_matches_python(
     # A small context must not round a high precision bound or column value.
     with localcontext() as context:
         context.prec = 6
-        expr = predicate.to_arrow(table.schema)
+        expr = predicate_to_arrow(predicate, table.schema)
     actual = ds.Scanner.from_batches(table.to_reader(), filter=expr).to_table()
     assert actual.column('value').to_pylist() == expected
 
@@ -117,7 +118,7 @@ def test_decimal_set_and_range_filters(
     table = pa.table({'value': pa.array(values, type=pa.decimal128(15, 2))})
     predicate = Predicate(method, 0, 'value', literals)
     actual = ds.Scanner.from_batches(
-        table.to_reader(), filter=predicate.to_arrow(table.schema)
+        table.to_reader(), filter=predicate_to_arrow(predicate, table.schema)
     ).to_table()
     assert actual.column('value').to_pylist() == expected
 
@@ -127,7 +128,7 @@ def test_decimal_large_literal_preserves_precision() -> None:
     table = pa.table({'value': pa.array(values, type=pa.decimal128(38, 2))})
     predicate = Predicate('equal', 0, 'value', [Decimal('9007199254740993.00')])
     actual = ds.Scanner.from_batches(
-        table.to_reader(), filter=predicate.to_arrow(table.schema)
+        table.to_reader(), filter=predicate_to_arrow(predicate, table.schema)
     ).to_table()
     assert actual.column('value').to_pylist() == [values[1]]
 
@@ -148,7 +149,7 @@ def test_decimal_bound_preserves_row_group_pruning(
     pq.write_table(table, path, row_group_size=1)
     dataset = ds.dataset(path)
     predicate = Predicate('lessThan', 0, 'value', [bound])
-    expression = predicate.to_arrow(table.schema)
+    expression = predicate_to_arrow(predicate, table.schema)
     selected_groups = [
         group
         for fragment in dataset.get_fragments()
@@ -211,6 +212,6 @@ def test_decimal_composed_predicate_uses_schema() -> None:
         ],
     )
     actual = ds.Scanner.from_batches(
-        table.to_reader(), filter=predicate.to_arrow(table.schema)
+        table.to_reader(), filter=predicate_to_arrow(predicate, table.schema)
     ).to_table()
     assert actual.column('value').to_pylist() == values[1:]

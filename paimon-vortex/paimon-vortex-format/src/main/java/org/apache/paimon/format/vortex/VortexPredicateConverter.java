@@ -54,6 +54,8 @@ import org.apache.paimon.types.LocalZonedTimestampType;
 import org.apache.paimon.types.TimestampType;
 
 import dev.vortex.api.Expression;
+import dev.vortex.api.Expression.BinaryOp;
+import dev.vortex.api.Expression.FloatOrder;
 
 import javax.annotation.Nullable;
 
@@ -94,12 +96,6 @@ public class VortexPredicateConverter implements PredicateVisitor<Expression> {
                 return Expression.isNotNull(field);
             }
 
-            if (fieldRef.type().isAnyOf(DataTypeRoot.FLOAT, DataTypeRoot.DOUBLE)) {
-                // Vortex orders NaN signs and payloads differently from Paimon. Even a finite
-                // literal can therefore exclude matching NaN rows. Null checks remain safe.
-                return null;
-            }
-
             List<Object> literals = predicate.literals();
             if (literals == null || literals.isEmpty()) {
                 return null;
@@ -115,7 +111,7 @@ public class VortexPredicateConverter implements PredicateVisitor<Expression> {
                 return stringMatch(field, fieldRef.type(), function, literals.get(0));
             }
 
-            Expression.BinaryOp op = binaryOp(function);
+            BinaryOp op = binaryOp(function);
             if (op == null || literals.get(0) == null) {
                 return null;
             }
@@ -124,7 +120,7 @@ public class VortexPredicateConverter implements PredicateVisitor<Expression> {
                 if (vortexLiteral == null) {
                     return null;
                 }
-                return Expression.binary(op, field, vortexLiteral);
+                return compare(op, field, vortexLiteral, literals.get(0));
             }
         }
     }
@@ -164,21 +160,47 @@ public class VortexPredicateConverter implements PredicateVisitor<Expression> {
     }
 
     @Nullable
-    private static Expression.BinaryOp binaryOp(LeafFunction function) {
+    private static BinaryOp binaryOp(LeafFunction function) {
         if (function instanceof Equal) {
-            return Expression.BinaryOp.EQ;
+            return BinaryOp.EQ;
         } else if (function instanceof NotEqual) {
-            return Expression.BinaryOp.NOT_EQ;
+            return BinaryOp.NOT_EQ;
         } else if (function instanceof GreaterThan) {
-            return Expression.BinaryOp.GT;
+            return BinaryOp.GT;
         } else if (function instanceof GreaterOrEqual) {
-            return Expression.BinaryOp.GTE;
+            return BinaryOp.GTE;
         } else if (function instanceof LessThan) {
-            return Expression.BinaryOp.LT;
+            return BinaryOp.LT;
         } else if (function instanceof LessOrEqual) {
-            return Expression.BinaryOp.LTE;
+            return BinaryOp.LTE;
         }
         return null;
+    }
+
+    // Float.compare and Double.compare canonicalize NaNs but distinguish the two zeros.
+    // Only a zero bound can distinguish the zeros. For that bound use bitwise ordering,
+    // correcting negative NaNs (which sort below -infinity) for ordered comparisons.
+    private static Expression compare(
+            BinaryOp op, Expression field, Expression literal, Object value) {
+        if (!(value instanceof Float || value instanceof Double)) {
+            return Expression.binary(op, field, literal);
+        }
+        if (((Number) value).doubleValue() != 0.0) {
+            return Expression.compare(op, FloatOrder.CANONICAL, field, literal);
+        }
+        if (op == BinaryOp.EQ || op == BinaryOp.NOT_EQ) {
+            return Expression.compare(op, FloatOrder.TOTAL_ORDER, field, literal);
+        }
+        boolean less = op == BinaryOp.LT || op == BinaryOp.LTE;
+        try (Expression ordered = Expression.compare(op, FloatOrder.TOTAL_ORDER, field, literal);
+                Expression bound =
+                        Expression.compare(
+                                less ? BinaryOp.LTE : BinaryOp.GT,
+                                FloatOrder.CANONICAL,
+                                field,
+                                literal)) {
+            return less ? Expression.and(ordered, bound) : Expression.or(ordered, bound);
+        }
     }
 
     /**
@@ -197,16 +219,27 @@ public class VortexPredicateConverter implements PredicateVisitor<Expression> {
                 return null;
             }
 
+            Expression nan = null;
             for (Object literal : literals) {
-                Expression element = literal == null ? nullLiteral(type) : toLiteral(type, literal);
+                Expression element = toLiteral(type, literal);
                 if (element == null) {
                     return null;
                 }
                 elements.add(element);
+                if ((literal instanceof Float || literal instanceof Double)
+                        && Double.isNaN(((Number) literal).doubleValue())) {
+                    nan = element;
+                }
             }
 
             list = Expression.literalList(elementType, true, elements.toArray(new Expression[0]));
-            return negated ? Expression.notIn(field, list) : Expression.in(field, list);
+            Expression match = membership(field, list, nan);
+            if (!negated) {
+                return match;
+            }
+            try (Expression owned = match) {
+                return Expression.not(owned);
+            }
         } finally {
             elements.forEach(Expression::close);
             if (elementType != null) {
@@ -215,6 +248,20 @@ public class VortexPredicateConverter implements PredicateVisitor<Expression> {
             if (list != null) {
                 list.close();
             }
+        }
+    }
+
+    private static Expression membership(
+            Expression field, Expression list, @Nullable Expression nan) {
+        // Bitwise membership distinguishes signed zeros. If the list contains a NaN, also
+        // match every other NaN sign and payload before applying a possible NOT.
+        if (nan == null) {
+            return Expression.in(field, list);
+        }
+        try (Expression match = Expression.in(field, list);
+                Expression isNan =
+                        Expression.compare(BinaryOp.EQ, FloatOrder.CANONICAL, field, nan)) {
+            return Expression.or(match, isNan);
         }
     }
 
@@ -228,6 +275,12 @@ public class VortexPredicateConverter implements PredicateVisitor<Expression> {
                 Expression upper = toLiteral(type, literals.get(1))) {
             if (lower == null || upper == null) {
                 return null;
+            }
+            if (type.isAnyOf(DataTypeRoot.FLOAT, DataTypeRoot.DOUBLE)) {
+                try (Expression from = compare(BinaryOp.GTE, field, lower, literals.get(0));
+                        Expression to = compare(BinaryOp.LTE, field, upper, literals.get(1))) {
+                    return Expression.and(from, to);
+                }
             }
             return Expression.between(field, lower, upper, false, false);
         }
@@ -299,6 +352,10 @@ public class VortexPredicateConverter implements PredicateVisitor<Expression> {
                 return Expression.nullLiteral(Expression.DType.I32);
             case BIGINT:
                 return Expression.nullLiteral(Expression.DType.I64);
+            case FLOAT:
+                return Expression.nullLiteral(Expression.DType.F32);
+            case DOUBLE:
+                return Expression.nullLiteral(Expression.DType.F64);
             case CHAR:
             case VARCHAR:
                 return Expression.nullLiteral(Expression.DType.UTF8);
@@ -348,6 +405,10 @@ public class VortexPredicateConverter implements PredicateVisitor<Expression> {
                 return Expression.literalDate((Integer) value, Expression.TimeUnit.DAYS);
             case BIGINT:
                 return Expression.literal((Long) value);
+            case FLOAT:
+                return Expression.literal((Float) value);
+            case DOUBLE:
+                return Expression.literal((Double) value);
             case CHAR:
             case VARCHAR:
                 return Expression.literal(

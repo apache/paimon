@@ -99,6 +99,52 @@ already covered rows. To replace existing tokenizer or vector-index settings,
 [drop the relevant index](#drop-an-index) and build it again, using the same
 partition scope when replacing only selected partitions.
 
+## Compact Small Index Files
+
+Use `compact_global_index` in Spark or Flink to merge small index files on
+append tables with row tracking enabled. Within each partition, the procedure
+groups adjacent indexed row-ID ranges and rereads those rows from the table
+to rebuild the index. Use `create_global_index` to cover new rows or gaps.
+
+The combined row count must not exceed the target for this call. For example,
+the following call can merge two adjacent BTree ranges of two rows each.
+With a target of 2, the ranges stay separate.
+
+```sql
+CALL sys.compact_global_index(
+    `table` => 'db.my_table',
+    index_column => 'name',
+    index_type => 'btree',
+    options => 'sorted-index.records-per-file=4'
+);
+```
+
+For indexes with fixed row-ID shards, the ranges must also lie in the same
+shard. With `global-index.row-count-per-shard=4`, Spark can merge Bitmap ranges
+`[4, 5]` and `[6, 7]` into `[4, 7]`. Ranges `[2, 3]` and `[4, 5]` fall in
+different shards and stay separate.
+
+Compaction replaces the selected files in one `COMPACT` snapshot. If no files
+qualify or the data file metadata cannot account for every selected row ID,
+compaction keeps the existing indexes and creates no snapshot.
+If a required data file is missing or corrupt, compaction fails and leaves the
+original indexes in place, even when `scan.ignore-lost-files` or
+`scan.ignore-corrupt-files` is enabled.
+
+Compaction skips full-text index files whose recorded `full-text.*` build
+options differ from those in effect for this call. Merging shards can change
+BM25 scores and top-k results because each shard computes its own scores.
+
+Compaction requires the current branch head. It skips vector indexes and
+Multivalue indexes on `ARRAY<ROW>`.
+
+Compacting sorted indexes (BTree, Bitmap, Multivalue and R-tree) requires
+Data Evolution. To preserve key values and sort order, Spark skips sorted indexes
+if any key is `CHAR`, `DATE`, a decimal with precision greater than 38, or a
+timestamp with precision greater than 6. Spark 3.2 and 3.3 skip all timestamp
+keys. Spark 3.4 and later also skip all timestamp keys when
+`spark.paimon.legacy-timestamp-mapping.enabled` is `true`.
+
 ## Inspect Index Coverage
 
 Global indexes are stored in index files and recorded in table metadata. To inspect index files and
@@ -494,7 +540,6 @@ These table options affect global index build and read behavior:
 | `sorted-index.null-bitmap-shuffle.enabled` | `false` | Enable adaptive null bitmap compression during Spark/Flink single-column BTree and Bitmap index shuffle. Disabled builds retain their original shuffle paths. |
 | `global-index.row-count-per-shard` | `100000` | Target row count per shard for vector and full-text index builds, and the Row ID shard width for Spark bitmap builds. |
 | `global-index.build.parallelism` | `1` | Number of shards built concurrently by the local PyPaimon builder. Each shard may use native worker threads, so increase this value conservatively. |
-| `global-index.build.max-shard` | `32` | Preferred maximum shard count for global index builds. |
 | `global-index.build.max-parallelism` | `4096` | Maximum Flink or Spark parallelism for building non-sorted global indexes. |
 | `global-index.thread-num` | `32` | Maximum number of concurrent threads for global index I/O. |
 | `visibility-callback.enabled` | `false` | Whether JVM batch or bounded-stream writers wait after commit for existing partition indexes to cover newly appended ranges. Does not hide the committed snapshot. |

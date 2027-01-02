@@ -26,7 +26,6 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlparse
 
 from pypaimon.common.uri_reader import FileUriReader
-from pypaimon.filesystem.caching_file_io import CachingInputStream, LocalMemoryCacheManager
 
 
 _REMUX_INPUT_BUFFER_BYTES = 1024 * 1024
@@ -184,7 +183,6 @@ class _EpisodeVideoSources(dict):
         self._task_clips = {}
         self._whole_copies = set()
         self._staged_files = {}
-        self._source_cache = LocalMemoryCacheManager(_REMUX_SOURCE_CACHE_BYTES, _REMUX_INPUT_BUFFER_BYTES)
         self.payloads = {}
         self.clips = {}
         self.sequence = 0
@@ -217,9 +215,10 @@ class _EpisodeVideoSources(dict):
         reader = self.delegate.create(uri)
         if (source_length and isinstance(reader, FileUriReader)
                 and urlparse(uri).scheme not in ("", "file")):
-            # Each clip gets its own cursor; adjacent clips can reuse MP4
-            # headers and overlapping GOP data from the same source URI.
-            return CachingInputStream(reader.file_io, uri, self._source_cache, file_size=source_length)
+            # Cursors are independent. The source owns the cache shared across clips.
+            cached = getattr(reader.file_io, "new_cached_input_stream", None)
+            if cached is not None:
+                return cached(uri, source_length, _REMUX_SOURCE_CACHE_BYTES, _REMUX_INPUT_BUFFER_BYTES)
         return reader.new_input_stream(uri)
 
     @staticmethod
@@ -256,9 +255,10 @@ class _EpisodeVideoSources(dict):
         return clip
 
     def descriptors(self, uri, start, end, timestamps, *, source_length=None,
-                    required_timestamps=(), task_key=None, task_timestamps=None):
+                    required_timestamps=(), task_key=None, task_timestamps=None, file_io=None):
         """Return clip descriptors, or None when a task should copy the source."""
-        from pypaimon.table.row.blob import VideoFrameDescriptor
+        import pyarrow as pa
+        from pypaimon.multimodal.blob_read import blob_codec
 
         if self._remux_file_keys is not None:
             clip = self._task_clips.get(task_key)
@@ -289,6 +289,5 @@ class _EpisodeVideoSources(dict):
             if len(candidates) != 1:
                 raise ValueError("Remux cannot map source timestamp %r in [%r, %r); clip range %r."
                                  % (timestamp, start, end, (times[:1], times[-1:])))
-            result.append(VideoFrameDescriptor(
-                name, 0, length, ordinals[candidates[0]]).serialize())
-        return result
+            result.append(ordinals[candidates[0]])
+        return blob_codec(file_io).video_frame_descriptors(name, 0, length, pa.array(result, type=pa.int64()))

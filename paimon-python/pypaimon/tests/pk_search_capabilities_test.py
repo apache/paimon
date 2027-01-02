@@ -20,6 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from pypaimon.common.options import CoreOptions
 from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.multimodal.query import BatchVectorQuery, HybridQuery, TextQuery, VectorQuery
 from pypaimon.tests.primary_key_global_index_golden_test import GOLDEN_ARCHIVE
@@ -29,7 +30,7 @@ from pypaimon.tests.primary_key_global_index_golden_test import GOLDEN_ARCHIVE
 def pk_table_stub():
     return SimpleNamespace(
         fields=[], is_primary_key_table=True,
-        options=SimpleNamespace(data_evolution_enabled=lambda: False))
+        options=CoreOptions.from_dict({'data-evolution.enabled': 'false'}))
 
 
 @pytest.mark.parametrize("query_type,kwargs", [
@@ -58,7 +59,6 @@ def pk_table(tmp_path):
         archive.extractall(tmp_path)
     return CatalogFactory.create({"warehouse": str(tmp_path)}).get_table(
         "default.test_pk_vector_golden").copy({
-            "read.native.enabled": "false", "scan.native-plan.enabled": "false",
             "vector-index.search-mode": "full"})
 
 

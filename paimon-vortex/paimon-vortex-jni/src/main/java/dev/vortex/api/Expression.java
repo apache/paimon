@@ -28,15 +28,21 @@ public final class Expression implements AutoCloseable {
     private long pointer;
 
     private Expression(long pointer) {
+        if (pointer == 0 || pointer == -1) {
+            throw new IllegalArgumentException("invalid expression pointer");
+        }
         this.pointer = pointer;
     }
 
     public long nativePointer() {
+        if (pointer == 0) {
+            throw new IllegalStateException("expression already closed");
+        }
         return pointer;
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
         if (pointer != 0) {
             NativeExpression.free(pointer);
             pointer = 0;
@@ -50,20 +56,13 @@ public final class Expression implements AutoCloseable {
     }
 
     public static Expression column(String name) {
-        long rootPtr = NativeExpression.root();
-        try {
-            return new Expression(NativeExpression.getItem(name, rootPtr));
-        } finally {
-            // Vortex builders do not take ownership of their inputs -- see the module doc of
-            // vortex-jni/src/expression.rs at 0.73.0 -- so releasing this intermediate is our
-            // responsibility, and getItem has already cloned it into the expression we return.
-            // It is never wrapped in an Expression, so without this no caller can reach it.
-            NativeExpression.free(rootPtr);
+        try (Expression root = root()) {
+            return new Expression(NativeExpression.getItem(name, root.nativePointer()));
         }
     }
 
     public static Expression select(String[] columns, Expression parent) {
-        return new Expression(NativeExpression.select(columns, parent.pointer));
+        return new Expression(NativeExpression.select(columns, parent.nativePointer()));
     }
 
     /** The index of each row in its file, as a non-nullable u64. */
@@ -87,23 +86,31 @@ public final class Expression implements AutoCloseable {
     }
 
     public static Expression not(Expression expr) {
-        return new Expression(NativeExpression.not(expr.pointer));
+        return new Expression(NativeExpression.not(expr.nativePointer()));
     }
 
     // -- Comparison / binary ops --
 
     public static Expression binary(BinaryOp op, Expression left, Expression right) {
-        return new Expression(NativeExpression.binary(op.code(), left.pointer, right.pointer));
+        return new Expression(
+                NativeExpression.binary(op.code(), left.nativePointer(), right.nativePointer()));
+    }
+
+    public static Expression compare(
+            BinaryOp op, FloatOrder order, Expression left, Expression right) {
+        return new Expression(
+                NativeExpression.compare(
+                        op.code(), order.code(), left.nativePointer(), right.nativePointer()));
     }
 
     // -- Null checks --
 
     public static Expression isNull(Expression expr) {
-        return new Expression(NativeExpression.isNull(expr.pointer));
+        return new Expression(NativeExpression.isNull(expr.nativePointer()));
     }
 
     public static Expression isNotNull(Expression expr) {
-        return new Expression(NativeExpression.isNotNull(expr.pointer));
+        return new Expression(NativeExpression.isNotNull(expr.nativePointer()));
     }
 
     // -- Pattern, range and list membership --
@@ -115,7 +122,8 @@ public final class Expression implements AutoCloseable {
     public static Expression like(
             Expression expr, Expression pattern, boolean negated, boolean caseInsensitive) {
         return new Expression(
-                NativeExpression.like(expr.pointer, pattern.pointer, negated, caseInsensitive));
+                NativeExpression.like(
+                        expr.nativePointer(), pattern.nativePointer(), negated, caseInsensitive));
     }
 
     /**
@@ -130,7 +138,11 @@ public final class Expression implements AutoCloseable {
             boolean upperStrict) {
         return new Expression(
                 NativeExpression.between(
-                        value.pointer, lower.pointer, upper.pointer, lowerStrict, upperStrict));
+                        value.nativePointer(),
+                        lower.nativePointer(),
+                        upper.nativePointer(),
+                        lowerStrict,
+                        upperStrict));
     }
 
     /**
@@ -138,7 +150,12 @@ public final class Expression implements AutoCloseable {
      * against a list that holds a null, gives null and so never admits the row.
      */
     public static Expression in(Expression value, Expression list) {
-        return new Expression(NativeExpression.listContains(list.pointer, value.pointer, true));
+        return in(value, list, FloatOrder.TOTAL_ORDER);
+    }
+
+    public static Expression in(Expression value, Expression list, FloatOrder order) {
+        return new Expression(
+                NativeExpression.inList(value.nativePointer(), list.nativePointer(), order.code()));
     }
 
     /**
@@ -146,11 +163,8 @@ public final class Expression implements AutoCloseable {
      * null, gives null and so never admits the row.
      */
     public static Expression notIn(Expression value, Expression list) {
-        long in = NativeExpression.listContains(list.pointer, value.pointer, true);
-        try {
-            return new Expression(NativeExpression.not(in));
-        } finally {
-            NativeExpression.free(in);
+        try (Expression match = in(value, list)) {
+            return not(match);
         }
     }
 
@@ -248,15 +262,33 @@ public final class Expression implements AutoCloseable {
             Expression elementType, boolean elementsNullable, Expression... elements) {
         return new Expression(
                 NativeExpression.literalList(
-                        pointers(elements), elementType.pointer, elementsNullable, false));
+                        pointers(elements), elementType.nativePointer(), elementsNullable, false));
     }
 
     private static long[] pointers(Expression[] exprs) {
         long[] ptrs = new long[exprs.length];
         for (int i = 0; i < exprs.length; i++) {
-            ptrs[i] = exprs[i].pointer;
+            ptrs[i] = exprs[i].nativePointer();
         }
         return ptrs;
+    }
+
+    /** Comparison modes and their native JNI codes. */
+    public enum FloatOrder {
+        ZEROS_EQUAL((byte) 0),
+        CANONICAL((byte) 1),
+        IEEE754((byte) 2),
+        TOTAL_ORDER((byte) 3);
+
+        private final byte code;
+
+        FloatOrder(byte code) {
+            this.code = code;
+        }
+
+        public byte code() {
+            return code;
+        }
     }
 
     /** Binary operation codes. */

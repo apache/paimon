@@ -36,14 +36,18 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.fs as pafs
 import pyarrow.parquet as pq
+import pytest
 
+from pypaimon.table.source.split import split_files
+from pypaimon.multimodal import video_options
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 import pypaimon.multimodal as pmm
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.multimodal.source_utils import _SourceFileIO
+from pypaimon.execution.python.filesystem.source_file_io import SourceFileIO
 from pypaimon.multimodal.connection import MultimodalConnection
 from pypaimon.multimodal.lerobot import load_from_lerobot
 from pypaimon.multimodal.lerobot.dataset import (
@@ -99,6 +103,8 @@ from pypaimon.multimodal.lerobot.source import (
     _validate_info_paths,
 )
 from pypaimon.multimodal.table import _target_schema
+from pypaimon.catalog.catalog_utils import get_table_if_exists
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.video_frame_index_utils import FrameIndex
 
 try:
@@ -110,6 +116,14 @@ try:
     import av
 except ImportError:
     av = None
+
+
+def _padding_key(feature):
+    try:
+        from lerobot.utils.constants import PAD_TIME
+    except ImportError:
+        return feature + "_is_pad"
+    return PAD_TIME + "." + feature
 
 
 class _ManualDatasetReader(pmm.PaimonDatasetReader):
@@ -132,9 +146,17 @@ class _PickleDatasetReader(_ManualDatasetReader):
 
     def __init__(self, value):
         self.value = value
+        self.meta = _reader_metadata({
+            "repo_id": "pickle-reader",
+            "info": {"fps": 10, "features": {}, "total_frames": 0,
+                     "total_episodes": 0, "total_tasks": 0},
+            "stats": None, "tasks": [], "episodes": [],
+        })
+        self.repo_id = self.meta.repo_id
+        self.episodes = None
 
     def __getstate__(self):
-        return {"value": self.value}
+        return dict(self.__dict__)
 
 
 def _replaced_contract(field, old, new):
@@ -147,12 +169,11 @@ def _replaced_contract(field, old, new):
 
 
 def _catalog_rows(connection, name):
-    try:
-        table = connection.catalog.get_table(connection._identifier(name))
-    except TableNotExistException:
+    table = get_table_if_exists(connection.catalog, connection._identifier(name))
+    if table is None:
         prefix, suffix = name.rsplit("_", 1)
         if suffix not in ("info", "stats", "tasks", "subtasks"):
-            raise
+            raise AssertionError(f"Missing table {name}")
         sources = _catalog_rows(connection, prefix + "_datasets")
         if not sources:
             return []
@@ -1035,7 +1056,7 @@ class LeRobotValidationTest(unittest.TestCase):
             stream.seek.assert_called_once_with(0)
 
     def test_table_option_limits_video_decoders(self):
-        from pypaimon.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 
         info = {
             "codebase_version": "v3.0", "fps": 10,
@@ -1073,7 +1094,7 @@ class LeRobotValidationTest(unittest.TestCase):
                 rows = SimpleNamespace(
                     _table=frames, num_rows=1, file_io=LocalFileIO(),
                     close=lambda: None)
-                with patch(module + "_load_dataset", return_value=(frames, metadata)), \
+                with patch(module + "_load_source_dataset", return_value=(frames, metadata)), \
                         patch(module + "_target_schema",
                               return_value=_schema_from_info(info)), \
                         patch(module + "_PaimonTableFrameReader",
@@ -1099,7 +1120,7 @@ class LeRobotValidationTest(unittest.TestCase):
                 rows = SimpleNamespace(
                     _table=frames, num_rows=1, file_io=LocalFileIO(),
                     close=lambda: None)
-                with patch(module + "_load_dataset", return_value=(frames, metadata)), \
+                with patch(module + "_load_source_dataset", return_value=(frames, metadata)), \
                         patch(module + "_target_schema",
                               return_value=_schema_from_info(info)), \
                         patch(module + "_PaimonTableFrameReader",
@@ -1445,7 +1466,7 @@ class LeRobotValidationTest(unittest.TestCase):
         with patch(
                 "pypaimon.multimodal.lerobot.dataset.sys.version_info",
                 (3, 9)), patch(
-                "pypaimon.multimodal.lerobot.dataset._load_dataset") as load:
+                "pypaimon.multimodal.lerobot.dataset._load_source_dataset") as load:
             with self.assertRaisesRegex(RuntimeError, "Python 3.10"):
                 pmm.PaimonLeRobotDataset(Mock())
             load.assert_not_called()
@@ -1566,7 +1587,7 @@ class LeRobotValidationTest(unittest.TestCase):
         torch.testing.assert_close(
             sample["action"], torch.tensor([0.0, 1.0, 2.0]))
         self.assertEqual([False, False, False],
-                         sample["action_is_pad"].tolist())
+                         sample[_padding_key("action")].tolist())
         batch = next(iter(dataset.to_dataloader(
             batch_size=2, shuffle=False, num_workers=0)))
         self.assertEqual([0, 1], batch["index"].tolist())
@@ -1725,8 +1746,8 @@ class LeRobotValidationTest(unittest.TestCase):
             pq.write_table(frames, source / "data" / "file.parquet")
             connection = pmm.connect(options={"warehouse": str(root / "wh")})
             remote = "oss://source-bucket/robot"
-            with patch(
-                    "pypaimon.multimodal.lerobot.source._SourceFileIO",
+            with patch.object(
+                    connection.catalog, "_source_file_io",
                     return_value=_RemoteLeRobotFileIO(source, remote)):
                 self.assertIsNone(connection.load_from_lerobot("robot", remote))
 
@@ -1786,16 +1807,16 @@ class LeRobotValidationTest(unittest.TestCase):
 
             connection.catalog.drop_table(connection._identifier("robot_datasets"))
             with patch.object(connection.catalog, "create_tag") as create_tag:
-                with self.assertRaises(TableNotExistException):
+                with raises_catalog_error(connection.catalog, TableNotExistException, 404):
                     connection.create_lerobot_tag("robot_frames", "incomplete")
             create_tag.assert_not_called()
 
             (source / "meta" / "stats.json").unlink()
-            with patch(
-                    "pypaimon.multimodal.lerobot.source._SourceFileIO",
+            with patch.object(
+                    connection.catalog, "_source_file_io",
                     return_value=_RemoteLeRobotFileIO(source, remote)):
                 connection.load_from_lerobot("no_stats", remote, tag_name="ready")
-            with self.assertRaises(TableNotExistException):
+            with raises_catalog_error(connection.catalog, TableNotExistException, 404):
                 connection.get_table("no_stats_stats")
             no_stats = connection.get_table("no_stats_frames")
             self.assertEqual(
@@ -1984,6 +2005,7 @@ class LeRobotValidationTest(unittest.TestCase):
             }
         dataset._read_rows = read_rows
         dataset._file_io = Mock()
+        dataset._descriptor_fields = ()
         dataset._image_keys = [
             "observation.left", "observation.wrist"]
         dataset.blob_parallelism = 1
@@ -2044,6 +2066,7 @@ class LeRobotValidationTest(unittest.TestCase):
             }
         dataset._read_rows = read_rows
         dataset._file_io = Mock()
+        dataset._descriptor_fields = ()
         dataset._image_keys = ["observation.image"]
         dataset.blob_parallelism = 1
         dataset._task_names = {0: "task"}
@@ -2060,7 +2083,7 @@ class LeRobotValidationTest(unittest.TestCase):
         dataset.image_transforms = None
         sources = []
 
-        def resolve(_file_io, row_groups, image_keys, _parallelism):
+        def resolve(_file_io, row_groups, image_keys, _parallelism, descriptor_cols):
             sources.append(row_groups[0][0][image_keys[0]])
             row_groups[0][0][image_keys[0]] = \
                 b"not a JPEG" if len(sources) == 1 else output.getvalue()
@@ -2315,7 +2338,7 @@ class LeRobotValidationTest(unittest.TestCase):
         )
         with patch(
                 "pypaimon.multimodal.lerobot.dataset."
-                "_load_dataset",
+                "_load_source_dataset",
                 return_value=loaded), patch(
                 "pypaimon.multimodal.lerobot.dataset._target_schema",
                 return_value=pa.schema([])), patch(
@@ -2498,7 +2521,7 @@ class LeRobotValidationTest(unittest.TestCase):
 
     def test_double_encoded_file_uri_cannot_escape_source(self):
         temp_dir = Path(tempfile.mkdtemp(prefix="pypaimon_lerobot_uri_"))
-        source_file_io = _SourceFileIO(Options({}))
+        source_file_io = SourceFileIO(Options({}))
         try:
             root = temp_dir / "source"
             root.mkdir()
@@ -2525,7 +2548,7 @@ class LeRobotValidationTest(unittest.TestCase):
 
     def test_hdfs_source_rejects_explicit_keytab_before_resolution(self):
         with patch(
-                "pypaimon.multimodal.lerobot.source._SourceFileIO"
+                "pypaimon.execution.python.filesystem.source_file_io.SourceFileIO"
         ) as source_file_io:
             with self.assertRaisesRegex(ValueError, "process-isolated"):
                 load_from_lerobot(
@@ -2843,7 +2866,7 @@ class LeRobotValidationTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "non-empty"):
                     connection.load_from_lerobot("empty_frames", source)
             import_lerobot.assert_not_called()
-            with self.assertRaises(TableNotExistException):
+            with raises_catalog_error(connection.catalog, TableNotExistException, 404):
                 connection.get_table("empty_frames_frames")
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
@@ -2985,7 +3008,7 @@ class LeRobotValidationTest(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "non-empty"):
                 connection.load_from_lerobot("frames", source)
-            with self.assertRaises(TableNotExistException):
+            with raises_catalog_error(connection.catalog, TableNotExistException, 404):
                 connection.get_table("frames_frames")
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
@@ -3046,7 +3069,7 @@ class LeRobotValidationTest(unittest.TestCase):
                 "subtask_index": [0],
             }), info)
 
-    def test_native_metadata_does_not_require_json_values(self):
+    def test_metadata_does_not_require_json_values(self):
         import pandas as pd
 
         temp_dir = Path(tempfile.mkdtemp(prefix="pypaimon_lerobot_native_"))
@@ -3138,7 +3161,7 @@ class LeRobotValidationTest(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "fps must be positive"):
                 connection.load_from_lerobot("frames", source)
-            with self.assertRaises(TableNotExistException):
+            with raises_catalog_error(connection.catalog, TableNotExistException, 404):
                 connection.get_table("frames_frames")
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
@@ -3204,6 +3227,7 @@ class LeRobotValidationTest(unittest.TestCase):
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
+    @pytest.mark.python_only
     def test_episode_aware_multi_video_import(self):
         import pandas as pd
 
@@ -3421,8 +3445,8 @@ class LeRobotValidationTest(unittest.TestCase):
             pq.write_table(Dataset.rows, data_path)
             remote = "oss://source-bucket/robot-videos"
             source_file_io = _RemoteLeRobotFileIO(temp_dir, remote)
-            with patch(
-                    "pypaimon.multimodal.lerobot.source._SourceFileIO",
+            with patch.object(
+                    connection.catalog, "_source_file_io",
                     return_value=source_file_io,
             ), patch(
                     "pypaimon.multimodal.lerobot.aggregate."
@@ -3487,7 +3511,7 @@ class LeRobotValidationTest(unittest.TestCase):
             files = {
                 file.file_name: file
                 for split in raw_table.new_read_builder().new_scan().plan().splits()
-                for file in split.files
+                for file in split_files(split)
             }.values()
             self.assertEqual(
                 [2, 3],
@@ -3810,7 +3834,8 @@ class LeRobotValidationTest(unittest.TestCase):
             try:
                 transferred = []
                 file_io = table.raw_table.file_io
-                read_ranges = file_io.read_ranges_coalesced
+                storage, method = file_io, "read_ranges_coalesced"
+                read_ranges = getattr(storage, method)
                 read_file_range = file_io.read_file_range
                 selected = [descriptors[2], camera_b_descriptors[2]]
                 tracked = []
@@ -3840,8 +3865,8 @@ class LeRobotValidationTest(unittest.TestCase):
                     return read_file_range(path, offset, length)
 
                 with patch.object(
-                        file_io,
-                        "read_ranges_coalesced",
+                        storage,
+                        method,
                         side_effect=track_ranges), patch.object(
                             file_io,
                             "read_file_range",
@@ -3861,7 +3886,7 @@ class LeRobotValidationTest(unittest.TestCase):
                     atol=1e-4,
                 )
                 self.assertEqual(
-                    [False, False], middle["camera_is_pad"].tolist())
+                    [False, False], middle[_padding_key("camera")].tolist())
                 self.assertEqual(
                     1, len(dataset._video_collators[0]._decoders))
                 self.assertGreater(sum(transferred), 0)
@@ -4306,7 +4331,7 @@ class LeRobotImportTest(unittest.TestCase):
         for reader in (dataset.reader, restored.reader):
             self.assertEqual(snapshots["frames"], reader._snapshot_id)
             self.assertEqual(
-                2, reader._read_table.options.read_video_max_open_decoders())
+                2, video_options.decoder_limit(reader._read_table.options, video_options.READ_VIDEO_MAX_OPEN_DECODERS))
         self.assertEqual(dataset.meta.episodes[:], restored.meta.episodes[:])
         self.assertEqual(
             dataset.meta.episodes._fingerprint,
@@ -4486,7 +4511,7 @@ class LeRobotImportTest(unittest.TestCase):
         files = {
             file.file_name
             for split in table.new_read_builder().new_scan().plan().splits()
-            for file in split.files
+            for file in split_files(split)
         }
         self.assertEqual(1, len(files))
 
@@ -4631,7 +4656,7 @@ class LeRobotImportTest(unittest.TestCase):
             delta_timestamps={"subtask_index": [-0.1, 0.0, 0.2]})
         samples = padded.__getitems__([2, 2])
         self.assertEqual([True, False, False],
-                         samples[0]["subtask_index_is_pad"].tolist())
+                         samples[0][_padding_key("subtask_index")].tolist())
         for sample in samples:
             self.assertEqual([0, 0, None], [
                 None if value is None else int(value)
@@ -4855,7 +4880,13 @@ class LeRobotImportTest(unittest.TestCase):
                 "pypaimon.multimodal.blob_read.fetch_blob_bodies",
                 wraps=fetch_blob_bodies) as fetch:
             last, first = dataset.__getitems__([4, 0])
-        self.assertEqual(0, len(scan_calls))
+        # Rust plans one filtered lookup for the whole batch. The Python
+        # reader reuses the file index captured when the dataset was opened.
+        if is_rust_table(table.raw_table):
+            self.assertEqual(1, len(scan_calls))
+            self.assertIsNotNone(scan_calls[0]._request.read_predicate)
+        else:
+            self.assertEqual([], scan_calls)
         self.assertEqual(1, read.call_count)
         self.assertEqual([0, 1, 3, 4], read.call_args.args[0])
         self.assertEqual(1, fetch.call_count)
@@ -4872,9 +4903,9 @@ class LeRobotImportTest(unittest.TestCase):
             last["action"].tolist(),
         )
         self.assertEqual([False, False, True],
-                         last["action_is_pad"].tolist())
+                         last[_padding_key("action")].tolist())
         self.assertEqual([True, False, False],
-                         first["action_is_pad"].tolist())
+                         first[_padding_key("action")].tolist())
 
         restored_reader = pickle.loads(pickle.dumps(dataset.reader))
         try:
@@ -4964,16 +4995,14 @@ class LeRobotImportTest(unittest.TestCase):
         self.assertEqual(1, episode.num_episodes)
         self.assertEqual(2, int(episode[0]["index"]))
 
+    @pytest.mark.python_only
     def test_paimon_dataset_rejects_unavailable_frame_index(self):
         self.connection.load_from_lerobot(
             "missing_frame_index", self.image_source)
         # Exercise the Python locator's failures explicitly; Native lookup
         # does not open this scanner or invoke its internal hooks.
         dataset = pmm.PaimonLeRobotDataset(
-            self.connection.get_table("missing_frame_index_frames").copy({
-                "read.native.enabled": "false",
-                "scan.native-plan.enabled": "false",
-            }))
+            self.connection.get_table("missing_frame_index_frames"))
 
         with patch.object(
                 dataset._frame_locator, "_index_scanner",
@@ -4998,6 +5027,7 @@ class LeRobotImportTest(unittest.TestCase):
                     RuntimeError, "Failed to query the Paimon global index"):
                 dataset[0]
 
+    @pytest.mark.python_only
     def test_paimon_dataset_rejects_query_authorization(self):
         self.connection.load_from_lerobot(
             "authorized_frames", self.image_source)
@@ -5035,8 +5065,8 @@ class LeRobotImportTest(unittest.TestCase):
         source = "oss://source-bucket/robot-images"
         source_file_io = _RemoteLeRobotFileIO(self.image_source, source)
 
-        with patch(
-                "pypaimon.multimodal.lerobot.source._SourceFileIO",
+        with patch.object(
+                self.connection.catalog, "_source_file_io",
                 return_value=source_file_io):
             result = self.connection.load_from_lerobot(
                 "oss_images",
@@ -5075,8 +5105,8 @@ class LeRobotImportTest(unittest.TestCase):
         source = "oss://source-bucket/custom-task-index"
         source_file_io = _RemoteLeRobotFileIO(local_source, source)
 
-        with patch(
-                "pypaimon.multimodal.lerobot.source._SourceFileIO",
+        with patch.object(
+                self.connection.catalog, "_source_file_io",
                 return_value=source_file_io):
             self.connection.load_from_lerobot(
                 "custom_task_index", source)
@@ -5104,8 +5134,8 @@ class LeRobotImportTest(unittest.TestCase):
         source = "oss://source-bucket/empty-robot"
         source_file_io = _RemoteLeRobotFileIO(local_source, source)
 
-        with patch(
-                "pypaimon.multimodal.lerobot.source._SourceFileIO",
+        with patch.object(
+                self.connection.catalog, "_source_file_io",
                 return_value=source_file_io):
             with self.assertRaisesRegex(ValueError, "non-empty"):
                 self.connection.load_from_lerobot("empty_oss", source)
@@ -5174,7 +5204,7 @@ class LeRobotImportTest(unittest.TestCase):
             self.connection.load_from_lerobot(
                 "stale", self.image_source)
 
-        with self.assertRaises(TableNotExistException):
+        with raises_catalog_error(self.connection.catalog, TableNotExistException, 404):
             self.connection.get_table("stale_frames")
         self.connection.catalog.get_table(stale)
 
@@ -5185,7 +5215,7 @@ class LeRobotImportTest(unittest.TestCase):
                 self.image_source,
                 options={"data-evolution.enabled": "false"},
             )
-        with self.assertRaises(TableNotExistException):
+        with raises_catalog_error(self.connection.catalog, TableNotExistException, 404):
             self.connection.catalog.get_table(
                 self.connection._identifier("invalid_options_frames"))
 
@@ -5239,8 +5269,8 @@ class LeRobotImportTest(unittest.TestCase):
 
         with self.assertLogs(
                 "pypaimon.multimodal.lerobot.source", level="WARNING"):
-            with patch(
-                    "pypaimon.multimodal.lerobot.source._SourceFileIO",
+            with patch.object(
+                    self.connection.catalog, "_source_file_io",
                     return_value=source_file_io):
                 result = self.connection.load_from_lerobot(
                     "source_close_failure", source)

@@ -29,43 +29,49 @@ from pypaimon.common.options.core_options import (
     GlobalIndexSearchMode,
 )
 from pypaimon.common.predicate import Predicate
-from pypaimon.globalindex import Range
-from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
-from pypaimon.manifest.index_manifest_file import IndexManifestFile
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.common.predicate_builder import _fold_constants
+from pypaimon.execution.python.read.predicate import evaluate
+from pypaimon.utils.range import Range
+from pypaimon.table.source.indexed_split import IndexedSplit
+from pypaimon.execution.python.manifest.index_manifest_entry import IndexManifestEntry
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
 from pypaimon.execution.python.read.scanner.data_evolution_split_generator import (DataEvolutionSplitGenerator)
-from pypaimon.read.split import DataSplit
-from pypaimon.read.read_type import OutputProjection
-from pypaimon.read.read_support import _ClosableArrowBatchReader, close_read_source
+from pypaimon.execution.python.read.scan_distribution import filter_files
+from pypaimon.table.source.split import DataSplit
+from pypaimon.common.read_projection import OutputProjection
+from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
+from pypaimon.common.read_support import close_read_source
 from pypaimon.read.table_read import TableRead
 from pypaimon.schema.arrow_schema import normalize_arrow_write_nullability
 from pypaimon.schema.data_types import PyarrowFieldParser
-from pypaimon.snapshot.time_travel_util import TimeTravelUtil
-from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
+from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
+from pypaimon.execution.common.write import BatchUpdate, StreamUpdate
+from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER, validate_commit_identifier
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.update_validation import predicate_fields
+from pypaimon.execution.common.commit_message import CommitMessage
+from pypaimon.common.predicate import predicate_fields
 from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
-from pypaimon.write.table_delete import TableDeleteByRowId
-from pypaimon.utils.arrow_utils import zero_column_batch
+from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
+from pypaimon.utils.arrow_utils import cast_arrow
+from pypaimon.execution.python.utils.arrow_utils import zero_column_batch
 
-from pypaimon.write.update_validation import _authorize_update
+from pypaimon.execution.python.read.auth_support import _authorize_update
 
 logger = logging.getLogger(__name__)
 
 
+def compute_from_files(files):
+    """Merge overlapping ranges without joining adjacent file groups."""
+    return Range.sort_and_merge_overlap([file.row_id_range() for file in files], merge=True, adjacent=False)
+
+
 def _filter_by_whole_file_shard(splits: List[DataSplit], sub_task_id: int, total_tasks: int) -> List[DataSplit]:
-    list_ranges = []
-    for split in splits:
-        for file in split.files:
-            if not (DataFileMeta.is_blob_file(file.file_name) or DataFileMeta.is_vector_file(file.file_name)):
-                list_ranges.append(file.row_id_range())
-
-    sorted_ranges = Range.sort_and_merge_overlap(list_ranges, True, False)
-
+    sorted_ranges = compute_from_files(
+        file for split in splits for file in split.files
+        if not (DataFileMeta.is_blob_file(file.file_name) or DataFileMeta.is_vector_file(file.file_name)))
     start_range, end_range = _divide_ranges(sorted_ranges, sub_task_id, total_tasks)
     if start_range is None or end_range is None:
         return []
@@ -78,7 +84,7 @@ def _filter_by_whole_file_shard(splits: List[DataSplit], sub_task_id: int, total
     filtered_splits = []
 
     for split in splits:
-        split = split.filter_file(filter_data_file)
+        split = filter_files(split, filter_data_file)
         if split is not None:
             filtered_splits.append(split)
 
@@ -112,6 +118,97 @@ def _divide_ranges(
     return sorted_ranges[start_idx], sorted_ranges[end_idx]
 
 
+class _PythonUpdate:
+    update_cols = None
+
+    def with_update_type(self, update_cols):
+        names = list(dict.fromkeys(update_cols))
+        for name in names:
+            if name not in self.table.field_dict:
+                raise ValueError(f"Column {name} is not in table schema.")
+        self.update_cols = None if len(names) == len(self.table.field_names) else names
+        return self
+
+    def _shard(self, shard, count):
+        from pypaimon.execution.python.write.builder import create_shard_update
+        return create_shard_update(self.table, self.projection, self.update_cols, self.commit_user,
+                                   shard, count, None)
+
+    def _upsert(self, rows, keys, identifier):
+        from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
+        return PythonTableUpsert(self.table, self.commit_user, identifier).upsert(rows, keys, self.update_cols)
+
+    def _update_by_predicate(self, predicate, assignments, identifier, read_columns):
+        from pypaimon.execution.python.write.update_validation import _validate_predicate_update
+        has_callable = any(callable(value) for value in assignments.values())
+        has_array = any(isinstance(value, (pa.Array, pa.ChunkedArray)) for value in assignments.values())
+        _validate_predicate_update(self, assignments, read_columns, has_callable, has_array)
+        operation = PythonTableUpdate(self, identifier, predicate, has_callable=has_callable, has_array=has_array)
+        return operation.update(assignments, read_columns)
+
+    def _merge(self, source, on, matched, inserts, identifier):
+        from pypaimon.execution.common.merge_inputs import check_merge_backend
+        from pypaimon.execution.python.write.merge_into import PythonTableMergeInto
+        check_merge_backend(self.table, source)
+        return PythonTableMergeInto(
+            self.table, source, on=on, when_matched=matched, when_not_matched=inserts,
+            commit_user=self.commit_user, commit_identifier=identifier).prepare_commit()
+
+
+class PythonBatchTableUpdate(_PythonUpdate, BatchUpdate):
+    def new_update_by_row_id(self):
+        from pypaimon.execution.python.write.builder import create_row_id_update
+        return create_row_id_update(self.table, self.commit_user, BATCH_COMMIT_IDENTIFIER)
+
+    def update_by_arrow_with_row_id(self, table):
+        return PythonTableUpdate(self).update_by_arrow_with_row_id(table)
+
+    def update_by_arrow_batches_with_row_id(self, tables):
+        return PythonTableUpdate(self).update_by_arrow_batches_with_row_id(tables)
+
+    def upsert_by_key(self, rows, upsert_keys):
+        return self._upsert(rows, upsert_keys, BATCH_COMMIT_IDENTIFIER)
+
+    def update_by_predicate(self, predicate, assignments, read_columns=None):
+        return self._update_by_predicate(predicate, assignments, BATCH_COMMIT_IDENTIFIER, read_columns)
+
+    def delete_by_predicate(self, predicate):
+        return PythonTableUpdate(self, BATCH_COMMIT_IDENTIFIER, predicate).delete()
+
+    def delete_by_row_id(self, row_ids):
+        return PythonTableDeleteByRowId(self.table).delete(row_ids)
+
+    def merge_into(self, source, *, on, when_matched=(), when_not_matched=()):
+        return self._merge(source, on, when_matched, when_not_matched, BATCH_COMMIT_IDENTIFIER)
+
+
+class PythonStreamTableUpdate(_PythonUpdate, StreamUpdate):
+    def new_update_by_row_id(self, commit_identifier):
+        from pypaimon.execution.python.write.builder import create_row_id_update
+        return create_row_id_update(self.table, self.commit_user, validate_commit_identifier(commit_identifier))
+
+    def update_by_arrow_with_row_id(self, table, commit_identifier):
+        identifier = validate_commit_identifier(commit_identifier)
+        return PythonTableUpdate(self).update_by_arrow_with_row_id(table, identifier)
+
+    def upsert_by_key(self, rows, upsert_keys, commit_identifier):
+        return self._upsert(rows, upsert_keys, validate_commit_identifier(commit_identifier))
+
+    def update_by_predicate(self, predicate, assignments, commit_identifier, read_columns=None):
+        return self._update_by_predicate(predicate, assignments, validate_commit_identifier(commit_identifier),
+                                         read_columns)
+
+    def delete_by_predicate(self, predicate, commit_identifier):
+        return PythonTableUpdate(self, validate_commit_identifier(commit_identifier), predicate).delete()
+
+    def delete_by_row_id(self, row_ids, commit_identifier):
+        validate_commit_identifier(commit_identifier)
+        return PythonTableDeleteByRowId(self.table).delete(row_ids)
+
+    def merge_into(self, source, *, on, when_matched=(), when_not_matched=(), commit_identifier):
+        return self._merge(source, on, when_matched, when_not_matched, validate_commit_identifier(commit_identifier))
+
+
 class PythonTableUpdate:
     """Execute an update using the public configuration."""
 
@@ -123,17 +220,33 @@ class PythonTableUpdate:
         self._has_callable = has_callable
         self._has_array = has_array
 
-    def update_by_arrow_with_row_id(self, data):
-        context = self._context
-        columns = context.update_cols if context.update_cols is not None else [
-            name for name in data.column_names if name != SpecialFields.ROW_ID.name]
-        return self._new_row_id_updater(self._commit_identifier).update_columns(data, columns)
+    def update_by_arrow_with_row_id(self, data, commit_identifier=BATCH_COMMIT_IDENTIFIER):
+        columns = self._columns_for_input(data)
+        if not data.num_rows:
+            return []
+        return self._new_row_id_updater(commit_identifier).update_columns(data, columns)
 
-    def update_by_arrow_batches_with_row_id(self, tables):
-        return self._update_by_arrow_batches_with_row_id(tables, self._commit_identifier)
+    def _columns_for_input(self, table):
+        columns = self._context.update_cols
+        if columns is None:
+            columns = [name for name in table.column_names if name != SpecialFields.ROW_ID.name]
+        if not columns:
+            raise ValueError("column_names cannot be empty")
+        if SpecialFields.ROW_ID.name not in table.column_names:
+            raise ValueError(f"Input data must contain {SpecialFields.ROW_ID.name} column")
+        return columns
 
-    def delete_by_row_id(self, row_ids):
-        return self._delete_rows_with_python(row_ids)
+    def update_by_arrow_batches_with_row_id(self, tables: Iterable[pa.Table]) -> List[CommitMessage]:
+        updater = None
+        for table in tables:
+            columns = self._columns_for_input(table)
+            if updater is None:
+                updater = self._new_row_id_updater(BATCH_COMMIT_IDENTIFIER)
+            updater.update_columns(table, columns)
+        return [] if updater is None else updater.commit_messages
+
+    def delete_by_row_id(self, row_ids, commit_identifier=BATCH_COMMIT_IDENTIFIER):
+        return PythonTableDeleteByRowId(self._context.table).delete(row_ids)
 
     def update(self, assignments, read_columns):
         return self._execute_predicate_update(
@@ -143,13 +256,10 @@ class PythonTableUpdate:
     def delete(self):
         return self._execute_predicate_delete(self._predicate, self._commit_identifier)
 
-    def _new_row_id_updater(self, commit_identifier, _precomputed_files_info=None):
-        from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+    def _new_row_id_updater(self, commit_identifier, files_info=None):
+        from pypaimon.execution.python.write.builder import create_row_id_update
         context = self._context
-        _authorize_update(context.table)
-        return TableUpdateByRowId._from_python(
-            context.table, context.commit_user, commit_identifier,
-            _precomputed_files_info=_precomputed_files_info)
+        return create_row_id_update(context.table, context.commit_user, commit_identifier, files_info)
 
     def _matched_delete_row_ids(
             self, predicate: Optional[Predicate]) -> List[int]:
@@ -164,31 +274,11 @@ class PythonTableUpdate:
             read_builder.with_projection([SpecialFields.ROW_ID.name])
 
         scan = read_builder.new_scan()
-        splits = scan.plan_all().splits()
+        splits = scan.plan(all_files=True).splits()
         matched = read_builder.new_read().to_arrow(splits)
         if matched.num_rows == 0:
             return []
         return matched[SpecialFields.ROW_ID.name].to_pylist()
-
-    def _update_by_arrow_batches_with_row_id(
-            self, tables: Iterable[pa.Table], commit_identifier: int
-    ) -> List[CommitMessage]:
-        context = self._context
-        updater = None
-        try:
-            for table in tables:
-                cols = context.update_cols if context.update_cols is not None else [
-                    c for c in table.column_names
-                    if c != SpecialFields.ROW_ID.name
-                ]
-                if updater is None:
-                    updater = self._new_row_id_updater(commit_identifier)
-                updater.update_columns(table, cols)
-            return [] if updater is None else updater.commit_messages
-        except Exception:
-            # Never delete files from CommitMessage on failure.
-            # A commit can succeed even when its response raises an exception.
-            raise
 
     @staticmethod
     def _predicate_update_file_groups(splits):
@@ -290,13 +380,7 @@ class PythonTableUpdate:
         if array.type != data_type:
             PythonTableUpdate._validate_assignment_struct_fields(
                 array.type, data_type)
-            if isinstance(array, pa.ChunkedArray):
-                array = pa.chunked_array(
-                    [chunk.cast(data_type) for chunk in array.chunks],
-                    type=data_type,
-                )
-            else:
-                array = array.cast(data_type)
+            array = cast_arrow(array, data_type)
         return array
 
     @staticmethod
@@ -351,7 +435,9 @@ class PythonTableUpdate:
             )
             message.deleted_files.append(entry.file)
 
-        for entry in self._partition_index_entries(snapshot, partition_filter):
+        for entry in IndexManifestFile(context.table).read_snapshot(snapshot):
+            if not evaluate(partition_filter, entry.partition):
+                continue
             message = self._partition_delete_message(
                 messages,
                 tuple(entry.partition.values),
@@ -379,21 +465,15 @@ class PythonTableUpdate:
             )
         return messages[key]
 
-    def _partition_index_entries(self, snapshot, partition_filter: Predicate):
-        context = self._context
-        if snapshot.index_manifest is None:
-            return []
-        return [
-            entry for entry in IndexManifestFile(context.table).read(
-                snapshot.index_manifest)
-            if partition_filter.test(entry.partition)
-        ]
-
     def _partition_only_delete_filter(
             self, predicate: Optional[Predicate]) -> Optional[Predicate]:
         context = self._context
         if predicate is None or not context.table.partition_keys:
             return None
+        # Constants select all or no partitions without referencing a partition field.
+        predicate = _fold_constants(predicate, recursive=True)
+        if predicate.constant_value() is not None:
+            return predicate
         fields = predicate_fields(predicate)
         if not fields:
             return None
@@ -439,7 +519,7 @@ class PythonTableUpdate:
         else:
             read_builder.with_projection([SpecialFields.ROW_ID.name])
 
-        plan = read_builder.new_scan().plan_all()
+        plan = read_builder.new_scan().plan(all_files=True)
         splits = plan.splits()
         snapshot_id = plan.snapshot_id if plan.snapshot_id is not None else -1
         files_info = RowIdFileIndex.from_splits(
@@ -482,11 +562,7 @@ class PythonTableUpdate:
             return self._delete_by_partition_filter(partition_filter)
 
         row_ids = self._matched_delete_row_ids(predicate)
-        return self._delete_rows_with_python(row_ids)
-
-    def _delete_rows_with_python(self, row_ids):
-        context = self._context
-        return TableDeleteByRowId._from_python(context.table).delete(row_ids)
+        return self.delete_by_row_id(row_ids, commit_identifier)
 
 
 class _ShardBatchIterator:
@@ -531,7 +607,7 @@ class ShardTableUpdator:
             *,
             splits: Optional[List[DataSplit]] = None,
     ):
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.execution.python.file_store_table import FileStoreTable
         snapshot = TimeTravelUtil.resolve_snapshot(table)
         self.table: FileStoreTable = table.copy_without_time_travel({
             CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(): GlobalIndexSearchMode.FULL.value,
@@ -542,7 +618,7 @@ class ShardTableUpdator:
         self.total_shard_count = total_shard_count
         self.shard_num = shard_num
         if splits is None:
-            plan = self.table.new_read_builder().new_scan().plan_all()
+            plan = self.table.new_read_builder().new_scan().plan(all_files=True)
             self.snapshot_id = plan.snapshot_id if plan.snapshot_id is not None else -1
             splits = _filter_by_whole_file_shard(plan.splits(), shard_num, total_shard_count)
         else:
@@ -563,11 +639,6 @@ class ShardTableUpdator:
         self._failed = False
         self._closed = False
         self._messages = None
-
-    @staticmethod
-    def compute_from_files(files: List[DataFileMeta]) -> List[Range]:
-        ranges = [file.row_id_range() for file in files]
-        return Range.sort_and_merge_overlap(ranges, True, False)
 
     def arrow_reader(self) -> pyarrow.ipc.RecordBatchReader:
         self._ensure_active()
@@ -620,8 +691,7 @@ class ShardTableUpdator:
                     raise
 
         iterator = _ShardBatchIterator(batches(), source)
-        reader = pa.ipc.RecordBatchReader.from_batches(output_schema, iterator)
-        self._reader = _ClosableArrowBatchReader(reader, iterator)
+        self._reader = _ClosableArrowBatchReader.from_batches(output_schema, iterator)
         return self._reader
 
     def prepare_commit(self) -> List[CommitMessage]:
@@ -675,10 +745,10 @@ class ShardTableUpdator:
 
     def _init_writer(self):
         if self.writer is None:
-            from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
-            self.writer = TableUpdateByRowId._from_python(
+            from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
+            self.writer = PythonTableUpdateByRowId(
                 self.table, self.commit_user, BATCH_COMMIT_IDENTIFIER,
-                _precomputed_files_info=self._files_info)
+                files_info=self._files_info)
 
     def _flush_group(self):
         if self._group_batches:

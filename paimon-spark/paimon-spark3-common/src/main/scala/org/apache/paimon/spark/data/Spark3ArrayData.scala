@@ -18,6 +18,15 @@
 
 package org.apache.paimon.spark.data
 
-import org.apache.paimon.types.DataType
+import org.apache.paimon.types.{DataType, VariantType}
 
-class Spark3ArrayData(override val elementType: DataType) extends AbstractSparkArrayData {}
+import org.apache.spark.unsafe.types.UTF8String
+
+class Spark3ArrayData(override val elementType: DataType) extends AbstractSparkArrayData {
+
+  // Spark 3 has no Variant type, VARIANT is exposed as its JSON string.
+  override def getUTF8String(ordinal: Int): UTF8String = elementType match {
+    case _: VariantType => UTF8String.fromString(paimonArray.getVariant(ordinal).toJson)
+    case _ => super.getUTF8String(ordinal)
+  }
+}

@@ -84,6 +84,10 @@ public class CoreOptions implements Serializable {
     public static final String AGG_FUNCTION = "aggregate-function";
     public static final String DEFAULT_AGG_FUNCTION = "default-aggregate-function";
 
+    public static final String SUM_FAIL_ON_OVERFLOW = "sum.fail-on-overflow";
+
+    public static final String PRODUCT_FAIL_ON_OVERFLOW = "product.fail-on-overflow";
+
     public static final String IGNORE_RETRACT = "ignore-retract";
 
     public static final String NESTED_KEY = "nested-key";
@@ -740,6 +744,14 @@ public class CoreOptions implements Serializable {
                     .withDescription(
                             "The maximum number of snapshots allowed to expire at a time.");
 
+    public static final ConfigOption<Integer> CHANGELOG_EXPIRE_LIMIT =
+            key("changelog.expire.limit")
+                    .intType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "The maximum number of long-lived changelogs allowed to expire at a time. "
+                                    + "If not set, the value of 'snapshot.expire.limit' is used.");
+
     public static final ConfigOption<Boolean> SNAPSHOT_CLEAN_EMPTY_DIRECTORIES =
             key("snapshot.clean-empty-directories")
                     .booleanType()
@@ -1369,14 +1381,44 @@ public class CoreOptions implements Serializable {
                     .withDescription(
                             "Optional tag name used in case of \"from-snapshot\" scan mode.");
 
-    @ExcludeFromDocumentation("Internal use only")
     public static final ConfigOption<String> SCAN_VERSION =
             key("scan.version")
                     .stringType()
                     .noDefaultValue()
                     .withDescription(
-                            "Specify the time travel version string used in 'VERSION AS OF' syntax. "
-                                    + "We will use tag when both tag and snapshot of that version exist.");
+                            "Specify the version to read for time travel, as in 'VERSION AS OF'. "
+                                    + "Use a tag name, a snapshot ID, or a watermark such as 'watermark-123'. "
+                                    + "A matching tag takes precedence.");
+
+    /** Point-in-time selectors are supplied dynamically for each read. */
+    public static final List<ConfigOption<?>> TIME_TRAVEL_OPTIONS =
+            Collections.unmodifiableList(
+                    Arrays.asList(
+                            SCAN_SNAPSHOT_ID,
+                            SCAN_TAG_NAME,
+                            SCAN_WATERMARK,
+                            SCAN_TIMESTAMP,
+                            SCAN_TIMESTAMP_MILLIS,
+                            SCAN_VERSION));
+
+    /** Includes legacy spellings so that pinning a read clears every selector. */
+    public static final Set<String> TIME_TRAVEL_KEYS;
+
+    static {
+        Set<String> keys = new HashSet<>();
+        for (ConfigOption<?> option : TIME_TRAVEL_OPTIONS) {
+            keys.add(option.key());
+            option.fallbackKeys().forEach(alias -> keys.add(alias.getKey()));
+        }
+        TIME_TRAVEL_KEYS = Collections.unmodifiableSet(keys);
+    }
+
+    public static void validateSchemaOption(String key) {
+        checkArgument(
+                !TIME_TRAVEL_KEYS.contains(key),
+                "Option '%s' can only be used as a dynamic option and cannot be stored in the table schema.",
+                key);
+    }
 
     public static final ConfigOption<Long> SCAN_BOUNDED_WATERMARK =
             key("scan.bounded.watermark")
@@ -1635,12 +1677,6 @@ public class CoreOptions implements Serializable {
                     .noDefaultValue()
                     .withDescription(
                             "Define partition by table options, cannot define partition on DDL and table options at the same time.");
-
-    public static final ConfigOption<Float> LOOKUP_HASH_LOAD_FACTOR =
-            key("lookup.hash-load-factor")
-                    .floatType()
-                    .defaultValue(0.75F)
-                    .withDescription("The index load factor for lookup.");
 
     public static final ConfigOption<Long> LOOKUP_CACHE_ROWS =
             key("lookup.cache-rows")
@@ -2225,7 +2261,8 @@ public class CoreOptions implements Serializable {
                                     + " The default value is 'UTC', which means the watermark is defined on TIMESTAMP column or not defined."
                                     + " If the watermark is defined on TIMESTAMP_LTZ column, the time zone of watermark is user configured time zone,"
                                     + " the value should be the user configured local time zone. The option value is either a full name"
-                                    + " such as 'America/Los_Angeles', or a custom timezone id such as 'GMT-08:00'.");
+                                    + " such as 'America/Los_Angeles', or a custom timezone id such as 'GMT-08:00'."
+                                    + " This option is also used for partition mark done in watermark mode.");
 
     public static final ConfigOption<String> SINK_PROCESS_TIME_ZONE =
             key("sink.process-time-zone")
@@ -2235,7 +2272,7 @@ public class CoreOptions implements Serializable {
                             "The time zone to parse the long process time to TIMESTAMP value. The default value is JVM's "
                                     + "default time zone. If you want to specify a time zone, you should either set a "
                                     + "full name such as 'America/Los_Angeles' or a custom zone id such as 'GMT-08:00'. "
-                                    + "This option currently is used for extract tag name.");
+                                    + "This option is used for tag name extraction and partition mark done in processing-time mode.");
 
     public static final ConfigOption<MemorySize> LOCAL_MERGE_BUFFER_SIZE =
             key("local-merge-buffer-size")
@@ -2862,6 +2899,37 @@ public class CoreOptions implements Serializable {
                     .withDescription(
                             "Whether to compact blob files when compacting a data evolution table.");
 
+    public static final ConfigOption<Boolean> BLOB_COMPACTION_REMOVE_DELETED_PAYLOADS =
+            key("blob-compaction.remove-deleted-payloads")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether blob compaction replaces the payloads of rows marked as "
+                                    + "deleted by deletion vectors with NULL placeholders, "
+                                    + "preserving row IDs and deletion vectors. Requires "
+                                    + "blob-compaction.enabled and deletion-vectors.enabled.");
+
+    public static final ConfigOption<Double> BLOB_COMPACTION_DELETE_RATIO_THRESHOLD =
+            key("blob-compaction.delete-ratio-threshold")
+                    .doubleType()
+                    .defaultValue(0.2d)
+                    .withDescription(
+                            "Minimum fraction of deleted rows that triggers blob deletion-vector "
+                                    + "reclamation when blob-compaction.remove-deleted-payloads is "
+                                    + "enabled. The calculation excludes rows whose payloads were "
+                                    + "already removed. When a blob column's files contiguously "
+                                    + "align with a normal data file's row-ID range and "
+                                    + "deletion-vector cardinality metadata is available, planning "
+                                    + "first screens the normal file as a whole against this "
+                                    + "threshold without reading physical deletion-vector bitmaps "
+                                    + "(so standalone reclamation starts once the aligned anchor "
+                                    + "group reaches the threshold), and the worker then "
+                                    + "re-evaluates each individual blob file against this "
+                                    + "threshold using its exact deletion count. Otherwise, "
+                                    + "planning evaluates each blob file directly. Multi-file "
+                                    + "merges remove deleted payloads even below this threshold. "
+                                    + "Must be finite and in (0.0, 1.0].");
+
     public static final ConfigOption<Boolean> SNAPSHOT_IGNORE_EMPTY_COMMIT =
             key("snapshot.ignore-empty-commit")
                     .booleanType()
@@ -3129,17 +3197,6 @@ public class CoreOptions implements Serializable {
                     .longType()
                     .defaultValue(100000L)
                     .withDescription("Row count per shard for global index.");
-
-    public static final ConfigOption<Integer> GLOBAL_INDEX_BUILD_MAX_SHARD =
-            key("global-index.build.max-shard")
-                    .intType()
-                    .defaultValue(32)
-                    .withDescription(
-                            "The preferred max number of shards for building global index. "
-                                    + "If the number of shards calculated by 'global-index.row-count-per-shard' "
-                                    + "exceeds this value, max-shard will be automatically increased "
-                                    + "to accommodate the data volume while keeping "
-                                    + "'global-index.row-count-per-shard' unchanged.");
 
     public static final ConfigOption<Integer> GLOBAL_INDEX_BUILD_MAX_PARALLELISM =
             key("global-index.build.max-parallelism")
@@ -3630,14 +3687,14 @@ public class CoreOptions implements Serializable {
 
     public boolean fieldSumAggFailOnOverflow(String fieldName) {
         return options.get(
-                key(FIELDS_PREFIX + "." + fieldName + ".sum.fail-on-overflow")
+                key(FIELDS_PREFIX + "." + fieldName + "." + SUM_FAIL_ON_OVERFLOW)
                         .booleanType()
                         .defaultValue(false));
     }
 
     public boolean fieldProductAggFailOnOverflow(String fieldName) {
         return options.get(
-                key(FIELDS_PREFIX + "." + fieldName + ".product.fail-on-overflow")
+                key(FIELDS_PREFIX + "." + fieldName + "." + PRODUCT_FAIL_ON_OVERFLOW)
                         .booleanType()
                         .defaultValue(false));
     }
@@ -3802,6 +3859,10 @@ public class CoreOptions implements Serializable {
         return options.get(SNAPSHOT_EXPIRE_LIMIT);
     }
 
+    public int changelogExpireLimit() {
+        return options.getOptional(CHANGELOG_EXPIRE_LIMIT).orElse(snapshotExpireLimit());
+    }
+
     public boolean cleanEmptyDirectories() {
         return options.get(SNAPSHOT_CLEAN_EMPTY_DIRECTORIES);
     }
@@ -3824,7 +3885,7 @@ public class CoreOptions implements Serializable {
                 .changelogRetainMax(options.getOptional(CHANGELOG_NUM_RETAINED_MAX).orElse(null))
                 .changelogRetainMin(options.getOptional(CHANGELOG_NUM_RETAINED_MIN).orElse(null))
                 .changelogTimeRetain(options.getOptional(CHANGELOG_TIME_RETAINED).orElse(null))
-                .changelogMaxDeletes(snapshotExpireLimit())
+                .changelogMaxDeletes(changelogExpireLimit())
                 .consumerChangelogOnly(consumerChangelogOnly())
                 .build();
     }
@@ -4933,6 +4994,19 @@ public class CoreOptions implements Serializable {
 
     public boolean blobCompactionEnabled() {
         return options.get(BLOB_COMPACTION_ENABLED);
+    }
+
+    public boolean blobCompactionRemoveDeletedPayloads() {
+        return options.get(BLOB_COMPACTION_REMOVE_DELETED_PAYLOADS);
+    }
+
+    public double blobCompactionDeleteRatioThreshold() {
+        double ratio = options.get(BLOB_COMPACTION_DELETE_RATIO_THRESHOLD);
+        checkArgument(
+                Double.isFinite(ratio) && ratio > 0.0d && ratio <= 1.0d,
+                "The option %s must be finite and in (0.0, 1.0].",
+                BLOB_COMPACTION_DELETE_RATIO_THRESHOLD.key());
+        return ratio;
     }
 
     public boolean prepareCommitWaitCompaction() {

@@ -47,7 +47,7 @@ public final class DataSource implements AutoCloseable {
         long ptr =
                 NativeDataSource.open(
                         session.nativePointer(), new String[] {uri}, options);
-        if (ptr == 0) {
+        if (ptr == 0 || ptr == -1) {
             throw new RuntimeException("Failed to open Vortex data source: " + uri);
         }
         return new DataSource(session, ptr);
@@ -67,7 +67,7 @@ public final class DataSource implements AutoCloseable {
                         new String[] {readable.name()},
                         new long[] {readable.length()},
                         readConcurrency);
-        if (ptr == 0) {
+        if (ptr == 0 || ptr == -1) {
             throw new RuntimeException("Failed to open Vortex data source: " + readable.name());
         }
         return new DataSource(session, ptr);
@@ -77,7 +77,8 @@ public final class DataSource implements AutoCloseable {
      * Returns the top-level field names of this data source without importing Arrow data types, so
      * files containing view types are also supported under Arrow Java 15.
      */
-    public List<String> fieldNames(BufferAllocator allocator) {
+    public synchronized List<String> fieldNames(BufferAllocator allocator) {
+        checkOpen();
         try (ArrowSchema cSchema = ArrowSchema.allocateNew(allocator)) {
             NativeDataSource.arrowSchema(
                     session.nativePointer(), pointer, cSchema.memoryAddress());
@@ -101,7 +102,8 @@ public final class DataSource implements AutoCloseable {
         }
     }
 
-    public long rowCount() {
+    public synchronized long rowCount() {
+        checkOpen();
         long[] out = new long[2];
         NativeDataSource.rowCount(pointer, out);
         // out[1]: 2=exact, 1=estimate, other=unknown
@@ -111,7 +113,8 @@ public final class DataSource implements AutoCloseable {
         return -1;
     }
 
-    public Scan scan(ScanOptions options) {
+    public synchronized Scan scan(ScanOptions options) {
+        checkOpen();
         long projectionPtr =
                 options.projection().isPresent()
                         ? options.projection().get().nativePointer()
@@ -151,8 +154,14 @@ public final class DataSource implements AutoCloseable {
         return Scan.fromPointer(session, scanPtr);
     }
 
+    private void checkOpen() {
+        if (pointer == 0) {
+            throw new IllegalStateException("data source already closed");
+        }
+    }
+
     @Override
-    public void close() {
+    public synchronized void close() {
         if (pointer != 0) {
             NativeDataSource.free(pointer);
             pointer = 0;

@@ -24,6 +24,7 @@ import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.append.ForceSingleBatchReader;
 import org.apache.paimon.casting.CastExecutors;
 import org.apache.paimon.casting.CastFieldGetter;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.PartitionInfo;
@@ -35,9 +36,10 @@ import org.apache.paimon.fileindex.FileIndexResult;
 import org.apache.paimon.fileindex.bitmap.ApplyBitmapIndexRecordReader;
 import org.apache.paimon.fileindex.bitmap.BitmapIndexResult;
 import org.apache.paimon.format.FileFormatDiscover;
-import org.apache.paimon.format.FileMetadataCache;
 import org.apache.paimon.format.FormatKey;
 import org.apache.paimon.format.FormatReaderContext;
+import org.apache.paimon.format.FormatReaderFactory;
+import org.apache.paimon.format.blob.BlobFileFormat;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.IndexedSplit;
@@ -46,7 +48,9 @@ import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.io.DataFileRecordReader;
 import org.apache.paimon.io.FileIndexEvaluator;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.mergetree.compact.ConcatRecordReader;
+import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.partition.PartitionUtils;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.reader.DataEvolutionFileReader;
@@ -147,10 +151,12 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
     private final CoreOptions coreOptions;
     private final boolean fileIndexReadEnabled;
     private final boolean statsPushDownEnabled;
+    @Nullable private final Identifier blobAccessLogIdentifier;
 
     protected RowType readRowType;
     @Nullable private List<Predicate> filters;
     @Nullable private ReadBatchSizer readBatchSizer;
+    @Nullable private FileReadCache fileFormatMetadataCache;
     private boolean keepBlobPlaceholders;
 
     public DataEvolutionSplitRead(
@@ -160,7 +166,19 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             RowType rowType,
             CoreOptions coreOptions,
             FileStorePathFactory pathFactory) {
+        this(fileIO, schemaManager, schema, rowType, coreOptions, pathFactory, null);
+    }
+
+    public DataEvolutionSplitRead(
+            FileIO fileIO,
+            SchemaManager schemaManager,
+            TableSchema schema,
+            RowType rowType,
+            CoreOptions coreOptions,
+            FileStorePathFactory pathFactory,
+            @Nullable Identifier blobAccessLogIdentifier) {
         this.fileIO = fileIO;
+        this.blobAccessLogIdentifier = blobAccessLogIdentifier;
         final Map<Long, TableSchema> cache = new HashMap<>();
         this.schemaFetcher =
                 schemaId -> cache.computeIfAbsent(schemaId, key -> schemaManager.schema(schemaId));
@@ -207,6 +225,11 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             singleFileReaderMappings.clear();
             candidateReaderMappings.clear();
         }
+        return this;
+    }
+
+    public DataEvolutionSplitRead withFileFormatMetadataCache(@Nullable FileReadCache cache) {
+        this.fileFormatMetadataCache = cache;
         return this;
     }
 
@@ -336,16 +359,32 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                                     readDeletionVector(needMergeFiles, deletionVectorFactory);
                             if (deletionVector != null
                                     && !deletionVector.deletionVector.isEmpty()) {
-                                fileIndexResults =
-                                        intersectFileIndexResults(
-                                                fileIndexResults, rowRanges, deletionVector);
-                                if (fileIndexResults == null) {
-                                    return new EmptyFileRecordReader<>();
+                                if (fileIndexResults.isEmpty()) {
+                                    if (isGroupDeletedByDeletionVector(
+                                            needMergeFiles, rowRanges, deletionVector)) {
+                                        return new EmptyFileRecordReader<>();
+                                    }
+                                } else {
+                                    fileIndexResults =
+                                            intersectFileIndexResults(
+                                                    fileIndexResults, rowRanges, deletionVector);
+                                    if (fileIndexResults == null) {
+                                        return new EmptyFileRecordReader<>();
+                                    }
+                                    groupSelection =
+                                            buildGroupSelection(needMergeFiles, fileIndexResults);
                                 }
-                                groupSelection =
-                                        buildGroupSelection(needMergeFiles, fileIndexResults);
                             }
-                            FileMetadataCache metadataCache = new FileMetadataCache();
+                            // Without a catalog cache, keep footers only for this group's
+                            // candidate pruning and subsequent data read.
+                            FileReadCache metadataCache =
+                                    fileFormatMetadataCache == null
+                                            ? new FileReadCache(
+                                                    CatalogOptions
+                                                            .CACHE_FILE_FORMAT_METADATA_MAX_SIZE
+                                                            .defaultValue()
+                                                            .getBytes())
+                                            : fileFormatMetadataCache;
                             List<Range> candidates =
                                     candidateRanges(
                                             filters,
@@ -405,7 +444,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             RowType readRowType,
             @Nullable DeletionVectorWithRange deletionVector,
             @Nullable BitmapIndexResult groupSelection,
-            @Nullable FileMetadataCache metadataCache)
+            @Nullable FileReadCache metadataCache)
             throws IOException {
         List<DataEvolutionVectorReadPlanner.ReadRange> vectorRanges =
                 DataEvolutionVectorReadPlanner.plan(
@@ -491,7 +530,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             RowType readRowType,
             @Nullable DeletionVectorWithRange deletionVector,
             @Nullable BitmapIndexResult groupSelection,
-            @Nullable FileMetadataCache metadataCache)
+            @Nullable FileReadCache metadataCache)
             throws IOException {
 
         long rowCount = fieldsFiles.get(0).rowCount();
@@ -613,7 +652,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             RowType readRowType,
             @Nullable DeletionVectorWithRange deletionVector,
             @Nullable BitmapIndexResult groupSelection,
-            @Nullable FileMetadataCache metadataCache)
+            @Nullable FileReadCache metadataCache)
             throws IOException {
         DataFileMeta firstFile = bunch.files().get(0);
         FileReadTarget readTarget =
@@ -709,7 +748,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             RowType readRowType,
             @Nullable DeletionVectorWithRange deletionVector,
             @Nullable BitmapIndexResult groupSelection,
-            @Nullable FileMetadataCache metadataCache)
+            @Nullable FileReadCache metadataCache)
             throws IOException {
         if (bunch instanceof DataBunch) {
             // for data bunch, directly read the single file
@@ -842,7 +881,10 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
         // the format reader
         List<Predicate> fileFilters = fileFilters(filters, file);
         FileIndexResult fileIndexResult = precomputedFileIndexResult;
-        if (fileIndexResult == null && fileIndexReadEnabled) {
+        if (fileIndexResult == null
+                && fileIndexReadEnabled
+                && !isNullOrEmpty(fileFilters)
+                && FileIndexEvaluator.hasFileIndex(file)) {
             DeletionVector dv = deletionVector == null ? null : deletionVector.deletionVector;
             long fileOffset =
                     dv == null || dv.isEmpty()
@@ -929,7 +971,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             RowType readRowType,
             @Nullable DeletionVectorWithRange deletionVector,
             @Nullable BitmapIndexResult groupSelection,
-            @Nullable FileMetadataCache metadataCache)
+            @Nullable FileReadCache metadataCache)
             throws IOException {
         return createFileReader(
                 partition,
@@ -952,7 +994,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             FileReadTarget readTarget,
             @Nullable DeletionVectorWithRange deletionVector,
             @Nullable FileIndexResult fileIndexResult,
-            @Nullable FileMetadataCache metadataCache)
+            @Nullable FileReadCache metadataCache)
             throws IOException {
         RoaringBitmap32 selection = readTarget.selection;
         BitmapIndexResult bitmapIndexResult =
@@ -974,14 +1016,20 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
                         readTarget.fileSize,
                         selection,
                         readBatchSizer,
-                        metadataCache);
+                        metadataCache == null ? fileFormatMetadataCache : metadataCache);
         if (file.firstRowId() != null) {
             formatReaderContext.withFallbackFields(SpecialFields.ROW_TRACKING_FIELD_NAMES);
+        }
+        FormatReaderFactory readerFactory = formatReaderMapping.getReaderFactory();
+        if (blobAccessLogIdentifier != null && file.firstRowId() != null) {
+            readerFactory =
+                    BlobFileFormat.withAccessLog(
+                            readerFactory, blobAccessLogIdentifier, file.firstRowId());
         }
         FileRecordReader<InternalRow> fileRecordReader =
                 new DataFileRecordReader(
                         readRowType,
-                        formatReaderMapping.getReaderFactory(),
+                        readerFactory,
                         formatReaderContext,
                         coreOptions.scanIgnoreCorruptFile(),
                         coreOptions.scanIgnoreLostFile(),
@@ -1082,10 +1130,16 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
         if (!fileIndexReadEnabled) {
             return null;
         }
+        if (isNullOrEmpty(filters) || !FileIndexEvaluator.hasFileIndex(file)) {
+            return FileIndexResult.REMAIN;
+        }
 
         long schemaId = file.schemaId();
         TableSchema dataSchema = schemaId == schema.id() ? schema : schemaFetcher.apply(schemaId);
         List<Predicate> fileFilters = fileFilters(filters, file);
+        if (isNullOrEmpty(fileFilters)) {
+            return FileIndexResult.REMAIN;
+        }
         return FileIndexEvaluator.evaluate(
                 fileIO,
                 dataSchema,
@@ -1113,13 +1167,16 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             List<DataFileMeta> files,
             DataFilePathFactory pathFactory)
             throws IOException {
-        if (!fileIndexReadEnabled || isNullOrEmpty(filters)) {
+        if (!fileIndexReadEnabled || isNullOrEmpty(filters) || !hasAnyFileIndex(files)) {
             return Collections.emptyList();
         }
 
         List<FileIndexResultEntry> results = new ArrayList<>();
         for (Pair<DataFileMeta, Set<Integer>> winning : winningFieldIds(files)) {
             DataFileMeta file = winning.getKey();
+            if (!FileIndexEvaluator.hasFileIndex(file)) {
+                continue;
+            }
             TableSchema dataSchema =
                     schemaFetcher.apply(file.schemaId()).dataFileSchema(file.writeCols());
             // columns this file wrote but a newer file already won: their values here are stale
@@ -1155,6 +1212,18 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             }
         }
         return results;
+    }
+
+    private static boolean hasAnyFileIndex(List<DataFileMeta> files) {
+        for (int i = 0; i < files.size(); i++) {
+            DataFileMeta file = files.get(i);
+            if (!isBlobFile(file.fileName())
+                    && !isVectorStoreFile(file.fileName())
+                    && FileIndexEvaluator.hasFileIndex(file)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -1203,7 +1272,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             @Nullable List<Predicate> filters,
             List<DataFileMeta> files,
             DataFilePathFactory dataFilePathFactory,
-            FileMetadataCache metadataCache) {
+            FileReadCache metadataCache) {
         try {
             return computeCandidateRanges(filters, files, dataFilePathFactory, metadataCache);
         } catch (Exception e) {
@@ -1223,7 +1292,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             @Nullable List<Predicate> filters,
             List<DataFileMeta> files,
             DataFilePathFactory dataFilePathFactory,
-            FileMetadataCache metadataCache)
+            FileReadCache metadataCache)
             throws IOException {
         if (!statsPushDownEnabled
                 || isNullOrEmpty(filters)
@@ -1320,6 +1389,46 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             }
         }
         return true;
+    }
+
+    /**
+     * Checks whether the group's deletion vector deletes every live row in the requested ranges
+     * when no file-index results were produced for the merged group.
+     */
+    private boolean isGroupDeletedByDeletionVector(
+            List<DataFileMeta> files,
+            @Nullable List<Range> rowRanges,
+            DeletionVectorWithRange deletionVector) {
+        Range dvRange = deletionVector.range;
+        long anchorRowCount = dvRange.count();
+        if (anchorRowCount <= 0) {
+            return false;
+        }
+        // Keep the same safety precondition as deletionVectorOffset so out-of-range DVs fail
+        // downstream rather than being silently skipped.
+        for (DataFileMeta file : files) {
+            if (!selectedRangesContainedByDeletionVector(
+                    file.nonNullRowIdRange(), rowRanges, dvRange)) {
+                return false;
+            }
+        }
+        DeletionVector dv = deletionVector.deletionVector;
+        if (rowRanges == null) {
+            return dv.isRangeDeleted(0L, anchorRowCount);
+        }
+        boolean hasIntersection = false;
+        for (Range rowRange : rowRanges) {
+            Range selected = Range.intersection(dvRange, rowRange);
+            if (selected != null) {
+                hasIntersection = true;
+                long start = selected.from - dvRange.from;
+                long endExclusive = selected.to - dvRange.from + 1L;
+                if (!dv.isRangeDeleted(start, endExclusive)) {
+                    return false;
+                }
+            }
+        }
+        return hasIntersection;
     }
 
     /**

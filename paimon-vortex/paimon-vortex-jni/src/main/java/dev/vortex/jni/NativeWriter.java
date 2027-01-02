@@ -58,13 +58,25 @@ public final class NativeWriter {
     public static native boolean writeBatch(
             long writerPtr, long arrowArrayAddr, long arrowSchemaAddr);
 
+    /** Imports an Arrow array using the schema supplied at writer creation. */
+    public static native boolean writeArray(long writerPtr, long arrowArrayAddr);
+
     /** Compressed bytes that reached the sink so far. */
     public static native long bytesWritten(long writerPtr);
 
-    /** Uncompressed bytes accepted by the writer that did not reach the sink yet. */
+    /** Compressed bytes held by the writer that have not reached the sink yet. */
     public static native long bufferedBytes(long writerPtr);
 
-    /** Flushes and closes the writer. Must be called at most once, and not with {@link #finish}. */
+    /** Estimated size including queued and partially compressed batches, excluding the footer. */
+    public static native long estimatedSize(long writerPtr);
+
+    /** Ratio of compressed to uncompressed bytes. */
+    public static native double compressionRatio(long writerPtr);
+
+    /** Cancels the write and consumes the writer without writing a footer. */
+    public static native void abort(long writerPtr);
+
+    /** Flushes and closes the writer. Consumes the writer like {@link #finish} and {@link #abort}. */
     public static native void close(long writerPtr);
 
     /** Flushes and closes the writer, optionally adding metadata, and returns its summary. */

@@ -20,7 +20,7 @@
 from typing import List
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.read.reader.iface.record_reader import RecordReader
+from pypaimon.execution.python.read.reader.iface.record_reader import RecordReader
 from pypaimon.schema.data_types import DataField, PyarrowFieldParser
 
 
@@ -33,20 +33,21 @@ def needs_blob_inline_convert(table) -> bool:
         return True
     if not view_fields:
         return False
-    if CoreOptions.blob_as_descriptor(table.options):
+    if table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR):
         return True
-    return CoreOptions.blob_view_resolve_enabled(table.options)
+    return table.options.get(CoreOptions.BLOB_VIEW_RESOLVE_ENABLED)
 
 
 def wrap_record_reader_with_blob_inline_convert(
         reader: RecordReader,
         split_read,
         read_fields: List[DataField],
+        *, validate_descriptors=None,
 ) -> RecordReader:
     from pypaimon.execution.python.read.reader.auth_masking_reader import (
         BatchToRecordReaderAdapter, RecordReaderToBatchAdapter)
     from pypaimon.execution.python.read.reader.blob_descriptor_convert_reader import BlobInlineConvertReader
-    from pypaimon.read.reader.field_indices import (
+    from pypaimon.common.read_projection import (
         blob_field_indices, descriptor_field_indices_for_table, vector_field_indices)
 
     schema = PyarrowFieldParser.from_paimon_schema(read_fields)
@@ -64,5 +65,6 @@ def wrap_record_reader_with_blob_inline_convert(
         split_read.table,
         prescan_reader_factory=lambda names: split_read._create_blob_view_prescan_reader(names),
         blob_parallelism=split_read._blob_parallelism,
+        validate_descriptors=validate_descriptors,
     )
     return BatchToRecordReaderAdapter(batch_reader)

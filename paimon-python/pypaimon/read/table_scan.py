@@ -18,174 +18,103 @@
 from dataclasses import replace
 from typing import Optional, Tuple, TYPE_CHECKING
 
-from pypaimon.common.predicate import Predicate
-from pypaimon.read.auth_support import (
-    authorize, latest_auth_fields, validate_auth_rules)
-from pypaimon.read.plan import Plan
-from pypaimon.read.scan_config import (
-    _validate_scan_mode, _parse_incremental_timestamp_window, validate_scan_options)
+import pyarrow as pa
+
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.common import cached_property
+from pypaimon.table.source.plan import ScanPlan
 from pypaimon.read.scan_request import ScanRequest
-from pypaimon.read.scan_stats import ScanStats
+from pypaimon.utils.sharding import validate_shard, validate_slice
+from pypaimon.diagnostics.scan_stats import ScanStats
+from pypaimon.table import source
 
 
 if TYPE_CHECKING:
-    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.table.table import Table
 
 
-class TableScan:
+class TableScan(source.TableScan):
     """Public scan facade selecting the configured execution backend."""
 
-    def __init__(
-        self,
-        table,
-        predicate: Optional[Predicate],
-        limit: Optional[int],
-        partition_predicate: Optional[Predicate] = None,
-    ):
-        self.table: "FileStoreTable" = table
-        self.predicate = predicate
-        self.limit = limit
-        self.partition_predicate = partition_predicate
-        self._read_type = None
-        self._query_auth_fn = self.table.catalog_environment.table_query_auth(
-            self.table.options, self.table.identifier)
-        self._file_scanner = None
-        self._execution = None
-        validate_scan_options(self.table)
-        self._scan_configuration = ScanRequest.for_table(
-            table, predicate, limit, partition_predicate)
+    def __init__(self, table: "Table", request: ScanRequest):
+        self.table = table
+        self._request = request
 
-    @property
-    def file_scanner(self):
-        """Return file-level configuration using the selected execution backend."""
-        if self._file_scanner is None:
-            self._file_scanner = self._create_file_scanner()
-        return self._file_scanner
+    @cached_property
+    def _execution(self):
+        return self.table._read.create_scan(self)
 
-    @file_scanner.setter
-    def file_scanner(self, scanner):
-        self._file_scanner = scanner
-        self._execution = None
+    def __getstate__(self):
+        return {'table': self.table, '_request': self._request}
 
-    def _scan_request(self) -> ScanRequest:
-        """Capture current public scanner configuration for one preparation."""
-        scanner = self._file_scanner
-        if scanner is None:
-            return replace(
-                self._scan_configuration,
-                read_predicate=self.predicate,
-                read_limit=self.limit,
-                partition_filter=self.partition_predicate,
-                read_type=tuple(self._read_type) if self._read_type is not None else None,
-            )
-        neutral = getattr(type(scanner), '_is_dispatch_file_scanner', False) is True
-        row_ranges = getattr(scanner, '_row_ranges', None)
-        chunk_shuffle = getattr(scanner, 'chunk_shuffle', None)
-        return ScanRequest(
-            is_primary_key_table=self.table.is_primary_key_table,
-            partition_keys=tuple(self.table.partition_keys or ()),
-            predicate=scanner.predicate,
-            user_predicate=scanner._user_predicate,
-            partition_key_predicate=scanner.partition_key_predicate,
-            explicit_partition_filter=scanner._explicit_partition_filter,
-            auth_has_non_partition_filter=scanner.auth_has_non_partition_filter,
-            limit=scanner.limit,
-            data_evolution=scanner.data_evolution,
-            deletion_vectors_enabled=getattr(scanner, 'deletion_vectors_enabled', False),
-            idx_of_this_subtask=scanner.idx_of_this_subtask,
-            number_of_para_subtasks=scanner.number_of_para_subtasks,
-            start_pos_of_this_subtask=scanner.start_pos_of_this_subtask,
-            end_pos_of_this_subtask=scanner.end_pos_of_this_subtask,
-            chunk_shuffle=tuple(chunk_shuffle) if chunk_shuffle is not None else None,
-            global_index_result=scanner._global_index_result,
-            row_ranges=(tuple((range_.from_, range_.to) for range_ in row_ranges)
-                        if row_ranges is not None else None),
-            read_predicate=scanner._user_predicate if neutral else self.predicate,
-            read_limit=scanner.limit if neutral else self.limit,
-            partition_filter=((scanner.partition_key_predicate if scanner._explicit_partition_filter else None)
-                              if neutral else self.partition_predicate),
-            read_type=tuple(self._read_type) if self._read_type is not None else None,
-            file_filters=((scanner.skip_level0, scanner.only_read_real_buckets)
-                          if neutral and scanner._policy_overrides else None),
-        )
+    def __copy__(self):
+        return type(self)(self.table, self._request)
 
-    def plan(self) -> Plan:
-        from pypaimon.read.read_dispatch import plan_scan
-        return plan_scan(self)
+    def _configure(self, **options):
+        self._request = replace(self._request, **options)
+        # Python reads the current request at plan time. Rust binds it when creating the scan.
+        if '_execution' in vars(self) and self.table._read.captures_scan_request:
+            del self._execution
+        return self
 
-    def plan_all(self) -> Plan:
-        """Plan splits including L0 and all matching data-evolution column files.
+    def with_shard(self, idx_of_this_subtask, number_of_para_subtasks):
+        validate_shard(idx_of_this_subtask, number_of_para_subtasks)
+        if self._request.row_slice is not None:
+            raise ValueError("with_shard and with_slice cannot be used simultaneously")
+        return self._configure(shard=(idx_of_this_subtask, number_of_para_subtasks))
 
-        Existing filters and limits still apply. Query authorization must be
-        unrestricted, as required by writer restore, overwrite and indexing.
-        """
-        from pypaimon.read.read_dispatch import plan_all
-        return plan_all(self)
+    def with_slice(self, start_pos, end_pos):
+        validate_slice(start_pos, end_pos)
+        if self.table.is_primary_key_table:
+            raise NotImplementedError("Primary key tables do not support with_slice(); use with_shard instead")
+        if self._request.shard is not None:
+            raise ValueError("with_slice and with_shard cannot be used simultaneously")
+        return self._configure(row_slice=(start_pos, end_pos))
 
-    def __auth_query(self, all_columns=False):
-        request = self._scan_request()
-        return authorize(self.table, self._query_auth_fn, None if all_columns else self._read_type,
-                         request.read_predicate, request.partition_filter)
+    def with_global_index_result(self, result):
+        if self._request.row_ranges is not None:
+            raise ValueError("with_global_index_result and with_row_ranges are mutually exclusive")
+        return self._configure(global_index_result=result)
 
-    def scan_with_stats(self) -> Tuple[Plan, Optional[ScanStats]]:
+    def with_row_ranges(self, row_ranges):
+        """Capture inclusive ranges or an Arrow int64 array of individual row IDs."""
+        if not self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
+            raise ValueError("Row ranges are only supported for data evolution tables")
+        if row_ranges is None:
+            raise ValueError("row_ranges cannot be None")
+        if self._request.global_index_result is not None:
+            raise ValueError("with_row_ranges and with_global_index_result are mutually exclusive")
+        if isinstance(row_ranges, (pa.Array, pa.ChunkedArray)):
+            if row_ranges.type != pa.int64():
+                raise TypeError("Expected int64 row IDs")
+            if row_ranges.null_count:
+                raise ValueError("Row IDs cannot contain nulls")
+            return self._configure(row_ranges=row_ranges)
+        return self._configure(row_ranges=tuple((r.from_, r.to) for r in row_ranges))
+
+    def with_chunk_shuffle(self, seed: int, chunk_size: int):
+        if not isinstance(seed, int):
+            raise ValueError("chunk_shuffle seed must be an int")
+        if not isinstance(chunk_size, int) or chunk_size <= 0:
+            raise ValueError("chunk_shuffle chunk_size must be a positive int")
+        return self._configure(chunk_shuffle=(seed, chunk_size))
+
+    def plan(self, *, all_files: bool = False) -> ScanPlan:
+        return self._execution.plan(all_files=all_files)
+
+    def group_by_bucket(self):
+        """Group unrestricted splits by their physical bucket for a bucket join."""
+        return self.table._read.planner.group_by_bucket(self._execution)
+
+    def group_by_range(self, other, key, other_key, count, maximum):
+        """Plan two scans against the same key ranges for a range join."""
+        return self.table._read.planner.group_by_range(
+            self._execution, other._execution, key, other_key, count, maximum)
+
+    def scan_with_stats(self) -> Tuple[ScanPlan, Optional[ScanStats]]:
         """Run :meth:`plan` while recording manifest / pruning counters.
 
-        Only used by :meth:`ReadBuilder.explain`; the regular read path
-        keeps going through :meth:`plan`. Native scans always collect lightweight
-        counters in the same core planning pass, without opening data files.
+        Native scans collect counters during planning. This method also
+        returns the shared ScanStats representation for both backends.
         """
-        from pypaimon.read.read_dispatch import scan_with_stats
-        return scan_with_stats(self)
-
-    def with_shard(self, idx_of_this_subtask, number_of_para_subtasks) -> 'TableScan':
-        if self._file_scanner is None:
-            self._execution = None
-            self._scan_configuration = self._scan_configuration.with_shard(idx_of_this_subtask, number_of_para_subtasks)
-        else:
-            self._file_scanner.with_shard(idx_of_this_subtask, number_of_para_subtasks)
-        return self
-
-    def with_slice(self, start_pos, end_pos) -> 'TableScan':
-        if self._file_scanner is None:
-            self._execution = None
-            self._scan_configuration = self._scan_configuration.with_slice(start_pos, end_pos)
-        else:
-            self._file_scanner.with_slice(start_pos, end_pos)
-        return self
-
-    def with_global_index_result(self, result) -> 'TableScan':
-        if self._file_scanner is None:
-            self._execution = None
-            self._scan_configuration = self._scan_configuration.with_global_index_result(result)
-        else:
-            self._file_scanner.with_global_index_result(result)
-        return self
-
-    def with_row_ranges(self, row_ranges) -> 'TableScan':
-        if self._file_scanner is None:
-            self._execution = None
-            self._scan_configuration = self._scan_configuration.with_row_ranges(row_ranges)
-        else:
-            self._file_scanner.with_row_ranges(row_ranges)
-        return self
-
-    def with_chunk_shuffle(self, seed: int, chunk_size: int) -> 'TableScan':
-        if self._file_scanner is None:
-            self._execution = None
-            self._scan_configuration = self._scan_configuration.with_chunk_shuffle(seed, chunk_size)
-        else:
-            self._file_scanner.with_chunk_shuffle(seed, chunk_size)
-        return self
-
-    def _validate_scan_mode(self):
-        _validate_scan_mode(self.table)
-
-    def _create_file_scanner(self) -> "FileScanner":
-        from pypaimon.read.read_dispatch import new_file_scanner
-        return new_file_scanner(self)
-
-
-__all__ = [
-    "TableScan", "authorize", "latest_auth_fields", "validate_auth_rules",
-    "_validate_scan_mode", "_parse_incremental_timestamp_window",
-]
+        return self.table._read.planner.scan_with_stats(self._execution)

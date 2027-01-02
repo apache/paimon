@@ -21,6 +21,8 @@ package org.apache.paimon.deletionvectors.append;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.TestAppendFileStore;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.deletionvectors.Bitmap64DeletionVector;
+import org.apache.paimon.deletionvectors.BitmapDeletionVector;
 import org.apache.paimon.deletionvectors.DeletionVector;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.local.LocalFileIO;
@@ -117,6 +119,48 @@ class AppendDeletionFileMaintainerTest {
                         .get();
         assertThat(entry.indexFile())
                 .isEqualTo(commitMessage2.newFilesIncrement().newIndexFiles().get(0));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testNotifyNewDeletionVectorAcrossBitmapChanges(boolean initialBitmap64)
+            throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.DELETION_VECTOR_BITMAP64.key(), String.valueOf(initialBitmap64));
+        TestAppendFileStore store = TestAppendFileStore.createAppendStore(tempDir, options);
+
+        CommitMessageImpl commitMessage =
+                store.writeDVIndexFiles(
+                        BinaryRow.EMPTY_ROW,
+                        0,
+                        Collections.singletonMap("f1", Arrays.asList(1, 3)));
+        store.commit(commitMessage);
+
+        IndexPathFactory indexPathFactory =
+                store.pathFactory().indexFileFactory(BinaryRow.EMPTY_ROW, 0);
+        Map<String, DeletionFile> dataFileToDeletionFiles =
+                createDeletionFileMapFromIndexFileMetas(
+                        indexPathFactory, commitMessage.newFilesIncrement().newIndexFiles());
+
+        AppendDeleteFileMaintainer dvIFMaintainer =
+                store.createDVIFMaintainer(BinaryRow.EMPTY_ROW, dataFileToDeletionFiles);
+        DeletionVector fresh =
+                initialBitmap64 ? new BitmapDeletionVector() : new Bitmap64DeletionVector();
+        fresh.delete(7L);
+        dvIFMaintainer.notifyNewDeletionVector("f1", fresh);
+
+        List<IndexManifestEntry> entries = dvIFMaintainer.persist();
+        IndexManifestEntry addedEntry =
+                entries.stream().filter(entry -> entry.kind() == FileKind.ADD).findFirst().get();
+        Map<String, DeletionFile> persistedFiles =
+                createDeletionFileMapFromIndexFileMetas(
+                        indexPathFactory, Collections.singletonList(addedEntry.indexFile()));
+        DeletionVector persisted =
+                DeletionVector.read(LocalFileIO.create(), persistedFiles.get("f1"));
+        assertThat(persisted).isInstanceOf(Bitmap64DeletionVector.class);
+        assertThat(persisted.isDeleted(1L)).isTrue();
+        assertThat(persisted.isDeleted(3L)).isTrue();
+        assertThat(persisted.isDeleted(7L)).isTrue();
     }
 
     private Map<String, DeletionFile> createDeletionFileMapFromIndexFileMetas(

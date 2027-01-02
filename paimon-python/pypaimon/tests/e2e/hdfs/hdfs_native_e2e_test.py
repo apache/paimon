@@ -123,7 +123,7 @@ class HdfsNativeE2ETest(unittest.TestCase):
         try:
             writer.write_arrow(data)
             messages = writer.prepare_commit()
-            files = [f.file_name for message in messages for f in message.new_files]
+            files = [f.file_name for message in messages for f in message.written_files()]
             self.assertTrue(any(name.endswith('.vortex') and DataFileMeta.is_vector_file(name) for name in files))
             self.assertTrue(any(name.endswith('.vortex') and not DataFileMeta.is_vector_file(name) for name in files))
             committer.commit(messages)

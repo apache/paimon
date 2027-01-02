@@ -27,12 +27,14 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.execution.python.globalindex.btree.btree_file_footer import BTreeFileFooter
 from pypaimon.execution.python.globalindex.btree.btree_index_reader import BTreeIndexReader
 from pypaimon.execution.python.globalindex.btree.btree_index_writer import BTreeIndexWriter
 from pypaimon.execution.python.globalindex.btree.lazy_filtered_btree_reader import LazyFilteredBTreeReader
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
+from pypaimon.globalindex.global_index_result import GlobalIndexResult
+from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 from pypaimon.globalindex.global_index_reader import FieldRef
 from pypaimon.execution.python.globalindex.key_serializer import create_serializer
 from pypaimon.execution.python.globalindex.offset_global_index_reader import OffsetGlobalIndexReader
@@ -83,10 +85,13 @@ class BTreeIndexReaderTest(unittest.TestCase):
 
     def setUp(self):
         self.serializer = create_serializer(AtomicType('INT'))
+        self._write_index(block_size=32)
+
+    def _write_index(self, block_size):
         with tempfile.TemporaryDirectory() as directory:
             file_io = LocalFileIO()
             writer = BTreeIndexWriter(
-                file_io, directory, self.serializer, block_size=32)
+                file_io, directory, self.serializer, block_size=block_size)
             for key, row_id in (
                 (10, 7), (20, 10), (20, 30), (20, 60),
                 (30, 100), (30, 299), (None, 400),
@@ -97,6 +102,55 @@ class BTreeIndexReaderTest(unittest.TestCase):
                 self.data = stream.read()
             self.io_meta = GlobalIndexIOMeta(
                 entry.file_name, len(self.data), entry.meta)
+
+    def test_dense_integer_in_avoids_per_key_seek(self):
+        from pypaimon.execution.python.globalindex.btree.block_reader import BlockIterator, BlockReader
+
+        for dtype, size in [('INT', 1024), ('BIGINT', 1024), ('INT', 65536), ('BIGINT', 65536)]:
+            with self.subTest(dtype=dtype, size=size), tempfile.TemporaryDirectory() as directory:
+                serializer = create_serializer(AtomicType(dtype))
+                file_io = LocalFileIO()
+                writer = BTreeIndexWriter(file_io, directory, serializer, block_size=size)
+                for i in range(1000):
+                    writer.write(i * 2 - 500, i)
+                entry = writer.finish()[0]
+                path = os.path.join(directory, entry.file_name)
+                meta = GlobalIndexIOMeta(entry.file_name, os.path.getsize(path), entry.meta)
+                reader = BTreeIndexReader(serializer, file_io, directory, meta)
+                self.addCleanup(reader.close)
+                values = list(range(-510, 1510, 3)) + [-500, -500, None]
+                original = BlockIterator.seek_to
+                with patch.object(BlockIterator, 'seek_to', autospec=True, side_effect=original) as seek:
+                    result = reader.visit_in(values)
+                expected = [i for i in range(1000) if i * 2 - 500 in values]
+                self.assertEqual(expected, result.results().to_list())
+                # Binary searches are still needed to select the block in a multi-block SST.
+                for args, _ in seek.call_args_list:
+                    self.assertIs(reader.reader.index_block, args[0].reader)
+                with patch.object(BlockReader, 'values_for_keys', side_effect=AssertionError('sparse scan')):
+                    self.assertEqual([251], reader.visit_in([2]).results().to_list())
+
+    def test_integer_batch_checks_single_block_bound_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file_io = LocalFileIO()
+            writer = BTreeIndexWriter(file_io, directory, self.serializer, block_size=4096)
+            for key in (10, 20, 30):
+                writer.write(key, key)
+            entry = writer.finish()[0]
+            path = os.path.join(directory, entry.file_name)
+            meta = GlobalIndexIOMeta(entry.file_name, os.path.getsize(path), entry.meta)
+            reader = BTreeIndexReader(self.serializer, file_io, directory, meta)
+            self.addCleanup(reader.close)
+            sst = reader.reader
+            self.assertEqual(1, sst.index_block.record_count)
+            with patch.object(sst, 'comparator', wraps=sst.comparator) as compare:
+                self.assertEqual([10, 20, 30],
+                                 reader.visit_in([10, 20, 30]).results().to_list())
+                self.assertEqual(1, compare.call_count)
+            self.assertEqual([20], reader.visit_in([20, 40, 50, 60]).results().to_list())
+            with patch.object(sst, '_read_block', wraps=sst._read_block) as read:
+                self.assertEqual([], reader.visit_in([40, 50, 60]).results().to_list())
+                read.assert_not_called()
 
     def test_version_1_queries_and_close(self):
         for input_type in (_TrackingInput, _PreadInput):
@@ -119,6 +173,30 @@ class BTreeIndexReaderTest(unittest.TestCase):
                 finally:
                     reader.close()
                 self.assertTrue(file_io.input_stream.closed)
+
+    def test_in_reads_each_matching_data_block_once_per_query(self):
+        self._write_index(block_size=16)
+        for input_type in (_TrackingInput, _PreadInput):
+            with self.subTest(input_type=input_type):
+                file_io = self._file_io(self.data, input_type)
+                reader = self._reader(file_io)
+                self.addCleanup(reader.close)
+                reads = file_io.input_stream.read_ranges
+                reads.clear()
+                self.assertEqual([], reader.visit_in([]).results().to_list())
+                self.assertEqual([], reader.visit_in([None, None]).results().to_list())
+                self.assertEqual([], reads)
+                keys = [30, 10, None, 25, 20, 10, 99, 30]
+                for key in keys:
+                    if key is not None:
+                        reader.visit_equal(key)
+                blocks = set(reads)
+                self.assertGreater(len(blocks), 1)
+                for _ in range(2):
+                    reads.clear()
+                    result = reader.visit_in(keys)
+                    self.assertEqual([7, 10, 30, 60, 100, 299], result.results().to_list())
+                    self.assertCountEqual(reads, blocks)
 
     def test_string_prefix_intervals_are_exact(self):
         values = [None, '', '\x00', 'ke', 'keep', 'keep', 'keeper', 'kf', 'missing-after',
@@ -258,6 +336,82 @@ class BTreeIndexReaderTest(unittest.TestCase):
             self.serializer, file_io, '/unused', self.io_meta)
 
 
+class BTreeAllMatchTest(unittest.TestCase):
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = directory.name
+        self.executor = ThreadPoolExecutor(max_workers=2)
+        self.addCleanup(self.executor.shutdown)
+        self.serializer = create_serializer(AtomicType('INT'))
+        self.field = FieldRef(0, 'id', 'INT')
+        self.file_io = LocalFileIO()
+
+    def _file(self, *rows):
+        writer = BTreeIndexWriter(self.file_io, self.path, self.serializer)
+        for key, row in rows:
+            writer.write(key, row)
+        entry, = writer.finish()
+        size = self.file_io.get_file_size(os.path.join(self.path, entry.file_name))
+        return GlobalIndexIOMeta(entry.file_name, size, entry.meta, row_count=entry.row_count)
+
+    def _reader(self, files, count, budget=0):
+        reader = LazyFilteredBTreeReader(
+            self.serializer, self.file_io, self.path, files, self.executor, budget, total_row_count=count)
+        self.addCleanup(reader.close)
+        return reader
+
+    def test_all_match_with_offset_does_not_open_files_or_iterate_rows(self):
+        files = [self._file((10, 0), (10, 2)), self._file((10, 1), (10, 3))]
+        base = 1 << 33
+        reader = OffsetGlobalIndexReader(self._reader(files, 4), base, base + 3)
+        with patch.object(self.file_io, 'new_input_stream', side_effect=AssertionError('Unexpected BTree read')), \
+                patch.object(RoaringBitmap64, '__iter__', side_effect=AssertionError('Unexpected bitmap iteration')):
+            for visit, values in [
+                    (reader.visit_equal, (10,)), (reader.visit_between, (10, 10)),
+                    (reader.visit_less_than, (11,)), (reader.visit_less_or_equal, (10,)),
+                    (reader.visit_greater_than, (9,)), (reader.visit_greater_or_equal, (10,))]:
+                with self.subTest(visit=visit.__name__):
+                    result = visit(self.field, *values).result()
+                    self.assertTrue(result.is_exact())
+                    self.assertEqual(list(range(base, base + 4)), result.results().to_list())
+
+    def test_bounds_cover_every_file_before_bypassing_scan_budget(self):
+        files = [self._file((10, 2), (20, 0)), self._file((30, 1))]
+        reader = self._reader(files, 3)
+        self.assertEqual([0, 1, 2], reader.visit_between(self.field, 10, 30).result().results().to_list())
+        self.assertFalse(reader._reader_cache)
+        self.assertIsNone(reader.visit_less_than(self.field, 30).result())
+        self.assertIsNone(reader.visit_greater_than(self.field, 10).result())
+        self.assertIsNone(reader.visit_between(self.field, 11, 30).result())
+        self.assertIsNone(reader.visit_between(self.field, None, 30).result())
+        self.assertEqual([2], reader.visit_equal(self.field, 10).result().results().to_list())
+        self.assertEqual([1, 2], reader.visit_in(self.field, [10, 30]).result().results().to_list())
+
+    def test_null_sparse_and_unknown_counts_require_postings(self):
+        sparse = self._file((10, 1), (10, 3))
+        unknown = self._file((10, 0), (10, 1))
+        unknown.row_count = -1
+        for file, count, expected in [
+                (self._file((None, 0), (10, 1)), 2, [1]),
+                (sparse, 4, [1, 3]), (sparse, 1, [1, 3]), (sparse, None, [1, 3]),
+                (unknown, 2, [0, 1])]:
+            with self.subTest(file=file.file_name, count=count):
+                reader = self._reader([file], count)
+                self.assertEqual(expected, reader.visit_equal(self.field, 10).result().results().to_list())
+                self.assertEqual([file.file_name], list(reader._reader_cache))
+
+    def test_offset_keeps_sparse_ids_and_exactness(self):
+        for rows in ([], [0, 1, 2], [1, 2, 3], [0, 2, 3]):
+            bitmap = RoaringBitmap64()
+            for row in rows:
+                bitmap.add(row)
+            result = GlobalIndexResult.create(bitmap, is_exact=False).offset(7)
+            self.assertEqual([row + 7 for row in rows], result.results().to_list())
+            self.assertEqual(not rows, result.is_exact())
+
+
 class JavaBTreeIndexReaderTest(unittest.TestCase):
 
     def setUp(self):
@@ -285,6 +439,10 @@ class JavaBTreeIndexReaderTest(unittest.TestCase):
                             self.assertEqual(bloom, reader.footer.bloom_filter_handle is not None)
                             for key, expected in self.rows.items():
                                 self.assertEqual(expected, reader.visit_equal(key).results().to_list())
+                            self.assertEqual(
+                                [(key, row) for key in (1, 2, 3) for row in self.rows[key]],
+                                list(reader.iter_key_row_ids(1, 3)))
+                            self.assertEqual([], list(reader.iter_key_row_ids(6, 7)))
                             self.assertEqual([], reader.visit_equal(6).results().to_list())
                             self.assertEqual([], reader.visit_between(6, 7).results().to_list())
                             self.assertEqual(

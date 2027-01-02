@@ -17,21 +17,23 @@
 
 import random
 from abc import abstractmethod
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Iterator, List, Optional, Tuple
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
-from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
 from pypaimon.execution.python.read.scanner.split_generator import AbstractSplitGenerator
-from pypaimon.read.split import DataSplit, Split
+from pypaimon.table.source.split import DataSplit, Split
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.source.deletion_file import DeletionFile
-from pypaimon.utils.data_evolution_utils import retrieve_anchor_file
+from pypaimon.execution.python.utils.data_evolution_utils import is_dedicated, retrieve_anchor_file
 from pypaimon.utils.range import Range
-from pypaimon.utils.range_helper import RangeHelper
+from pypaimon.execution.python.utils.range_helper import RangeHelper
 
 
 def _null_safe_partition_key(partition_values) -> tuple:
@@ -409,7 +411,7 @@ class AppendChunkShuffleSplitGenerator(ChunkShuffleSplitGeneratorBase):
     def _chunk_to_split(self, chunk: _Chunk) -> Split:
         files: List[DataFileMeta] = []
         row_ranges = []
-        ranges_use_row_ids = self.table.options.row_tracking_enabled()
+        ranges_use_row_ids = self.table.options.get(CoreOptions.ROW_TRACKING_ENABLED)
         split_offset = 0
         for seg in chunk.segments:
             files.append(seg.file)
@@ -429,8 +431,6 @@ class AppendChunkShuffleSplitGenerator(ChunkShuffleSplitGeneratorBase):
             )
             split_offset += seg.file.row_count
 
-        # set_file_path is already done once per unique file in
-        # ChunkShuffleSplitGeneratorBase.create_splits.
         data_deletion_files = self._get_deletion_files_for_split(
             files,
             chunk.partition,
@@ -484,6 +484,13 @@ class DataEvolutionChunkShuffleSplitGenerator(ChunkShuffleSplitGeneratorBase):
     bound the readable slice for that chunk.
     """
 
+    def __init__(self, *args, visible_ranges=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._visible_ranges = visible_ranges
+        if visible_ranges is not None:
+            self._starts = [r.from_ for r in visible_ranges]
+            self._ends = [r.to for r in visible_ranges]
+
     def _sort_key(self, entry: ManifestEntry):
         first_row_id = (
             entry.file.first_row_id
@@ -519,7 +526,7 @@ class DataEvolutionChunkShuffleSplitGenerator(ChunkShuffleSplitGeneratorBase):
             group_range, group_files = aligned_groups.pop()
             anchor = None
             deletion_file = None
-            if self.deletion_files_map:
+            if self.deletion_files_map and any(not is_dedicated(f) for f in group_files):
                 anchor = retrieve_anchor_file(group_files)
                 deletion_file = self._deletion_file(
                     partition,
@@ -542,10 +549,16 @@ class DataEvolutionChunkShuffleSplitGenerator(ChunkShuffleSplitGeneratorBase):
                 physical_row_count = anchor.row_count
                 first_row_id = anchor_range.from_
 
-            slicer = self._live_row_slicer(
-                physical_row_count,
-                deletion_file,
-            )
+            if self._visible_ranges is not None and deletion_file is None:
+                # A hidden anchor still contributes deletions. Account for
+                # those positions before assigning live rows to chunks.
+                start = bisect_left(self._ends, first_row_id)
+                end = bisect_right(self._starts, group_range.to)
+                deleted = group_range.exclude(self._visible_ranges[start:end])
+                slicer = _LiveRowRangeSlicer(physical_row_count, (
+                    row_id - first_row_id for r in deleted for row_id in range(r.from_, r.to + 1)))
+            else:
+                slicer = self._live_row_slicer(physical_row_count, deletion_file)
             if slicer is None:
                 continue
 

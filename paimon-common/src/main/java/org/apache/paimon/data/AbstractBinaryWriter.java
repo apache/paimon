@@ -25,6 +25,7 @@ import org.apache.paimon.data.serializer.InternalVectorSerializer;
 import org.apache.paimon.data.variant.Variant;
 import org.apache.paimon.memory.MemorySegment;
 import org.apache.paimon.memory.MemorySegmentUtils;
+import org.apache.paimon.types.DecimalType;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -136,12 +137,11 @@ abstract class AbstractBinaryWriter implements BinaryWriter {
             assert value != null;
             writeLong(pos, value.toUnscaledLong());
         } else {
-            // grow the global buffer before writing data.
-            ensureCapacity(16);
-
-            // zero-out the bytes
-            segment.putLong(cursor, 0L);
-            segment.putLong(cursor + 8, 0L);
+            int size = DecimalType.storageSize(precision);
+            ensureCapacity(size);
+            for (int i = 0; i < size; i += Long.BYTES) {
+                segment.putLong(cursor + i, 0L);
+            }
 
             // Make sure Decimal object has the same scale as DecimalType.
             // Note that we may pass in null Decimal object to set null for it.
@@ -151,7 +151,7 @@ abstract class AbstractBinaryWriter implements BinaryWriter {
                 setOffsetAndSize(pos, cursor, 0);
             } else {
                 final byte[] bytes = value.toUnscaledBytes();
-                assert bytes.length <= 16;
+                assert bytes.length <= size;
 
                 // Write the bytes to the variable length portion.
                 segment.put(cursor, bytes, 0, bytes.length);
@@ -159,7 +159,7 @@ abstract class AbstractBinaryWriter implements BinaryWriter {
             }
 
             // move the cursor forward.
-            cursor += 16;
+            cursor += size;
         }
     }
 

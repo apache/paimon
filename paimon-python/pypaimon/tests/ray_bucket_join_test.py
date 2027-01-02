@@ -37,6 +37,33 @@ from pypaimon.ray import bucket_join
 bjmod = importlib.import_module("pypaimon.ray.bucket_join")
 
 
+@mock.patch("pypaimon_rust.Plan.splits",
+            side_effect=AssertionError("materialized bucket splits"))
+def test_projected_bucket_join_requires_unrestricted_layout(_convert, rest_catalog):
+    from pypaimon.catalog.catalog_exception import TableNoPermissionException
+    from pypaimon.tests.write import authorized_update_test as auth
+
+    catalog, server = rest_catalog
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(
+        auth._SCHEMA, primary_keys=['id'], options={'query-auth.enabled': 'true', 'bucket': '2'}), False)
+    table = catalog.get_table('default.t')
+    auth._append(table, auth._ROWS)
+
+    def plan(columns):
+        builder = table.new_read_builder().with_projection(columns)
+        return builder, builder.new_scan().group_by_bucket()
+
+    for columns in (['id'], auth._SCHEMA.names):
+        builder, buckets = plan(columns)
+        rows = pa.concat_tables([builder.new_read().to_arrow(part) for part in buckets.values()])
+        assert rows.column_names == columns
+        assert sorted(rows['id'].to_pylist()) == [1, 2, 3]
+    for policy in ('filter', 'mask'):
+        with auth._restricted(server, table, policy), pytest.raises(
+                (TableNoPermissionException, NotImplementedError, PermissionError)):
+            plan(['id'])
+
+
 class RayBucketJoinTest(unittest.TestCase):
     """Bucket-aligned join between two HASH_FIXED tables must equal a global join,
     with each bucket joined only against the same bucket (no cross-bucket shuffle)."""
@@ -162,9 +189,9 @@ class RayBucketJoinTest(unittest.TestCase):
             "default.disp_in", ins, "url",
             pa.Table.from_pydict({"url": [f"u{i}" for i in range(100)]}, schema=ins))
         lbb, _ = bjmod._plan_splits_by_bucket(
-            "default.disp_in", self.catalog_options, ["url"], self.NUM_BUCKETS)
+            self.catalog.get_table("default.disp_in"), ["url"], self.NUM_BUCKETS)
         rbb, _ = bjmod._plan_splits_by_bucket(
-            "default.disp_loc", self.catalog_options, ["url", "row_id"], self.NUM_BUCKETS)
+            self.catalog.get_table("default.disp_loc"), ["url", "row_id"], self.NUM_BUCKETS)
         shared = set(lbb) & set(rbb)
         self.assertGreater(len(shared), 1)  # genuinely spread across buckets
 
@@ -306,19 +333,20 @@ class RayBucketJoinTest(unittest.TestCase):
             bucket_join("default.ty_str", "default.ty_int", self.catalog_options, on="k")
 
     def test_rejects_rescaled_mixed_buckets(self):
-        # Files left under an old bucket count (rescale not yet rewritten) would carry a
-        # different total_buckets; the same bucket id must not be treated as co-located.
-        import types
-        from pypaimon.read.file_scanner import FileScanner
-        sch = pa.schema([("url", pa.string())])
-        self._bucketed_table("default.rs_a", sch, "url",
-                             pa.Table.from_pydict({"url": ["u0", "u1"]}, schema=sch))
-        self._bucketed_table("default.rs_b", sch, "url",
-                             pa.Table.from_pydict({"url": ["u0"]}, schema=sch))
-        stale = [types.SimpleNamespace(total_buckets=4)]  # a file from a 4-bucket era
-        with mock.patch.object(FileScanner, "plan_files", return_value=stale):
-            with self.assertRaises(ValueError):
-                bucket_join("default.rs_a", "default.rs_b", self.catalog_options, on="url")
+        from pypaimon.schema.schema_change import SchemaChange
+
+        schema = pa.schema([("url", pa.string())])
+        name = "default.rs_a"
+        self._bucketed_table(name, schema, "url",
+                             pa.Table.from_pydict({"url": ["u0", "u1"]}, schema=schema), primary_keys=["url"])
+        new_count = self.NUM_BUCKETS * 2
+        self.catalog.alter_table(name, [SchemaChange.set_option("bucket", str(new_count))], False)
+        # A normal read can still use the old files while a rescale is in progress.
+        table = self.catalog.get_table(name)
+        self.assertTrue(table.new_read_builder().new_scan().plan().splits())
+        for expected in (self.NUM_BUCKETS, new_count):
+            with self.subTest(expected=expected), self.assertRaisesRegex(ValueError, "rescale in progress"):
+                bjmod._plan_splits_by_bucket(table, None, expected)
 
     def test_rejects_partitioned_table(self):
         # Bucket ids are per-partition, so bucket-only grouping would join across

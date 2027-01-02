@@ -60,12 +60,8 @@ To use partial updates / data evolution, enable both options when creating the t
 
 You can use `update_by_arrow_with_row_id` to update columns in data evolution tables.
 
-The input data should include the `_ROW_ID` column. The update operation will automatically sort and match each `_ROW_ID`
-to its corresponding `first_row_id`, then group rows with the same `first_row_id` and write them to a separate file.
-
-**Requirements for `_ROW_ID` updates**
-
-- **Update columns only**: include `_ROW_ID` plus the columns you want to update (partial schema is OK).
+Include `_ROW_ID` and the columns you want to update. Other columns keep
+their existing values.
 
 ```python
 import pyarrow as pa
@@ -115,6 +111,19 @@ table_commit.close()
 #   'f0': [5, 6],
 #   'f1': [-1001, 1002]
 ```
+
+Alternatively, pass the column names to `update_columns()`. The following
+two lines replace the call to `update_by_arrow_with_row_id(data2)` above.
+
+```python
+updater = write_builder.new_update().new_update_by_row_id()
+cmts = updater.update_columns(data2, ["f0"])
+```
+
+For [stream updates](#stream-mode), use `table.new_stream_write_builder()`
+and pass the same identifier to
+`new_update().new_update_by_row_id(commit_identifier)` and
+`commit.commit(messages, commit_identifier)`.
 
 ## Update Columns By Predicate
 
@@ -181,10 +190,8 @@ addition to the [Prerequisites](#prerequisites):
 
 - **`deletion-vectors.enabled`**: `true`
 
-Deletes are written as deletion-vector index updates. If the predicate only
-references partition columns, PyPaimon uses a partition overwrite/drop path
-instead of scanning `_ROW_ID` values; that partition-only fast path does not
-require deletion vectors.
+If the predicate references only partition columns, you can delete entire
+partitions without enabling deletion vectors.
 
 ```python
 import pyarrow as pa
@@ -237,11 +244,11 @@ If you already have `_ROW_ID` values, use `delete_by_row_id` to write deletion
 vectors directly. This follow-up deletes the first row from the fresh table
 above; use row IDs obtained from your target table in an existing dataset.
 
-The same method accepts an integer PyArrow `Array` or `ChunkedArray`, so a
+Pass an iterable of integers. Strings, floats and booleans are rejected without
+conversion. The same method accepts an integer PyArrow `Array` or `ChunkedArray`, so a
 projected `_ROW_ID` column can be submitted without converting it to a Python
 list. NULL IDs and unsigned values outside the signed 64-bit range are rejected;
-duplicate IDs delete the row once. Native execution retains Arrow buffers and
-chunk boundaries through the Rust binding.
+duplicate IDs delete the row once.
 
 ```python
 write_builder = table.new_batch_write_builder()
@@ -263,6 +270,10 @@ pb = table.new_read_builder().new_predicate_builder()
 rb = table.new_read_builder().with_filter(pb.equal('_ROW_ID', 0))
 result = rb.new_read().to_arrow(rb.new_scan().plan().splits())
 ```
+
+To select an inclusive range of row IDs, use
+`rb.new_scan().with_row_ranges([(10, 20)]).plan()`. An empty list selects no rows.
+For contiguous ranges, see [Parquet page-index reads](./reading#parquet-page-index-reads).
 
 ## Upsert By Key
 
@@ -424,9 +435,13 @@ The API mapping is:
 | `update.update_by_predicate(predicate, assignments, read_columns=...)` | `update.update_by_predicate(predicate, assignments, commit_identifier, read_columns=...)` |
 | `update.delete_by_predicate(predicate)` | `update.delete_by_predicate(predicate, commit_identifier)` |
 | `update.delete_by_row_id(row_ids)` | `update.delete_by_row_id(row_ids, commit_identifier)` |
-| `update.upsert_by_arrow_with_key(table, keys)` | `update.upsert_by_arrow_with_key(table, keys, commit_identifier)` |
+| `update.upsert_by_key(table, keys)` | `update.upsert_by_key(table, keys, commit_identifier)` |
 | `update.merge_into(source, on=..., when_matched=..., when_not_matched=...)` | `update.merge_into(source, on=..., when_matched=..., when_not_matched=..., commit_identifier=...)` |
 | `commit.commit(messages)` | `commit.commit(messages, commit_identifier)` |
+
+For backward compatibility, `upsert_by_arrow_with_key(table, keys)` remains
+available in batch mode and `upsert_by_arrow_with_key(table, keys, commit_identifier)`
+remains available in stream mode. Both delegate to [`upsert_by_key`](./merge-into#upsert-by-key).
 
 For shard updates, create the updater from `StreamTableUpdate` in the same way
 as batch mode. `new_shard_updator(...)`, `arrow_reader()`,

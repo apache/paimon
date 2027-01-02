@@ -230,8 +230,9 @@ public class ReadBuilderImpl implements ReadBuilder {
                         + "Please choose one method to specify the data subset.");
         if (shardIndexOfThisSubtask != null) {
             if (scan instanceof DataTableScan) {
-                return ((DataTableScan) scan)
-                        .withShard(shardIndexOfThisSubtask, shardNumberOfParallelSubtasks);
+                scan =
+                        ((DataTableScan) scan)
+                                .withShard(shardIndexOfThisSubtask, shardNumberOfParallelSubtasks);
             } else {
                 throw new UnsupportedOperationException(
                         "Unsupported table scan type for shard configuring, the scan is: " + scan);

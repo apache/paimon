@@ -78,6 +78,10 @@ The `--where` option supports SQL-like filter expressions:
 | `BETWEEN ... AND ...` | `age BETWEEN 20 AND 30` |
 | `LIKE` | `name LIKE 'A%'` |
 
+An unquoted `NULL` is case-insensitive and represents a null value. Use `name IS NULL` to find
+missing names and `name = 'NULL'` to match the text `NULL`. The filter `name IN ('Alice', NULL)`
+matches only Alice, and `name NOT IN ('Alice', NULL)` matches no rows.
+
 Multiple conditions can be combined with `AND` and `OR` (AND has higher precedence). Parentheses are supported for grouping:
 
 ```shell
@@ -104,6 +108,7 @@ paimon table read mydb.users -w "email IS NOT NULL"
 ```
 
 Literal values are automatically cast to the appropriate Python type based on the table schema (e.g., `INT` fields cast to `int`, `DOUBLE` to `float`).
+For a `TIMESTAMP` column, use a date alone for midnight or a date and time such as `created_at >= '2024-01-01T12:30:00.123456'`, with a space or `T` separator, up to six fractional digits, and no time zone offset.
 
 Output:
 ```
@@ -114,6 +119,47 @@ Output:
   4   David   28  Shenzhen
   5     Eve   32  Hangzhou
 ```
+
+### Reading typed values as JSON
+
+Use `--format json` to get an array of row objects. A query with no matching
+rows returns `[]`. A null column value appears as JSON `null`.
+
+For example, suppose snapshot 1 of `test_db.orders_json` contains one order
+with a `BIGINT` ID, a `DATE` and a `DECIMAL(20, 2)` amount.
+
+```shell
+paimon table read test_db.orders_json --snapshot-id 1 --format json
+```
+
+```json
+[{"id": 9007199254740993, "ordered_on": "2024-01-02", "amount": "1234567890123456.70"}]
+```
+
+The CLI emits the ID as an integer. Use a JSON parser that preserves large
+integers, since converting this ID to a double rounds it to `9007199254740992`.
+Dates use ISO 8601 strings. Decimal values are strings so the reader can
+recover the exact amount, including the trailing zero.
+
+```python
+import json
+import sys
+from decimal import Decimal
+
+for order in json.load(sys.stdin):
+    if order["amount"] is not None:
+        print(order["id"], Decimal(order["amount"]))
+```
+
+Save the script as `orders.py` and pipe the command output to it:
+
+```shell
+paimon table read test_db.orders_json --snapshot-id 1 --format json | python orders.py
+```
+
+Binary values use an object such as `{"encoding":"base64","data":"AQI="}`.
+Non-finite floating-point values use the strings `"NaN"`, `"Infinity"` and
+`"-Infinity"`.
 
 ## Table Explain
 
@@ -356,6 +402,7 @@ without opening manifest or data files or modifying the table.
 
 List the manifests referenced by the latest or a specific retained snapshot. By default, the
 command includes base, delta, and changelog manifest lists, in that order.
+Tables with `query-auth.enabled=true` reject this command because it exposes raw partition statistics.
 
 ```shell
 paimon table list-manifests mydb.orders
@@ -407,7 +454,8 @@ paimon table manifest mydb.orders --file manifest-example --format table
 
 Output contains `table`, `manifest_file`, `manifest_path`, and `entries`. Table output displays
 the complete `entries` array as JSON in a single field. Historical manifests can be inspected
-while their files remain available.
+while their files remain available. Tables with `query-auth.enabled=true` reject this command
+because it exposes raw file statistics.
 
 Output:
 ```json
@@ -520,6 +568,35 @@ snapshot_id partition bucket index_type                                         
           2        {}      0      btree btree-global-index-942da0ae-7145-41a9-842a-f5744d81b2fd.index       120         3         -               0             2              0               id
 ```
 
+## Table List File Indexes
+
+List the column indexes of live data files in the latest or a specific retained snapshot.
+Each row represents one index type for one column in one data file.
+
+```shell
+paimon table list-file-indexes mydb.orders
+paimon table list-file-indexes mydb.orders --snapshot-id 1 --format json
+paimon table list-file-indexes mydb.orders --snapshot-id 1 --limit 20
+```
+
+**Options:**
+
+- `--snapshot-id`: Positive snapshot ID. Omit it to use the latest snapshot.
+- `--limit, -l`: Positive maximum number of file index rows to display. Omit it to show all.
+- `--format, -f`: Output format: `table` (default) or `json`.
+
+JSON output contains `table`, `snapshot_id`, and an `indexes` array.
+For `EMBEDDED` indexes, `index_file_path` is null. For `FILE` indexes, it points to the separate
+index file. Multiple rows can share a container, so count `index_container_size_in_bytes` only
+once per container.
+
+Output:
+```text
+snapshot_id partition bucket                                                                                       file_path file_size_in_bytes record_count schema_id column_name   index_type storage_type index_file_path index_size_in_bytes index_container_size_in_bytes is_empty
+          1     {a/b}      0 /warehouse/mydb.db/orders/pt=a%2Fb/bucket-0/data-464db89a-0c96-4599-b4ad-bdea7e87d38a-0.parquet                525            2         0          id bloom-filter     EMBEDDED               -              599071                        599215    False
+          1     {a/b}      0 /warehouse/mydb.db/orders/pt=a%2Fb/bucket-0/data-464db89a-0c96-4599-b4ad-bdea7e87d38a-0.parquet                525            2         0          id       bitmap     EMBEDDED               -                  54                        599215    False
+```
+
 ## Table List File Key Ranges
 
 List the recorded key bounds and first row ID of each live data file in the latest or a specific
@@ -546,6 +623,33 @@ snapshot_id partition bucket                                                    
           2        {}      0 /warehouse/mydb.db/orders/bucket-0/data-dae2b679-f133-4b02-b54d-8affc2e18a4c-0.parquet     parquet         0     0            3               1128       -       -            0
 ```
 
+## Table List Row Ranges
+
+List the row ID ranges that can be rewritten independently in a Data Evolution table.
+The command reads the [`$row_ranges` system table](./system-tables#row_ranges) without
+scanning data file contents.
+
+```shell
+paimon table list-row-ranges default.samples
+paimon table list-row-ranges default.samples --snapshot-id 3 --format json
+paimon table list-row-ranges default.samples --limit 20
+```
+
+**Options:**
+
+- `--snapshot-id`: Positive snapshot ID. Omit it to use the latest snapshot.
+- `--limit, -l`: Positive maximum number of row ID ranges to display. Omit it to show all.
+- `--format, -f`: Output format: `table` (default) or `json`.
+
+JSON output contains `table`, `snapshot_id`, and a `row_ranges` array.
+Tables with `query-auth.enabled=true` do not support this command.
+
+```text
+snapshot_id partition start_row_id end_row_id file_count file_size_in_bytes
+          3        {}            0          1          2               1335
+          3        {}            2          3          1                822
+```
+
 ## Table List Partitions
 
 List partitions of a Paimon table. Supports optional pattern filtering to match specific partitions.
@@ -556,7 +660,7 @@ paimon table list-partitions mydb.orders
 
 **Options:**
 
-- `--pattern, -p`: Partition name pattern to filter partitions
+- `--pattern, -p` filters partition names in REST catalogs. Filesystem catalogs return all partitions and reject this option.
 - `--format, -f`: Output format: `table` (default) or `json`
 
 **Examples:**
@@ -565,7 +669,7 @@ paimon table list-partitions mydb.orders
 # List all partitions
 paimon table list-partitions mydb.orders
 
-# List partitions matching a pattern
+# List partitions matching a pattern in a REST catalog
 paimon table list-partitions mydb.orders --pattern "dt=2024*"
 
 # Output as JSON (for programmatic use)
@@ -620,13 +724,6 @@ Output:
   4  Data lake platforms like Paimon handle large-...
 ```
 
-**Note:** The table must have a full-text index built on the target column. PyPaimon uses
-the tokenizer settings stored in the index metadata and requires the full-text extra for
-full-text reads:
-
-```shell
-pip install 'pypaimon[full-text]'
-```
-
-See
-[Global Index](../multimodal-table/global-index) for how to create full-text indexes.
+Create a [full-text index](../multimodal-table/global-index/full-text) on
+the target column before searching. PyPaimon uses the tokenizer settings
+stored in the index.

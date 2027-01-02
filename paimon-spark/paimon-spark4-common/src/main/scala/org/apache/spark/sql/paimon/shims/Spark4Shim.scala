@@ -34,7 +34,7 @@ import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{SparkSession, SparkSessionExtensions}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.analysis.CTESubstitution
+import org.apache.spark.sql.catalyst.analysis.{CTESubstitution, NoSuchTableException}
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, Literal, MetadataAttribute}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.parser.ParserInterface
@@ -237,6 +237,14 @@ class Spark4Shim extends SparkShim {
   }
 
   private def invalidateCache(tableCatalog: TableCatalog, ident: Identifier): Unit = {
+    val spark = SparkSession.active
+    try {
+      val table = tableCatalog.loadTable(ident)
+      val v2Relation = DataSourceV2Relation.create(table, Some(tableCatalog), Some(ident))
+      classicApi.uncacheQuery(spark, v2Relation, cascade = true)
+    } catch {
+      case _: NoSuchTableException =>
+    }
     tableCatalog.invalidateTable(ident)
   }
 

@@ -44,6 +44,7 @@ import java.math.BigDecimal;
 import java.util.Arrays;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for statistics and size estimates of {@link VortexRecordsWriter}. */
 class VortexWriterStatsTest {
@@ -147,6 +148,29 @@ class VortexWriterStatsTest {
         assertThat(stats.min()).isNull();
         assertThat(stats.max()).isNull();
         assertThat(stats.nullCount()).isEqualTo(0L);
+    }
+
+    @Test
+    void testFailedWriteAbortsInsteadOfFinishingOnClose() throws Exception {
+        RowType rowType = RowType.builder().field("id", DataTypes.INT()).build();
+        Path file = new Path(new Path(tempDir.toUri()), "aborted.vortex");
+        int batchSize = 8192;
+        FormatWriter writer =
+                ((SupportsDirectWrite) format(batchSize).createWriterFactory(rowType))
+                        .create(LocalFileIO.create(), file, "");
+        try {
+            // Submit a full batch to the native writer before the next row fails.
+            for (int i = 0; i <= batchSize; i++) {
+                writer.addElement(GenericRow.of(i));
+            }
+            assertThatThrownBy(() -> writer.addElement(GenericRow.of("invalid")))
+                    .isInstanceOf(ClassCastException.class);
+            assertThatThrownBy(() -> writer.addElement(GenericRow.of(4)))
+                    .isInstanceOf(IllegalStateException.class);
+        } finally {
+            writer.close();
+        }
+        assertThat(writer.writerMetadata()).isNull();
     }
 
     @Test

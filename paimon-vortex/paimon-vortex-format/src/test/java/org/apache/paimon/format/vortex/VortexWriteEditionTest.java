@@ -75,6 +75,17 @@ class VortexWriteEditionTest {
     }
 
     @Test
+    void testCompactEncodings() throws Exception {
+        Options compact = new Options();
+        compact.set(VortexFileFormat.COMPACT_ENCODINGS, true);
+        Path normalFile = write("normal.vortex", new Options());
+        Path compactFile = write("compact.vortex", compact);
+
+        assertThat(fileIO.getFileSize(compactFile)).isLessThan(fileIO.getFileSize(normalFile));
+        assertThat(readAll(compactFile)).isEqualTo(ROWS);
+    }
+
+    @Test
     void testUnknownEditionIsRejected() {
         Options options = new Options();
         options.set(VortexFileFormat.WRITE_EDITION, "core1999.01.0");
@@ -106,7 +117,7 @@ class VortexWriteEditionTest {
 
         long next = 0;
         try (FileRecordReader<InternalRow> reader =
-                format.createReaderFactory(ROW_TYPE, ROW_TYPE, null)
+                format.createReaderFactory(() -> ROW_TYPE, ROW_TYPE, null)
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, file, fileIO.getFileSize(file), null, null))) {

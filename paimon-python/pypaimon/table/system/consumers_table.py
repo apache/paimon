@@ -19,16 +19,7 @@
 
 from typing import List
 
-import pyarrow
-
-from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.table.system.system_table import SystemTable
-
-
-TABLE_TYPE = RowType(False, [
-    DataField(0, "consumer_id", AtomicType("STRING", nullable=False)),
-    DataField(1, "next_snapshot_id", AtomicType("BIGINT", nullable=False)),
-])
 
 
 class ConsumersTable(SystemTable):
@@ -42,22 +33,5 @@ class ConsumersTable(SystemTable):
     def system_table_name(self) -> str:
         return "consumers"
 
-    def row_type(self) -> RowType:
-        return TABLE_TYPE
-
-    def primary_keys(self) -> List[str]:
+    def _primary_keys(self) -> List[str]:
         return ["consumer_id"]
-
-    def _build_arrow_table(self) -> pyarrow.Table:
-        # consumers() maps consumer_id -> next_snapshot; sort by id so the
-        # output is deterministic. Build with explicit column types so an
-        # empty table still carries the declared (string, int64) schema
-        # rather than pyarrow's null-type inference.
-        consumers = self.base_table.consumer_manager().consumers()
-        consumer_ids = sorted(consumers.keys())
-        next_snapshot_ids = [consumers[cid] for cid in consumer_ids]
-        return pyarrow.table({
-            "consumer_id": pyarrow.array(consumer_ids, type=pyarrow.string()),
-            "next_snapshot_id": pyarrow.array(
-                next_snapshot_ids, type=pyarrow.int64()),
-        })

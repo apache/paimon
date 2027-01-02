@@ -17,6 +17,7 @@
 
 """High-level APIs for mutable multimodal Paimon tables."""
 
+from pypaimon.multimodal.audio import AudioBlobReader, AudioInfo
 from pypaimon.multimodal.blob_store import (
     BlobObject,
     BlobStore,
@@ -33,6 +34,7 @@ from pypaimon.multimodal.hdf5 import (
 from pypaimon.multimodal.lerobot.dataset import (
     PaimonDatasetReader,
     PaimonLeRobotDataset,
+    PaimonMultiLeRobotDataset,
 )
 from pypaimon.multimodal.rosbag import (
     RosbagLoadResult,
@@ -53,6 +55,7 @@ from pypaimon.multimodal.temporal import (
     join_window,
 )
 from pypaimon.multimodal.video import VideoFrameCollator, VideoMetadataCache
+from pypaimon.multimodal.video_clip import VideoClip, VideoClipDescriptor, VideoClipError, VideoStore
 from pypaimon.table.row.blob import Blob, BlobDescriptor, VideoFrameDescriptor
 from pypaimon.table.data_evolution_merge_into import (
     lit,
@@ -61,6 +64,8 @@ from pypaimon.table.data_evolution_merge_into import (
 )
 
 __all__ = [
+    "AudioBlobReader",
+    "AudioInfo",
     "Blob",
     "BlobDescriptor",
     "BlobObject",
@@ -75,6 +80,7 @@ __all__ = [
     "ObjectInfo",
     "PaimonDatasetReader",
     "PaimonLeRobotDataset",
+    "PaimonMultiLeRobotDataset",
     "PutObjectResult",
     "RosbagLoadResult",
     "RosbagSource",
@@ -82,9 +88,13 @@ __all__ = [
     "TextRoute",
     "TemporalAlignment",
     "VectorRoute",
+    "VideoClip",
+    "VideoClipDescriptor",
+    "VideoClipError",
     "VideoFrameCollator",
-    "VideoMetadataCache",
     "VideoFrameDescriptor",
+    "VideoMetadataCache",
+    "VideoStore",
     "connect",
     "interpolate",
     "join_asof",

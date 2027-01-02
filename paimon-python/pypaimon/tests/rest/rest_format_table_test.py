@@ -23,7 +23,9 @@ from parameterized import parameterized
 
 from pypaimon import Schema
 from pypaimon.catalog.catalog_exception import TableNotExistException
-from pypaimon.table.format import FormatTable
+from pypaimon.execution.python.table.format.format_table import FormatTable
+from pypaimon.table.source.split import is_native_split
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 
@@ -54,7 +56,7 @@ class RESTFormatTableTest(RESTBaseTest):
             pass
         self.rest_catalog.create_table(table_name, schema, False)
         table = self.rest_catalog.get_table(table_name)
-        self.assertIsInstance(table, FormatTable)
+        self.assertTableType(table, FormatTable)
         self.assertEqual(table.format().value, file_format)
         opts = table.options()
         self.assertIsInstance(opts, dict)
@@ -74,7 +76,10 @@ class RESTFormatTableTest(RESTBaseTest):
         table_commit.close()
 
         read_builder = table.new_read_builder()
-        splits = read_builder.new_scan().plan().splits()
+        scan = read_builder.new_scan()
+        splits = scan.plan().splits()
+        if isinstance(table, FormatTable):
+            self.assertEqual(scan.plan(all_files=True).splits(), splits)
         table_read = read_builder.new_read()
         actual = table_read.to_pandas(splits).sort_values(by="b").reset_index(drop=True)
         expected = pa.Table.from_pydict(
@@ -113,14 +118,15 @@ class RESTFormatTableTest(RESTBaseTest):
         splits = read_builder.new_scan().plan().splits()
         self.assertEqual(3, len(splits))
         splits_by_name = {
-            split.data_path().rsplit("/", 1)[-1]: split
+            (split.files()[0].path if is_native_split(split) else split.data_path()).rsplit("/", 1)[-1]: split
             for split in splits
         }
         row_counts = [
             read_builder.new_read().to_arrow([
                 splits_by_name[path.rsplit("/", 1)[-1]]
             ]).num_rows
-            for path in commit_messages[0].written_paths
+            for path in ([message.target_path() for message in commit_messages] if is_native_split(splits[0])
+                         else commit_messages[0].written_paths)
         ]
         self.assertEqual([2, 2, 1], row_counts)
 
@@ -171,7 +177,7 @@ class RESTFormatTableTest(RESTBaseTest):
             pass
         self.rest_catalog.create_table(table_name, schema, False)
         table = self.rest_catalog.get_table(table_name)
-        self.assertIsInstance(table, FormatTable)
+        self.assertTableType(table, FormatTable)
         self.assertEqual(table.format().value, "text")
         opts = table.options()
         self.assertIsInstance(opts, dict)
@@ -241,7 +247,7 @@ class RESTFormatTableTest(RESTBaseTest):
             pass
         self.rest_catalog.create_table(table_name, schema, False)
         table = self.rest_catalog.get_table(table_name)
-        self.assertIsInstance(table, FormatTable)
+        self.assertTableType(table, FormatTable)
         self.assertEqual(table.format().value, "text")
 
         write_builder = table.new_batch_write_builder()
@@ -320,8 +326,9 @@ class RESTFormatTableTest(RESTBaseTest):
         tw.close()
         tc.close()
 
-        tw = table.new_batch_write_builder().overwrite({"c": 1}).new_write()
-        tc = table.new_batch_write_builder().overwrite({"c": 1}).new_commit()
+        overwrite = table.new_batch_write_builder().overwrite({"c": 1})
+        tw = overwrite.new_write()
+        tc = overwrite.new_commit()
         tw.write_pandas(pd.DataFrame({"a": [12, 12], "b": [100, 200], "c": [1, 1]}))
         tc.commit(tw.prepare_commit())
         tw.close()
@@ -361,8 +368,9 @@ class RESTFormatTableTest(RESTBaseTest):
         tw.close()
         tc.close()
 
-        tw = table.new_batch_write_builder().overwrite({"c": 1}).new_write()
-        tc = table.new_batch_write_builder().overwrite({"c": 1}).new_commit()
+        overwrite = table.new_batch_write_builder().overwrite({"c": 1})
+        tw = overwrite.new_write()
+        tc = overwrite.new_commit()
         tw.write_pandas(pd.DataFrame({"a": [12, 12], "b": [100, 200], "c": [1, 1]}))
         tc.commit(tw.prepare_commit())
         tw.close()
@@ -434,7 +442,7 @@ class RESTFormatTableTest(RESTBaseTest):
         self.rest_catalog.drop_table(table_name, True)
         self.rest_catalog.create_table(table_name, schema, False)
         table = self.rest_catalog.get_table(table_name)
-        self.assertIsInstance(table, FormatTable)
+        self.assertTableType(table, FormatTable)
 
         wb = table.new_batch_write_builder()
         tw = wb.new_write()
@@ -674,10 +682,10 @@ class RESTFormatTableTest(RESTBaseTest):
         self.rest_catalog.create_table(table_name, schema, False)
         self.assertIn(f"format_table_catalog_{file_format}", self.rest_catalog.list_tables("default"))
         table = self.rest_catalog.get_table(table_name)
-        self.assertIsInstance(table, FormatTable)
+        self.assertTableType(table, FormatTable)
 
         self.rest_catalog.drop_table(table_name, False)
-        with self.assertRaises(TableNotExistException):
+        with raises_catalog_error(self.rest_catalog, TableNotExistException, 404):
             self.rest_catalog.get_table(table_name)
 
 

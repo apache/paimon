@@ -21,22 +21,19 @@ from dataclasses import dataclass
 from typing import Optional, Tuple
 
 import pyarrow as pa
-import pyarrow.compute as pc
 
+from pypaimon.snapshot import time_travel_util
+from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.multimodal.table import (
     _cast_merge_on_columns, _normalize_merge_on, _target_schema,
     _to_arrow_table, _validate_merge_on, _validate_row_id_update_schema,
 )
-from pypaimon.schema.arrow_schema import normalize_arrow_write_nullability
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.snapshot.time_travel_util import SCAN_KEYS
 from pypaimon.table.data_evolution_merge_into import WhenMatched, source_col
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.utils.range import Range
-from pypaimon.write.row_input import normalize_row_ids
-from pypaimon.write.update_validation import _authorize_update
 
 
 @dataclass(frozen=True)
@@ -69,7 +66,7 @@ class ColumnUpdateError(RuntimeError):
     def __init__(self, operation):
         self.phase = operation.phase
         self.schema_changed = operation.schema_changed
-        self.schema_id = operation.raw.table_schema.id
+        self.schema_id = operation.raw.schema().id
         self.source_snapshot_id = operation.source_snapshot_id
         self.commit_outcome = operation.commit_outcome
         super().__init__(
@@ -80,23 +77,33 @@ class ColumnUpdateError(RuntimeError):
 
 
 def _validate_update(table):
-    selectors = SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS + [
-        CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(),
-        CoreOptions.SCAN_CREATION_TIME_MILLIS.key(),
-    ]
-    if (hasattr(table, "_read_snapshot")
-            or any(table.table_schema.options.get(key) is not None for key in selectors)
-            or table.table_schema.options.get("scan.mode", "default")
+    selectors = SCAN_KEYS + time_travel_util.INCREMENTAL_SCAN_KEYS
+    options = table.options()
+    if (table.is_snapshot_pinned()
+            or any(options.get(key) is not None for key in selectors)
+            or options.get("scan.mode", "default")
             not in ("default", "latest", "latest-full")):
         raise ValueError("Column updates require a current full-table view.")
-    _authorize_update(table)
+    table._write.check_update_access(table)
+
+
+class _InvalidRowId(ValueError):
+    """Malformed input, before any column update is staged."""
+
+
+def _validate_row_ids(row_ids):
+    import pyarrow.compute as pc
+    if len(pc.unique(row_ids)) != len(row_ids):
+        raise _InvalidRowId("Input data contains duplicate _ROW_ID values.")
+    if pc.min(row_ids).as_py() < 0:
+        raise _InvalidRowId("_ROW_ID values must be non-negative.")
 
 
 class _ColumnUpdate:
     def __init__(self, owner, raw):
         self.owner = owner
         self.raw = raw
-        self.snapshot = raw.snapshot_manager().get_latest_snapshot()
+        self.snapshot = raw.latest_snapshot()
         self.source_snapshot_id = None if self.snapshot is None else self.snapshot.id
         self.added_columns = ()
         self.schema_changed = False
@@ -115,6 +122,8 @@ class _ColumnUpdate:
                 if error is None:
                     self.phase = "close"
                     error = close_error
+        if isinstance(error, _InvalidRowId):
+            return False
         if error is not None and isinstance(error, Exception):
             raise ColumnUpdateError(self) from error
         return False
@@ -122,6 +131,13 @@ class _ColumnUpdate:
     def keep(self, resource):
         self.resources.append(resource)
         return resource
+
+    def write_columns(self, table, source, columns):
+        self.phase = "write"
+        builder = table.new_batch_write_builder()
+        commit = self.keep(builder.new_commit())
+        messages = builder.new_update().with_update_type(columns).update_by_arrow_with_row_id(source)
+        return commit, messages
 
     def add_schema(self, fields):
         if not fields:
@@ -137,7 +153,7 @@ class _ColumnUpdate:
         # Ordinary calls keep the caller's existing handle, like add/update/merge.
         raw = self.owner.catalog.get_table(self.owner.identifier).copy_without_time_travel(
             getattr(self.raw, "_applied_dynamic_options", {}))
-        _authorize_update(raw)
+        raw._write.check_update_access(raw)
         self.raw = self.owner.raw_table = self.owner.table = raw
         self.added_columns = tuple(field.name for field in fields)
 
@@ -148,10 +164,10 @@ class _ColumnUpdate:
             commit.commit(messages)
             self.commit_outcome = "committed"
         self.phase = "result"
-        snapshot = self.raw.snapshot_manager().get_latest_snapshot()
+        snapshot = self.raw.latest_snapshot()
         return ColumnUpdateResult(
             self.source_snapshot_id, None if snapshot is None else snapshot.id,
-            self.raw.table_schema.id, updated_rows, self.added_columns)
+            self.raw.schema().id, updated_rows, self.added_columns)
 
 
 def _validate_names(names, label):
@@ -184,7 +200,7 @@ def _validate_inputs(raw, inputs, fn):
     return inputs
 
 
-def _normalize_output(data, schema):
+def _normalize_output(data, schema, normalize_column):
     if not isinstance(data, (pa.Table, pa.RecordBatch)):
         raise ValueError("Column function must return a pyarrow.Table or RecordBatch.")
     if (len(data.schema.names) != len(schema.names)
@@ -197,10 +213,10 @@ def _normalize_output(data, schema):
             source_type = _canonical_field(pa.field(field.name, array.type)).type
             # Same-type casts can reject child NULLs hidden by a NULL parent.
             if array.type != source_type:
-                array = array.cast(source_type)
+                array = cast_arrow(array, source_type)
             # Read schemas relax nested nullability; restore it before comparing types.
-            source = pa.Table.from_arrays([array], names=[field.name])
-            array = normalize_arrow_write_nullability(source, pa.schema([field]))[field.name]
+            if array.type != field.type:
+                array = normalize_column(array, field)
             if array.type != field.type:
                 raise ValueError("Incompatible type for column %s: %s != %s"
                                  % (field.name, array.type, field.type))
@@ -228,7 +244,7 @@ def merge_columns(owner, data, *, on):
     fields = [target_schema.field(name) if name in target_schema.names
               else _canonical_field(data.schema.field(name)).with_nullable(True)
               for name in output_names]
-    output = _normalize_output(data.select(output_names), pa.schema(fields))
+    output = _normalize_output(data.select(output_names), pa.schema(fields), raw._write.normalize_column)
     source = data
     for field, column in zip(output.schema, output.columns):
         source = source.set_column(source.schema.get_field_index(field.name), field, column)
@@ -237,7 +253,7 @@ def merge_columns(owner, data, *, on):
         if source.num_rows == 0:
             return operation.finish(None)
         operation.phase = "write"
-        builder = operation.raw._copy_with_snapshot(operation.snapshot).new_batch_write_builder()
+        builder = operation.raw.copy_with_snapshot(operation.snapshot).new_batch_write_builder()
         commit = operation.keep(builder.new_commit())
         messages = builder.new_update().merge_into(
             source, on=dict(zip(target_keys, source_keys)),
@@ -250,7 +266,7 @@ def update_columns_by_row_id(owner, data, *, columns):
         raise ValueError("data must be a pyarrow.Table.")
     raw = owner.raw_table
     _validate_update(raw)
-    if not raw.options.data_evolution_enabled() or not raw.options.row_tracking_enabled():
+    if not raw.options.get(CoreOptions.DATA_EVOLUTION_ENABLED) or not raw.options.get(CoreOptions.ROW_TRACKING_ENABLED):
         raise ValueError("Row ID column updates require a Data Evolution table with row tracking.")
     _validate_row_id_update_schema(owner)
     row_id = SpecialFields.ROW_ID.name
@@ -268,30 +284,22 @@ def update_columns_by_row_id(owner, data, *, columns):
     for name in columns:
         if data.column_names.count(name) != 1:
             raise ValueError("Input must contain exactly one %s column." % name)
-    row_ids = normalize_row_ids(data[row_id])
-    if len(pc.unique(row_ids)) != data.num_rows:
-        raise ValueError("Input data contains duplicate _ROW_ID values.")
-    if data.num_rows and pc.min(row_ids).as_py() < 0:
-        raise ValueError("_ROW_ID values must be non-negative.")
+    from pypaimon.execution.common.row_id import normalize_arrow_row_ids
+    row_ids = normalize_arrow_row_ids(data[row_id])
     target_schema = _target_schema(raw)
     schema = pa.schema([target_schema.field(name) for name in columns])
-    source = _normalize_output(data.select(columns), schema).append_column(row_id, row_ids)
+    source = _normalize_output(data.select(columns), schema, raw._write.normalize_column)
+    source = source.append_column(row_id, row_ids)
     with _ColumnUpdate(owner, raw) as operation:
         if source.num_rows == 0:
             return operation.finish(0)
         operation.phase = "validate"
-        table = raw._copy_with_snapshot(operation.snapshot)
-        read = table.new_read_builder().with_projection([row_id])
-        # Read only the requested row IDs, retaining deletion-vector filtering.
-        plan = read.new_scan().with_row_ranges(Range.to_ranges(row_ids.to_pylist())).plan_all()
-        visible = read.new_read().to_arrow(plan.splits())[row_id]
-        missing = pc.is_null(pc.index_in(row_ids, value_set=visible))
-        if pc.any(missing).as_py():
-            raise ValueError("Row IDs not found or deleted: %s" % row_ids.filter(missing).to_pylist())
-        operation.phase = "write"
-        builder = table.new_batch_write_builder()
-        commit = operation.keep(builder.new_commit())
-        messages = builder.new_update().with_update_type(columns).update_by_arrow_with_row_id(source)
+        if operation.snapshot is None:
+            # An empty table has no snapshot on which to create an update writer.
+            _validate_row_ids(row_ids)
+            raise ValueError("Row IDs not found or deleted: %s" % row_ids.to_pylist())
+        table = raw.copy_with_snapshot(operation.snapshot)
+        commit, messages = table._write.update_columns_by_row_id(operation, table, source, columns)
         return operation.finish(source.num_rows, commit=commit, messages=messages)
 
 
@@ -366,14 +374,15 @@ def _compute_columns(operation, schema, inputs, fn, batch_size, *, concurrency, 
     }
     if ray_worker is not None:
         options[CoreOptions.SCALAR_INDEX_SEARCH_MODE.key()] = "full"
-    table = operation.raw.copy_without_time_travel(options)._copy_with_snapshot(operation.snapshot)
+    table = operation.raw.copy_without_time_travel(options).copy_with_snapshot(operation.snapshot)
     builder = table.new_batch_write_builder()
     commit = operation.keep(builder.new_commit())
     if ray_worker is None:
         update = builder.new_update().with_update_type(schema.names)
         update.with_read_projection(inputs)
         shard = operation.keep(update.new_shard_updator(0, 1))
-        messages, updated_rows = _prepare_column_shard(shard, schema, fn, batch_size, operation)
+        messages, updated_rows = _prepare_column_shard(
+            shard, schema, fn, batch_size, operation, table._write.normalize_column)
     else:
         from pypaimon.ray.compute_columns import prepare_ray_column_update
         messages, updated_rows = prepare_ray_column_update(
@@ -381,13 +390,13 @@ def _compute_columns(operation, schema, inputs, fn, batch_size, *, concurrency, 
     return operation.finish(updated_rows, commit=commit, messages=messages)
 
 
-def _prepare_column_shard(shard, schema, fn, batch_size, progress):
+def _prepare_column_shard(shard, schema, fn, batch_size, progress, normalize_column):
     updated_rows = 0
     for batch in shard.arrow_reader():
         for start in range(0, batch.num_rows, batch_size):
             progress.phase = "compute"
             piece = batch.slice(start, batch_size)
-            output = _normalize_output(fn(piece), schema)
+            output = _normalize_output(fn(piece), schema, normalize_column)
             if output.num_rows != piece.num_rows:
                 raise ValueError("Column function must return one output row per input row, in input order.")
             progress.phase = "write"

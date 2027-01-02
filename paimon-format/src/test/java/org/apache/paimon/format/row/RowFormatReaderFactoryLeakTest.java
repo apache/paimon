@@ -66,7 +66,7 @@ class RowFormatReaderFactoryLeakTest {
         RowType rowType = RowType.of(DataTypes.INT());
         FormatReaderFactory readerFactory =
                 FileFormat.fromIdentifier("row", new Options())
-                        .createReaderFactory(rowType, rowType, new ArrayList<>());
+                        .createReaderFactory(() -> rowType, rowType, new ArrayList<>());
 
         assertThatThrownBy(
                         () ->
@@ -93,7 +93,7 @@ class RowFormatReaderFactoryLeakTest {
         RowType rowType = RowType.of(DataTypes.INT());
         FormatReaderFactory readerFactory =
                 FileFormat.fromIdentifier("row", new Options())
-                        .createReaderFactory(rowType, rowType, new ArrayList<>());
+                        .createReaderFactory(() -> rowType, rowType, new ArrayList<>());
 
         assertThatThrownBy(
                 () ->

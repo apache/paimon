@@ -38,16 +38,4 @@ public class RTreeIndexOptions {
                     .memoryType()
                     .defaultValue(MemorySize.ofKibiBytes(64))
                     .withDescription("Maximum size in bytes of a tree block.");
-
-    public static final ConfigOption<MemorySize> CACHE_SIZE =
-            ConfigOptions.key("rtree-index.cache-size")
-                    .memoryType()
-                    .defaultValue(MemorySize.ofMebiBytes(128))
-                    .withDescription("The cache size to use for the R-tree index.");
-
-    public static final ConfigOption<Double> HIGH_PRIORITY_POOL_RATIO =
-            ConfigOptions.key("rtree-index.high-priority-pool-ratio")
-                    .doubleType()
-                    .defaultValue(0.1)
-                    .withDescription("The high priority pool ratio for the R-tree index.");
 }

@@ -24,6 +24,7 @@ import org.apache.paimon.RefreshState;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.TestFileStore;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.manifest.FileEntry;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.manifest.ManifestEntry;
@@ -110,8 +111,18 @@ public class FileStoreCommitManifestTest extends FileStoreCommitTestBase {
     }
 
     @ParameterizedTest
-    @CsvSource({"true,false", "false,false", "true,true", "false,true"})
-    public void testManifestCompact(boolean skipOnWriteOnly, boolean writeOnly) throws Exception {
+    @CsvSource({
+        "true,false,false",
+        "false,false,false",
+        "true,true,false",
+        "false,true,false",
+        "true,false,true",
+        "false,false,true",
+        "true,true,true",
+        "false,true,true"
+    })
+    public void testManifestCompact(
+            boolean skipOnWriteOnly, boolean writeOnly, boolean engineMerger) throws Exception {
         Map<String, String> options = new HashMap<>();
         options.put(
                 CoreOptions.MANIFEST_MERGE_SKIP_ON_WRITE_ONLY.key(),
@@ -150,11 +161,26 @@ public class FileStoreCommitManifestTest extends FileStoreCommitTestBase {
                         .sum();
         assertThat(deleteNum).isGreaterThan(0);
         try (FileStoreCommitImpl commit = store.newCommit()) {
-            commit.compactManifest();
+            if (engineMerger) {
+                ManifestFile manifest = store.manifestFileFactory().create();
+                commit.compactManifest(
+                        inputs -> {
+                            List<ManifestEntry> entries =
+                                    inputs.stream()
+                                            .flatMap(
+                                                    meta -> manifest.read(meta.fileName()).stream())
+                                            .collect(Collectors.toList());
+                            return manifest.write(new ArrayList<>(FileEntry.mergeEntries(entries)));
+                        });
+            } else {
+                commit.compactManifest();
+            }
         }
         Snapshot latest = store.snapshotManager().latestSnapshot();
         assertThat(latest.id()).isEqualTo(snapshot3.id() + 1);
         assertThat(latest.refreshState()).isEqualTo(refreshState);
+        assertThat(store.toKvMap(store.readKvsFromSnapshot(latest.id())))
+                .isEqualTo(store.toKvMap(keyValues));
         assertThat(
                         store.manifestListFactory().create().readDataManifests(latest).stream()
                                 .mapToLong(ManifestFileMeta::numDeletedFiles)

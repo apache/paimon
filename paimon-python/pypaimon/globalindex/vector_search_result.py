@@ -17,11 +17,11 @@
 
 """Vector search global index result."""
 
-import math
 from abc import abstractmethod
-from typing import Callable, Dict, Optional, Tuple
+from functools import partial
+from typing import Callable, Dict, Optional
 
-from pypaimon.globalindex.global_index_result import GlobalIndexResult
+from pypaimon.globalindex.global_index_result import GlobalIndexResult, _offset_bitmap
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 
 
@@ -29,22 +29,23 @@ from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 ScoreGetter = Callable[[int], Optional[float]]
 
 
-def vector_score_order(row: Tuple[int, Optional[float]]) -> Tuple[bool, float, int]:
-    """Best first: higher scores, then smaller row IDs. NaNs follow all numbers."""
-    row_id, score = row
-    if score is None:
-        score = 0.0  # Same missing-score fallback as ScoredGlobalIndexResult.top_k.
-    if math.isnan(score):
-        return True, 0.0, row_id
-    return False, -score, row_id
+def _offset_score(getter: ScoreGetter, offset: int, row_id: int) -> Optional[float]:
+    return getter(row_id - offset)
+
+
+def _empty_score(row_id: int) -> float:
+    return 0.0
 
 
 class ScoredGlobalIndexResult(GlobalIndexResult):
     """
     Vector search global index result for vector index.
-    
+
     This extends GlobalIndexResult with score information for each row ID.
     """
+
+    def is_scored(self) -> bool:
+        return True
 
     @abstractmethod
     def score_getter(self) -> ScoreGetter:
@@ -55,71 +56,47 @@ class ScoredGlobalIndexResult(GlobalIndexResult):
         """Returns a new result with row IDs offset by the given amount."""
         if offset == 0:
             return self
-        
-        bitmap = self.results()
-        this_score_getter = self.score_getter()
-        
-        offset_bitmap = RoaringBitmap64()
-        for row_id in bitmap:
-            offset_bitmap.add(row_id + offset)
-        
-        return SimpleScoredGlobalIndexResult(
-            offset_bitmap,
-            lambda row_id: this_score_getter(row_id - offset)
-        )
+
+        rows = self.results()
+        getter = self.score_getter()
+        return SimpleScoredGlobalIndexResult(_offset_bitmap(rows, offset), partial(_offset_score, getter, offset))
 
     def or_(self, other: GlobalIndexResult) -> GlobalIndexResult:
         """Returns the union of this result and the other result."""
         if not isinstance(other, ScoredGlobalIndexResult):
             return super().or_(other)
-        
-        this_row_ids = self.results()
-        this_score_getter = self.score_getter()
-        
-        other_row_ids = other.results()
-        other_score_getter = other.score_getter()
-        
-        result_or = RoaringBitmap64.or_(this_row_ids, other_row_ids)
 
-        merged_scores = {}
-        for row_id in other_row_ids:
-            merged_scores[row_id] = other_score_getter(row_id)
-        for row_id in this_row_ids:
-            merged_scores[row_id] = this_score_getter(row_id)
-
-        return SimpleScoredGlobalIndexResult(result_or, lambda row_id: merged_scores.get(row_id))
+        left, left_score = self.results(), self.score_getter()
+        right, right_score = other.results(), other.score_getter()
+        scores = {row_id: right_score(row_id) for row_id in right}
+        scores.update((row_id, left_score(row_id)) for row_id in left)
+        return SimpleScoredGlobalIndexResult(RoaringBitmap64.or_(left, right), scores.get)
 
     def top_k(self, k: int) -> 'ScoredGlobalIndexResult':
         """Return the top-k results by score."""
         import heapq
 
+        if k < 0:
+            raise ValueError("k must be non-negative")
         row_ids = self.results()
         if row_ids.cardinality() <= k:
             return self
 
-        score_getter_fn = self.score_getter()
-        # The heap head is the weakest candidate: lowest score, then largest row ID.
-        heap = []
-        for row_id in row_ids:
-            score = score_getter_fn(row_id)
-            if score is None:
-                score = 0.0
-            item = (score, -row_id)
-            if len(heap) < k:
-                heapq.heappush(heap, item)
-            elif item > heap[0]:
-                heapq.heapreplace(heap, item)
+        getter = self.score_getter()
 
-        top_k_bitmap = RoaringBitmap64()
-        for _, neg_row_id in heap:
-            top_k_bitmap.add(-neg_row_id)
+        def rank(row_id):
+            score = getter(row_id)
+            return (0.0 if score is None else score, -row_id)
 
-        return SimpleScoredGlobalIndexResult(top_k_bitmap, score_getter_fn)
+        selected = RoaringBitmap64()
+        for row_id in heapq.nlargest(k, row_ids, key=rank):
+            selected.add(row_id)
+        return SimpleScoredGlobalIndexResult(selected, getter)
 
     @staticmethod
     def create_empty() -> 'ScoredGlobalIndexResult':
         """Returns an empty ScoredGlobalIndexResult."""
-        return SimpleScoredGlobalIndexResult(RoaringBitmap64(), lambda row_id: 0.0)
+        return SimpleScoredGlobalIndexResult(RoaringBitmap64(), _empty_score)
 
     @staticmethod
     def create(
@@ -159,4 +136,4 @@ class DictBasedScoredIndexResult(ScoredGlobalIndexResult):
         return self._bitmap
 
     def score_getter(self) -> ScoreGetter:
-        return lambda row_id: self._id_to_scores.get(row_id)
+        return self._id_to_scores.get

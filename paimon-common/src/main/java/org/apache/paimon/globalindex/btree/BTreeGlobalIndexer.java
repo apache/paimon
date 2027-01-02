@@ -21,6 +21,7 @@ package org.apache.paimon.globalindex.btree;
 import org.apache.paimon.compression.BlockCompressionFactory;
 import org.apache.paimon.compression.CompressOptions;
 import org.apache.paimon.globalindex.CompositeKeySerializer;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
 import org.apache.paimon.globalindex.GlobalIndexReader;
@@ -29,7 +30,6 @@ import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.SortedGlobalIndexer;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
-import org.apache.paimon.io.cache.CacheManager;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
@@ -79,7 +79,7 @@ public class BTreeGlobalIndexer implements SortedGlobalIndexer {
     private final GlobalIndexKeyExtractor keyExtractor;
     private final Options options;
     private final long fallbackScanMaxSize;
-    private final LazyField<CacheManager> cacheManager;
+    private final LazyField<GlobalIndexCache> localCache = new LazyField<>(GlobalIndexCache::new);
 
     public BTreeGlobalIndexer(List<DataField> fields, Options options) {
         this.fields = new ArrayList<>(fields);
@@ -99,14 +99,6 @@ public class BTreeGlobalIndexer implements SortedGlobalIndexer {
         this.options = options;
         this.fallbackScanMaxSize =
                 options.get(BTreeIndexOptions.BTREE_INDEX_FALLBACK_SCAN_MAX_SIZE).getBytes();
-        this.cacheManager =
-                new LazyField<>(
-                        () ->
-                                new CacheManager(
-                                        options.get(BTreeIndexOptions.BTREE_INDEX_CACHE_SIZE),
-                                        options.get(
-                                                BTreeIndexOptions
-                                                        .BTREE_INDEX_HIGH_PRIORITY_POOL_RATIO)));
     }
 
     @Override
@@ -141,12 +133,23 @@ public class BTreeGlobalIndexer implements SortedGlobalIndexer {
             long totalRowCount,
             @Nullable List<Range> rowRanges,
             ExecutorService executor) {
+        return createReader(fileReader, files, totalRowCount, rowRanges, executor, null);
+    }
+
+    @Override
+    public GlobalIndexReader createReader(
+            GlobalIndexFileReader fileReader,
+            List<GlobalIndexIOMeta> files,
+            long totalRowCount,
+            @Nullable List<Range> rowRanges,
+            ExecutorService executor,
+            @Nullable GlobalIndexCache sharedCache) {
         return new LazyFilteredBTreeReader(
                 files,
                 fields,
                 keySerializer,
                 fileReader,
-                cacheManager.get(),
+                sharedCache == null ? localCache.get() : sharedCache,
                 fallbackScanMaxSize,
                 totalRowCount,
                 rowRanges,

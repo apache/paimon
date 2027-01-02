@@ -26,22 +26,18 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
-from pypaimon.tests.native_blob_uri_reader_test import Factory
+from pypaimon.tests.write.blob_uri_reader_test import Factory
 from pypaimon.tests.write.write_factory_reconfiguration_test import _ENGINES, _read, _table, _write
-
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
 
 
 def _blob_table(tmp_path, native):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     fields = [DataField(0, 'id', AtomicType('INT')), DataField(1, 'payload', AtomicType('BLOB')),
               DataField(2, 'pt', AtomicType('STRING'))]
-    options = {'write.native.enabled': str(native).lower(), 'commit.native.enabled': 'false',
-               'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
-               'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}
+    options = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}
     catalog.create_table('default.blobs', Schema(fields=fields, partition_keys=['pt'], options=options), False)
     return catalog.get_table('default.blobs')
 
@@ -123,7 +119,7 @@ def test_idle_retirement_does_not_reopen_uri_reader_factory_configuration(tmp_pa
         commit.commit(writer.prepare_commit(1), 1)
         assert writer.prepare_commit(2) == []
         if not native:
-            assert writer._execution.file_store_write.data_writers == {}
+            assert writer.file_store_write.data_writers == {}
         with pytest.raises(RuntimeError, match='before any write'):
             writer.with_blob_uri_reader_factory(factory)
         _write(writer, table, [{'id': 2, 'value': 20, 'pt': 'old'}])
@@ -161,7 +157,7 @@ def test_uri_reader_factory_locks_once_bucket_creation_succeeds(tmp_path, failur
     creation = ({'side_effect': failure} if failure_stage == 'create'
                 else {'return_value': Mock(write=Mock(side_effect=failure))})
     try:
-        with patch.object(writer._execution.file_store_write, '_create_data_writer', **creation):
+        with patch.object(writer.file_store_write, '_create_data_writer', **creation):
             with pytest.raises(OSError) as caught:
                 _write(writer, table, [{'id': 1, 'value': 10, 'pt': 'old'}])
         assert caught.value is failure
@@ -185,7 +181,7 @@ def test_fixed_idle_prepare_requires_strictly_newer_commit_of_same_user(tmp_path
         _write(writer, table, [{'id': 1, 'value': 10, 'pt': 'old'}], 'precomputed')
         commit.commit(writer.prepare_commit(1), 1)
         if not native:
-            reference = weakref.ref(writer._execution.file_store_write.data_writers[(('old',), 0)])
+            reference = weakref.ref(writer.file_store_write.data_writers[(('old',), 0)])
         # Equality is insufficient, even if another checkpoint is being prepared.
         assert writer.prepare_commit(2) == []
         if not native:
@@ -221,12 +217,10 @@ def test_fixed_idle_prepare_requires_strictly_newer_commit_of_same_user(tmp_path
 
 @pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 def test_idle_retirement_releases_captured_blob_consumer(tmp_path, native):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     fields = [DataField(0, 'id', AtomicType('INT')), DataField(1, 'payload', AtomicType('BLOB'))]
-    options = {'write.native.enabled': str(native).lower(), 'commit.native.enabled': 'false',
-               'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
-               'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}
+    options = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}
     catalog.create_table('default.blobs', Schema(fields=fields, options=options), False)
     table = catalog.get_table('default.blobs')
     builder = table.new_stream_write_builder()
@@ -275,18 +269,18 @@ def test_fixed_snapshot_search_stops_at_expired_gap(tmp_path, missing, lookup):
         writer.prepare_commit(1)
         latest = SimpleNamespace(id=3, commit_user='other', commit_identifier=99)
         options = {'side_effect': missing} if isinstance(missing, Exception) else {'return_value': None}
-        with patch('pypaimon.snapshot.snapshot_manager.SnapshotManager._get_latest_snapshot_from_filesystem',
+        with patch('pypaimon.execution.python.snapshot_manager.SnapshotManager._get_latest_snapshot_from_filesystem',
                    **(options if lookup == 'latest' else {'return_value': latest})), patch(
-                'pypaimon.snapshot.snapshot_manager.SnapshotManager.get_snapshot_by_id',
+                'pypaimon.execution.python.snapshot_manager.SnapshotManager.get_snapshot_by_id',
                 **options) as get, patch(
-                'pypaimon.snapshot.snapshot_manager.SnapshotManager.get_latest_snapshot',
+                'pypaimon.execution.python.snapshot_manager.SnapshotManager.get_latest_snapshot',
                 side_effect=AssertionError('writer cleanup must not use the catalog snapshot loader')):
             assert writer.prepare_commit(2) == []
         assert get.call_args_list == ([] if lookup == 'latest' else [((2,), {})])
-        assert (('old',), 0) in writer._execution.file_store_write.data_writers
+        assert (('old',), 0) in writer.file_store_write.data_writers
         _write(writer, table, [{'id': 2, 'value': 20, 'pt': 'old'}], 'precomputed')
         messages = writer.prepare_commit(3)
-        assert [file.write_cols for message in messages for file in message.new_files] == [['id', 'pt']]
+        assert [file.write_cols for message in messages for file in message_files(message)] == [['id', 'pt']]
     finally:
         writer.close()
 
@@ -302,16 +296,16 @@ def test_snapshot_lookup_failure_preserves_all_pending_files_for_retry(tmp_path,
         failure = OSError('snapshot permission denied')
         latest = SimpleNamespace(id=3, commit_user='other', commit_identifier=99)
         before = set(tmp_path.rglob('*.parquet'))
-        with patch('pypaimon.snapshot.snapshot_manager.SnapshotManager._get_latest_snapshot_from_filesystem',
+        with patch('pypaimon.execution.python.snapshot_manager.SnapshotManager._get_latest_snapshot_from_filesystem',
                    **({'side_effect': failure} if lookup == 'latest' else {'return_value': latest})), patch(
-                'pypaimon.snapshot.snapshot_manager.SnapshotManager.get_snapshot_by_id', side_effect=failure):
+                'pypaimon.execution.python.snapshot_manager.SnapshotManager.get_snapshot_by_id', side_effect=failure):
             with pytest.raises(OSError) as caught:
                 writer.prepare_commit(2)
         assert caught.value is failure
         assert set(tmp_path.rglob('*.parquet')) == before
         messages = writer.prepare_commit(2)
-        assert [message.partition for message in messages] == [('new',)]
-        assert [file.row_count for message in messages for file in message.new_files] == [1]
+        assert [message.partition for message in python_messages(messages)] == [('new',)]
+        assert [file.row_count for message in messages for file in message.written_files()] == [1]
     finally:
         writer.close()
 
@@ -324,10 +318,10 @@ def test_fixed_active_writers_do_not_lookup_retirement_snapshots(tmp_path, mode)
         _write(writer, table, [{'id': 1, 'value': 10, 'pt': 'old'}], mode)
         writer.prepare_commit(1)
         _write(writer, table, [{'id': 1, 'value': 20, 'pt': 'old'}], mode)
-        with patch('pypaimon.snapshot.snapshot_manager.SnapshotManager._get_latest_snapshot_from_filesystem',
+        with patch('pypaimon.execution.python.snapshot_manager.SnapshotManager._get_latest_snapshot_from_filesystem',
                    side_effect=AssertionError('active writers need no cleanup lookup')):
             messages = writer.prepare_commit(2)
-        assert [file.row_count for message in messages for file in message.new_files] == [1]
+        assert [file.row_count for message in messages for file in message.written_files()] == [1]
     finally:
         writer.close()
 
@@ -342,7 +336,7 @@ def test_failed_prepare_does_not_retire_idle_writers_or_release_other_files(tmp_
         delivered_files = set(tmp_path.rglob('*.parquet'))
         _write(writer, table, [{'id': 2, 'value': 20, 'pt': 'new'},
                                {'id': 3, 'value': 30, 'pt': 'last'}])
-        store = writer._execution.file_store_write
+        store = writer.file_store_write
         old = store.data_writers[(('old',), 0)]
         last = store.data_writers[(('last',), 0)]
         failure = OSError('last partition cannot prepare')
@@ -357,7 +351,7 @@ def test_failed_prepare_does_not_retire_idle_writers_or_release_other_files(tmp_
             assert set(tmp_path.rglob('*.parquet')) == delivered_files
             return
         messages = writer.prepare_commit(2)
-        assert {message.partition for message in messages} == {('new',), ('last',)}
+        assert {message.partition for message in python_messages(messages)} == {('new',), ('last',)}
         files = list(tmp_path.rglob('*.parquet'))
         assert len(files) == 3
         writer.abort()
@@ -373,7 +367,7 @@ def test_retirement_close_failure_keeps_active_files_for_retry(tmp_path):
         _write(writer, table, [{'id': 1, 'value': 10, 'pt': 'old'}])
         writer.prepare_commit(1)
         _write(writer, table, [{'id': 2, 'value': 20, 'pt': 'new'}])
-        store = writer._execution.file_store_write
+        store = writer.file_store_write
         old = store.data_writers[(('old',), 0)]
         failure = OSError('cannot close idle writer')
         with patch.object(old, 'close', side_effect=failure):
@@ -381,8 +375,8 @@ def test_retirement_close_failure_keeps_active_files_for_retry(tmp_path):
                 writer.prepare_commit(2)
         assert caught.value is failure
         messages = writer.prepare_commit(2)
-        assert [message.partition for message in messages] == [('new',)]
-        assert [file.row_count for message in messages for file in message.new_files] == [1]
+        assert [message.partition for message in python_messages(messages)] == [('new',)]
+        assert [file.row_count for message in messages for file in message.written_files()] == [1]
         assert set(store.data_writers) == {(('new',), 0)}
         files = list(tmp_path.rglob('*.parquet'))
         assert len(files) == 2

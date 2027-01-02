@@ -29,33 +29,28 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Tests for the shared cache's file index and concurrent file invalidation. */
+/** Tests for decoded file pages and concurrent loads. */
 @Timeout(30)
 class CacheManagerFileTest {
 
     @ParameterizedTest
     @ValueSource(longs = {0, 1})
-    void testRejectedPagesLeaveNoFileIndex(long capacity) throws Exception {
+    void testRejectedPagesAreNotRetained(long capacity) throws Exception {
         try (CacheManager manager = new CacheManager(MemorySize.ofBytes(capacity), 0)) {
             for (int i = 0; i < 100; i++) {
                 CacheKey key = key(new Path("file-" + i));
                 assertThat(manager.getPage(key, ignored -> new byte[] {1, 2}).getHeapMemory())
                         .containsExactly(1, 2);
                 assertThat(manager.dataCache().asMap()).isEmpty();
-                assertThat(manager.cachedFileCount()).isZero();
             }
         }
     }
@@ -82,8 +77,6 @@ class CacheManagerFileTest {
             }
             // Heap retains all six bytes; off-heap copies only the four-byte decoded range.
             assertThat(manager.contains(key)).isEqualTo(offHeap);
-            manager.invalidFile(file);
-            assertThat(manager.cachedFileCount()).isZero();
         }
     }
 
@@ -133,57 +126,14 @@ class CacheManagerFileTest {
             manager.getPage(indexKey, ignored -> new byte[] {3, 4});
             assertThat(manager.getPageIfPresent(dataKey).getHeapMemory()).containsExactly(1, 2);
             assertThat(manager.getPageSliceIfPresent(indexKey).copyBytes()).containsExactly(3, 4);
-            manager.invalidFile(file);
+            manager.close();
             assertThat(manager.getPageIfPresent(dataKey)).isNull();
             assertThat(manager.getPageSliceIfPresent(indexKey)).isNull();
         }
     }
 
     @Test
-    void testEvictionRemovesEmptyFiles() throws Exception {
-        try (CacheManager manager = new CacheManager(MemorySize.ofBytes(16), 0)) {
-            for (int i = 0; i < 100; i++) {
-                manager.getPage(key(new Path("file-" + i)), ignored -> new byte[8]);
-                // Each file has one page. No file index may outlive its cached page.
-                assertThat(manager.cachedFileCount()).isEqualTo(manager.dataCache().asMap().size());
-            }
-            manager.close();
-            assertThat(manager.cachedFileCount()).isZero();
-        }
-    }
-
-    @Test
-    void testRemovingMiddleAndTailPagesKeepsFileIndexAccurate() throws Exception {
-        List<CacheKey> invalidated = new ArrayList<>();
-        Path file = new Path("linked-pages");
-        CacheKey tail = CacheKey.forPosition(file, 0, 2, false);
-        CacheKey middle = CacheKey.forPosition(file, 2, 2, false);
-        CacheKey head = CacheKey.forPosition(file, 4, 2, false);
-        CacheKey other = key(new Path("other-file"));
-        try (CacheManager manager =
-                new CacheManager(MemorySize.ofKibiBytes(64), 0) {
-                    @Override
-                    protected void invalidPage(CacheKey key, Cache.CacheValue expected) {
-                        invalidated.add(key);
-                        super.invalidPage(key, expected);
-                    }
-                }) {
-            for (CacheKey key : new CacheKey[] {tail, middle, head, other}) {
-                manager.getPage(key, ignored -> new byte[2]);
-            }
-            manager.invalidPage(middle);
-            manager.invalidPage(tail);
-            manager.invalidFile(file);
-            assertThat(invalidated).containsExactly(head);
-            assertThat(manager.cachedFileCount()).isOne();
-            assertThat(manager.contains(other)).isTrue();
-            manager.invalidFile(new Path("other-file"));
-            assertThat(manager.cachedFileCount()).isZero();
-        }
-    }
-
-    @Test
-    void testFailedLoadCanRetryWithoutLeavingFileIndex() throws Exception {
+    void testFailedLoadCanRetry() throws Exception {
         try (CacheManager manager = new CacheManager(MemorySize.ofKibiBytes(64), 0)) {
             Path file = new Path("retry-file");
             CacheKey key = key(file);
@@ -195,98 +145,10 @@ class CacheManagerFileTest {
                                                 throw new IOException("read failed");
                                             }))
                     .hasRootCauseMessage("read failed");
-            assertThat(manager.cachedFileCount()).isZero();
+            assertThat(manager.contains(key)).isFalse();
             assertThat(manager.getPage(key, ignored -> new byte[] {7, 8}).getHeapMemory())
                     .containsExactly(7, 8);
-            manager.invalidFile(file);
-            assertThat(manager.cachedFileCount()).isZero();
-            assertThat(manager.contains(key)).isFalse();
-        }
-    }
-
-    @Test
-    void testOldInvalidationDoesNotRemoveReplacement() throws Exception {
-        Path file = new Path("shared-file");
-        CacheKey key = key(file);
-        CountDownLatch detached = new CountDownLatch(1);
-        CountDownLatch resume = new CountDownLatch(1);
-        AtomicBoolean pause = new AtomicBoolean(true);
-        ExecutorService executor = Executors.newSingleThreadExecutor();
-        try (CacheManager manager =
-                new CacheManager(MemorySize.ofKibiBytes(64), 0) {
-                    @Override
-                    protected void invalidPage(CacheKey k, Cache.CacheValue expected) {
-                        if (pause.compareAndSet(true, false)) {
-                            detached.countDown();
-                            await(resume);
-                        }
-                        super.invalidPage(k, expected);
-                    }
-                }) {
-            manager.getPage(key, ignored -> new byte[] {1, 2});
-            Future<?> invalidation =
-                    executor.submit(
-                            () -> {
-                                manager.invalidFile(file);
-                                return null;
-                            });
-            try {
-                assertThat(detached.await(10, TimeUnit.SECONDS)).isTrue();
-                manager.invalidPage(key);
-                MemorySegment replacement = manager.getPage(key, ignored -> new byte[] {3, 4});
-                resume.countDown();
-                invalidation.get(10, TimeUnit.SECONDS);
-
-                assertThat(
-                                manager.getPage(
-                                        key,
-                                        ignored -> {
-                                            throw new AssertionError("Replacement was invalidated");
-                                        }))
-                        .isSameAs(replacement);
-                assertThat(manager.cachedFileCount()).isOne();
-                manager.invalidFile(file);
-                assertThat(manager.contains(key)).isFalse();
-                assertThat(manager.cachedFileCount()).isZero();
-            } finally {
-                resume.countDown();
-            }
-        } finally {
-            executor.shutdownNow();
-        }
-    }
-
-    @Test
-    void testConcurrentLoadMayRepopulateInvalidatedFile() throws Exception {
-        Path file = new Path("loading-file");
-        CacheKey key = key(file);
-        CountDownLatch loading = new CountDownLatch(1);
-        CountDownLatch resume = new CountDownLatch(1);
-        ExecutorService executor = Executors.newSingleThreadExecutor();
-        try (CacheManager manager = new CacheManager(MemorySize.ofKibiBytes(64), 0)) {
-            Future<MemorySegment> load =
-                    executor.submit(
-                            () ->
-                                    manager.getPage(
-                                            key,
-                                            ignored -> {
-                                                loading.countDown();
-                                                await(resume);
-                                                return new byte[] {5, 6};
-                                            }));
-            try {
-                assertThat(loading.await(10, TimeUnit.SECONDS)).isTrue();
-                manager.invalidFile(file);
-                resume.countDown();
-                assertThat(load.get(10, TimeUnit.SECONDS).getHeapMemory()).containsExactly(5, 6);
-                assertThat(manager.contains(key)).isTrue();
-                manager.invalidFile(file);
-                assertThat(manager.cachedFileCount()).isZero();
-            } finally {
-                resume.countDown();
-            }
-        } finally {
-            executor.shutdownNow();
+            assertThat(manager.contains(key)).isTrue();
         }
     }
 
@@ -317,16 +179,5 @@ class CacheManagerFileTest {
 
     private static CacheKey key(Path file) {
         return CacheKey.forPosition(file, 0, 2, false);
-    }
-
-    private static void await(CountDownLatch latch) {
-        try {
-            if (!latch.await(10, TimeUnit.SECONDS)) {
-                throw new AssertionError("Timed out waiting for cache operation");
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new RuntimeException(e);
-        }
     }
 }

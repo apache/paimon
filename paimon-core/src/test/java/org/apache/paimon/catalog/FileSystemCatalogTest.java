@@ -24,15 +24,18 @@ import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.iceberg.IcebergOptions;
+import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.system.SystemTableLoader;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.utils.TraceableFileIO;
@@ -48,6 +51,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -65,6 +69,58 @@ public class FileSystemCatalogTest extends CatalogTestBase {
         catalog =
                 new FileSystemCatalog(
                         fileIO, new Path(warehouse), CatalogContext.create(new Options()));
+    }
+
+    @Test
+    public void testGlobalSystemTableIdentifiers() throws Exception {
+        Options options = new Options();
+        options.set(CatalogOptions.CATALOG_OPTIONS_TABLE_ENABLED, true);
+        catalog =
+                new FileSystemCatalog(fileIO, new Path(warehouse), CatalogContext.create(options));
+        for (String name : SystemTableLoader.GLOBAL_SYSTEM_TABLES) {
+            Identifier identifier = Identifier.create(Catalog.SYSTEM_DATABASE_NAME, name);
+            assertThat(catalog.getTable(identifier).identifier()).isEqualTo(identifier);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testSystemTableIdentifiers(boolean cacheEnabled) throws Exception {
+        if (cacheEnabled) {
+            catalog = new CachingCatalog(catalog, new Options());
+        }
+        String database = "sales.cn";
+        String table = "orders.v1";
+        catalog.createDatabase(database, false);
+        Identifier id = Identifier.create(database, table);
+        // Enable both features so that row_ranges and row_tracking can also be loaded.
+        catalog.createTable(
+                id,
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .build(),
+                false);
+        Identifier snapshots = Identifier.create(database, table + "$snapshots");
+        assertThat(catalog.getTable(snapshots).identifier()).isEqualTo(snapshots);
+
+        // MAIN is a separate branch even when the default branch is already cached.
+        catalog.getTable(id).createBranch("MAIN");
+        Identifier upperCaseBranch = Identifier.create(database, table + "$branch_MAIN$snapshots");
+        assertThat(catalog.getTable(upperCaseBranch).identifier()).isEqualTo(upperCaseBranch);
+
+        catalog.getTable(id).createBranch("release.v1");
+        for (String name : SystemTableLoader.SYSTEM_TABLES) {
+            Identifier identifier = new Identifier(database, table, "release.v1", name);
+            Table systemTable = catalog.getTable(identifier);
+            Identifier actual = systemTable.identifier();
+            assertThat(actual).isEqualTo(identifier);
+            assertThat(actual.getTableName()).isEqualTo(table);
+            assertThat(actual.getBranchName()).isEqualTo("release.v1");
+            assertThat(actual.getSystemTableName()).isEqualTo(name);
+            assertThat(systemTable.copy(Collections.emptyMap()).identifier()).isEqualTo(identifier);
+        }
     }
 
     @Test

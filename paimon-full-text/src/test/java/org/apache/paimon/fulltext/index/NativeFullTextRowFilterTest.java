@@ -21,13 +21,19 @@ package org.apache.paimon.fulltext.index;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.FileIOFinder;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner;
 import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
+import org.apache.paimon.globalindex.GlobalIndexEvaluator;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
+import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
 import org.apache.paimon.globalindex.btree.BTreeGlobalIndexerFactory;
@@ -37,8 +43,10 @@ import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaUtils;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.AppendOnlyFileStoreTable;
@@ -49,6 +57,8 @@ import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
+import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
@@ -58,7 +68,10 @@ import org.apache.paimon.utils.Range;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -71,7 +84,13 @@ import static org.apache.paimon.CoreOptions.DATA_EVOLUTION_ENABLED;
 import static org.apache.paimon.CoreOptions.GLOBAL_INDEX_ENABLED;
 import static org.apache.paimon.CoreOptions.PATH;
 import static org.apache.paimon.CoreOptions.ROW_TRACKING_ENABLED;
+import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 /**
  * Row filters on full-text search against the native engine: correctness of filter-then-rank, and a
@@ -88,14 +107,85 @@ public class NativeFullTextRowFilterTest {
     @TempDir java.nio.file.Path tempDir;
 
     @Test
-    public void testFilterThenRankMatchesFilteredUnfilteredRanking() throws Exception {
+    public void testTermFilterPrunesCoveredRowsAndReadsGaps() throws Exception {
+        int rows = 500;
+        int indexed = 400;
+        Dataset dataset = writeDataset("term_filter", rows, 4, 13, indexed);
+        FileStoreTable table = dataset.table;
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate any = builder.matchAny(3, "PAIMON lake");
+        Predicate all = builder.matchAll(3, "paimon lake paimon");
+        Predicate category = builder.equal(1, 2);
+        List<Integer> expected = new ArrayList<>();
+        List<Integer> expectedAnd = new ArrayList<>();
+        List<Integer> expectedOr = new ArrayList<>();
+        int hits = 0;
+        try (DataEvolutionGlobalIndexScanner scanner =
+                DataEvolutionGlobalIndexScanner.create(table, null, any).get()) {
+            GlobalIndexEvaluator.Evaluation evaluation = scanner.scanWithCoverage(any).get();
+            assertThat(evaluation.result()).isNotInstanceOf(ScoredGlobalIndexResult.class);
+            assertThat(scanner.unindexedRowsForEvaluation(evaluation).results().toRangeList())
+                    .containsExactly(new Range(indexed, rows - 1));
+            GlobalIndexResult intersection = scanner.scan(all).get();
+            for (int i = 0; i < rows; i++) {
+                String value = dataset.contents.get(i);
+                boolean hasPaimon = value.contains("paimon");
+                boolean hasLake = value.contains("lake");
+                boolean inCategory = dataset.categoryOf.get((long) i) == 2;
+                if (i < indexed) {
+                    assertThat(evaluation.result().results().contains(i))
+                            .isEqualTo(hasPaimon || hasLake);
+                    assertThat(intersection.results().contains(i)).isEqualTo(hasPaimon && hasLake);
+                    if (hasPaimon || hasLake) {
+                        hits++;
+                    }
+                }
+                if (hasPaimon || hasLake) {
+                    expected.add(i);
+                }
+                if ((hasPaimon || hasLake) && inCategory) {
+                    expectedAnd.add(i);
+                }
+                if ((hasPaimon && hasLake) || inCategory) {
+                    expectedOr.add(i);
+                }
+            }
+        }
+        assertThat(hits).isBetween(100, indexed - 1);
+        List<Split> splits = table.newReadBuilder().withFilter(any).newScan().plan().splits();
+        assertThat(splits).hasOnlyElementsOfType(IndexedSplit.class);
+        assertThat(splits.stream().mapToLong(Split::rowCount).sum())
+                .isEqualTo(hits + rows - indexed);
+        assertThat(readIds(table, any)).isEqualTo(expected);
+        assertThat(readIds(table, PredicateBuilder.and(any, category))).isEqualTo(expectedAnd);
+        assertThat(readIds(table, PredicateBuilder.or(all, category))).isEqualTo(expectedOr);
+    }
+
+    private static List<Integer> readIds(FileStoreTable table, Predicate predicate)
+            throws Exception {
+        ReadBuilder read = table.newReadBuilder().withFilter(predicate);
+        List<Integer> ids = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                read.newRead().executeFilter().createReader(read.newScan().plan())) {
+            reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+        }
+        Collections.sort(ids);
+        return ids;
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "{\"match\":{\"query\":\"paimon lake\"}}",
+                "{\"match\":{\"column\":\"content\",\"terms\":\"paimon lake\"}}"
+            })
+    public void testFilterThenRankMatchesFilteredUnfilteredRanking(String query) throws Exception {
         int rowCount = 2_000;
         int categories = 8;
         Dataset dataset = writeDataset("filter_rank", rowCount, categories, 42);
         FileStoreTable table = dataset.table;
         PredicateBuilder builder = new PredicateBuilder(table.rowType());
 
-        String query = matchQuery("paimon lake");
         int limit = 20;
 
         // Reference: rank every row without a filter, then keep the wanted category. BM25 scores
@@ -142,6 +232,25 @@ public class NativeFullTextRowFilterTest {
                 // cutoff may be broken differently by the engine.
                 assertThat(filtered.scoreGetter().score(rowId)).isGreaterThanOrEqualTo(cutoff);
                 assertThat(filtered.scoreGetter().score(rowId))
+                        .isEqualTo(all.scoreGetter().score(rowId));
+            }
+        }
+
+        // A term predicate can use the same shard as the ranked query without changing BM25.
+        ScoredGlobalIndexResult both =
+                (ScoredGlobalIndexResult)
+                        table.newFullTextSearchBuilder()
+                                .withQuery("content", query)
+                                .withLimit(rowCount)
+                                .withFilter(builder.matchAll(3, "paimon lake"))
+                                .executeLocal();
+        assertThat(both.results().isEmpty()).isFalse();
+        for (long rowId : all.results()) {
+            String content = dataset.contents.get((int) rowId);
+            boolean matches = content.contains("paimon") && content.contains("lake");
+            assertThat(both.results().contains(rowId)).isEqualTo(matches);
+            if (matches) {
+                assertThat(both.scoreGetter().score(rowId))
                         .isEqualTo(all.scoreGetter().score(rowId));
             }
         }
@@ -222,8 +331,13 @@ public class NativeFullTextRowFilterTest {
         }
     }
 
-    @Test
-    public void testRawPathAppliesFilterOverTheWholeRawCorpus() throws Exception {
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "{\"match\":{\"query\":\"paimon lake\"}}",
+                "{\"match\":{\"column\":\"content\",\"terms\":\"paimon lake\"}}"
+            })
+    public void testRawPathAppliesFilterOverTheWholeRawCorpus(String query) throws Exception {
         // Rows 0-999 are covered by the full-text index, rows 1000-1999 are not. In full-text
         // mode full the uncovered rows are searched through a temporary index; a filter must not
         // shrink that temporary corpus, so scores of the returned raw rows equal the scores of an
@@ -236,7 +350,6 @@ public class NativeFullTextRowFilterTest {
         options.put(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), "full");
         FileStoreTable table = (FileStoreTable) dataset.table.copy(options);
         PredicateBuilder builder = new PredicateBuilder(table.rowType());
-        String query = matchQuery("paimon lake");
         int limit = 20;
         int idFrom = 1_800;
 
@@ -262,6 +375,77 @@ public class NativeFullTextRowFilterTest {
                     .as("row %s must keep the score of the unfiltered raw corpus", rowId)
                     .isEqualTo(unfiltered.scoreGetter().score(rowId));
         }
+    }
+
+    @Test
+    public void testRawPathSkipsUnrelatedBlobFiles() throws Exception {
+        // The fixture writes and indexes the first batch. Only the second batch needs raw search.
+        FileStoreTable indexedTable = writeDataset("raw_blob", 8, 2, 42).table;
+        TableSchema schema =
+                new FileSystemSchemaManager(indexedTable.fileIO(), indexedTable.location())
+                        .commitChanges(SchemaChange.addColumn("attachment", DataTypes.BLOB()));
+        FileStoreTable table = indexedTable.copy(schema);
+        String[] contents = {
+            "fresh", "fresh fresh fresh fresh", "fresh lake", "lake lake lake lake"
+        };
+        BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            for (int i = 0; i < contents.length; i++) {
+                write.write(
+                        GenericRow.of(
+                                8 + i,
+                                0,
+                                0,
+                                BinaryString.fromString(contents[i]),
+                                Blob.fromData(new byte[1024 * 1024])));
+            }
+            commit.commit(write.prepareCommit());
+        }
+        assertThat(table.fileIO().listFiles(table.location(), true))
+                .anyMatch(file -> isBlobFile(file.getPath().getName()));
+
+        FileIO fileIO = spy(table.fileIO());
+        table =
+                new AppendOnlyFileStoreTable(
+                        fileIO, table.location(), table.schema(), CatalogEnvironment.empty());
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.FULL_TEXT_INDEX_SEARCH_MODE.key(), "full");
+        options.put(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), "full");
+        table = table.copy(options);
+        String query = matchQuery("fresh");
+        ScoredGlobalIndexResult all =
+                (ScoredGlobalIndexResult)
+                        table.newFullTextSearchBuilder()
+                                .withQuery("content", query)
+                                .withLimit(contents.length)
+                                .executeLocal();
+        assertThat(all.results()).containsExactly(8L, 9L, 10L);
+        assertThat(all.topK(1).results()).containsExactly(9L);
+
+        doThrow(new IOException("Full-text raw search must not open unrelated BLOB files"))
+                .when(fileIO)
+                .newInputStream(argThat(path -> isBlobFile(path.getName())));
+        // `id` is outside the base projection and moves from position 0 to position 2.
+        Predicate filter = new PredicateBuilder(table.rowType()).greaterOrEqual(0, 10);
+        for (String mode : new String[] {"full", "detail"}) {
+            FileStoreTable searchTable =
+                    table.copy(
+                            Collections.singletonMap(
+                                    CoreOptions.FULL_TEXT_INDEX_SEARCH_MODE.key(), mode));
+            ScoredGlobalIndexResult filtered =
+                    (ScoredGlobalIndexResult)
+                            searchTable
+                                    .newFullTextSearchBuilder()
+                                    .withQuery("content", query)
+                                    .withLimit(1)
+                                    .withFilter(filter)
+                                    .executeLocal();
+            assertThat(filtered.results()).as("top result in %s mode", mode).containsExactly(10L);
+            assertThat(Float.floatToRawIntBits(filtered.scoreGetter().score(10L)))
+                    .isEqualTo(Float.floatToRawIntBits(all.scoreGetter().score(10L)));
+        }
+        verify(fileIO, never()).newInputStream(argThat(path -> isBlobFile(path.getName())));
     }
 
     /**
@@ -367,10 +551,12 @@ public class NativeFullTextRowFilterTest {
     private static final class Dataset {
         final FileStoreTable table;
         final Map<Long, Integer> categoryOf;
+        final List<String> contents;
 
-        Dataset(FileStoreTable table, Map<Long, Integer> categoryOf) {
+        Dataset(FileStoreTable table, Map<Long, Integer> categoryOf, List<String> contents) {
             this.table = table;
             this.categoryOf = categoryOf;
+            this.contents = contents;
         }
     }
 
@@ -506,7 +692,7 @@ public class NativeFullTextRowFilterTest {
         try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
             commit.commit(Collections.singletonList(message));
         }
-        return new Dataset(table, categoryOf);
+        return new Dataset(table, categoryOf, contents);
     }
 
     private static String matchQuery(String terms) {

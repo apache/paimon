@@ -24,8 +24,8 @@ under the License.
 
 # LeRobot Datasets
 
-Import a LeRobot Dataset v3 table group, capture frames directly, or train from
-retained data. These workflows use a `conn` from
+Import a LeRobot Dataset v3 table group, [scan Episodes](#scan-lerobot-episodes),
+capture frames directly, or train from retained data. These workflows use a `conn` from
 [Multimodal Tables](./multimodal-tables#connect).
 
 ## Data model
@@ -197,9 +197,7 @@ conn.load_from_lerobot(
 )
 ```
 
-Each source has one row in `_datasets`. Episode `stats` preserves the source
-values; `_datasets.__paimon_lerobot_read_control_stats` stores derived statistics for the
-training reader.
+Each source retains its own `_datasets` row and original Episode statistics.
 `dataset_name` accepts a string for one source or a list/tuple with one label per
 source in input order. Omitted names are null, and duplicate labels do not merge
 sources. [Dataset fields](#dataset-fields) describes the retained source metadata.
@@ -212,17 +210,14 @@ their original names and Paimon-supported Arrow types as columns in `_episodes`;
 unsupported types are rejected before table creation.
 Training metadata reads only Episode controls; query `_episodes` for extensions.
 Episode statistics retain the original source values, including quantiles.
-Training reads use the derived control statistics when available and fall back
+Combined training reads use the derived control statistics when available and fall back
 to Episode statistics for older tables. Episode `tasks` retains its order and
 duplicates; frames may use a subset of those tasks. Repeated task/subtask text
 in a source vocabulary is rejected to avoid ambiguous frame IDs.
 
 Sources may use different robot types and frame rates. Each source retains its
-original feature definitions in `_datasets.info`. Use `PaimonLeRobotDataset`
-to train from mixed-FPS groups. Pass `dataset_index=N` to
-that reader to select the source at position `N` in UUID order; this reader
-argument is not the stored UUID. Frame-rate handling is automatic and does not
-require an import option.
+original feature definitions in `_datasets.info`. See
+[training](#train-with-paimon-lerobot-data) for source selection and combined reads.
 
 ### Preview an import
 
@@ -305,10 +300,11 @@ Each source retains its feature definitions and statistics in `_datasets`.
 For a group with differing tensor shapes or component names, use
 `PaimonLeRobotDataset(table, dataset_index=N)` to read one source. This uses
 the selected Dataset's feature shapes, names, and statistics while preserving
-the group's frame indices and Episode ordinals. Both source and whole-group
+source-local frame indices and Episode IDs. Both source and whole-group
 training reads return widened numeric columns in the table's dtype. The
-source dtype remains available in `_datasets.info`. Whole-group training reads
-require compatible feature definitions.
+source dtype remains available in `_datasets.info`. LeRobot 0.7 Multi reads
+exclude incompatible features; the legacy combined view requires compatible
+feature definitions.
 
 Readers return `None` for missing features. The built-in training batch reader
 keeps columns containing missing features as lists with `None` entries; fully
@@ -369,41 +365,21 @@ If source C adds `humidity`, the append adds that column to `_frames`, keeps A
 and B, and reads their humidity values as null. New `extra_dataset_fields` columns
 are added to `_datasets` in the same way; omitted extra fields receive nulls.
 Pass `schema_evolution=False` to `append_to_lerobot` to reject new columns and
-numeric widening. Reopen existing table handles before scanning newly written
-files with widened columns. A handle opened before widening can still read
-the original snapshot or a Tag created before the append.
+numeric widening. A table handle opened before widening reads new files using
+its original column types. For example, reading a `BIGINT` as an `INT` keeps
+only the low 32 bits. Reopen the table to read the full values, or use the
+original snapshot or a Tag to read the data as it was before the append.
 
-On REST catalogs, temporary tags protect pre-append snapshots. Pause writes
-before recovery and retry if interrupted.
+For nonempty groups on REST catalogs, the next append automatically recovers
+an interrupted append using temporary snapshot tags. Stop the previous writer
+first. Recovery stops if it cannot verify which changes belong to the append.
+A dry run never performs recovery. For a failed first import or other catalogs,
+use `conn.recover_lerobot_append(table_name)` with writes paused.
 
-Before upgrading, resolve interrupted appends with the original PyPaimon version.
-If only Frames committed, verify that the extra rows belong to the failed append
-before calling `conn.recover_lerobot_append(table_name)`. Recovery requires an append
-ID or matching Episodes to verify ownership after the upgrade.
+After a timeout, check for new IDs in `_datasets` before retrying. A lost
+response can hide a successful append, and resubmitting it creates duplicates.
+Resolve interrupted appends with the original PyPaimon version before upgrading.
 
-A Dataset commit can succeed even if its response is lost; recovery returning
-`[]` does not mean the import failed. Record Dataset IDs before appending and
-compare them after recovery, with group writes paused:
-
-```python
-def dataset_ids():
-    table = conn.catalog.get_table("default.robot_merged_datasets")
-    builder = table.new_read_builder().with_projection(["id"])
-    rows = builder.new_read().to_arrow(builder.new_scan().plan().splits())
-    return set(rows["id"].to_pylist())
-
-
-# Before the append.
-before = dataset_ids()
-
-# After an append error, reopen the Dataset table after recovery.
-conn.recover_lerobot_append("robot_merged")
-published_ids = dataset_ids() - before
-```
-
-Retry only if `published_ids` is empty. New IDs mean the sources were published;
-retrying would duplicate them. For a first import into an empty group, any Dataset
-row means publication succeeded. Keep writes paused until this check finishes.
 Nullable columns and widened physical types published before a failed append
 remain in the live schema and are reused on retry. Widening preserves existing
 feature comments, and a pre-append Tag still uses its historical schema.
@@ -511,6 +487,78 @@ frames are available. Frame timestamps must match the source video. Remux uses
 a 1 MiB input buffer and retains up to 64 MiB of remote source blocks per writer
 for reuse across adjacent Episodes.
 
+## Scan LeRobot Episodes
+
+Use `conn.scan_lerobot_episodes()` to read one row per Episode. Pass the group
+prefix used for import. The scan resolves the frames table and its managed
+companion tables. For older groups without managed links, it looks for
+`<prefix>_episodes` and `<prefix>_datasets` in the same database.
+
+```python
+views = ["observation.images.overhead", "observation.images.wrist"]
+scan = conn.scan_lerobot_episodes(
+    "robot_merged",
+    dataset_name="dataset_a",
+    episodes=[0, 7],
+    video_columns=views,
+).select(["episode_index", "tasks"])
+
+# Collect a small selection or consume it as Arrow record batches.
+table = scan.to_arrow()
+with scan.to_arrow_batch_reader(batch_size=128) as reader:
+    for batch in reader:
+        print(batch.num_rows)
+
+# Inspect the first selected camera and bind its clip to the frames table.
+from pypaimon.multimodal import VideoClipDescriptor
+
+descriptor = VideoClipDescriptor.from_struct(table[views[0]][0])
+with descriptor.bind(conn.get_table("robot_merged_frames")) as clip:
+    print(clip.first_frame.frame_index, clip.frame_count)
+```
+
+Each execution reads the selected rows again. The first execution pins the
+three snapshots for the lifetime of the scan. Create a new scan for newer
+data. For a repeatable group read, pass a common `tag_name` created after
+import, or a `snapshot_ids` mapping with IDs for `frames`, `episodes`, and
+`datasets`. These reads resolve companion table names from the selected frames
+snapshot. Without an explicit version each table resolves independently.
+
+- Choose one source by `dataset_id`, exact unique `dataset_name`, or
+  zero-based `dataset_index` in dataset ID order. A single source needs no selector.
+- Episode indices are local to the source. Omit `episodes` to read all Episodes.
+  An empty list returns an empty result. Row order is unspecified.
+  The local reader checks `episode_index` for duplicates across batches even when
+  the projection omits it. A streaming reader reports duplicates as it
+  encounters them and missing requested indices at the end of the scan.
+- Skip the projection to keep all original Episode fields. A projection keeps
+  exactly the named metadata columns in order. Include identifiers explicitly
+  when needed. Use `select([])` for video columns alone.
+- Each requested camera adds a column with its original frame field name.
+  A clip is an Arrow struct with a serialized `first_frame` descriptor
+  (binary) and `frame_count` (int64). The existing `videos` metadata field
+  retains its value. Exclude conflicting metadata columns with `select()`.
+- Omit `video_columns` to read only Episode metadata. With videos, the reader
+  resolves all requested views in bounded windows. Each view must cover the
+  complete Episode in one MP4. The local streaming reader returns at most
+  `batch_size` rows per batch. Close the reader when stopping early.
+
+On Data Evolution frame tables with row tracking, the reader can use BTree
+indexes on `dataset_id` and `index` to locate the source-local interval
+`[dataset_from_index, dataset_to_index)`. It checks each key and physical row
+ID before building clip descriptors from the video indexes. If the indexes
+are unavailable, coverage is incomplete or the rows are out of order, it
+reads the matching frame rows. Keep the Episode boundaries and frame
+numbering from the same import.
+
+Local scans require only the base PyPaimon dependencies. The scan reads
+metadata and video indexes without decoding video, signing URLs or creating
+temporary copies. Binding a descriptor gives you a `VideoClip`. Its existing
+format and keyframe requirements apply when you materialize a clip.
+With `pypaimon[video]`, call [`clip.iter_frames()`](./video#decode-frames-from-a-video-clip)
+inside the context manager to decode the selected Episode directly.
+For distributed execution use [`scan.to_ray()`](./ray-data#read-lerobot-episodes).
+
 ## Export a LeRobot Dataset
 
 Export one Dataset to an existing Object Table. Pass the table-group prefix
@@ -557,6 +605,45 @@ Numeric summaries must cover every source frame; sampled media summaries must
 cover every source Episode. Keep destination tables exclusive during the merge.
 Failed merges abort unpublished files but retain created tables. Inspect the
 destination before removing it or retry with a new name.
+
+### Keep normalization consistent after a merge
+
+With LeRobot 0.7, the same frames can give different inputs to an ACT policy
+using `QUANTILES`. For `q01` and `q99`, LeRobot takes the lowest source `q01`
+and the highest source `q99`. A Paimon merge averages each quantile by sample
+count. Both the merged Dataset and its v3 export carry those weighted values.
+
+To reproduce a run, reuse its saved statistics. If the run used LeRobot's
+aggregate statistics for **all** sources, you can recover them from the
+original tagged group. This example assumes each source has statistics and
+your ACT configuration `cfg` uses quantiles for state and action only.
+
+```python
+from contextlib import closing
+
+from lerobot.policies.act import make_act_pre_post_processors
+from pypaimon.multimodal import PaimonMultiLeRobotDataset
+
+source_tag = "original"
+table = conn.get_table("robot_data_frames")
+with closing(PaimonMultiLeRobotDataset(table, tag_name=source_tag)) as sources:
+    stats = {key: sources.stats[key] for key in ("observation.state", "action")}
+
+conn.merge_lerobot_datasets(
+    "robot_train", "robot_data_frames", source_tag=source_tag, tag_name="s1"
+)
+preprocess, postprocess = make_act_pre_post_processors(cfg, stats)
+```
+
+Use the same processors for training and evaluation, whether reading
+`robot_train_frames` at `s1` or loading its export. For a subset merge, use
+statistics from just the selected sources. Filtering Episodes on a Multi
+reader still exposes full source summaries.
+
+For a new run with a held-out split, compute statistics from the training
+frames only. Count each frame once. For an action window starting at the
+current frame, use `batch["action"][:, 0]` to exclude future and padded
+actions. Save the statistics with the run and reuse them on the held-out split.
 
 ## Capture LeRobot frames directly into Paimon
 
@@ -651,23 +738,66 @@ pin one named snapshot on every component.
 
 ## Train with Paimon LeRobot data
 
+For each feature in `delta_timestamps`, the dataset returns a boolean mask with
+one entry per requested offset. A value of `True` means the window extended
+past an episode boundary and the nearest frame was repeated.
+For example, the last frame of an episode with action offsets `[0, 0.1, 0.2]`
+at 10 FPS has the mask `[False, True, True]`.
+
+The mask key follows the installed LeRobot API. Versions exposing
+`lerobot.utils.constants.PAD_TIME` use `pad.time.action` for this example.
+Older versions, including 0.7.1, use `action_is_pad`. Only one key is emitted.
+This convention applies to indexing, `dataset.get_item()`, `dataset.get_items()`
+and `dataset.to_dataloader()`.
+If you pass an existing `PaimonDatasetReader` to `PaimonLeRobotDataset`,
+direct calls to the reader still return `action_is_pad`.
+For custom readers, put batch transformations such as action unit conversion
+in `get_items()`. Both PyTorch's `DataLoader` and `dataset.to_dataloader()`
+use this method for batched reads. The default `get_item()` also calls it.
+If a requested mask key matches an existing feature, the LeRobot 0.7 adapter
+raises `ValueError` at dataset construction to avoid overwriting that feature.
+
+On LeRobot 0.7, use `dataset.get_raw_item(0)` on a single source when building
+your own training windows, as in LeRobot's action tokenizer. With the offsets
+above, `dataset[0]["action"]` contains three actions and
+`dataset.get_raw_item(0)["action"]` contains only the first.
+Positions are relative to the selected episodes. A list or slice returns a
+dictionary of lists in request order. Raw frames retain `task_index` and omit
+derived labels, padding masks and video columns. Stored images are decoded
+without augmentation or depth unit conversion.
+
 For datasets with `subtask_index`, `to_dataloader()` always returns integer
 `subtask_index` tensors and matching boolean `subtask_index_is_valid` masks,
 including time windows. Missing labels use `-1` with a false mask; individual
 sample reads retain `None`. Only nulls are marked missing.
 If a source feature uses the mask name, underscores are prepended until the name is unused.
 
-For map-style training, pass an image- or video-backed table group with LeRobot
-Episode and Dataset companions to `PaimonLeRobotDataset`.
+**Breaking change for multi-source groups, including LeRobot 0.4.**
+Replace `PaimonLeRobotDataset(table)` with `PaimonMultiLeRobotDataset(table)` to
+read all sources. To read one source, pass `dataset_id` (UUID) or `dataset_index`
+(UUID order) to `PaimonLeRobotDataset`. Its `index`, `episode_index` and
+`episodes` now use source-local IDs.
+
+On LeRobot 0.7, Multi keeps local IDs, adds `dataset_index`, and includes only
+shared features with matching types, shapes, and ordered dimension names.
+Depth images default to millimeters (`depth_output_unit="m"` for meters).
+Depth videos are unsupported.
+
+If source A has two Episodes, both examples select the first Episode of source B.
+
+| Multi reader | Episode selection | Returned IDs |
+|---|---|---|
+| LeRobot 0.4 | `episodes=[2]` | Global |
+| LeRobot 0.7 | `episodes={uuid_a: [], uuid_b: [0]}` | Source-local |
+
+On 0.7, include every source UUID in the mapping. Use `[]` to skip a source.
 
 ```python
-from pypaimon.multimodal import PaimonLeRobotDataset
+from pypaimon.multimodal import PaimonLeRobotDataset, PaimonMultiLeRobotDataset
 
 table = conn.get_table("robot_data_frames")
-dataset = PaimonLeRobotDataset(
-    table,
-    tag_name=tag,
-)
+dataset = PaimonLeRobotDataset(table, dataset_index=0, tag_name=tag)
+# Multiple sources: dataset = PaimonMultiLeRobotDataset(table, tag_name=tag)
 loader = dataset.to_dataloader(
     batch_size=32,
     shuffle=True,
@@ -675,21 +805,17 @@ loader = dataset.to_dataloader(
 )
 ```
 
-`to_dataloader` writes decoded video windows directly into shared worker
-batches, avoiding a second full-resolution copy during collation.
+Single-source `to_dataloader` assembles video windows in shared worker batches.
+Multi uses ordinary collation with nullable-label masks.
 
-Pass `dataset_index` to read one source. Its feature statistics come from
-`meta/stats.json`, and its control statistics reflect the group-wide frame,
-Episode, task, and subtask indices emitted by the reader. A source without
-statistics returns `None` for `dataset.meta.stats`. Check the relevant feature
-statistics before using a normalizer such as `MEAN_STD`.
-
-For whole-group reads, accessing `dataset.meta.stats` merges the Dataset
-summaries. This requires compatible `min`, `max`, `mean`, `std`, and positive
-integer `count` values for each feature being merged. An incomplete or invalid
-summary raises an error that identifies the source and feature. If every
-Dataset lacks statistics, `dataset.meta.stats` is `None`. Frame reads can run
-without accessing statistics.
+Single-source `meta.stats` uses source-local statistics; it is `None` if the
+source has no Dataset statistics. On LeRobot 0.7, Multi exposes `stats`, aggregated
+by LeRobot from source-local summaries on first access. Missing source statistics
+raise on access; if all sources lack statistics, the result is `None`.
+Frame reads remain available. For a held-out split, see
+[Normalize using training Episodes only](#normalize-using-training-episodes-only).
+For training with quantiles, see
+[Keep normalization consistent after a merge](#keep-normalization-consistent-after-a-merge).
 
 Without `tag_name`, the latest snapshots are used. Frame lookups use the BTree
 on `index`; payloads remain lazy. Ordinary MP4 sample tables locate target frames and GOPs; other videos use the
@@ -699,16 +825,11 @@ MP4 videos use timestamp seeks verified against their sample table and returned 
 Decoder replicas share read-only timelines; uniform timing is stored compactly.
 Unsupported timelines or mismatched timestamps fall back to TorchCodec exact mode.
 
-With `pypaimon-rust` installed, LeRobot defaults to Rust frame lookup and table reads
-unless native read/planning options are explicitly configured. Set
-`table = table.copy({"read.native.enabled": "false"})` to use Python.
-Reads stay on the selected snapshot; unavailable or unsupported native paths use Python.
+Frame lookups and reads use the selected table snapshot.
 
 Set `table = table.copy({"read.video.max-open-decoders": "8"})` before
 constructing the dataset to limit cached decoders per camera per worker (default: 16).
 Each open decoder uses memory and a file handle, so usage grows with cameras and workers.
-`read.video.max-cached-files` limits pooled Arrow S3/OSS file handles per camera and
-worker (default: 0).
 `read.video.decode-parallelism` limits concurrent video decodes across all cameras in each
 Dataset worker (default: 16). Set it to 1 for serial decoding. Parallel decoding
 applies to video windows without `image_transforms` and uses more CPU and memory.
@@ -758,3 +879,59 @@ dataset = PaimonLeRobotDataset(reader)
 `source` exposes `read_indices` and optional `file_io`. Pass
 `schema=source.schema` for eager schema validation. `PaimonDatasetReader`
 reuses the standard Episode, delta-window, media, and Torch handling.
+
+### Normalize using training Episodes only
+
+Selecting `episodes` on a single-source `PaimonLeRobotDataset` limits the
+frames you read. Its `meta.stats` still describes the full source, so changing
+a held-out Episode can change the inputs to your policy. To fit normalization
+on the training split, read the [Episode summaries](#scan-lerobot-episodes)
+at the same tag as the frames.
+
+This LeRobot 0.7 example uses a single source with float state and action
+vectors recorded on every frame. The ACT configuration `cfg` uses `MEAN_STD`
+for these two features. Use the same training Episode IDs and tag for the
+scan and the training Dataset.
+
+```python
+import numpy as np
+from lerobot.datasets.compute_stats import aggregate_stats
+from lerobot.policies.act import make_act_pre_post_processors
+from pypaimon.data.generic_variant import GenericVariant
+
+
+def training_stats(conn, group, tag, train_ids):
+    if not train_ids:
+        raise ValueError("Select at least one training Episode")
+    metrics = ("min", "max", "mean", "std", "count")
+    scan = conn.scan_lerobot_episodes(group, tag_name=tag, episodes=train_ids)
+    summaries = []
+    rows = scan.select(["episode_index", "length", "stats"]).to_arrow()
+    for row in rows.to_pylist():
+        data = row["stats"]
+        raw = GenericVariant.from_arrow_struct(data).to_python() if data else {}
+        summary = {}
+        for key in ("observation.state", "action"):
+            values = (raw or {}).get(key) or {}
+            if any(values.get(k) is None for k in metrics):
+                raise ValueError(f"Missing {key} statistics in Episode {row['episode_index']}")
+            summary[key] = {k: np.atleast_1d(values[k]) for k in metrics}
+            if summary[key]["count"].item() != row["length"]:
+                raise ValueError(f"Incomplete {key} statistics in Episode {row['episode_index']}")
+        summaries.append(summary)
+    return aggregate_stats(summaries)
+
+
+# Hold out Episode 1. Pass episodes=train_ids and tag_name=tag to the training Dataset.
+train_ids, tag = [2, 0], "s1"
+stats = training_stats(conn, "robot_data", tag, train_ids)
+preprocess, postprocess = make_act_pre_post_processors(cfg, stats)
+```
+
+The scan rejects duplicate or missing Episode IDs. With `episodes=[2, 0]`,
+the Dataset retains that list but reads frames in storage order. LeRobot weights the
+summaries by frame count, so a four-frame Episode contributes twice as much
+as a two-frame Episode. This counts each action once, even when action windows
+overlap or include padding. Save the fitted statistics and reuse the same
+processors for evaluation. For exact quantiles, compute them from the original
+training frames.

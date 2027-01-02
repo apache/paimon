@@ -21,11 +21,10 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import message_files, python_message, python_messages
 from pypaimon.execution.native.runtime import native_runtime_available
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
-_NATIVE = [False, pytest.param(True, marks=[pytest.mark.native_plan, pytest.mark.skipif(
+_NATIVE = [False, pytest.param(True, marks=[pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed')])]
 
 
@@ -38,16 +37,14 @@ def _table(tmp_path, native, bucket=-1, generated=False):
         pa.field('pt', pa.string(), nullable=False),
         pa.field('op', pa.string(), nullable=False),
     ])
-    options = {'write.native.enabled': str(native).lower(), 'commit.native.enabled': 'false',
-               'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-               'bucket': str(bucket)}
+    options = {'bucket': str(bucket)}
     if bucket > 0:
         options['bucket-key'] = 'id'
     else:
         options.update({'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'})
     if generated:
         options.update({'rowkind.field': 'op', 'ignore-delete': 'true'})
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     catalog.create_table('default.transport', Schema.from_pyarrow_schema(
         fields, partition_keys=['pt'], options=options), False)
@@ -101,8 +98,8 @@ def test_unselected_nulls_and_nested_payloads_do_not_validate_as_written_values(
         writer.with_write_type(['value', 'other'])
         writer.write_arrow(_batch(input_schema, columns, [row]))
         messages = writer.prepare_commit()
-        assert [message.partition for message in messages] == [(None,)]
-        assert all(file.write_cols == ['value', 'other'] for message in messages for file in message.new_files)
+        assert [message.partition for message in python_messages(messages)] == [(None,)]
+        assert all(file.write_cols == ['value', 'other'] for message in messages for file in message_files(message))
         commit.commit(messages)
     finally:
         writer.close()
@@ -189,7 +186,7 @@ def test_fixed_transport_requires_hash_keys_only_for_automatic_assignment(tmp_pa
         messages = writer.prepare_commit()
         assert len(messages) == 1
         if explicit:
-            assert messages[0].bucket == 3
+            assert python_message(messages[0]).bucket == 3
         commit.commit(messages)
     finally:
         writer.close()

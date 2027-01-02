@@ -22,15 +22,15 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from pypaimon.api.auth.factory import AuthProviderFactory
-from pypaimon.api.token_loader import (
+from pypaimon.execution.python.rest.auth.factory import AuthProviderFactory
+from pypaimon.execution.python.rest.token_loader import (
     DLFLocalFileTokenLoader,
     DLFToken,
     DLFTokenLoaderFactory,
 )
 from pypaimon.common.json_util import JSON
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import CatalogOptions
+from pypaimon.execution.python.common.options import CatalogOptions
 
 
 class DLFLocalFileTokenLoaderTest(unittest.TestCase):

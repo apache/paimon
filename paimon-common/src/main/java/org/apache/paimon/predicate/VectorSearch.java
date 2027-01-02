@@ -43,6 +43,7 @@ public class VectorSearch implements Serializable {
     private final String fieldName;
     private final int limit;
     private final Map<String, String> options;
+    @Nullable private final VectorDistanceRange distanceRange;
 
     @Nullable private RoaringNavigableMap64 includeRowIds;
 
@@ -51,7 +52,7 @@ public class VectorSearch implements Serializable {
     }
 
     public VectorSearch(float[] vector, int limit, String fieldName, Map<String, String> options) {
-        this(vector, null, limit, fieldName, options);
+        this(vector, null, limit, fieldName, options, null);
     }
 
     private VectorSearch(
@@ -59,7 +60,8 @@ public class VectorSearch implements Serializable {
             @Nullable float[][] multiVector,
             int limit,
             String fieldName,
-            Map<String, String> options) {
+            Map<String, String> options,
+            @Nullable VectorDistanceRange distanceRange) {
         if (vector == null && multiVector == null) {
             throw new IllegalArgumentException("Search vector cannot be null");
         }
@@ -77,12 +79,18 @@ public class VectorSearch implements Serializable {
                 options == null
                         ? Collections.emptyMap()
                         : Collections.unmodifiableMap(new HashMap<>(options));
+        this.distanceRange = distanceRange;
     }
 
     public static VectorSearch multiVector(
             float[][] vectors, int limit, String fieldName, Map<String, String> options) {
         return new VectorSearch(
-                null, VectorIndexUtils.copyAndValidateQuery(vectors), limit, fieldName, options);
+                null,
+                VectorIndexUtils.copyAndValidateQuery(vectors),
+                limit,
+                fieldName,
+                options,
+                null);
     }
 
     @Nullable
@@ -109,6 +117,22 @@ public class VectorSearch implements Serializable {
         return options == null ? Collections.emptyMap() : options;
     }
 
+    @Nullable
+    public VectorDistanceRange distanceRange() {
+        return distanceRange;
+    }
+
+    public VectorSearch withDistanceRange(@Nullable VectorDistanceRange distanceRange) {
+        if (multiVector != null && distanceRange != null) {
+            throw new IllegalArgumentException(
+                    "Distance range is not supported for a query matrix.");
+        }
+        VectorSearch target =
+                new VectorSearch(vector, multiVector, limit, fieldName, options(), distanceRange);
+        target.withIncludeRowIds(includeRowIds);
+        return target;
+    }
+
     public RoaringNavigableMap64 includeRowIds() {
         return includeRowIds;
     }
@@ -121,7 +145,8 @@ public class VectorSearch implements Serializable {
     public VectorSearch offsetRange(long from, long to) {
         if (includeRowIds != null) {
             VectorSearch target =
-                    new VectorSearch(vector, multiVector, limit, fieldName, options());
+                    new VectorSearch(
+                            vector, multiVector, limit, fieldName, options(), distanceRange);
             target.withIncludeRowIds(VectorSearchUtils.offsetRowIds(includeRowIds, from, to));
             return target;
         }
@@ -130,6 +155,10 @@ public class VectorSearch implements Serializable {
 
     @Override
     public String toString() {
-        return String.format("FieldName(%s), Limit(%s)", fieldName, limit);
+        return distanceRange == null
+                ? String.format("FieldName(%s), Limit(%s)", fieldName, limit)
+                : String.format(
+                        "FieldName(%s), Limit(%s), DistanceRange(%s)",
+                        fieldName, limit, distanceRange);
     }
 }

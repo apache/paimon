@@ -19,7 +19,7 @@
 package org.apache.paimon.spark.procedure;
 
 import org.apache.paimon.partition.PartitionPredicate;
-import org.apache.paimon.spark.globalindex.CentroidBitmapFields;
+import org.apache.paimon.spark.globalindex.CentroidIndexFields;
 import org.apache.paimon.spark.utils.SparkProcedureUtils;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
@@ -38,6 +38,7 @@ import org.apache.spark.sql.types.StructType;
 
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
 
 import static org.apache.paimon.spark.procedure.CreateGlobalIndexProcedure.parseExtraFields;
@@ -77,7 +78,7 @@ public class DropGlobalIndexFieldsProcedure extends BaseProcedure {
 
     @Override
     public String description() {
-        return "Drop Bitmap fields from existing centroid vector indexes.";
+        return "Drop scalar index fields from existing centroid vector indexes.";
     }
 
     @Override
@@ -103,10 +104,10 @@ public class DropGlobalIndexFieldsProcedure extends BaseProcedure {
                             SparkProcedureUtils.convertPartitionsToPartitionPredicate(
                                     partitions, table, spark());
                     try {
-                        List<DataField> fields =
+                        Map<DataField, String> fields =
                                 parseExtraFields(extraFields, rowType, vectorField);
                         List<CommitMessage> messages =
-                                CentroidBitmapFields.drop(
+                                CentroidIndexFields.drop(
                                         table, indexType, vectorField, fields, partitionFilter);
                         if (!messages.isEmpty()) {
                             try (TableCommitImpl commit =

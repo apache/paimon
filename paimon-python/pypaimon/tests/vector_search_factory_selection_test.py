@@ -26,6 +26,7 @@ from pypaimon.execution.python.read.search.vector_search_read import (
     BatchVectorSearchReadImpl, DataEvolutionVectorRead,
 )
 from pypaimon.execution.python.read.search.vector_search_scan import DataEvolutionVectorScan
+from pypaimon.multimodal.query import BatchVectorQuery, VectorQuery
 
 
 ARROW_SCHEMA = pa.schema([
@@ -37,15 +38,14 @@ ARROW_SCHEMA = pa.schema([
 @pytest.fixture(params=[False, True], ids=["data-evolution", "primary-key"])
 def table(tmp_path, request):
     options = {
-        "file.format": "parquet", "read.native.enabled": "false", "write.native.enabled": "false",
-        "scan.native-plan.enabled": "false", "vector-index.search-mode": "full",
+        "file.format": "parquet", "vector-index.search-mode": "full",
     }
     if request.param:
-        options.update({"bucket": "2", "pk-vector.index.columns": "embedding",
+        options.update({"bucket": "2", "deletion-vectors.enabled": "true", "pk-vector.index.columns": "embedding",
                         "fields.embedding.pk-vector.index.type": "ivf-flat"})
     else:
         options.update({"row-tracking.enabled": "true", "data-evolution.enabled": "true"})
-    catalog = CatalogFactory.create({"warehouse": str(tmp_path)})
+    catalog = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": "false"})
     catalog.create_database("default", True)
     catalog.create_table("default.vectors", Schema.from_pyarrow_schema(
         ARROW_SCHEMA, partition_keys=["pt"], primary_keys=["id", "pt"] if request.param else [],
@@ -59,6 +59,17 @@ def _builders(table, column="embedding"):
     batch = (table.new_batch_vector_search_builder().with_vector_column(column)
              .with_query_vectors([[1., 0.], [0., 1.]]).with_limit(2))
     return single, batch
+
+
+@pytest.mark.parametrize("query_type", [VectorQuery, BatchVectorQuery])
+def test_latest_delta_data_evolution_vector_search_is_rejected(table, query_type):
+    if table.is_primary_key_table:
+        pytest.skip("The guard matches Java's Data Evolution vector search check")
+    latest_delta = table.copy({"scan.mode": "latest-delta"})
+    query = (query_type(latest_delta, [1., 0.], None) if query_type is VectorQuery
+             else query_type(latest_delta, [[1., 0.]], None))
+    with pytest.raises(ValueError, match="latest-delta"):
+        query.to_arrow()
 
 
 @pytest.mark.parametrize("column", ["embedding", "other"])
@@ -132,4 +143,29 @@ def test_public_builders_preserve_the_selected_snapshot(table):
     for scan, reader in zip(scans, readers):
         assert scan.scan().snapshot().id == snapshot.id
         assert reader._table is historical
-        assert reader._table.options.options.to_map()["scan.snapshot-id"] == str(snapshot.id)
+        assert reader._table.options.to_map()["scan.snapshot-id"] == str(snapshot.id)
+
+
+def test_native_search_forwards_partition_and_data_conjuncts_together(tmp_path):
+    from unittest.mock import Mock
+
+    pytest.importorskip("pypaimon_rust.datafusion")
+    from pypaimon.common.predicate_builder import PredicateBuilder
+    from pypaimon.execution.native.read.native_search_plan import configure_search
+
+    catalog = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": "true"})
+    catalog.create_database("db", True)
+    catalog.create_table("db.vectors", Schema.from_pyarrow_schema(
+        ARROW_SCHEMA, partition_keys=["pt"],
+        options={"row-tracking.enabled": "true", "data-evolution.enabled": "true"}), False)
+    table = catalog.get_table("db.vectors")
+    pb = PredicateBuilder(table.fields)
+    mixed = pb.and_predicates([pb.equal("pt", 3), pb.equal("id", 5)])
+    for builder in _builders(table):
+        native = configure_search(Mock(), builder.with_filter(mixed))
+        native.with_partition_filter.assert_not_called()
+        predicate = native.with_filter.call_args[0][0]
+        assert predicate.method == "and"
+        assert [child.field for child in predicate.literals] == ["pt", "id"]
+        explicit = configure_search(Mock(), builder.with_partition_filter(pb.equal("pt", 7)))
+        assert explicit.with_partition_filter.call_args[0][0].field == "pt"

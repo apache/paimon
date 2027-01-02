@@ -15,13 +15,103 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Authorization-based pruning of the Python file scanner."""
+"""Resolve query authorization, prune Python scans and attach rules to planned splits."""
 
 import json as _json
+from dataclasses import replace
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.read.push_down_utils import exclude_predicate_with_fields, predicate_field_names
+from pypaimon.execution.python.read.query_auth_rules import QueryAuthRules
+from pypaimon.execution.python.read.push_down import exclude_predicate_with_fields
+from pypaimon.common.predicate_utils import predicate_field_names
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
+from pypaimon.table.special_fields import SpecialFields
+
+
+def table_query_auth(table):
+    """Bind the catalog's query policy to this table and its effective options."""
+    return table.catalog_environment.table_query_auth(table.options, table.identifier)
+
+
+def query_auth_columns(read_type, predicate=None, partition_predicate=None, columns=None):
+    select = [f.name for f in read_type] if read_type else None
+    if select is not None:
+        for query_filter in (predicate, partition_predicate):
+            if query_filter is not None:
+                names = predicate_field_names(query_filter) - set(select)
+                if columns is not None:
+                    # other names are leaf aliases of projected columns, which are already selected
+                    names &= columns
+                select.extend(sorted(names))
+    return select
+
+
+def resolve_auth_result(query_auth_fn, read_type, predicate=None, partition_predicate=None,
+                        columns=None):
+    if query_auth_fn is None:
+        return None
+    select = query_auth_columns(read_type, predicate, partition_predicate, columns)
+    result = query_auth_fn(select)
+    if result is None or not result.has_restrictions:
+        return None
+    return result
+
+
+def wrap_plan_with_auth(auth_result, plan):
+    if auth_result is None or not auth_result.has_restrictions:
+        return plan
+    splits = [QueryAuthSplit(split, auth_result) for split in plan.splits()]
+    return replace(plan, _splits=splits)
+
+
+def latest_auth_fields(table):
+    """The table's current columns, re-read so an alter under a long-lived handle fails closed.
+
+    The catalog answers when it produced the table: a REST data token need not reach the schema
+    directory, which the scanners avoid for the same reason.
+    """
+    environment = getattr(table, "catalog_environment", None)
+    loader = getattr(environment, "catalog_loader", None)
+    if loader is not None and environment.identifier is not None:
+        return loader.load().get_table(environment.identifier).fields
+    latest = table.schema_manager.latest()
+    return latest.fields if latest is not None else table.fields
+
+
+def validate_auth_rules(table, auth_result, latest_fields=None):
+    """Refuse the read when the rules cannot be bound to the columns they name.
+
+    The reader calls this too, so a split that never met a validating scan is held to it.
+    """
+    rules = QueryAuthRules(auth_result)
+    if auth_result.has_restrictions:
+        if latest_fields is None:
+            latest_fields = latest_auth_fields(table)
+        rules.validate_against_schema(latest_fields)
+        rules.validate_readable_without_rename(latest_fields, table.fields)
+    return rules
+
+
+def _authorization_fields(table):
+    fields = table.fields
+    if table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
+        fields = SpecialFields.row_type_with_row_tracking(fields)
+    return {field.name for field in fields}
+
+
+def authorize(table, query_auth_fn, read_type, predicate=None, partition_predicate=None):
+    if query_auth_fn is None:
+        return None
+    auth_result = resolve_auth_result(query_auth_fn, read_type, predicate, partition_predicate,
+                                      _authorization_fields(table))
+    if auth_result is not None:
+        validate_auth_rules(table, auth_result)
+        if partition_predicate is not None and auth_result.column_masking:
+            if predicate_field_names(partition_predicate) & set(auth_result.column_masking):
+                raise ValueError("Explicit partition filters cannot reference masked columns")
+    return auth_result
 
 
 def prune_scanner_by_auth(table, scanner, auth_result):
@@ -101,3 +191,12 @@ def __try_parse_partition_predicate(table, json_str, partition_keys, partition_i
     if method is None:
         return None
     return Predicate(method=method, index=field_index, field=field_name, literals=literals)
+
+
+def _authorize_update(table):
+    """Require the same whole-table grant as plan(all_files=True) for fast paths."""
+    from pypaimon.catalog.catalog_exception import TableNoPermissionException
+
+    query_auth = table_query_auth(table)
+    if authorize(table, query_auth, None) is not None:
+        raise TableNoPermissionException(table.identifier)

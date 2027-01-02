@@ -20,11 +20,11 @@ package org.apache.paimon.globalindex.rtree;
 
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.geo.BoundingBox;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
-import org.apache.paimon.io.cache.CacheManager;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.utils.IOUtils;
@@ -66,7 +66,7 @@ final class LazyFilteredRTreeReader implements GlobalIndexReader {
 
     private final DataField field;
     private final GlobalIndexFileReader fileReader;
-    private final CacheManager cacheManager;
+    private final GlobalIndexCache cache;
     private final long totalRowCount;
     private final ExecutorService executor;
     private final Map<Path, RTreeIndexReader> readerCache = new ConcurrentHashMap<>();
@@ -83,14 +83,14 @@ final class LazyFilteredRTreeReader implements GlobalIndexReader {
             long totalRowCount,
             @Nullable List<Range> rowRanges,
             ExecutorService executor,
-            CacheManager cacheManager) {
+            GlobalIndexCache cache) {
         if (totalRowCount < 0) {
             throw new IllegalArgumentException(
                     "Total row count must be non-negative, but was " + totalRowCount + ".");
         }
         this.field = field;
         this.fileReader = fileReader;
-        this.cacheManager = cacheManager;
+        this.cache = cache;
         this.totalRowCount = totalRowCount;
         this.executor = executor;
         this.rowIdFilter =
@@ -151,12 +151,7 @@ final class LazyFilteredRTreeReader implements GlobalIndexReader {
     private RTreeIndexReader openReader(GlobalIndexIOMeta file) {
         try {
             return new RTreeIndexReader(
-                    fileReader,
-                    file,
-                    candidates.get(file),
-                    cacheManager,
-                    totalRowCount,
-                    rowIdFilter);
+                    fileReader, file, candidates.get(file), cache, totalRowCount, rowIdFilter);
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to open R-tree index " + file.filePath(), e);
         }

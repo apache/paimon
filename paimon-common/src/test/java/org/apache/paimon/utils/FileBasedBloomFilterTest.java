@@ -20,10 +20,13 @@ package org.apache.paimon.utils;
 
 import org.apache.paimon.fs.ByteArraySeekableStream;
 import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.io.cache.CacheKey;
 import org.apache.paimon.io.cache.CacheManager;
 import org.apache.paimon.memory.MemorySegment;
 import org.apache.paimon.options.MemorySize;
+import org.apache.paimon.sst.BlockCache;
 
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -58,15 +61,16 @@ public class FileBasedBloomFilterTest {
         byte[] bytes = new byte[size];
         Arrays.fill(bytes, (byte) 0xff);
         AtomicInteger reads = new AtomicInteger();
-        try (CacheManager manager = new CacheManager(MemorySize.ofBytes(capacity), indexRatio);
-                FileBasedBloomFilter filter =
-                        new FileBasedBloomFilter(
-                                countingInput(bytes, reads),
-                                new org.apache.paimon.fs.Path("pool-boundary"),
-                                manager,
-                                10,
-                                0,
-                                size)) {
+        try (CacheManager manager = new CacheManager(MemorySize.ofBytes(capacity), indexRatio)) {
+            FileBasedBloomFilter filter =
+                    new FileBasedBloomFilter(
+                            new BlockCache(
+                                    new org.apache.paimon.fs.Path("pool-boundary"),
+                                    countingInput(bytes, reads),
+                                    manager),
+                            10,
+                            0,
+                            size);
             Assertions.assertThat(filter.isCacheable()).isEqualTo(fits);
             Assertions.assertThat(filter.testHash(123)).isTrue();
             Assertions.assertThat(filter.testHash(123)).isTrue();
@@ -83,15 +87,14 @@ public class FileBasedBloomFilterTest {
         Assertions.assertThat(bloom.testHash(124)).isFalse();
         AtomicInteger reads = new AtomicInteger();
         org.apache.paimon.fs.Path path = new org.apache.paimon.fs.Path("resident-filter");
-        try (CacheManager manager = new CacheManager(MemorySize.ofKibiBytes(64), 0.5);
-                FileBasedBloomFilter filter =
-                        new FileBasedBloomFilter(
-                                countingInput(segment.getHeapMemory(), reads),
-                                path,
-                                manager,
-                                10,
-                                0,
-                                segment.size())) {
+        try (CacheManager manager = new CacheManager(MemorySize.ofKibiBytes(64), 0.5)) {
+            FileBasedBloomFilter filter =
+                    new FileBasedBloomFilter(
+                            new BlockCache(
+                                    path, countingInput(segment.getHeapMemory(), reads), manager),
+                            10,
+                            0,
+                            segment.size());
             Assertions.assertThat(filter.testHashIfPresent(123)).isNull();
             Assertions.assertThat(reads).hasValue(0);
             Assertions.assertThat(filter.testHash(123)).isTrue();
@@ -99,7 +102,7 @@ public class FileBasedBloomFilterTest {
             Assertions.assertThat(filter.testHashIfPresent(124)).isFalse();
             Assertions.assertThat(reads).hasValue(1);
 
-            manager.invalidFile(path);
+            manager.invalidPage(CacheKey.forPosition(path, 0, segment.size(), true));
             Assertions.assertThat(filter.testHashIfPresent(123)).isNull();
             Assertions.assertThat(reads).hasValue(1);
             Assertions.assertThat(filter.bloomFilter().getMemorySegment()).isNull();
@@ -119,21 +122,23 @@ public class FileBasedBloomFilterTest {
                 new org.apache.paimon.fs.Path(writeFile(segment.getArray()).getAbsolutePath());
         FileIO fileIO = LocalFileIO.create();
 
-        CacheManager cacheManager = new CacheManager(MemorySize.ofMebiBytes(1), 0.1);
-        FileBasedBloomFilter filter =
-                new FileBasedBloomFilter(
-                        fileIO.newInputStream(filePath), filePath, cacheManager, 100, 0, 1000);
-
-        Arrays.stream(inputs)
-                .forEach(i -> Assertions.assertThat(filter.testHash(Integer.hashCode(i))).isTrue());
-        filter.close();
-        Assertions.assertThat(cacheManager.dataCache().asMap()).isEmpty();
-        Assertions.assertThat(cacheManager.indexCache().asMap()).isEmpty();
-        Assertions.assertThat(filter.bloomFilter().getMemorySegment()).isNull();
+        try (CacheManager cacheManager = new CacheManager(MemorySize.ofMebiBytes(1), 0.1);
+                SeekableInputStream input = fileIO.newInputStream(filePath)) {
+            FileBasedBloomFilter filter =
+                    new FileBasedBloomFilter(
+                            new BlockCache(filePath, input, cacheManager), 100, 0, 1000);
+            Arrays.stream(inputs)
+                    .forEach(
+                            i ->
+                                    Assertions.assertThat(filter.testHash(Integer.hashCode(i)))
+                                            .isTrue());
+            Assertions.assertThat(filter.isCached()).isTrue();
+            Assertions.assertThat(filter.bloomFilter().getMemorySegment()).isNull();
+        }
     }
 
     @Test
-    void testSharedFilterReloadsAfterFileInvalidation() throws Exception {
+    void testSharedFilterReloadsAfterPageEviction() throws Exception {
         byte[] bytes = new byte[64];
         Arrays.fill(bytes, (byte) 0xff);
         AtomicInteger reads = new AtomicInteger();
@@ -141,14 +146,20 @@ public class FileBasedBloomFilterTest {
         try (CacheManager manager = new CacheManager(MemorySize.ofKibiBytes(64), 0.5)) {
             FileBasedBloomFilter first =
                     new FileBasedBloomFilter(
-                            countingInput(bytes, reads), path, manager, 10, 0, bytes.length);
+                            new BlockCache(path, countingInput(bytes, reads), manager),
+                            10,
+                            0,
+                            bytes.length);
             FileBasedBloomFilter second =
                     new FileBasedBloomFilter(
-                            countingInput(bytes, reads), path, manager, 10, 0, bytes.length);
+                            new BlockCache(path, countingInput(bytes, reads), manager),
+                            10,
+                            0,
+                            bytes.length);
             Assertions.assertThat(first.testHash(123)).isTrue();
             Assertions.assertThat(second.testHash(123)).isTrue();
             Assertions.assertThat(reads).hasValue(1);
-            manager.invalidFile(path);
+            manager.invalidPage(CacheKey.forPosition(path, 0, bytes.length, true));
             Assertions.assertThat(second.testHash(123)).isTrue();
             Assertions.assertThat(reads).hasValue(2);
             Assertions.assertThat(first.bloomFilter().getMemorySegment()).isNull();

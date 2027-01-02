@@ -233,6 +233,9 @@ trait SparkShim {
       scan: Scan,
       output: Seq[AttributeReference]): DataSourceV2ScanRelation
 
+  /** Optimizer rule that propagates V2 column statistics on Spark versions before 3.4. */
+  def columnStatsOptimizerRule(): Option[Rule[LogicalPlan]] = None
+
   /** Creates a clustered distribution whose constructor changed in Spark 3.3. */
   def createClusteredDistribution(
       expressions: Seq[Expression],

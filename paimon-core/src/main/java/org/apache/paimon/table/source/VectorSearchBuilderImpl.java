@@ -186,8 +186,8 @@ public class VectorSearchBuilderImpl implements VectorSearchBuilder {
                 !VectorIndexUtils.isMultiVector(vectorColumn.type()),
                 "Vector range search requires a single-vector column.");
         checkArgument(
-                table.coreOptions().dataEvolutionEnabled(),
-                "Vector range search requires a Data Evolution table.");
+                table.coreOptions().dataEvolutionEnabled() || isPrimaryKeyVectorSearch(),
+                "Vector range search requires a Data Evolution table or a primary-key table with a configured vector index.");
         checkArgument(
                 !(table instanceof FallbackReadFileStoreTable),
                 "Vector range search does not support branch fallback reads.");

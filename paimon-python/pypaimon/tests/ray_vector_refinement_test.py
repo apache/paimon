@@ -44,7 +44,7 @@ def test_refinement_reads_vectors_only_on_workers(table, ray_cluster, metric, co
     build_index(table, metric)
     query = table.search([1., 1.], options={"refine_factor": "2"}).select(["id"]).limit(3)
     expected = ids(query.to_arrow())
-    original_read = TableRead._new_arrow_batch_reader
+    original_read = TableRead._to_managed_arrow_batch_reader
     original_map = RaySearchTaskExecutor.map
     dispatched = []
 
@@ -58,7 +58,7 @@ def test_refinement_reads_vectors_only_on_workers(table, ray_cluster, metric, co
             dispatched.append(len(items))
         return original_map(executor, tasks, ordered=ordered)
 
-    with patch.object(TableRead, "_new_arrow_batch_reader", no_driver_vectors), \
+    with patch.object(TableRead, "_to_managed_arrow_batch_reader", no_driver_vectors), \
             patch.object(RaySearchTaskExecutor, "map", record):
         assert ids(query.to_arrow(execution="ray", concurrency=concurrency)) == expected
     assert dispatched == [2]
@@ -75,14 +75,14 @@ def test_candidate_intersection_excludes_nan_and_streams_real_splits(table, ray_
     candidates.add(3)
     result = distributed._read_raw_search(
         [Range(0, 3)], None, [1., 1.], score_candidates=candidates,
-        snapshot=query._table._read_snapshot)
+        snapshot=query._table.resolve_snapshot())
     assert list(result.results()) == [3]
     assert result.score_getter()(3) == 1.0
     candidates.add(1)
     with pytest.raises(ValueError, match="cannot rank NaN"):
         distributed._read_raw_search(
             [Range(0, 3)], None, [1., 1.], score_candidates=candidates,
-            snapshot=query._table._read_snapshot)
+            snapshot=query._table.resolve_snapshot())
 
 
 def test_empty_refinement_does_not_plan_or_dispatch(table):

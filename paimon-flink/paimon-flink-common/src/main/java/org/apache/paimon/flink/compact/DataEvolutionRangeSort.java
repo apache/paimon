@@ -82,7 +82,9 @@ public class DataEvolutionRangeSort {
                                     try (CloseableIterator<InternalRow> input =
                                             exchange.read(split).toCloseableIterator()) {
                                         while (input.hasNext()) {
-                                            out.collect(new FlinkRowData(input.next()));
+                                            out.collect(
+                                                    new FlinkRowData(
+                                                            input.next(), exchange.exchangeType()));
                                         }
                                     }
                                 },

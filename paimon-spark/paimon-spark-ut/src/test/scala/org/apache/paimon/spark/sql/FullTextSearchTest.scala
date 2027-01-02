@@ -23,7 +23,7 @@ import org.apache.paimon.spark.PaimonSparkTestBase
 
 import scala.collection.JavaConverters._
 
-/** Tests for full-text search read/write operations using test-only brute-force full-text index. */
+/** Tests for full-text search with native primary-key and test-only brute-force indexes. */
 class FullTextSearchTest extends PaimonSparkTestBase {
 
   private val indexType = "test-fulltext"
@@ -73,6 +73,44 @@ class FullTextSearchTest extends PaimonSparkTestBase {
     }
   }
 
+  test("compact full-text indexes only with matching tokenizer options") {
+    withTable("T") {
+      spark.sql("""CREATE TABLE T (id INT, content STRING) TBLPROPERTIES (
+                  |  'bucket' = '-1', 'row-tracking.enabled' = 'true',
+                  |  'data-evolution.enabled' = 'true')
+                  |""".stripMargin)
+      def build(procedure: String, options: String): Unit = {
+        spark
+          .sql(s"CALL sys.$procedure(table => 'test.T', index_column => 'content', " +
+            s"index_type => 'full-text', options => '$options')")
+          .collect()
+      }
+      val tokenizer = "full-text.tokenizer=ngram"
+      spark.sql("INSERT INTO T VALUES (1, 'paimon')")
+      build("create_global_index", tokenizer)
+      spark.sql("INSERT INTO T VALUES (2, 'paimon')")
+      build("create_global_index", tokenizer)
+
+      val table = loadTable("T")
+      def files = table.store().newIndexFileHandler().scan("full-text").asScala.map(_.indexFile())
+      def matches = spark
+        .sql("""SELECT id FROM full_text_search('T', 'content', '{"match":{"query":"aim"}}', 10)
+               |ORDER BY id""".stripMargin)
+        .collect()
+        .map(_.getInt(0))
+        .toList
+
+      val before = files
+      assert(before.size == 2)
+      build("compact_global_index", "full-text.tokenizer=simple")
+      assert(files == before)
+      assert(matches == List(1, 2))
+      build("compact_global_index", tokenizer)
+      assert(files.size == 1)
+      assert(matches == List(1, 2))
+    }
+  }
+
   // ========== Index Read/Search Tests ==========
 
   test("primary-key full-text search uses physical splits and exposes scores") {
@@ -110,7 +148,7 @@ class FullTextSearchTest extends PaimonSparkTestBase {
                |FROM full_text_search(
                |  'T',
                |  'content',
-               |  '{"match":{"column":"content","terms":"paimon"}}',
+               |  '{"match":{"query":"paimon"}}',
                |  10)
                |ORDER BY id
                |""".stripMargin)

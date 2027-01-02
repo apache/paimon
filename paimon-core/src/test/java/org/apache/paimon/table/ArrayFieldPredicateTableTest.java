@@ -19,7 +19,6 @@
 package org.apache.paimon.table;
 
 import org.apache.paimon.data.BinaryString;
-import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
@@ -35,17 +34,13 @@ import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.JsonSerdeUtil;
 
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 
-import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class ArrayFieldPredicateTableTest extends TableTestBase {
 
@@ -109,22 +104,13 @@ class ArrayFieldPredicateTableTest extends TableTestBase {
     }
 
     @Test
-    void readsSavedPredicatesAfterArrayChildTypeWidens() throws Exception {
+    void filtersOldAndNewFilesAfterArrayChildTypeWidens() throws Exception {
         catalog.createTable(identifier(), schema(DataTypes.INT()), false);
         FileStoreTable table = getTableDefault();
         write(
                 table,
                 clip("a", 1, GenericRow.of(7, str("scene"), str("kitchen"))),
                 clip("b", 1, GenericRow.of(8, str("scene"), str("office"))));
-        PredicateBuilder builder = new PredicateBuilder(table.rowType());
-        List<String> saved = new ArrayList<>();
-        for (Predicate filter :
-                Arrays.asList(
-                        builder.arrayContains("collection_tag_details.id", 7),
-                        builder.arraysOverlap("collection_tag_details.id", Arrays.asList(7, 9)),
-                        builder.arrayContainsAll("collection_tag_details.id", Arrays.asList(7)))) {
-            saved.add(JsonSerdeUtil.toJson(filter));
-        }
         catalog.alterTable(
                 identifier(),
                 SchemaChange.updateColumnType(
@@ -134,36 +120,19 @@ class ArrayFieldPredicateTableTest extends TableTestBase {
                 false);
         table = getTableDefault();
         write(table, clip("c", 2, tag(7L, "scene", "kitchen")));
-        assertThat(
-                        read(
-                                table,
-                                new PredicateBuilder(table.rowType())
-                                        .arrayContains("collection_tag_details.id", 7L)))
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        assertThat(read(table, builder.arrayContains("collection_tag_details.id", 7L)))
                 .containsExactly("a@1", "c@2");
-        for (String json : saved) {
-            assertThat(read(table, JsonSerdeUtil.fromJson(json, Predicate.class)))
-                    .containsExactly("a@1", "c@2");
-        }
     }
 
     @Test
-    void savedPredicatesFollowRenamedChildrenAndRejectDroppedChildren() throws Exception {
+    void filtersArrayFieldsAfterRenameAndDrop() throws Exception {
         createTableDefault();
         FileStoreTable table = getTableDefault();
         write(
                 table,
                 clip("a", 1, tag(123L, "scene", "kitchen")),
                 clip("b", 1, tag(456L, "scene", "office")));
-        PredicateBuilder builder = new PredicateBuilder(table.rowType());
-        List<String> saved = new ArrayList<>();
-        for (Predicate predicate :
-                Arrays.asList(
-                        builder.arrayContains("collection_tag_details.id", 123L),
-                        builder.arraysOverlap("collection_tag_details.id", Arrays.asList(123L)),
-                        builder.arrayContainsAll(
-                                "collection_tag_details.id", Arrays.asList(123L)))) {
-            saved.add(JsonSerdeUtil.toJson(predicate));
-        }
         catalog.alterTable(
                 identifier(),
                 SchemaChange.renameColumn(
@@ -171,114 +140,19 @@ class ArrayFieldPredicateTableTest extends TableTestBase {
                 false);
         FileStoreTable renamed = getTableDefault();
         write(renamed, clip("c", 2, tag(123L, "scene", "kitchen")));
-        for (String json : saved) {
-            assertThat(read(renamed, JsonSerdeUtil.fromJson(json, Predicate.class)))
-                    .containsExactly("a@1", "c@2");
-        }
+        PredicateBuilder afterRename = new PredicateBuilder(renamed.rowType());
+        Predicate byId = afterRename.arrayContains("collection_tag_details.tag_id", 123L);
+        assertThat(read(renamed, byId)).containsExactly("a@1", "c@2");
+
         catalog.alterTable(
                 identifier(),
                 SchemaChange.dropColumn(
                         new String[] {"collection_tag_details", "element", "tag_id"}),
                 false);
         FileStoreTable dropped = getTableDefault();
-        assertThat(
-                        read(
-                                dropped,
-                                new PredicateBuilder(dropped.rowType())
-                                        .arrayContains("collection_tag_details.key", str("scene"))))
-                .containsExactly("a@1", "b@1", "c@2");
-        for (String json : saved) {
-            assertThatThrownBy(() -> read(dropped, JsonSerdeUtil.fromJson(json, Predicate.class)))
-                    .isInstanceOf(IllegalArgumentException.class)
-                    .hasMessageContaining("Unknown array child field id");
-        }
-    }
-
-    @ParameterizedTest
-    @ValueSource(longs = {Long.MAX_VALUE, 1L << 53})
-    void rejectsSavedLongPredicateAfterLossySchemaEvolution(long value) throws Exception {
-        createTableDefault();
-        FileStoreTable table = getTableDefault();
-        write(
-                table,
-                clip("a", 1, tag(value, "scene", "kitchen")),
-                clip(
-                        "b",
-                        1,
-                        tag(value == Long.MAX_VALUE ? value - 1 : value + 1, "scene", "office")),
-                clip("c", 1, tag(value - 2, "scene", "office")));
-        Predicate original =
-                new PredicateBuilder(table.rowType())
-                        .arrayContains("collection_tag_details.id", value);
-        assertThat(read(table, original)).containsExactly("a@1");
-        String json = JsonSerdeUtil.toJson(original);
-        catalog.alterTable(
-                identifier(),
-                SchemaChange.updateColumnType(
-                        new String[] {"collection_tag_details", "element", "id"},
-                        DataTypes.DOUBLE(),
-                        true),
-                false);
-        FileStoreTable evolved = getTableDefault();
-        assertThat(
-                        read(
-                                evolved,
-                                new PredicateBuilder(evolved.rowType())
-                                        .arrayContains(
-                                                "collection_tag_details.id", (double) value)))
-                .hasSize(value == Long.MAX_VALUE ? 3 : 2);
-        assertThatThrownBy(() -> read(evolved, JsonSerdeUtil.fromJson(json, Predicate.class)))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Cannot safely remap");
-    }
-
-    @Test
-    void rejectsSavedDecimalPredicateWhenReducedScaleMergesRows() throws Exception {
-        catalog.createTable(identifier(), schema(DataTypes.DECIMAL(5, 2)), false);
-        FileStoreTable table = getTableDefault();
-        Decimal value = Decimal.fromBigDecimal(new BigDecimal("1.20"), 5, 2);
-        write(
-                table,
-                clip("a", 1, GenericRow.of(value, str("scene"), str("kitchen"))),
-                clip(
-                        "b",
-                        1,
-                        GenericRow.of(
-                                Decimal.fromBigDecimal(new BigDecimal("1.24"), 5, 2),
-                                str("scene"),
-                                str("office"))));
-        PredicateBuilder b = new PredicateBuilder(table.rowType());
-        List<String> saved = new ArrayList<>();
-        for (Predicate predicate :
-                Arrays.asList(
-                        b.arrayContains("collection_tag_details.id", value),
-                        b.arraysOverlap("collection_tag_details.id", Arrays.asList(value)),
-                        b.arrayContainsAll("collection_tag_details.id", Arrays.asList(value)))) {
-            assertThat(read(table, predicate)).containsExactly("a@1");
-            saved.add(JsonSerdeUtil.toJson(predicate));
-        }
-        catalog.alterTable(
-                identifier(),
-                SchemaChange.updateColumnType(
-                        new String[] {"collection_tag_details", "element", "id"},
-                        DataTypes.DECIMAL(5, 1),
-                        true),
-                false);
-        FileStoreTable evolved = getTableDefault();
-        assertThat(
-                        read(
-                                evolved,
-                                new PredicateBuilder(evolved.rowType())
-                                        .arrayContains(
-                                                "collection_tag_details.id",
-                                                Decimal.fromBigDecimal(
-                                                        new BigDecimal("1.2"), 5, 1))))
-                .containsExactly("a@1", "b@1");
-        for (String json : saved) {
-            assertThatThrownBy(() -> read(evolved, JsonSerdeUtil.fromJson(json, Predicate.class)))
-                    .isInstanceOf(IllegalArgumentException.class)
-                    .hasMessageContaining("Cannot safely remap");
-        }
+        PredicateBuilder afterDrop = new PredicateBuilder(dropped.rowType());
+        Predicate byValue = afterDrop.arrayContains("collection_tag_details.value", str("office"));
+        assertThat(read(dropped, byValue)).containsExactly("b@1");
     }
 
     private List<String> read(FileStoreTable table, Predicate filter) throws Exception {

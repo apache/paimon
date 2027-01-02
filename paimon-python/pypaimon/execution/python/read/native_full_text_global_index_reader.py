@@ -21,8 +21,8 @@ import os
 import threading
 from typing import List
 
+from pypaimon.common.read_support import close_read_source, close_read_sources
 from pypaimon.globalindex.global_index_reader import (
-    FieldRef,
     GlobalIndexReader,
     _completed_future,
 )
@@ -30,19 +30,6 @@ from pypaimon.globalindex.vector_search_result import (
     DictBasedScoredIndexResult,
 )
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
-from pypaimon.globalindex.full_text_options import (
-    FULL_TEXT_IDENTIFIER,
-    _FULL_TEXT_OPTION_PREFIX,
-    NativeFullTextIndexOptions,
-    _option_value,
-)
-
-
-__all__ = [
-    'FULL_TEXT_IDENTIFIER', '_FULL_TEXT_OPTION_PREFIX', 'NativeFullTextIndexOptions',
-    'PaimonFullTextInput', 'NativeFullTextGlobalIndexReader',
-    '_search_top_k', '_read_fully', '_option_value',
-]
 
 
 class PaimonFullTextInput:
@@ -67,7 +54,6 @@ class NativeFullTextGlobalIndexReader(GlobalIndexReader):
         self._index_path = index_path
         self._io_meta = io_metas[0]
         self._max_candidates = max_candidates
-        self._searcher = None
         self._native_reader = None
         self._stream = None
         self._load_lock = threading.Lock()
@@ -87,11 +73,11 @@ class NativeFullTextGlobalIndexReader(GlobalIndexReader):
             self._native_reader, full_text_search.query, limit, filter_bytes, self._max_candidates))
 
     def _ensure_loaded(self):
-        if self._searcher is not None:
+        if self._native_reader is not None:
             return
 
         with self._load_lock:
-            if self._searcher is not None:
+            if self._native_reader is not None:
                 return
 
             file_path = (
@@ -106,72 +92,21 @@ class NativeFullTextGlobalIndexReader(GlobalIndexReader):
                 except ImportError as e:
                     raise ImportError(
                         "paimon-ftindex is required to read full-text indexes. "
-                        "Install paimon-ftindex==0.1.0 or "
+                        "Install paimon-ftindex==0.3.0 or "
                         "pypaimon[full-text]."
                     ) from e
 
-                self._native_reader = FullTextIndexReader(PaimonFullTextInput(stream))
-                self._searcher = self._native_reader
-                self._stream = stream
-            except Exception:
-                stream.close()
+                reader = FullTextIndexReader(PaimonFullTextInput(stream))
+            except BaseException as error:
+                close_read_source(stream, error)
                 raise
-
-    # =================== unsupported =====================
-
-    def visit_equal(self, field_ref: FieldRef, literal: object):
-        return _completed_future(None)
-
-    def visit_not_equal(self, field_ref: FieldRef, literal: object):
-        return _completed_future(None)
-
-    def visit_less_than(self, field_ref: FieldRef, literal: object):
-        return _completed_future(None)
-
-    def visit_less_or_equal(self, field_ref: FieldRef, literal: object):
-        return _completed_future(None)
-
-    def visit_greater_than(self, field_ref: FieldRef, literal: object):
-        return _completed_future(None)
-
-    def visit_greater_or_equal(self, field_ref: FieldRef, literal: object):
-        return _completed_future(None)
-
-    def visit_is_null(self, field_ref: FieldRef):
-        return _completed_future(None)
-
-    def visit_is_not_null(self, field_ref: FieldRef):
-        return _completed_future(None)
-
-    def visit_in(self, field_ref: FieldRef, literals: List[object]):
-        return _completed_future(None)
-
-    def visit_not_in(self, field_ref: FieldRef, literals: List[object]):
-        return _completed_future(None)
-
-    def visit_starts_with(self, field_ref: FieldRef, literal: object):
-        return _completed_future(None)
-
-    def visit_ends_with(self, field_ref: FieldRef, literal: object):
-        return _completed_future(None)
-
-    def visit_contains(self, field_ref: FieldRef, literal: object):
-        return _completed_future(None)
-
-    def visit_like(self, field_ref: FieldRef, literal: object):
-        return _completed_future(None)
-
-    def visit_between(self, field_ref: FieldRef, min_v: object, max_v: object):
-        return _completed_future(None)
+            self._stream = stream
+            self._native_reader = reader
 
     def close(self) -> None:
-        if self._native_reader is not None:
-            self._native_reader.close()
-            self._native_reader = None
-        self._searcher = None
-        if self._stream is not None:
-            self._stream.close()
-            self._stream = None
+        reader, stream = self._native_reader, self._stream
+        self._native_reader = self._stream = None
+        close_read_sources(reader, stream)
 
 
 def _search_top_k(reader, query, limit, filter_bytes=None, max_candidates=None):

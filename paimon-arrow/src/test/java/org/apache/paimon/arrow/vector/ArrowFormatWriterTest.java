@@ -173,6 +173,60 @@ public class ArrowFormatWriterTest {
     }
 
     @Test
+    public void testFlushAllocatesChildOffsetBuffersWithoutValues() {
+        RowType rowType =
+                RowType.of(
+                        DataTypes.ARRAY(DataTypes.STRING()),
+                        DataTypes.ARRAY(DataTypes.ARRAY(DataTypes.INT())));
+        try (ArrowFormatWriter writer = new ArrowFormatWriter(rowType, 16, true)) {
+            VectorSchemaRoot root = writer.getVectorSchemaRoot();
+            VarCharVector strings =
+                    (VarCharVector) ((ListVector) root.getVector(0)).getDataVector();
+            ListVector arrays = (ListVector) ((ListVector) root.getVector(1)).getDataVector();
+            for (int batch = 0; batch < 2; batch++) {
+                writer.write(
+                        GenericRow.of(
+                                new GenericArray(new Object[0]), new GenericArray(new Object[0])));
+                writer.write(GenericRow.of(null, null));
+                writer.flush();
+
+                assertThat(strings.getOffsetBuffer().capacity()).isPositive();
+                assertThat(arrays.getOffsetBuffer().capacity()).isPositive();
+
+                root.clear();
+                writer.reset();
+            }
+        }
+    }
+
+    @Test
+    public void testDecimal256RoundTrip() {
+        RowType rowType = RowType.of(DataTypes.DECIMAL(76, 38));
+        BigDecimal value = BigDecimal.ONE.scaleByPowerOfTen(-38).subtract(BigDecimal.TEN.pow(38));
+        try (ArrowFormatWriter writer = new ArrowFormatWriter(rowType, 16, true);
+                ArrowFormatWriter columnWriter = new ArrowFormatWriter(rowType, 16, true)) {
+            writer.write(GenericRow.of(Decimal.fromBigDecimal(value, 76, 38)));
+            writer.write(GenericRow.of((Object) null));
+            writer.flush();
+            FieldVector vector = writer.getVectorSchemaRoot().getVector(0);
+            assertThat(vector.getField().getType()).isEqualTo(new ArrowType.Decimal(76, 38, 256));
+            assertThat(vector.getObject(0)).isEqualTo(value);
+
+            ColumnVector column =
+                    Arrow2PaimonVectorConverter.construct(rowType.getTypeAt(0))
+                            .convertVector(vector);
+            columnWriter.write(new ColumnVector[] {column}, null, 0, 2);
+            columnWriter.flush();
+            Iterator<InternalRow> rows =
+                    new ArrowBatchReader(rowType, true)
+                            .readBatch(columnWriter.getVectorSchemaRoot())
+                            .iterator();
+            assertThat(rows.next().getDecimal(0, 76, 38).toBigDecimal()).isEqualTo(value);
+            assertThat(rows.next().isNullAt(0)).isTrue();
+        }
+    }
+
+    @Test
     public void testWritePreEpochSecondPrecisionTimestamp() {
         RowType rowType =
                 RowType.of(DataTypes.TIMESTAMP(0), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(0));

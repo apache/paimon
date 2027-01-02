@@ -20,6 +20,8 @@
 from dataclasses import dataclass
 from typing import List, Optional
 
+from pypaimon.common.metadata import same_fields
+
 
 CENTROID_INDEX_MAGIC = b"PAIMCENT"
 
@@ -35,7 +37,7 @@ class GlobalIndexMeta:
     index_meta: Optional[bytes] = None
     source_meta: Optional[bytes] = None
 
-    def has_centroid_bitmap_fields(self) -> bool:
+    def has_centroid_scalar_fields(self) -> bool:
         return bool(self.extra_field_ids) and self.is_centroid_index()
 
     def is_centroid_index(self) -> bool:
@@ -45,16 +47,7 @@ class GlobalIndexMeta:
         return self.index_meta is not None and self.index_meta.startswith(CENTROID_INDEX_MAGIC + b"\x01R")
 
     def __eq__(self, other: object) -> bool:
-        if not isinstance(other, GlobalIndexMeta):
-            return False
-        return (
-            self.row_range_start == other.row_range_start and
-            self.row_range_end == other.row_range_end and
-            self.index_field_id == other.index_field_id and
-            self.extra_field_ids == other.extra_field_ids and
-            self.index_meta == other.index_meta and
-            self.source_meta == other.source_meta
-        )
+        return same_fields(GlobalIndexMeta, self, other)
 
     def __hash__(self) -> int:
         extra_ids_tuple = tuple(self.extra_field_ids) if self.extra_field_ids else None
@@ -80,28 +73,16 @@ class GlobalIndexIOMeta:
     # index_path with file_name (Java FileStorePathFactory#toPath prefers
     # externalPath over indexPath/fileName).
     external_path: Optional[str] = None
+    # Number of indexed rows, or -1 when the count is unknown.
+    row_count: int = -1
 
     def __eq__(self, other: object) -> bool:
-        if not isinstance(other, GlobalIndexIOMeta):
-            return False
-        return (
-            self.file_name == other.file_name and
-            self.file_size == other.file_size and
-            self.metadata == other.metadata and
-            self.external_path == other.external_path
-        )
+        return same_fields(GlobalIndexIOMeta, self, other)
 
     def __hash__(self) -> int:
-        return hash((self.file_name, self.file_size, self.external_path))
+        return hash((self.file_name, self.file_size, self.external_path, self.row_count))
 
 
 def _is_centroid_index(metadata: Optional[bytes]) -> bool:
     # Paimon Core prefixes routed manifest metadata with this layout marker.
     return metadata is not None and metadata.startswith(CENTROID_INDEX_MAGIC)
-
-
-def range_vector_index_file(io_metas: List[GlobalIndexIOMeta]) -> GlobalIndexIOMeta:
-    if any(_is_centroid_index(meta.metadata) for meta in io_metas):
-        raise NotImplementedError("Centroid-sharded vector indexes require table-level search with pypaimon-rust.")
-    assert len(io_metas) == 1, "Expected exactly one index file per shard"
-    return io_metas[0]

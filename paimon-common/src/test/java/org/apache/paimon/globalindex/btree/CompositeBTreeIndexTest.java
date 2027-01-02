@@ -25,6 +25,7 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.globalindex.CompositeKeySerializer;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
@@ -34,7 +35,6 @@ import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.SortedGlobalIndexer;
 import org.apache.paimon.globalindex.SortedIndexFileMeta;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
-import org.apache.paimon.io.cache.CacheManager;
 import org.apache.paimon.memory.MemorySlice;
 import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
@@ -138,14 +138,13 @@ class CompositeBTreeIndexTest {
                         return super.deserialize(data);
                     }
                 };
-        try (CacheManager cache = new CacheManager(MemorySize.ofMebiBytes(1), 0.1);
-                BTreeIndexReader reader =
-                        new BTreeIndexReader(
-                                countingSerializer,
-                                file -> io.newInputStream(file.filePath()),
-                                meta,
-                                cache,
-                                null)) {
+        try (BTreeIndexReader reader =
+                new BTreeIndexReader(
+                        countingSerializer,
+                        file -> io.newInputStream(file.filePath()),
+                        meta,
+                        new GlobalIndexCache(),
+                        null)) {
             int onOpen = deserializations.get();
             assertThat(reader.visitEqual(row("category-a", -1, "")).get().results().toRangeList())
                     .containsExactly(new Range(0, 0));

@@ -24,17 +24,9 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/**
- * {@link Expression#column} releases the intermediate root it builds, so that pointer is freed
- * outside any {@link Expression} wrapper. Closing the returned expression must therefore free its
- * own pointer once and never the root's again: a second free of either would abort the JVM inside
- * this test rather than fail it.
- *
- * <p>That the child stays valid after the root is freed is covered end to end by the round-trip
- * tests in {@code VortexPredicateConverterTest}, which read rows through a scan built from
- * expressions this reader has already released.
- */
+/** Checks explicit ownership of JNI expressions and their intermediate operands. */
 class ExpressionLifetimeTest {
 
     @BeforeAll
@@ -50,10 +42,10 @@ class ExpressionLifetimeTest {
         assertThat(column.nativePointer()).isNotZero();
 
         column.close();
-        assertThat(column.nativePointer()).isZero();
+        assertThatThrownBy(column::nativePointer).isInstanceOf(IllegalStateException.class);
 
         // Idempotent: the second close must not reach the native side.
         column.close();
-        assertThat(column.nativePointer()).isZero();
+        assertThatThrownBy(() -> Expression.not(column)).isInstanceOf(IllegalStateException.class);
     }
 }

@@ -20,12 +20,15 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 import pandas
+from parameterized import parameterized
 
 from pypaimon import PaimonVirtualFileSystem
-from pypaimon.api.api_response import ConfigResponse
-from pypaimon.api.auth import BearTokenAuthProvider
+from pypaimon.execution.python.rest.api_response import ConfigResponse
+from pypaimon.execution.python.rest.auth import BearTokenAuthProvider
+from pypaimon.execution.python.rest.client import AlreadyExistsException
 from pypaimon.tests.rest.api_test import RESTCatalogServer
 
 
@@ -123,6 +126,65 @@ class PVFSTest(unittest.TestCase):
         print(ds.count())
         self.assertEqual(ds.count(), 5)
 
+    def test_glob_table_files(self):
+        root = f"pvfs://{self.catalog}/{self.database}/{self.table}"
+        self.pvfs.mkdir(root)
+        directory = self.temp_path / self.catalog / self.database / self.table
+        for name in ('a.csv', 'b.csv', 'other.txt'):
+            (directory / name).write_bytes(name.encode())
+
+        expected = [self.pvfs._strip_protocol(f"{root}/{name}") for name in ('a.csv', 'b.csv')]
+        self.assertEqual(self.pvfs.glob(f"{root}/*.csv"), expected)
+        details = self.pvfs.glob(f"{root}/[ab].csv", detail=True)
+        self.assertEqual(sorted(details), expected)
+        self.assertEqual([details[path]['name'] for path in expected], [f"{root}/a.csv", f"{root}/b.csv"])
+        self.assertEqual(self.pvfs.glob(f"{root}/*.json"), [])
+        self.assertEqual(self.pvfs.cat(f"{root}/*.csv"),
+                         {expected[0]: b'a.csv', expected[1]: b'b.csv'})
+        self.assertEqual(self.pvfs.cat(f"{root}/a.csv"), b'a.csv')
+
+    def test_walk_literal_brackets(self):
+        root = f"pvfs://{self.catalog}/{self.database}/{self.table}"
+        self.pvfs.mkdir(root)
+        directory = self.temp_path / self.catalog / self.database / self.table / 'partition[2026]'
+        directory.mkdir()
+        (directory / 'data.csv').write_bytes(b'data')
+        paths = [path for path, _, _ in self.pvfs.walk(root)]
+        self.assertIn(f"{self.catalog}/{self.database}/{self.table}/partition[2026]", paths)
+
+    def test_makedirs_database(self):
+        catalog_path = f"pvfs://{self.catalog}"
+        path = f"{catalog_path}/analytics"
+        databases = set(self.pvfs.ls(catalog_path, detail=False))
+        self.pvfs.makedirs(path)
+        self.assertEqual(set(self.pvfs.ls(catalog_path, detail=False)), databases | {path})
+
+        self.pvfs.makedirs(path, exist_ok=True)
+        with self.assertRaises(AlreadyExistsException):
+            self.pvfs.makedirs(path, exist_ok=False)
+
+    @parameterized.expand([(True,), (False,)])
+    def test_drop_table(self, cache_enabled):
+        options = dict(self.pvfs.options.to_map())
+        options['cache-enabled'] = cache_enabled
+        fs = PaimonVirtualFileSystem(options, skip_instance_cache=True)
+        database = f"pvfs://{self.catalog}/{self.database}"
+        path = f"{database}/{self.table}"
+        fs.mkdir(path)
+        self.assertTrue(fs.exists(path))
+        self.assertTrue(fs.rm(path, recursive=True))
+        self.assertNotIn(path, fs.ls(database, detail=False))
+        self.assertFalse(fs.exists(path))
+
+    def test_rmdir_empty_table(self):
+        path = f"pvfs://{self.catalog}/{self.database}/{self.table}"
+        self.pvfs.mkdir(path)
+        self.assertTrue(self.pvfs.exists(path))
+        # The test server creates a schema directory even for object tables.
+        with patch.object(self.pvfs, 'ls', return_value=[]):
+            self.assertTrue(self.pvfs.rmdir(path))
+        self.assertFalse(self.pvfs.exists(path))
+
     def test_api(self):
         nested_dir = self.temp_path / self.database / self.table
         nested_dir.mkdir(parents=True)
@@ -176,6 +238,7 @@ class PVFSTest(unittest.TestCase):
         self.assertTrue(self.pvfs.exists(mv_source_table_path))
         self.assertFalse(self.pvfs.exists(mv_des_table_path))
         self.pvfs.mv(mv_source_table_path, mv_des_table_path)
+        self.assertFalse(self.pvfs.exists(mv_source_table_path))
         self.assertTrue(self.pvfs.exists(mv_des_table_path))
 
         with self.pvfs.open(date_file_new_virtual_path, 'w') as w:
@@ -214,7 +277,7 @@ class PVFSTest(unittest.TestCase):
 
     def test_path_traversal_rejected_in_get_actual_path(self):
         """Even if '..' reaches get_actual_path, boundary check must block it."""
-        from pypaimon.filesystem.pvfs import PVFSTableIdentifier
+        from pypaimon.execution.python.rest.pvfs import PVFSTableIdentifier
         identifier = PVFSTableIdentifier(
             endpoint="http://localhost",
             catalog="cat",
@@ -233,7 +296,7 @@ class PVFSTest(unittest.TestCase):
 
     def test_legitimate_subpaths_allowed(self):
         """Normal sub-paths without traversal must still work."""
-        from pypaimon.filesystem.pvfs import PVFSTableIdentifier
+        from pypaimon.execution.python.rest.pvfs import PVFSTableIdentifier
         identifier = PVFSTableIdentifier(
             endpoint="http://localhost",
             catalog="cat",

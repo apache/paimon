@@ -18,32 +18,27 @@
 """Python hybrid route execution and rank fusion."""
 
 import heapq
-from copy import copy
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, as_completed, wait
 from threading import Event
 from typing import List
 
 import numpy as np
 
-from pypaimon.catalog.table_query_auth import reject_search_under_query_auth
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult, ScoredGlobalIndexResult
 from pypaimon.table.source.hybrid_search_builder import (
     HybridSearchRouteBuilder, HybridSearchRouteResult,
     WEIGHTED_SCORE_RANKER, MRR_RANKER,
 )
-from pypaimon.table.source.search_dispatch import _python_search_execution
 
 
 _MAX_ROUTE_WORKERS = 4
 _RRF_K = np.float32(60.0)
 
 
-@_python_search_execution()
 def _execute_route(route):
     return route.execute_local()
 
 
-@_python_search_execution()
 def execute(self, executor=None):
     if executor is None:
         return execute_local(self)
@@ -53,7 +48,6 @@ def execute(self, executor=None):
     workers = min(executor.concurrency, len(routes))
     route_concurrency = executor.concurrency // max(1, workers)
 
-    @_python_search_execution()
     def execute_route(route):
         child = executor.with_concurrency(route_concurrency)
         builder = route.search_builder
@@ -88,7 +82,6 @@ def execute(self, executor=None):
     return self.rank(results)
 
 
-@_python_search_execution()
 def execute_local(self) -> ScoredGlobalIndexResult:
     """Execute hybrid index search locally."""
     routes = self.route_builders()
@@ -126,21 +119,22 @@ def execute_local(self) -> ScoredGlobalIndexResult:
 
 
 def route_builders(self) -> List[HybridSearchRouteBuilder]:
-    reject_search_under_query_auth(self._table)
     self._validate_search()
-    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
-    execution = copy(self)
-    execution._table = self._table._copy_with_snapshot(TimeTravelUtil.resolve_snapshot(self._table))
+    from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
+    table = self._table._copy_with_snapshot(TimeTravelUtil.resolve_snapshot(self._table))
     builders = []
     for route in self._routes:
         if route.is_vector():
-            builders.append(
-                HybridSearchRouteBuilder(
-                    route, execution._new_vector_search_builder(route)))
+            search = (table.new_vector_search_builder().with_vector_column(route.field_name)
+                      .with_query_vector(route.vector).with_options(route.options))
         else:
-            builders.append(
-                HybridSearchRouteBuilder(
-                    route, execution._new_full_text_search_builder(route)))
+            search = table.new_full_text_search_builder().with_query(route.field_name, route.full_text_query)
+        search.with_limit(route.limit)
+        if self._partition_filter is not None:
+            search.with_partition_filter(self._partition_filter)
+        if self._filter is not None:
+            search.with_filter(self._filter)
+        builders.append(HybridSearchRouteBuilder(route, search))
     return builders
 
 

@@ -17,20 +17,14 @@
 
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Dict, List, Optional
 
-from pypaimon.common.options.core_options import CoreOptions, MergeEngine
 from pypaimon.common.file_io import FileIO
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.json_util import json_field
-from pypaimon.schema.data_types import (
-    DataField,
-    VectorType,
-    current_highest_field_id,
-    is_blob_file_field,
-)
+from pypaimon.schema.data_types import DataField, current_highest_field_id
 from pypaimon.schema.schema import Schema
-from pypaimon.table.special_fields import SpecialFields
 
 
 @dataclass
@@ -61,32 +55,20 @@ class TableSchema:
     comment: Optional[str] = json_field(FIELD_COMMENT, default=None)
     time_millis: int = json_field("timeMillis", default_factory=lambda: int(time.time() * 1000))
 
-    def cross_partition_update(self) -> bool:
-        if not self.primary_keys or not self.partition_keys:
-            return False
+    @property
+    def field_names(self):
+        return [field.name for field in self.fields]
 
-        # Check if primary keys contain all partition keys
-        # Return True if they don't contain all (cross-partition update)
-        return not all(pk in self.primary_keys for pk in self.partition_keys)
+    @property
+    def trimmed_primary_keys(self):
+        return [key for key in self.primary_keys if key not in self.partition_keys]
+
+    def cross_partition_update(self) -> bool:
+        return bool(self.primary_keys) and any(key not in self.primary_keys for key in self.partition_keys or [])
 
     @property
     def bucket_keys(self) -> List[str]:
-        """Resolve the effective bucket-key column names.
-
-        Resolution rule matches Java ``TableSchema.bucketKeys()``: prefer
-        the explicit ``bucket-key`` option; otherwise fall back to primary
-        keys with partition keys stripped (the same convention writers
-        use).
-
-        Validation is intentionally narrower than Java's
-        ``originalBucketKeys()``: only ``unknown column name`` is checked
-        here. Java additionally enforces ``bucket-key`` ⊄ partition keys,
-        and (when primary keys are non-empty) ``bucket-key`` ⊆ primary
-        keys, but it does so once at schema construction. Doing the same
-        in a property would add per-read overhead and could surface
-        errors on tables already in the catalog. The narrow check here
-        is just enough to fail fast on the typo case.
-        """
+        """Use explicit bucket keys or the non-partition primary keys."""
         configured = self.options.get(CoreOptions.BUCKET_KEY.key())
         if configured and configured.strip():
             keys = [k.strip() for k in configured.split(',') if k.strip()]
@@ -96,7 +78,7 @@ class TableSchema:
                 raise ValueError(
                     "bucket-key references unknown columns: {}".format(missing))
             return keys
-        return [pk for pk in self.primary_keys if pk not in self.partition_keys]
+        return self.trimmed_primary_keys
 
     @property
     def logical_bucket_key_fields(self) -> List[DataField]:
@@ -105,61 +87,6 @@ class TableSchema:
         """
         field_map = {f.name: f for f in self.fields}
         return [field_map[name] for name in self.bucket_keys]
-
-    def data_file_fields(
-        self, write_cols: Optional[List[str]]
-    ) -> List[DataField]:
-        """Return fields physically stored in a data file.
-
-        A null ``write_cols`` normally represents the full value schema,
-        including sparse-update metadata when enabled. For a
-        data-evolution schema which enables compact metadata and has dedicated
-        BLOB or vector fields, it represents every non-dedicated field instead.
-        Dedicated files retain explicit write columns.
-        """
-        if write_cols is not None:
-            fields_by_name = {field.name: field for field in self.fields}
-            return [
-                fields_by_name[name]
-                for name in write_cols
-                if name in fields_by_name
-            ]
-
-        core_options = CoreOptions.from_dict(self.options)
-        if self.primary_keys and core_options.merge_engine() == MergeEngine.SPARSE_UPDATE:
-            return list(self.fields) + [SpecialFields.SPARSE_UPDATE]
-        if (
-            not core_options.data_evolution_enabled(False)
-            or not core_options.data_evolution_write_cols_optimization_enabled(False)
-        ):
-            return list(self.fields)
-        inline_blob_fields = (
-            core_options.blob_descriptor_fields()
-            | core_options.blob_view_fields()
-        )
-        return [
-            field
-            for field in self.fields
-            if not (
-                is_blob_file_field(field)
-                and field.name not in inline_blob_fields
-            )
-            and not (
-                core_options.with_vector_format()
-                and isinstance(field.type, VectorType)
-            )
-        ]
-
-    def partial_file_write_cols(
-        self, write_cols: Optional[List[str]]
-    ) -> Optional[List[str]]:
-        """Resolve columns for a partial file using compact metadata."""
-        if write_cols is not None:
-            return list(write_cols)
-        physical_fields = self.data_file_fields(None)
-        if len(physical_fields) == len(self.fields):
-            return None
-        return [field.name for field in physical_fields]
 
     def to_schema(self) -> Schema:
         return Schema(
@@ -172,32 +99,20 @@ class TableSchema:
 
     @staticmethod
     def from_schema(schema_id: int, schema: Schema) -> "TableSchema":
-        fields: List[DataField] = schema.fields
-        partition_keys: List[str] = schema.partition_keys
-        primary_keys: List[str] = schema.primary_keys
-        options: Dict[str, str] = schema.options
-        highest_field_id: int = current_highest_field_id(fields)
-
         return TableSchema(
-            TableSchema.CURRENT_VERSION,
-            schema_id,
-            fields,
-            highest_field_id,
-            partition_keys,
-            primary_keys,
-            options,
-            schema.comment
+            id=schema_id,
+            fields=schema.fields,
+            highest_field_id=current_highest_field_id(schema.fields),
+            partition_keys=schema.partition_keys,
+            primary_keys=schema.primary_keys,
+            options=schema.options,
+            comment=schema.comment,
         )
 
     @staticmethod
     def from_path(file_io: FileIO, schema_path: str):
-        try:
-            json_str = file_io.read_file_utf8(schema_path)
-            return TableSchema.from_json(json_str)
-        except FileNotFoundError as e:
-            raise RuntimeError(f"Schema file not found: {schema_path}") from e
-        except Exception as e:
-            raise RuntimeError(f"Failed to read schema from {schema_path}") from e
+        from pypaimon.execution.python.schema_manager import read_schema
+        return read_schema(file_io, schema_path)
 
     @staticmethod
     def from_json(json_str: str):
@@ -230,14 +145,4 @@ class TableSchema:
             raise RuntimeError(f"Failed to parse schema from JSON: {e}") from e
 
     def copy(self, new_options: Optional[Dict[str, str]] = None) -> "TableSchema":
-        return TableSchema(
-            version=self.version,
-            id=self.id,
-            fields=self.fields,
-            highest_field_id=self.highest_field_id,
-            partition_keys=self.partition_keys,
-            primary_keys=self.primary_keys,
-            options=new_options,
-            comment=self.comment,
-            time_millis=self.time_millis
-        )
+        return replace(self, options=self.options.copy() if new_options is None else new_options)

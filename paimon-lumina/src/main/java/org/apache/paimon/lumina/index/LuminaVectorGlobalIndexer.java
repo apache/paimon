@@ -65,11 +65,16 @@ public class LuminaVectorGlobalIndexer implements VectorGlobalIndexer {
         return reader;
     }
 
-    /**
-     * Returns the metric persisted in the index files read so far, so that raw search and
-     * refinement score rows in the same metric as the index. Falls back to the configured metric
-     * before any reader is created.
-     */
+    @Override
+    public VectorGlobalIndexer forRead(
+            GlobalIndexFileReader reader, List<GlobalIndexIOMeta> files) {
+        if (!files.isEmpty()) {
+            recordPersistedMetric(files.get(0).metadata());
+        }
+        return this;
+    }
+
+    /** Use the configured metric when there is no unambiguous persisted metric. */
     @Override
     public String metric() {
         String metric = persistedMetric;

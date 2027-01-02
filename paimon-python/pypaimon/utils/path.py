@@ -115,3 +115,15 @@ def to_file_io_path(path):
     if _WINDOWS and _has_drive(local_path):
         local_path = local_path.lstrip('/')
     return local_path
+
+
+def format_identifier(file_name: str) -> str:
+    """Extract the format from a file name, ignoring an optional compression suffix."""
+    parts = file_name.rsplit('.', 2)
+    if len(parts) < 2:
+        raise ValueError('{} is not a legal file name'.format(file_name))
+    if parts[-1].lower() in ('gz', 'bz2', 'deflate', 'snappy', 'lz4', 'zst'):
+        if len(parts) < 3:
+            raise ValueError('{} is not a legal file name'.format(file_name))
+        return parts[-2]
+    return parts[-1]

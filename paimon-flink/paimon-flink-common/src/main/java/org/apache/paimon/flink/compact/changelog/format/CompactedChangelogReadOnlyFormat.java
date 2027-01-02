@@ -28,6 +28,7 @@ import org.apache.paimon.types.RowType;
 import javax.annotation.Nullable;
 
 import java.util.List;
+import java.util.function.Supplier;
 
 /** {@link FileFormat} for compacted changelog. */
 public class CompactedChangelogReadOnlyFormat extends FileFormat {
@@ -41,11 +42,11 @@ public class CompactedChangelogReadOnlyFormat extends FileFormat {
 
     @Override
     public FormatReaderFactory createReaderFactory(
-            RowType dataSchemaRowType,
+            Supplier<RowType> dataSchemaSupplier,
             RowType projectedRowType,
             @Nullable List<Predicate> filters) {
         return new CompactedChangelogFormatReaderFactory(
-                wrapped.createReaderFactory(dataSchemaRowType, projectedRowType, filters));
+                wrapped.createReaderFactory(dataSchemaSupplier, projectedRowType, filters));
     }
 
     @Override

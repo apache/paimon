@@ -21,6 +21,8 @@ package org.apache.paimon.flink;
 import org.apache.paimon.data.BinaryVector;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowType;
 
 import org.apache.flink.table.data.ArrayData;
 import org.junit.jupiter.api.Test;
@@ -30,12 +32,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 /** Tests for {@link FlinkRowData} and vector type. */
 public class FlinkRowDataWithVectorTest {
 
+    private static final RowType ROW_TYPE =
+            RowType.of(DataTypes.INT(), DataTypes.VECTOR(3, DataTypes.FLOAT()));
+
     @Test
     public void testVectorAsArrayData() {
         float[] values = new float[] {1.0f, 2.0f, 3.0f};
         InternalRow row = GenericRow.of(1, BinaryVector.fromPrimitiveArray(values));
 
-        FlinkRowData rowData = new FlinkRowData(row);
+        FlinkRowData rowData = new FlinkRowData(row, ROW_TYPE);
         ArrayData arrayData = rowData.getArray(1);
 
         assertThat(arrayData.toFloatArray()).isEqualTo(values);
@@ -44,7 +49,7 @@ public class FlinkRowDataWithVectorTest {
     @Test
     public void testNullVector() {
         InternalRow row = GenericRow.of(1, null);
-        FlinkRowData rowData = new FlinkRowData(row);
+        FlinkRowData rowData = new FlinkRowData(row, ROW_TYPE);
 
         assertThat(rowData.isNullAt(1)).isTrue();
     }

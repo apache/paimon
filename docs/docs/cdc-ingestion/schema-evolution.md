@@ -78,6 +78,8 @@ Pass a comma-separated list using `--type_mapping`. Option names use **hyphens**
 | `tinyint1-not-bool` | Map MySQL `TINYINT(1)` to `TINYINT` instead of `BOOLEAN`. |
 | `to-nullable` | Ignore source `NOT NULL` constraints, except for primary keys. |
 | `to-string` | Map source types to `STRING` where supported by the source parser. |
+| `date-to-string` | Map `DATE` (MySQL `DATE` and the Debezium Avro `date` logical type) to `STRING`. |
+| `timestamp-to-string` | Map `DATETIME` and `TIMESTAMP` (MySQL types and the Debezium Avro timestamp logical types) to `STRING`. `TIME` is unchanged. |
 | `char-to-string` | Map MySQL `CHAR(n)` and `VARCHAR(n)` to `STRING`. |
 | `longtext-to-bytes` | Map MySQL `LONGTEXT` to `BYTES`. |
 | `decimal-no-change` | Keep an existing target `DECIMAL` column's type unchanged during schema evolution. |
@@ -87,6 +89,17 @@ Pass a comma-separated list using `--type_mapping`. Option names use **hyphens**
 MySQL-specific options do not change the behavior of unrelated source parsers. Initial type
 mapping and later schema evolution are separate steps: `to-string` determines the mapped schema,
 while `allow-non-string-to-string` allows an existing target column to evolve.
+
+`date-to-string` and `timestamp-to-string` are applied by the MySQL parser and by the
+`debezium-avro` format, both when the event carries `column.propagate.source.type` and when it only
+carries Avro logical types. The `debezium-json` format does not support them yet, so schema-enabled
+JSON events keep `DATE` and `TIMESTAMP` columns.
+
+Mapping options do not directly remap computed columns, and they do not change
+`--metadata_column` types, which are fixed by the metadata converter. They can still change the
+input types used by computed column expressions: with `qty` mapped to `INT`, an expression
+`truncate(qty, 2)` returns the integer `122`, while `to-string` maps `qty` to `STRING` and the same
+expression returns the string `"12"`.
 
 ## Next Steps
 

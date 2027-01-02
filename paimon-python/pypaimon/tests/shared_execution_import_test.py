@@ -25,11 +25,11 @@ from unittest.mock import patch
 import pytest
 
 
-def test_native_table_preparation_does_not_load_python_write_implementations():
+def test_table_preparation_does_not_load_python_write_implementations():
     source = """
 import importlib.abc
 import sys
-from types import SimpleNamespace
+from unittest.mock import Mock
 
 class RejectPythonWriters(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
@@ -37,25 +37,76 @@ class RejectPythonWriters(importlib.abc.MetaPathFinder):
             raise AssertionError('Native preparation loaded a Python writer: ' + fullname)
 
 sys.meta_path.insert(0, RejectPythonWriters())
-from pypaimon.catalog.catalog_environment import CatalogEnvironment
-from pypaimon.filesystem.local_file_io import LocalFileIO
-from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
-from pypaimon.table.file_store_table import FileStoreTable
-from pypaimon.execution.native.table import _resolved_schema_file_io_options
+from pypaimon.common.identifier import Identifier
+from pypaimon.common.options import Options
+from pypaimon.execution.native.file_io import RustFileIO
+from pypaimon.schema.table_schema import TableSchema
+from pypaimon.execution.native.rust_table import RustTable
 
-file_io = LocalFileIO()
-table = SimpleNamespace(file_io=file_io, catalog_environment=CatalogEnvironment.empty())
-assert _resolved_schema_file_io_options(table) == {}
-assert FileStoreTable.__module__ == 'pypaimon.table.file_store_table'
+handle = Mock()
+handle.branch.return_value = 'main'
+table = RustTable(RustFileIO(handle, Options({})), Identifier('db', 't'), '/db/t', TableSchema(), native=handle)
+assert not hasattr(table, 'catalog_environment')
+assert table._native_table() is handle
+handle._with_catalog.assert_not_called()
+assert RustTable.__module__ == 'pypaimon.execution.native.rust_table'
 """
     result = subprocess.run([sys.executable, '-c', source], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             universal_newlines=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_native_management_records_do_not_load_python_rest():
+    source = """
+import sys
+from types import SimpleNamespace
+from pypaimon.execution.native.catalog import records
+
+resource = SimpleNamespace(resource_type=SimpleNamespace(name='TABLE'), database='db', table='orders',
+                           function=None, view=None)
+grant = SimpleNamespace(resource=resource, access='select', principal='analyst', columns=None,
+                        expire_time='2027-01-01T00:00:00.123456Z')
+policy = SimpleNamespace(resource=resource, principal='analyst', column_mask=None,
+                         row_filter=SimpleNamespace(predicate='id > 0'))
+listed = records.assignment(grant)
+assert listed.get_access() == grant.access
+assert listed.get_expire_time() == grant.expire_time
+assert records.policy(policy).get_row_filter().get_predicate() == 'id > 0'
+assert not any(name.startswith('pypaimon.execution.python.rest') for name in sys.modules)
+"""
+    subprocess.run([sys.executable, '-c', source], check=True, timeout=30)
+
+
+def test_native_management_records_round_trip():
+    sdk = pytest.importorskip('pypaimon_rust')
+    if not hasattr(sdk, 'PermissionAssignment') or not hasattr(sdk, 'DataPolicy'):
+        pytest.skip('This pypaimon-rust version predates management records')
+    from pypaimon.execution.native.catalog import records
+    from pypaimon.management.data_policy import DataPolicy
+    from pypaimon.management.permission_assignment import PermissionAssignment
+    from pypaimon.management.permission_resource import PermissionResource
+    from pypaimon.management.resource_type import ResourceType
+    from pypaimon.management.row_filter import RowFilter
+
+    resource = PermissionResource(ResourceType.TABLE, 'db', 'orders', None, None)
+    grant = PermissionAssignment(resource, 'select', 'analyst')
+    policy = DataPolicy.row_filter(resource, RowFilter('id > 0'), 'analyst')
+    listed = records.assignment(records.native_assignment(grant))
+    assert listed.get_resource() == resource
+    assert listed.get_principal() == grant.get_principal()
+    assert listed.get_access() == grant.get_access()
+    assert listed.get_columns() == grant.get_columns()
+    assert listed.get_expire_time() == grant.get_expire_time()
+    restored = records.policy(records.native_policy(policy))
+    assert restored.get_resource() == resource
+    assert restored.get_principal() == policy.get_principal()
+    assert restored.get_row_filter().get_predicate() == 'id > 0'
+    assert restored.get_column_mask() is None
+
+
 @pytest.mark.parametrize('link', ['direct', 'cause', 'context'])
 def test_loaded_fork_error_is_propagated_without_loading_native(link):
-    from pypaimon.write.backend_dispatch import propagate_fork_safety_error
+    from pypaimon.execution.native.runtime import propagate_fork_safety_error
 
     class ForkSafetyError(RuntimeError):
         pass
@@ -75,7 +126,7 @@ def test_loaded_fork_error_is_propagated_without_loading_native(link):
 
 
 def test_loaded_fork_error_check_terminates_on_cyclic_exception_chain():
-    from pypaimon.write.backend_dispatch import propagate_fork_safety_error
+    from pypaimon.execution.native.runtime import propagate_fork_safety_error
 
     sdk = ModuleType('pypaimon_rust')
     sdk.ForkSafetyError = type('ForkSafetyError', (RuntimeError,), {})
@@ -118,7 +169,7 @@ assert not any(name.startswith(('pypaimon.execution.native', 'pypaimon_rust')) f
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_native_read_schema_and_commit_path_adapters_do_not_load_python_casts():
+def test_read_schema_and_commit_path_adapters_do_not_load_python_casts():
     source = """
 import importlib.abc
 import sys
@@ -135,10 +186,8 @@ class BlockPythonCasts(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, BlockPythonCasts())
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, RowType
-from pypaimon.execution.native.read.table_read import NativeTableRead
-from pypaimon.execution.native.write.native_commit import native_messages_supported
-from pypaimon.utils.file_store_path_factory import FileStorePathFactory, canonical_data_file_path
-
+from pypaimon.execution.native.read import table_read as native_read_api
+from pypaimon.execution.native.write.native_commit import validate_file_store_messages
 fields = [DataField(0, 'nested', RowType(False, [
     DataField(1, 'values', ArrayType(False, AtomicType('INT', nullable=False)))]))]
 schema = read_arrow_schema(fields)
@@ -148,26 +197,25 @@ assert schema.field('nested').type.field('values').type.value_field.nullable
 assert pa.array([{'values': [1, None]}, None], type=schema.field('nested').type).to_pylist() == [
     {'values': [1, None]}, None]
 
-factory = FileStorePathFactory(
-    '/warehouse', ['amount', 'created'], '__DEFAULT_PARTITION__', 'parquet', 'data-', 'changelog-',
-    False, False, 'zstd', external_paths=['file:///external/a', 'file:///external/b'],
-    external_path_strategy='entropy-inject', index_file_in_data_file_dir=True,
-    partition_types=[AtomicType('DECIMAL(10,2)'), AtomicType('TIMESTAMP(6)')])
-table = SimpleNamespace(path_factory=lambda: factory)
 partition = (Decimal('2.30'), datetime(2024, 1, 2, 3, 4, 5, 123456))
-path = canonical_data_file_path(table, partition, 0, 'data.parquet')
-assert '/amount=2.30/created=2024-01-02 03%3A04%3A05.123456/bucket-0/' in path
-index = SimpleNamespace(file_name='index-1', external_path=None)
-assert factory.bucket_index_path(partition, 0, index) == path.rsplit('/', 1)[0] + '/index-1'
-index.external_path = '/previous-external-root/index-1'
-assert factory.bucket_index_path(partition, 0, index) == index.external_path
+def bucket_path(values, bucket):
+    assert values == partition
+    assert bucket == 0
+    return '/warehouse/from-rust/bucket-0'
+table = SimpleNamespace(path_factory=lambda: SimpleNamespace(bucket_path=bucket_path))
+path = '/warehouse/from-rust/bucket-0/data.parquet'
 file = SimpleNamespace(external_path=None, file_path=path, file_name='data.parquet')
 message = SimpleNamespace(partition=partition, bucket=0, new_files=[file], changelog_files=[],
                           compact_before=[], compact_after=[], compact_changelog_files=[],
                           compact_index_adds=[], compact_index_deletes=[])
-assert native_messages_supported(table, [message])
+validate_file_store_messages(table, [message])
 file.file_path = path + '.wrong'
-assert not native_messages_supported(table, [message])
+try:
+    validate_file_store_messages(table, [message])
+except NotImplementedError as error:
+    assert 'native.enabled=false' in str(error)
+else:
+    raise AssertionError('accepted non-canonical file path')
 assert not any(name.startswith(('pypaimon.execution.python', 'pypaimon_rust')) for name in sys.modules)
 """
     result = subprocess.run([sys.executable, '-c', source], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -191,6 +239,7 @@ sys.meta_path.insert(0, BlockExecution())
 from pypaimon.execution import native
 for module in pkgutil.walk_packages(native.__path__, native.__name__ + '.'):
     importlib.import_module(module.name)
+
 assert not any(name.startswith(('pypaimon.execution.python', 'pypaimon_rust')) for name in sys.modules)
 """
     result = subprocess.run([sys.executable, '-c', source], stdout=subprocess.PIPE, stderr=subprocess.PIPE,

@@ -20,6 +20,7 @@ package org.apache.paimon.table.system;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.consumer.ConsumerManager;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
@@ -52,6 +53,7 @@ import org.apache.paimon.table.Table;
 import org.apache.paimon.table.source.DataTableScan;
 import org.apache.paimon.table.source.InnerTableRead;
 import org.apache.paimon.table.source.InnerTableScan;
+import org.apache.paimon.table.source.ReadTransform;
 import org.apache.paimon.table.source.ScanMode;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.SplitGenerator;
@@ -166,6 +168,11 @@ public class AuditLogTable implements DataTable, ReadonlyTable {
     }
 
     @Override
+    public Identifier identifier() {
+        return SystemTableLoader.systemTableIdentifier(wrapped, AUDIT_LOG);
+    }
+
+    @Override
     public RowType rowType() {
         List<DataField> fields = new ArrayList<>(specialFields);
         fields.addAll(wrapped.rowType().getFields());
@@ -276,7 +283,7 @@ public class AuditLogTable implements DataTable, ReadonlyTable {
     }
 
     /** Push down predicate to dataScan and dataRead. */
-    private Optional<Predicate> convert(Predicate predicate) {
+    Optional<Predicate> convert(Predicate predicate) {
         PredicateReplaceVisitor converter = createPredicateConverter();
         List<Predicate> result =
                 PredicateBuilder.splitAnd(predicate).stream()
@@ -618,6 +625,12 @@ public class AuditLogTable implements DataTable, ReadonlyTable {
         }
 
         @Override
+        public InnerTableScan withBucket(int bucket) {
+            batchScan.withBucket(bucket);
+            return this;
+        }
+
+        @Override
         public InnerTableScan withBucketFilter(Filter<Integer> bucketFilter) {
             batchScan.withBucketFilter(bucketFilter);
             return this;
@@ -662,6 +675,18 @@ public class AuditLogTable implements DataTable, ReadonlyTable {
         @Override
         public StreamDataTableScan withFilter(Predicate predicate) {
             convert(predicate).ifPresent(streamScan::withFilter);
+            return this;
+        }
+
+        @Override
+        public StreamDataTableScan withBucket(int bucket) {
+            streamScan.withBucket(bucket);
+            return this;
+        }
+
+        @Override
+        public StreamDataTableScan withBucketFilter(Filter<Integer> bucketFilter) {
+            streamScan.withBucketFilter(bucketFilter);
             return this;
         }
 
@@ -734,7 +759,10 @@ public class AuditLogTable implements DataTable, ReadonlyTable {
 
         protected final InnerTableRead dataRead;
 
-        protected int[] readProjection;
+        private int[] readProjection;
+        @Nullable private RowType readType;
+        @Nullable private Predicate predicate;
+        private boolean executeFilter;
 
         protected AuditLogRead(InnerTableRead dataRead) {
             this.dataRead = dataRead.forceKeepDelete();
@@ -777,16 +805,27 @@ public class AuditLogTable implements DataTable, ReadonlyTable {
 
         @Override
         public InnerTableRead withFilter(Predicate predicate) {
+            this.predicate = predicate;
             convert(predicate).ifPresent(dataRead::withFilter);
             return this;
         }
 
         @Override
+        public TableRead executeFilter() {
+            this.executeFilter = true;
+            return this;
+        }
+
+        @Override
         public InnerTableRead withReadType(RowType readType) {
+            this.readType = readType;
+            return this;
+        }
+
+        protected void applyReadType(RowType readType) {
             this.readProjection = buildProjection(readType);
             List<DataField> dataFields = extractDataFields(readType);
             dataRead.withReadType(new RowType(readType.isNullable(), dataFields));
-            return this;
         }
 
         /** Extract data fields (non-system fields) from readType. */
@@ -811,11 +850,30 @@ public class AuditLogTable implements DataTable, ReadonlyTable {
 
         @Override
         public RecordReader<InternalRow> createReader(Split split) throws IOException {
-            return dataRead.createReader(split).transform(this::convertRow);
+            ReadTransform transform = null;
+            if (executeFilter && predicate != null) {
+                RowType tableType = rowType();
+                transform =
+                        ReadTransform.create(
+                                tableType,
+                                readType == null ? tableType : readType,
+                                predicate,
+                                true,
+                                null,
+                                Collections.emptySet());
+            }
+            if (readType != null) {
+                applyReadType(transform == null ? readType : transform.readType());
+            }
+            // Evaluate the full predicate after system fields and binlog arrays are available.
+            RecordReader<InternalRow> reader = createLogReader(split, readProjection);
+            return transform == null ? reader : transform.apply(reader);
         }
 
-        private InternalRow convertRow(InternalRow data) {
-            return new AuditLogRow(readProjection, data);
+        protected RecordReader<InternalRow> createLogReader(Split split, int[] readProjection)
+                throws IOException {
+            return dataRead.createReader(split)
+                    .transform(row -> new AuditLogRow(readProjection, row));
         }
     }
 

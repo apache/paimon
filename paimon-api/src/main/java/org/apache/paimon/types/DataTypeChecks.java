@@ -58,6 +58,19 @@ public final class DataTypeChecks {
         return dataType.getTypeRoot() == ROW;
     }
 
+    /** Whether the decimal requires more than 128 bits of storage. */
+    public static boolean isDecimal256(@Nullable DataType type) {
+        return type instanceof DecimalType
+                && ((DecimalType) type).getPrecision() > DecimalType.MAX_DECIMAL128_PRECISION;
+    }
+
+    public static boolean containsDecimal256(DataType type) {
+        return isDecimal256(type)
+                || (type.is(DataTypeFamily.CONSTRUCTED)
+                        && getNestedTypes(type).stream()
+                                .anyMatch(DataTypeChecks::containsDecimal256));
+    }
+
     public static int getLength(DataType dataType) {
         return dataType.accept(LENGTH_EXTRACTOR);
     }

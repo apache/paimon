@@ -49,6 +49,7 @@ public class SplitSerializer {
     private static final int FALLBACK_DATA_SPLIT = 6;
     private static final int FALLBACK_SPLIT = 7;
     private static final int INDEX_QUERY_SPLIT = 8;
+    private static final int ROW_DIFF_SPLIT = 9;
 
     private SplitSerializer() {}
 
@@ -74,6 +75,9 @@ public class SplitSerializer {
         } else if (split instanceof IndexQuerySplit) {
             out.writeInt(INDEX_QUERY_SPLIT);
             ((IndexQuerySplit) split).serialize(out);
+        } else if (split instanceof RowDiffSplit) {
+            out.writeInt(ROW_DIFF_SPLIT);
+            ((RowDiffSplit) split).serializeDiff(out);
         } else if (split instanceof IndexedSplit) {
             out.writeInt(INDEXED_SPLIT);
             ((IndexedSplit) split).serialize(out);
@@ -112,6 +116,8 @@ public class SplitSerializer {
                 return DataSplit.deserialize(in);
             case INCREMENTAL_SPLIT:
                 return IncrementalSplit.deserialize(in);
+            case ROW_DIFF_SPLIT:
+                return RowDiffSplit.deserializeDiff(in);
             case INDEXED_SPLIT:
                 return IndexedSplit.deserialize(in);
             case INDEX_QUERY_SPLIT:

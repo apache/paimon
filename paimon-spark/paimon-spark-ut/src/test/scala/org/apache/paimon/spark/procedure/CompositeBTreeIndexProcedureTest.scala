@@ -26,6 +26,7 @@ import org.apache.paimon.spark.globalindex.sorted.SortedIndexTopoBuilder
 import org.apache.paimon.types.DataField
 import org.apache.paimon.utils.ExceptionUtils
 
+import org.apache.spark.SparkConf
 import org.apache.spark.sql.Row
 
 import java.io.FileNotFoundException
@@ -34,6 +35,12 @@ import java.util.Collections
 import scala.collection.JavaConverters._
 
 class CompositeBTreeIndexProcedureTest extends PaimonSparkTestBase {
+
+  // Repeated queries must reopen the index files so deleting them verifies which index was used.
+  override protected def sparkConf: SparkConf =
+    super.sparkConf
+      .set("spark.sql.catalog.paimon.cache.global-index-metadata.max-size", "0")
+      .set("spark.sql.catalog.paimon.cache.global-index-content.max-size", "0")
 
   test("nullable extra fields preserve single column empty builds") {
     withTable("T") {

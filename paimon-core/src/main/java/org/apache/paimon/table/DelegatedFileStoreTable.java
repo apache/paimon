@@ -24,6 +24,8 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.consumer.ConsumerManager;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.globalindex.GlobalIndexCache;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFileMeta;
@@ -169,6 +171,28 @@ public abstract class DelegatedFileStoreTable implements FileStoreTable {
     @Override
     public void setDVMetaCache(DVMetaCache cache) {
         wrapped.setDVMetaCache(cache);
+    }
+
+    @Override
+    public void setFileFormatMetadataCache(FileReadCache cache) {
+        wrapped.setFileFormatMetadataCache(cache);
+    }
+
+    @Nullable
+    @Override
+    public FileReadCache fileFormatMetadataCache() {
+        return wrapped.fileFormatMetadataCache();
+    }
+
+    @Override
+    public void setGlobalIndexCache(GlobalIndexCache cache) {
+        wrapped.setGlobalIndexCache(cache);
+    }
+
+    @Nullable
+    @Override
+    public GlobalIndexCache globalIndexCache() {
+        return wrapped.globalIndexCache();
     }
 
     @Override

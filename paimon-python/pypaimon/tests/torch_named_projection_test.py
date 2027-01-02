@@ -29,42 +29,35 @@ pytest.importorskip('torch')
 
 from torch.utils.data import DataLoader
 
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
-from pypaimon.api.api_response import AuthTableQueryResponse
+from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.read.table_read import PythonTableRead
-from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.read.datasource.torch_dataset import TorchDataset, row_ranges_for_split
+from pypaimon.table.source.indexed_split import IndexedSplit
+from pypaimon.torch.dataset import TorchDataset
 from pypaimon.read.table_read import TableRead
-from pypaimon.tests import native_plan_rest_test
 from pypaimon.utils.range import Range
 
 
-rest_catalog = native_plan_rest_test.rest_catalog
-
-
-@pytest.fixture(params=['python', 'native'])
-def read_backend(request):
-    if request.param == 'native' and not native_runtime_available():
-        pytest.skip('pypaimon-rust not installed')
-    return request.param
-
-
 @contextmanager
-def _read_with_backend(table, backend):
+def _check_reader(table):
     with ExitStack() as stack:
-        if backend == 'native':
-            for method in ('_materialize', 'read_batches', 'read_rows'):
+        if isinstance(table, RustTable):
+            for method in ('_materialize', '_arrow_reader', 'read_rows'):
                 stack.enter_context(patch.object(
                     PythonTableRead, method, side_effect=AssertionError('Python reader fallback')))
-        yield table.copy({'read.native.enabled': str(backend == 'native').lower()})
+        yield table
+
+
+def _uses_row_ids(table, mode):
+    return mode == 'data_evolution' or (mode == 'row_tracking' and isinstance(table, RustTable))
 
 
 @pytest.fixture(params=['append', 'pk', 'row_tracking', 'data_evolution'])
-def projected_table(tmp_path, request, read_backend):
+def projected_table(tmp_path, request):
     table = _create_projected_table(tmp_path, request.param)
-    with _read_with_backend(table, read_backend) as table:
+    with _check_reader(table) as table:
         yield table, request.param
 
 
@@ -76,10 +69,6 @@ def _create_projected_table(tmp_path, mode):
     ])
     options = {
         'bucket': '1' if mode == 'pk' else '-1',
-        'read.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false',
-        'write.native.enabled': 'false',
-        'commit.native.enabled': 'false',
         'read.batch-size': '2',
         'read.parallelism': '1',
     }
@@ -96,7 +85,8 @@ def _create_projected_table(tmp_path, mode):
     table = catalog.get_table('db.t')
     rows = [{'id': 101 + i, 'v': 10 * i if i != 2 else None,
              'part': 'a' if i < 3 else 'b'} for i in range(6)]
-    writes = [rows]
+    # Keep row IDs deterministic across partition writers.
+    writes = [rows[:3], rows[3:]] if mode == 'data_evolution' else [rows]
     if mode == 'pk':
         writes.append([dict(rows[0], v=99)])
     for values in writes:
@@ -125,7 +115,7 @@ def test_map_style_named_columns(projected_table, projection):
 
     dataset = read.to_torch(splits, streaming=False, batch_format='row')
 
-    assert (dataset._data is None) == (mode == 'data_evolution')
+    assert (dataset._data is None) == _uses_row_ids(table, mode)
     assert len(dataset) == len(expected) == 6
     assert dataset[0] == expected[0]
     assert dataset[-1] == expected[-1]
@@ -158,10 +148,13 @@ def test_lazy_named_columns_preserve_output_projection(projected_table):
     assert dataset._data is None
     with patch.object(TableRead, 'to_arrow', autospec=True, side_effect=TableRead.to_arrow) as fetch:
         assert dataset.__getitems__([3, 1, 3]) == [expected[i] for i in [3, 1, 3]]
-    fetch.assert_called_once()
-    selected = fetch.call_args[0][1]
-    assert all(isinstance(split, IndexedSplit) for split in selected)
-    assert sum(row_range.count() for split in selected for row_range in split.row_ranges()) == 2
+    if isinstance(read._execution, PythonTableRead):
+        fetch.assert_called_once()
+        selected = fetch.call_args[0][1]
+        assert all(isinstance(split, IndexedSplit) for split in selected)
+        assert sum(r.count() for split in selected for r in split.row_ranges()) == 2
+    else:
+        fetch.assert_not_called()
 
 
 @pytest.mark.parametrize('projection', [
@@ -184,7 +177,7 @@ def test_named_columns_filter_and_limit(projected_table, projection, limit, plan
 
     dataset = read.to_torch(splits, streaming=False)
 
-    assert (dataset._data is None) == (mode == 'data_evolution')
+    assert (dataset._data is None) == _uses_row_ids(table, mode)
     count = 4 if mode == 'pk' else 3
     assert len(dataset) == (count if limit is None else min(count, limit))
     assert dataset.__getitems__(range(len(dataset))) == expected
@@ -207,7 +200,7 @@ def test_named_columns_limit_without_filter(projected_table, limit, plan_before_
 
     with patch.object(TableRead, 'to_arrow', autospec=True, side_effect=TableRead.to_arrow) as fetch:
         dataset = read.to_torch(splits, streaming=False)
-    if mode == 'data_evolution':
+    if _uses_row_ids(table, mode):
         fetch.assert_not_called()
         assert dataset._data is None
     else:
@@ -261,13 +254,15 @@ def test_lazy_named_columns_respect_deletion_vectors(projected_table):
     dataset = read.to_torch(splits, streaming=False)
 
     assert dataset._data is None
+    assert dataset._row_id_index.supports_lookup()
+    assert dataset._row_id_index.position_count() is None
     assert isinstance(dataset._row_ids, pa.Array)
     assert len(dataset) == 5
     assert dataset[::-1] == expected[::-1]
 
 
 @pytest.mark.parametrize('projected_table', ['data_evolution'], indirect=True)
-@pytest.mark.parametrize('read_backend', ['python'], indirect=True)
+@pytest.mark.python_only
 @pytest.mark.parametrize('masked_column', ['id', '_ROW_ID'])
 def test_named_columns_respect_masking(projected_table, masked_column):
     table, _ = projected_table
@@ -279,14 +274,15 @@ def test_named_columns_respect_masking(projected_table, masked_column):
 
     dataset = read.to_torch(splits, streaming=False)
 
-    assert (dataset._data is None) == (masked_column != '_ROW_ID')
+    assert not table._row_id_index(splits).supports_lookup()
+    assert isinstance(dataset._data, pa.Table)
     assert dataset[:] == expected
     if masked_column == 'id':
         assert expected == [{'_ROW_ID': None, 'id_copy': None}] * 6
 
 
 @pytest.mark.parametrize('projected_table', ['data_evolution'], indirect=True)
-@pytest.mark.parametrize('read_backend', ['python'], indirect=True)
+@pytest.mark.python_only
 def test_lazy_named_columns_with_dataloader_workers(projected_table):
     table, _ = projected_table
     builder = table.new_read_builder().with_projection({'_ROW_ID': 'id', 'id_copy': 'id'})
@@ -306,7 +302,7 @@ def test_lazy_named_columns_with_dataloader_workers(projected_table):
 
 @pytest.mark.parametrize('filtered', [False, True])
 @pytest.mark.parametrize('limit', [None, 1, 3])
-def test_lazy_named_columns_after_column_update(tmp_path, read_backend, filtered, limit):
+def test_lazy_named_columns_after_column_update(tmp_path, filtered, limit):
     table = _create_projected_table(tmp_path, 'data_evolution')
     builder = table.new_batch_write_builder()
     messages = builder.new_update().with_update_type(['v']).update_by_arrow_with_row_id(
@@ -317,7 +313,7 @@ def test_lazy_named_columns_after_column_update(tmp_path, read_backend, filtered
     finally:
         commit.close()
 
-    with _read_with_backend(table, read_backend) as table:
+    with _check_reader(table) as table:
         projection = {'_ROW_ID': 'id', 'position': '_ROW_ID', 'value': 'v', 'value_copy': 'v'}
         builder = table.new_read_builder().with_projection(projection)
         if filtered:
@@ -342,17 +338,12 @@ def test_lazy_named_columns_after_column_update(tmp_path, read_backend, filtered
 @pytest.mark.parametrize('limit', [None, 0, 1, 3])
 @pytest.mark.parametrize('plan_before_limit', [False, True])
 @pytest.mark.parametrize('user_filter', [False, True])
-@pytest.mark.parametrize('read_backend,mode', [
-    # Native authorization rejects the internal row-ID reads needed by lazy datasets.
-    ('python', 'append'), ('native', 'append'), ('python', 'data_evolution'),
-], indirect=['read_backend'])
-def test_named_columns_rest_filter_and_limit(rest_catalog, read_backend, mode, limit, plan_before_limit, user_filter):
+@pytest.mark.parametrize('mode', ['append', 'data_evolution'])
+def test_named_columns_rest_filter_and_limit(rest_catalog, mode, limit, plan_before_limit, user_filter):
     catalog, server = rest_catalog
     schema = pa.schema([('id', pa.int64()), ('v', pa.int64())])
     options = {
         'query-auth.enabled': 'true',
-        'read.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false', 'write.native.enabled': 'false', 'commit.native.enabled': 'false',
         'read.parallelism': '1', 'source.split.target-size': '1b',
     }
     if mode == 'data_evolution':
@@ -374,7 +365,7 @@ def test_named_columns_rest_filter_and_limit(rest_catalog, read_backend, mode, l
         'transform': {'name': 'FIELD_REF', 'fieldRef': {'name': 'v', 'type': 'BIGINT', 'index': 1}},
     })
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(filter=[policy])
-    with _read_with_backend(table, read_backend) as table:
+    with _check_reader(table) as table:
         projection = {'_ROW_ID': 'id', 'id_copy': 'id'}
         builder = table.new_read_builder().with_projection(projection)
         if user_filter:
@@ -390,9 +381,11 @@ def test_named_columns_rest_filter_and_limit(rest_catalog, read_backend, mode, l
 
         dataset = read.to_torch(splits, streaming=False)
 
-        assert (dataset._data is None) == (mode == 'data_evolution')
-        if mode == 'data_evolution' and splits:
-            assert isinstance(dataset._row_ids, pa.Array)
+        if splits:
+            assert isinstance(dataset._data, pa.Table)
+            assert dataset._row_ids is None
+        if mode == 'data_evolution':
+            assert table._row_id_index(splits).supports_lookup() == (not splits)
         assert len(dataset) == len(expected)
         assert dataset.__getitems__(range(len(dataset))) == read.to_arrow(splits).to_pylist() == expected
         if expected:
@@ -427,11 +420,7 @@ def test_lazy_named_columns_row_id_filter(projected_table, parallelism, limit):
 def test_lazy_named_columns_keep_input_indexed_ranges(projected_table):
     table, _ = projected_table
     builder = table.new_read_builder().with_projection({'_ROW_ID': 'id', 'id_copy': 'id'})
-    splits = []
-    for split in builder.new_scan().plan().splits():
-        allowed = Range.and_([Range(1, 1), Range(4, 4)], row_ranges_for_split(split))
-        if allowed:
-            splits.append(IndexedSplit(split, allowed))
+    splits = builder.new_scan().with_row_ranges([Range(1, 1), Range(4, 4)]).plan().splits()
 
     dataset = builder.new_read().to_torch(splits, streaming=False)
 

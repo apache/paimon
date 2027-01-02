@@ -24,6 +24,7 @@ import java.io.IOException;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatIOException;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 
 /** Tests for {@link PkVectorExactSearcher}. */
@@ -34,6 +35,16 @@ class PkVectorExactSearcherTest {
         assertThat(distance("l2")).isEqualTo(1F);
         assertThat(distance("cosine")).isEqualTo(0F);
         assertThat(distance("inner_product")).isEqualTo(-2F);
+    }
+
+    @Test
+    void testCosineRangeRejectsNonFiniteStoredComponents() throws IOException {
+        PkVectorRangeDistance distance =
+                new PkVectorRangeDistance(new float[][] {{1, 0}}, "cosine");
+        for (float value :
+                new float[] {Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY}) {
+            assertThatIOException().isThrownBy(() -> distance.prepare(new float[] {value, 0}));
+        }
     }
 
     @Test

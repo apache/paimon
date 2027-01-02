@@ -24,12 +24,10 @@ import unittest
 import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.source.batch_vector_search_builder import (
-    BatchVectorSearchBuilderImpl,
-)
-from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
-from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilderImpl
-from pypaimon.table.source.vector_search_builder import VectorSearchBuilderImpl
+from pypaimon.execution.common.search_builders import BatchVectorSearchBuilderImpl
+from pypaimon.execution.common.search_builders import FullTextSearchBuilderImpl
+from pypaimon.execution.common.search_builders import HybridSearchBuilderImpl
+from pypaimon.execution.common.search_builders import VectorSearchBuilderImpl
 
 REJECTED = "Search is not supported on a query-auth table"
 
@@ -44,6 +42,7 @@ def _entry_points(table):
             table).new_batch_vector_search_read,
         "full-text scan": FullTextSearchBuilderImpl(table).new_full_text_scan,
         "full-text read": FullTextSearchBuilderImpl(table).new_full_text_read,
+        "full-text local": FullTextSearchBuilderImpl(table).execute_local,
         "hybrid routes": HybridSearchBuilderImpl(table).route_builders,
     }
 
@@ -54,7 +53,7 @@ class TestSearchRejectedUnderQueryAuth(unittest.TestCase):
     def setUpClass(cls):
         cls.tempdir = tempfile.mkdtemp()
         cls.catalog = CatalogFactory.create(
-            {'warehouse': os.path.join(cls.tempdir, 'warehouse')})
+            {'native.enabled': False, 'warehouse': os.path.join(cls.tempdir, 'warehouse')})
         cls.catalog.create_database('db', False)
         pa_schema = pa.schema([
             ('id', pa.int32()),

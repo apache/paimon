@@ -15,11 +15,13 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import struct
+import zlib
 from abc import ABC, abstractmethod
 
 from pypaimon.common.file_io import FileIO
 from pypaimon.table.source.deletion_file import DeletionFile
-from pypaimon.utils.roaring_bitmap import RoaringBitmap
+from pypaimon.execution.python.utils.roaring_bitmap import RoaringBitmap
 
 
 class DeletionVector(ABC):
@@ -110,34 +112,58 @@ class DeletionVector(ABC):
         Read a DeletionVector from a file.
         """
         from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
+        from pypaimon.execution.python.deletionvectors.bitmap64_deletion_vector import Bitmap64DeletionVector
 
         with file_io.new_input_stream(deletion_file.dv_index_path) as f:
             f.seek(deletion_file.offset)
 
-            # Read bitmap length
-            bitmap_length_bytes = f.read(4)
-            bitmap_length = int.from_bytes(bitmap_length_bytes, byteorder='big')
+            bitmap_length = struct.unpack('>i', _read_fully(f, 4))[0]
+            if bitmap_length < BitmapDeletionVector.MAGIC_NUMBER_SIZE_BYTES:
+                raise RuntimeError(
+                    f"Invalid deletion vector bitmap length: {bitmap_length}, "
+                    f"expected at least {BitmapDeletionVector.MAGIC_NUMBER_SIZE_BYTES}"
+                )
 
-            # Read magic number
-            magic_number_bytes = f.read(4)
-            magic_number = int.from_bytes(magic_number_bytes, byteorder='big')
-
+            magic_bytes = _read_fully(f, 4)
+            magic_number = int.from_bytes(magic_bytes, byteorder='big')
             if magic_number == BitmapDeletionVector.MAGIC_NUMBER:
-                if deletion_file.length is not None and bitmap_length != deletion_file.length:
-                    raise RuntimeError(
-                        f"Size not match, actual size: {bitmap_length}, expected size: {deletion_file.length}"
-                    )
-
-                # Magic number has been read, read remaining bytes
-                remaining_bytes = bitmap_length - BitmapDeletionVector.MAGIC_NUMBER_SIZE_BYTES
-                data = f.read(remaining_bytes)
-
-                # Skip CRC (4 bytes)
-                f.read(4)
-
-                return BitmapDeletionVector.deserialize_from_bytes(data)
+                bitmap64 = False
+                expected_length = deletion_file.length
+            elif int.from_bytes(magic_bytes, byteorder='little') == Bitmap64DeletionVector.MAGIC_NUMBER:
+                # The length of a 64-bit deletion vector also covers the size and the checksum.
+                bitmap64 = True
+                expected_length = None if deletion_file.length is None else deletion_file.length - 8
             else:
                 raise RuntimeError(
                     f"Invalid magic number: {magic_number}, "
-                    f"expected: {BitmapDeletionVector.MAGIC_NUMBER}"
+                    f"v1 dv magic number: {BitmapDeletionVector.MAGIC_NUMBER}, "
+                    f"v2 magic number: {Bitmap64DeletionVector.MAGIC_NUMBER}"
                 )
+
+            if expected_length is not None and bitmap_length != expected_length:
+                raise RuntimeError(
+                    f"Size not match, actual size: {bitmap_length}, expected size: {expected_length}"
+                )
+
+            data = _read_fully(f, bitmap_length - BitmapDeletionVector.MAGIC_NUMBER_SIZE_BYTES)
+            expected_checksum = struct.unpack('>I', _read_fully(f, 4))[0]
+            actual_checksum = zlib.crc32(data, zlib.crc32(magic_bytes)) & 0xffffffff
+            if expected_checksum != actual_checksum:
+                raise RuntimeError(
+                    f"Invalid deletion vector checksum. Expected {expected_checksum} "
+                    f"but computed {actual_checksum}."
+                )
+
+            if bitmap64:
+                return Bitmap64DeletionVector.deserialize_from_bitmap_data(data)
+            return BitmapDeletionVector.deserialize_from_bytes(data)
+
+
+def _read_fully(f, size: int) -> bytes:
+    data = f.read(size)
+    if data is None or len(data) != size:
+        raise RuntimeError(
+            f"Unexpected end of deletion vector file, expected {size} bytes "
+            f"but got {0 if data is None else len(data)}."
+        )
+    return data

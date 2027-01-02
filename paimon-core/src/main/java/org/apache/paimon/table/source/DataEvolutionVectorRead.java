@@ -134,6 +134,7 @@ public class DataEvolutionVectorRead extends AbstractDataEvolutionVectorRead imp
                             vector,
                             searchLimit,
                             preFilters.isEmpty() ? null : preFilters.get(i),
+                            postFilterMatches(split),
                             executor));
         }
 

@@ -18,12 +18,12 @@
 
 package org.apache.paimon.table.source;
 
-import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.globalindex.DataEvolutionBatchScan;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.GlobalIndexWriter;
 import org.apache.paimon.globalindex.GlobalIndexer;
@@ -37,6 +37,8 @@ import org.apache.paimon.index.IndexPathFactory;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateRemapper;
+import org.apache.paimon.predicate.PredicateVisitor;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
@@ -46,6 +48,7 @@ import org.apache.paimon.utils.CloseableIterator;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
+import org.apache.paimon.utils.TypeUtils;
 
 import javax.annotation.Nullable;
 
@@ -110,23 +113,51 @@ class RawFullTextReadImpl {
             return indexedResult;
         }
 
-        ScoredGlobalIndexResult rawResult = readRawSearch(rawRowRanges, splitsByColumn, executor);
-        return overrideWithRawSearch(indexedResult, rawRowRanges, rawResult);
+        RoaringNavigableMap64 rawRows = new RoaringNavigableMap64();
+        for (Range range : rawRowRanges) {
+            rawRows.addRange(range);
+        }
+        ScoredGlobalIndexResult rawResult =
+                readRawSearch(rawRowRanges, rawRows, splitsByColumn, executor);
+        return overrideWithRawSearch(indexedResult, rawRows, rawResult);
+    }
+
+    static TableScan.Plan planRowRanges(
+            FileStoreTable table,
+            @Nullable Snapshot snapshot,
+            @Nullable PartitionPredicate partitionFilter,
+            RowType readType,
+            List<Range> ranges) {
+        ReadBuilder builder = table.newReadBuilder().withReadType(readType).withRowRanges(ranges);
+        if (partitionFilter != null) {
+            builder.withPartitionFilter(partitionFilter);
+        }
+        TableScan scan = builder.newScan();
+        DataEvolutionBatchScan.pinStartingSnapshot(scan, snapshot);
+        return scan.plan();
     }
 
     private ScoredGlobalIndexResult readRawSearch(
             List<Range> rawRowRanges,
+            RoaringNavigableMap64 rawRows,
             Map<String, List<IndexFullTextSearchSplit>> splitsByColumn,
             ExecutorService executor) {
-        RowType readType = SpecialFields.rowTypeWithRowId(table.rowType());
-        TableScan.Plan plan = rawReadBuilder(readType).withRowRanges(rawRowRanges).newScan().plan();
-        ReadBuilder readBuilder = rawReadBuilder(readType);
+        RowType projectedType =
+                SpecialFields.rowTypeWithRowId(new RowType(Collections.singletonList(textColumn)));
+        RowType readType =
+                TypeUtils.withMissingFields(
+                        table.rowType(), projectedType, PredicateVisitor.collectFieldNames(filter));
+        Predicate readFilter = filter == null ? null : PredicateRemapper.remap(filter, readType);
+        ReadBuilder readBuilder = table.newReadBuilder().withReadType(readType);
+        TableScan.Plan plan =
+                planRowRanges(table, planSnapshot, partitionFilter, readType, rawRowRanges);
         int rowIdIndex = readType.getFieldIndex(SpecialFields.ROW_ID.name());
         Map<String, RawFullTextIndex> rawIndexes =
                 createRawFullTextIndexes(splitsByColumn, readType, rawRowRanges);
         // Every raw row is indexed so the temporary index scores against the full raw corpus;
         // the row filter only decides which rows the search may return.
-        RoaringNavigableMap64 matchingRows = filter == null ? null : new RoaringNavigableMap64();
+        RoaringNavigableMap64 matchingRows =
+                readFilter == null ? null : new RoaringNavigableMap64();
 
         try {
             try (RecordReader<InternalRow> reader = readBuilder.newRead().createReader(plan);
@@ -134,10 +165,13 @@ class RawFullTextReadImpl {
                 while (iterator.hasNext()) {
                     InternalRow row = iterator.next();
                     long rowId = row.getLong(rowIdIndex);
+                    if (!rawRows.contains(rowId)) {
+                        continue;
+                    }
                     for (RawFullTextIndex rawIndex : rawIndexes.values()) {
                         rawIndex.write(row, rowId);
                     }
-                    if (matchingRows != null && filter.test(row)) {
+                    if (matchingRows != null && readFilter.test(row)) {
                         matchingRows.add(rowId);
                     }
                 }
@@ -177,12 +211,8 @@ class RawFullTextReadImpl {
 
     private static ScoredGlobalIndexResult overrideWithRawSearch(
             ScoredGlobalIndexResult indexedResult,
-            List<Range> rawRowRanges,
+            RoaringNavigableMap64 rawRows,
             ScoredGlobalIndexResult rawResult) {
-        RoaringNavigableMap64 rawRows = new RoaringNavigableMap64();
-        for (Range range : rawRowRanges) {
-            rawRows.addRange(range);
-        }
         RoaringNavigableMap64 filteredIndexedRows =
                 RoaringNavigableMap64.or(new RoaringNavigableMap64(), indexedResult.results());
         filteredIndexedRows.andNot(rawRows);
@@ -271,31 +301,6 @@ class RawFullTextReadImpl {
             }
         }
         throw new IllegalArgumentException("Unknown raw full-text index file: " + fileName);
-    }
-
-    private ReadBuilder rawReadBuilder(RowType readType) {
-        ReadBuilder readBuilder = rawReadTable().newReadBuilder().withReadType(readType);
-        if (partitionFilter != null) {
-            readBuilder.withPartitionFilter(partitionFilter);
-        }
-        return readBuilder;
-    }
-
-    private FileStoreTable rawReadTable() {
-        if (planSnapshot == null) {
-            return table;
-        }
-
-        Map<String, String> pinOptions = new HashMap<>();
-        pinOptions.put(
-                CoreOptions.SCAN_MODE.key(), CoreOptions.StartupMode.FROM_SNAPSHOT.toString());
-        pinOptions.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), String.valueOf(planSnapshot.id()));
-        pinOptions.put(CoreOptions.SCAN_VERSION.key(), null);
-        pinOptions.put(CoreOptions.SCAN_TAG_NAME.key(), null);
-        pinOptions.put(CoreOptions.SCAN_WATERMARK.key(), null);
-        pinOptions.put(CoreOptions.SCAN_TIMESTAMP.key(), null);
-        pinOptions.put(CoreOptions.SCAN_TIMESTAMP_MILLIS.key(), null);
-        return table.copyWithoutTimeTravel(pinOptions);
     }
 
     private Options rawSearchOptions() {

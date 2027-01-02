@@ -51,8 +51,9 @@ frames = conn.create_table(
 )
 frames.add_video("/data/example.mp4")
 frames.add_video("oss://source-bucket/episode-42.mp4", metadata={"episode_id": 42})
-# Raw HEVC: explicitly supply a fixed frame rate.
+# Raw H.264 / H.265: explicitly supply a fixed frame rate.
 frames.add_video("oss://source-bucket/episode-42.h265", source_fps=30)
+frames.add_video("oss://source-bucket/episode-43.h264", source_fps=30)
 ```
 
 Generates zero-based `frame_index` and `timestamp` in seconds from the first
@@ -60,9 +61,10 @@ frame. `metadata` supplies per-video constants. Containerized videos retain
 original bytes and variable frame timing; require one decodable video stream
 with strictly increasing PTS.
 
-Raw HEVC is remuxed to MP4 without re-encoding. `source_fps` generates fixed-rate
-timestamps, not original capture times. Temporary raw/MP4 files are cleaned up
-after import, including failures. Omit `source_fps` for containerized videos.
+Set `source_fps` only for raw H.264/H.265 to generate fixed-rate timestamps.
+PyPaimon remuxes raw H.264/H.265 streams to a temporary MP4 without re-encoding
+to build `moov`. Some frame rates also require a temporary local copy of the
+input.
 
 Configure remote credentials on the connection and keep the source unchanged
 during import. To supply frame metadata yourself, pass `frames` as shown below.
@@ -213,6 +215,137 @@ The generic `update()` API rejects assignments to the configured
 `video-frame-field`; use `replace_video()` so Paimon can preserve the complete
 video payload and its embedded row-to-frame mapping.
 
+### Decode frames from a video clip
+
+Install `pypaimon[video]` to read MP4 frames through the table's FileIO.
+`VideoClip.iter_frames()` yields PyAV `VideoFrame` objects in presentation
+order. Frames retain their source timestamps and time base. No temporary
+object, signed URL, or PyTorch installation is required.
+
+```python
+store = table.videos(column="content", key_column="id")
+with store.get_object(key="video_001", range="frames=49-58") as clip:
+    for frame in clip.iter_frames():
+        print(frame.pts, frame.time_base)
+
+    # Clip-relative indices 0, 5 and 9 select source frames 49, 54 and 58.
+    for frame in clip.iter_frames(indices=[0, 5, 9]):
+        rgb = frame.to_ndarray(format="rgb24")
+```
+
+Indices start at zero within the clip. The iterator preserves request order
+and repetitions. Negative or out-of-range indices raise `IndexError` when
+consumed. For efficient sequential access, use ascending indices. Each call
+creates a new iterator. Use the clip context manager to close any active
+readers when stopping early.
+
+The reader uses the sample table of a non-fragmented MP4 and seeks to a
+preceding keyframe. It can decode a clip starting between keyframes, even
+when the clip cannot be copied as a standalone MP4. The decoder may read
+additional bytes for dependencies, but yields only the requested frames.
+If it cannot verify the frame positions, iteration fails. For MPEG-4 Part 2,
+a sample can produce no frame. The iterator checks presentation timestamps
+from the beginning of the payload up to the requested position, so a late
+selection may require decoding most of the payload.
+
+### Create a temporary URL for a video clip
+
+Use `table.videos()` when each key identifies one complete MP4 BLOB.
+It uses the same key lookup as `table.blobs()`. The Rust backend signs
+OSS URLs with the table's storage credentials.
+
+```python
+from datetime import timedelta
+
+store = table.videos(column="content", key_column="id")
+with store.get_object(key="video_001", range="frames=48-95") as video:
+    url = video.to_presigned_url(validity=timedelta(minutes=30))
+    # Wait for the consumer to finish reading the URL inside the block.
+```
+
+Frame numbers start at zero, follow presentation order and include both
+endpoints. The example selects 48 frames. Use `frames=48-` for all remaining
+frames or omit `range` for the whole video. Use `table.blobs()` for byte
+ranges. A byte range passed to `VideoClip.from_blob` must itself contain a
+complete MP4.
+
+For tables with one row per frame, read the column with
+`blob-as-descriptor=true` and order the frames by presentation index.
+
+```python
+from datetime import timedelta
+from pypaimon.multimodal import VideoClip
+
+with VideoClip.from_frames(table, ordered_frames) as clip:
+    url = clip.to_presigned_url(timedelta(minutes=15))
+    # The consumer must finish reading the URL before leaving this block.
+```
+
+`MultimodalTable.video_clip(ordered_frames)` is the equivalent table method.
+Both `table.videos()` and `VideoClip.from_blob()` reject frame rows, including
+rows with a byte range. To select the underlying MP4 explicitly, pass
+`row.descriptor.payload_descriptor` for a frame row returned by `table.blobs()`.
+To select frames within a complete MP4 BLOB use
+`VideoClip.from_blob(table, blob, start_frame=0, frame_count=120)`.
+`clip.plan()` inspects the MP4 index and codec headers without
+writing objects or decoding frames. The plan reports the byte offset, byte
+length, output frame count and native dimensions.
+
+The reader requires a non-fragmented MP4 with one video track and a readable
+sample index. For the full frame range, OSS copies the exact MP4 payload,
+preserving variable frame timing and any audio tracks. For a subrange, the
+reader uploads a small MP4 header and copies encoded packets with UploadPartCopy.
+Subranges require a single constant-rate video track, no other tracks, and
+contiguous samples. The first sample must allow independent decoding.
+
+| MP4 video codec | Requirements for a subrange |
+| --- | --- |
+| AVC or HEVC | Start at an IDR frame. |
+| AV1 (`av01`) | Start with an in-band sequence header followed by a displayed key frame in the same sample. Only single-layer video without a `ctts` box is supported. |
+| MPEG-4 Part 2 (`mp4v`) | Use a single Simple Object Type video object layer in the decoder configuration, without composition offsets. Start at a coded I-VOP, optionally preceded by a group header. |
+
+For MPEG-4 Part 2, an uncoded VOP occupies a sample but produces no decoded
+frame. Even one before the requested range would shift the frame numbers.
+The planner checks up to 32 bytes per sample through the last requested frame
+and rejects uncoded VOPs in that prefix.
+
+AV1 samples can contain hidden reference pictures displayed later. Prefer
+ending at EOF or immediately before another independent sync sample. The
+planner verifies that next sync sample without copying it. For a cut inside
+a group of pictures (GOP), each selected sample in the final GOP must contain
+exactly one newly decoded, displayed picture. Otherwise the planner rejects
+the cut to avoid sharing pictures beyond the requested end.
+
+The planner accepts identical AV1 sequence headers repeated before a frame.
+It checks for a single operating point and layer and limits each sequence
+header payload to 4 KiB. The `av1C` configuration may contain only one sequence
+header, which must come first. The planner initially requests up to 64 bytes
+per inspected sample. It parses the available bytes before requesting any
+missing header fields and skips intervening metadata payloads.
+
+A cut that would add or omit frames raises `VideoClipError`. No re-encoding
+or automatic resizing occurs.
+
+Each URL points to a private `_tmp_bloburl_*` object with content type
+`video/mp4`. By default, FileIO places it beside the source.
+Use `staging_prefix="oss://my-bucket/tmp/video/"` to choose another private
+same-region prefix. Credentials must allow source reads, target writes, reads
+and deletion. The signed URL uses `fs.oss.endpoint` by default. If the
+consumer needs a different address, pass a same-region OSS hostname or
+HTTPS endpoint, for example
+`clip.to_presigned_url(endpoint="https://oss-cn-hangzhou.aliyuncs.com")`.
+This overrides only the download URL for that call. FileIO continues to
+use its configured endpoint for copying, verification and cleanup.
+
+Context exit or `clip.close()` attempts to delete each temporary copy using
+current credentials. If multipart completion times out, the reader checks
+the destination's upload marker before deleting it. If ownership cannot be
+verified, the reader leaves the object in place. Versioned destinations
+require `oss:DeleteObjectVersion` on the staging prefix for cleanup.
+URL expiration alone does not remove objects. Configure a lifecycle rule
+for abandoned copies, including noncurrent versions when applicable.
+Do not log or persist signed URLs.
+
 ### Read with PyTorch DataLoader
 
 Install the PyTorch extra, then convert the multimodal scan directly. Unlike a
@@ -247,8 +380,6 @@ physical video range, so different frame descriptors reuse one decoder session
 in each DataLoader worker. `decoder_factory(stream)` opens any codec library;
 `decode_fn(decoder, frame_index, row)` receives the embedded frame ordinal.
 
-Set `read.video.max-cached-files` on the table to reuse Arrow S3/OSS input
-handles across MP4 payloads in a `.video` file (per collator, default: 0).
 Collators in one process can share parsed MP4 indexes when they use the same
 FileIO and `metadata_cache` instance with a cache-aware decoder. The sequential
 decoder below opens its own MP4 container.

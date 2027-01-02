@@ -19,15 +19,20 @@
 package org.apache.paimon.spark.globalindex.sorted;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.BinaryRowSerializer;
 import org.apache.paimon.disk.IOManager;
+import org.apache.paimon.globalindex.GlobalIndexCompaction;
 import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.globalindex.ScanResult;
 import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
+import org.apache.paimon.globalindex.bitmap.MultiValueGlobalIndexerFactory;
 import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
 import org.apache.paimon.globalindex.sorted.RTreeIndexBuildTask;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexScanner;
@@ -38,10 +43,14 @@ import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
+import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.spark.SparkRow;
+import org.apache.paimon.spark.SparkTable;
+import org.apache.paimon.spark.SparkTypeUtils;
 import org.apache.paimon.spark.SparkUtils;
 import org.apache.paimon.spark.globalindex.GlobalIndexTopologyBuilder;
 import org.apache.paimon.spark.util.ScanPlanHelper$;
+import org.apache.paimon.spark.util.shim.TypeUtils;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.table.sink.CommitMessage;
@@ -50,13 +59,19 @@ import org.apache.paimon.table.sink.CommitMessageSerializer;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
+import org.apache.paimon.table.source.TableRead;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeChecks;
+import org.apache.paimon.types.DataTypeFamily;
+import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
+import org.apache.paimon.utils.LazyField;
 import org.apache.paimon.utils.Range;
 
+import org.apache.spark.TaskContext;
 import org.apache.spark.api.java.JavaRDD;
 import org.apache.spark.api.java.JavaSparkContext;
 import org.apache.spark.api.java.function.FlatMapFunction;
@@ -64,11 +79,15 @@ import org.apache.spark.sql.Column;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.PaimonUtils;
 import org.apache.spark.sql.Row;
+import org.apache.spark.sql.RowFactory;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.api.java.UDF1;
 import org.apache.spark.sql.api.java.UDF2;
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation;
 import org.apache.spark.sql.functions;
+import org.apache.spark.sql.paimon.shims.SparkShimLoader;
+import org.apache.spark.sql.types.StructType;
+import org.apache.spark.util.TaskCompletionListener;
 
 import javax.annotation.Nullable;
 
@@ -85,6 +104,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Optional;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import scala.Function2;
@@ -94,6 +114,7 @@ import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.groupSplitsB
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.shardPartitionSplitsByRowRange;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.shardSplitsByRowRange;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.splitByContiguousRowRange;
+import static org.apache.paimon.utils.EncodingUtils.escapeIdentifier;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** The {@link GlobalIndexTopologyBuilder} for sorted indexes. */
@@ -105,10 +126,37 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
     private static final HashSet<String> SUPPORTED_INDEX_TYPES =
             new HashSet<>(
                     Arrays.asList(
-                            "btree", "bitmap", "multivalue", RTreeGlobalIndexerFactory.IDENTIFIER));
+                            "btree",
+                            "bitmap",
+                            MultiValueGlobalIndexerFactory.IDENTIFIER,
+                            RTreeGlobalIndexerFactory.IDENTIFIER));
 
     public static boolean supports(String indexType) {
         return SUPPORTED_INDEX_TYPES.contains(indexType);
+    }
+
+    private static boolean canCompact(DataType keyType) {
+        if (keyType instanceof RowType) {
+            return ((RowType) keyType)
+                    .getFieldTypes().stream().allMatch(SortedIndexTopoBuilder::canCompact);
+        }
+        // Spark can pad CHAR, sort Decimal256 as strings and shift dates or legacy timestamps
+        // through the local time zone. Timestamp precision is limited to microseconds.
+        return !DataTypeChecks.isDecimal256(keyType)
+                && !keyType.isAnyOf(DataTypeRoot.CHAR, DataTypeRoot.DATE)
+                && (!keyType.is(DataTypeFamily.TIMESTAMP)
+                        || (DataTypeChecks.getPrecision(keyType) <= 6
+                                && !TypeUtils.treatPaimonTimestampTypeAsSparkTimestampType()));
+    }
+
+    private final boolean compact;
+
+    public SortedIndexTopoBuilder() {
+        this(false);
+    }
+
+    public SortedIndexTopoBuilder(boolean compact) {
+        this.compact = compact;
     }
 
     @Override
@@ -146,6 +194,39 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
             List<DataField> extraFields,
             Options options)
             throws IOException {
+        FileStoreTable readTable = compact ? GlobalIndexCompaction.strictReadTable(table) : table;
+        if (readTable != table) {
+            relation =
+                    SparkShimLoader.shim()
+                            .copyDataSourceV2Relation(
+                                    relation, SparkTable.of(readTable), relation.output());
+        }
+        return buildIndex(
+                spark,
+                relation,
+                partitionPredicate,
+                readTable,
+                indexType,
+                readType,
+                indexField,
+                extraFields,
+                options,
+                () -> new SortedGlobalIndexScanner(table, indexType, options));
+    }
+
+    @VisibleForTesting
+    List<CommitMessage> buildIndex(
+            SparkSession spark,
+            DataSourceV2Relation relation,
+            PartitionPredicate partitionPredicate,
+            FileStoreTable table,
+            String indexType,
+            RowType readType,
+            DataField indexField,
+            List<DataField> extraFields,
+            Options options,
+            Supplier<SortedGlobalIndexScanner> indexScannerSupplier)
+            throws IOException {
         extraFields = extraFields == null ? Collections.emptyList() : extraFields;
         List<DataField> indexFields = new ArrayList<>();
         indexFields.add(indexField);
@@ -163,13 +244,24 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                 indexOptions.get(SortedIndexOptions.SORTED_INDEX_BUILD_MAX_PARALLELISM);
         checkArgument(maxParallelism > 0, "sorted-index.build.max-parallelism must be positive.");
         SortedGlobalIndexScanner indexScanner =
-                new SortedGlobalIndexScanner(table, indexType, options).withIndexFields(indexNames);
+                indexScannerSupplier.get().withIndexFields(indexNames);
         if (partitionPredicate != null) {
             indexScanner = indexScanner.withPartitionPredicate(partitionPredicate);
         }
 
-        Optional<ScanResult<DataSplit>> optionalScanResult = indexScanner.incrementalScan();
+        LazyField<SortedGlobalIndexWriter> writer =
+                new LazyField<>(
+                        () ->
+                                new SortedGlobalIndexWriter(table, indexType, options, shardBitmap)
+                                        .withIndexFields(indexNames));
+        Optional<ScanResult<DataSplit>> optionalScanResult =
+                compact
+                        ? indexScanner.compactionScan(writer, rowsPerShard)
+                        : indexScanner.incrementalScan();
         if (!optionalScanResult.isPresent()) {
+            return Collections.emptyList();
+        }
+        if (compact && !canCompact(writer.get().keyExtractor().keyType())) {
             return Collections.emptyList();
         }
 
@@ -177,18 +269,16 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
         long scanSnapshotId = scanResult.scanSnapshotId();
         List<DataSplit> splits = splitByContiguousRowRange(scanResult.entries());
         if (splits.isEmpty()) {
-            return Collections.emptyList();
+            return deletedIndexMessages(scanResult.deletedIndexEntries());
         }
 
         Map<BinaryRow, Map<Range, List<Split>>> partitionRangeSplits =
                 groupSplitsByRange(scanResult.rowRangeIndex(), splits);
         if (partitionRangeSplits.isEmpty()) {
-            return Collections.emptyList();
+            return deletedIndexMessages(scanResult.deletedIndexEntries());
         }
 
-        SortedGlobalIndexWriter indexWriter =
-                new SortedGlobalIndexWriter(table, indexType, options, shardBitmap)
-                        .withIndexFields(indexNames);
+        SortedGlobalIndexWriter indexWriter = writer.get();
         long rowsPerFile = shardBitmap ? rowsPerShard : indexWriter.targetRecordsPerFile();
 
         final int partitionKeyNum = table.partitionKeys().size();
@@ -233,10 +323,12 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                 normalizedReadType(readType, taskIdField, indexField, keyExtractor.keyType());
         BinaryRowSerializer binaryRowSerializer = new BinaryRowSerializer(partitionKeyNum);
         if (keyExtractor.isIdentity()) {
-            boolean localSort = keyExtractor.localSort();
+            // Bitmap already partitions by shard. Keep other compaction tasks on one writer.
+            boolean localSort = keyExtractor.localSort() || (compact && !shardBitmap);
             Map<BinaryRow, Map<Range, List<Split>>> buildRanges =
                     localSort
-                            ? shardPartitionSplitsByRowRange(partitionRangeSplits, rowsPerFile)
+                            ? shardPartitionSplitsByRowRange(
+                                    partitionRangeSplits, rowsPerFile, keyExtractor.localSort())
                             : partitionRangeSplits;
             List<SortedBuildTask> buildTasks = new ArrayList<>();
             List<List<Split>> taskSplits = new ArrayList<>();
@@ -284,7 +376,7 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                     boolean compressShardedNulls =
                             compressNulls
                                     && NullBitmapShuffle.shouldCompress(
-                                            input.select(functions.col(indexField.name())));
+                                            input.select(quotedColumn(indexField.name())));
                     Dataset<Row> shardedInput =
                             input.withColumn(
                                     taskIdField,
@@ -359,32 +451,49 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                     taskRanges.put(shard.getKey().from / rowsPerFile, shard.getKey());
                 }
 
-                Dataset<Row> source =
-                        PaimonUtils.createDataset(
-                                spark,
-                                ScanPlanHelper$.MODULE$.createNewScanPlan(
-                                        splitsToRead.toArray(new Split[0]), relation));
+                Dataset<Row> normalized;
+                if (indexField.type() instanceof org.apache.paimon.types.ArrayType
+                        && ((org.apache.paimon.types.ArrayType) indexField.type()).getElementType()
+                                instanceof RowType) {
+                    normalized =
+                            extractRowArrayDataset(
+                                    spark,
+                                    table,
+                                    splitsToRead,
+                                    readType,
+                                    normalizedReadType,
+                                    indexField,
+                                    rowsPerFile,
+                                    maxParallelism,
+                                    keyExtractor);
+                } else {
+                    Dataset<Row> source =
+                            PaimonUtils.createDataset(
+                                    spark,
+                                    ScanPlanHelper$.MODULE$.createNewScanPlan(
+                                            splitsToRead.toArray(new Split[0]), relation));
 
-                Dataset<Row> selected =
-                        source.select(
-                                        functions.col(indexField.name()),
-                                        functions.col(SpecialFields.ROW_ID.name()))
-                                .withColumn(
-                                        taskIdField,
-                                        functions
-                                                .expr(
-                                                        "`"
-                                                                + SpecialFields.ROW_ID.name()
-                                                                + "` DIV "
-                                                                + rowsPerFile)
-                                                .cast("long"));
-                Dataset<Row> normalized =
-                        selected.select(
-                                functions.col(taskIdField),
-                                functions
-                                        .explode_outer(functions.col(indexField.name()))
-                                        .alias(indexField.name()),
-                                functions.col(SpecialFields.ROW_ID.name()));
+                    Dataset<Row> selected =
+                            source.select(
+                                            quotedColumn(indexField.name()),
+                                            functions.col(SpecialFields.ROW_ID.name()))
+                                    .withColumn(
+                                            taskIdField,
+                                            functions
+                                                    .expr(
+                                                            "`"
+                                                                    + SpecialFields.ROW_ID.name()
+                                                                    + "` DIV "
+                                                                    + rowsPerFile)
+                                                    .cast("long"));
+                    normalized =
+                            selected.select(
+                                    functions.col(taskIdField),
+                                    functions
+                                            .explode_outer(quotedColumn(indexField.name()))
+                                            .alias(indexField.name()),
+                                    functions.col(SpecialFields.ROW_ID.name()));
+                }
 
                 Dataset<Row> partitioned =
                         sortWithinBuildTasks(
@@ -444,6 +553,10 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
         return written.iterator();
     }
 
+    static Column quotedColumn(String name) {
+        return functions.col(escapeIdentifier(name));
+    }
+
     private static Dataset<Row> createBuildInput(
             SparkSession spark,
             DataSourceV2Relation relation,
@@ -455,11 +568,11 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
         Column rowId = functions.col(SpecialFields.ROW_ID.name());
         Column key =
                 indexNames.size() == 1
-                        ? functions.col(indexNames.get(0))
+                        ? quotedColumn(indexNames.get(0))
                         : functions
                                 .struct(
                                         indexNames.stream()
-                                                .map(functions::col)
+                                                .map(SortedIndexTopoBuilder::quotedColumn)
                                                 .toArray(Column[]::new))
                                 .alias(indexNames.get(0));
         if (table.coreOptions().dataEvolutionEnabled()
@@ -517,7 +630,7 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
         Column[] sortFields =
                 new Column[] {
                     functions.col(taskIdField),
-                    functions.col(indexField),
+                    quotedColumn(indexField),
                     functions.col(SpecialFields.ROW_ID.name())
                 };
         return input.repartitionByRange(partitionNum, sortFields).sortWithinPartitions(sortFields);
@@ -528,8 +641,18 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
         return input.repartition(partitionNum, functions.col(taskIdField))
                 .sortWithinPartitions(
                         functions.col(taskIdField),
-                        functions.col(indexField),
+                        quotedColumn(indexField),
                         functions.col(SpecialFields.ROW_ID.name()));
+    }
+
+    private static List<CommitMessage> deletedIndexMessages(
+            List<IndexManifestEntry> deletedIndexEntries) {
+        if (deletedIndexEntries.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<CommitMessage> messages = new ArrayList<>(deletedIndexEntries.size());
+        addDeletedIndexMessages(messages, deletedIndexEntries);
+        return messages;
     }
 
     private static void addDeletedIndexMessages(
@@ -643,6 +766,213 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                 new DataField(BUILD_TASK_ID_FIELD_ID, taskIdField, DataTypes.BIGINT().notNull()),
                 new DataField(sourceField.id(), sourceField.name(), keyType),
                 readType.getField(SpecialFields.ROW_ID.name()));
+    }
+
+    private static Dataset<Row> extractRowArrayDataset(
+            SparkSession spark,
+            FileStoreTable table,
+            List<Split> splitsToRead,
+            RowType readType,
+            RowType normalizedReadType,
+            DataField indexField,
+            long rowsPerFile,
+            int maxParallelism,
+            GlobalIndexKeyExtractor keyExtractor)
+            throws IOException {
+        ReadBuilder readBuilder = table.newReadBuilder().withReadType(readType);
+        List<byte[]> serializedSplits = new ArrayList<>(splitsToRead.size());
+        for (Split split : splitsToRead) {
+            serializedSplits.add(InstantiationUtil.serializeObject(split));
+        }
+        int readParallelism = Math.max(1, Math.min(serializedSplits.size(), maxParallelism));
+        JavaRDD<Row> extracted =
+                new JavaSparkContext(spark.sparkContext())
+                        .parallelize(serializedSplits, readParallelism)
+                        .mapPartitions(
+                                (FlatMapFunction<Iterator<byte[]>, Row>)
+                                        splitIter ->
+                                                extractKeysFromSplits(
+                                                        splitIter,
+                                                        readBuilder,
+                                                        readType,
+                                                        indexField,
+                                                        rowsPerFile,
+                                                        keyExtractor));
+        StructType normalizedSchema = SparkTypeUtils.fromPaimonRowType(normalizedReadType);
+        return spark.createDataFrame(extracted, normalizedSchema);
+    }
+
+    private static Iterator<Row> extractKeysFromSplits(
+            Iterator<byte[]> serializedSplits,
+            ReadBuilder readBuilder,
+            RowType readType,
+            DataField indexField,
+            long rowsPerFile,
+            GlobalIndexKeyExtractor keyExtractor) {
+        TableRead tableRead = readBuilder.newRead();
+        ClassLoader classLoader = SortedIndexTopoBuilder.class.getClassLoader();
+        SplitRowIterator splitRows = new SplitRowIterator(serializedSplits, tableRead, classLoader);
+        TaskContext context = TaskContext.get();
+        if (context != null) {
+            context.addTaskCompletionListener(
+                    (TaskCompletionListener)
+                            ignored -> {
+                                try {
+                                    splitRows.close();
+                                } catch (Exception e) {
+                                    throw new RuntimeException(
+                                            "Failed to close split reader during multivalue index build.",
+                                            e);
+                                }
+                            });
+        }
+        return extractInternalRowKeys(splitRows, readType, indexField, rowsPerFile, keyExtractor);
+    }
+
+    static Iterator<Row> extractInternalRowKeys(
+            Iterator<InternalRow> input,
+            RowType readType,
+            DataField indexField,
+            long rowsPerFile,
+            GlobalIndexKeyExtractor keyExtractor) {
+        int indexFieldPos = readType.getFieldIndex(indexField.name());
+        int rowIdPos = readType.getFieldIndex(SpecialFields.ROW_ID.name());
+        int elementFieldCount =
+                ((RowType) ((org.apache.paimon.types.ArrayType) indexField.type()).getElementType())
+                        .getFieldCount();
+        return new Iterator<Row>() {
+            private final List<Row> buffered = new ArrayList<>();
+            private final Object[] singleElement = new Object[1];
+            private final GenericArray singleElementArray = new GenericArray(singleElement);
+            private int bufferPos = 0;
+            private boolean hasCurrentRow = false;
+            private InternalArray currentArray = null;
+            private int nextElementIndex = 0;
+            private long currentRowId = -1L;
+            private long currentTaskId = -1L;
+            private boolean emittedForCurrentRow = false;
+
+            @Override
+            public boolean hasNext() {
+                while (bufferPos >= buffered.size()) {
+                    buffered.clear();
+                    bufferPos = 0;
+                    if (!hasCurrentRow) {
+                        if (!input.hasNext()) {
+                            return false;
+                        }
+                        InternalRow row = input.next();
+                        currentRowId = row.getLong(rowIdPos);
+                        currentTaskId = currentRowId / rowsPerFile;
+                        currentArray =
+                                row.isNullAt(indexFieldPos) ? null : row.getArray(indexFieldPos);
+                        nextElementIndex = 0;
+                        emittedForCurrentRow = false;
+                        hasCurrentRow = true;
+                    }
+                    if (currentArray != null) {
+                        while (nextElementIndex < currentArray.size() && buffered.isEmpty()) {
+                            int idx = nextElementIndex++;
+                            if (currentArray.isNullAt(idx)) {
+                                continue;
+                            }
+                            singleElement[0] = currentArray.getRow(idx, elementFieldCount);
+                            try {
+                                keyExtractor.extract(
+                                        singleElementArray,
+                                        key -> {
+                                            emittedForCurrentRow = true;
+                                            buffered.add(
+                                                    RowFactory.create(
+                                                            currentTaskId, key, currentRowId));
+                                        });
+                            } catch (IOException e) {
+                                throw new RuntimeException(
+                                        "Failed to extract global index keys.", e);
+                            }
+                        }
+                    }
+                    if (buffered.isEmpty()) {
+                        hasCurrentRow = false;
+                        currentArray = null;
+                        singleElement[0] = null;
+                        if (!emittedForCurrentRow) {
+                            buffered.add(RowFactory.create(currentTaskId, null, currentRowId));
+                        }
+                    }
+                }
+                return true;
+            }
+
+            @Override
+            public Row next() {
+                if (!hasNext()) {
+                    throw new NoSuchElementException();
+                }
+                return buffered.get(bufferPos++);
+            }
+        };
+    }
+
+    private static class SplitRowIterator implements Iterator<InternalRow>, AutoCloseable {
+
+        private final Iterator<byte[]> serializedSplits;
+        private final TableRead tableRead;
+        private final ClassLoader classLoader;
+        private RecordReaderIterator<InternalRow> currentReader;
+
+        private SplitRowIterator(
+                Iterator<byte[]> serializedSplits, TableRead tableRead, ClassLoader classLoader) {
+            this.serializedSplits = serializedSplits;
+            this.tableRead = tableRead;
+            this.classLoader = classLoader;
+        }
+
+        @Override
+        public boolean hasNext() {
+            while (currentReader == null || !currentReader.hasNext()) {
+                closeCurrentReader();
+                if (!serializedSplits.hasNext()) {
+                    return false;
+                }
+                try {
+                    Split split =
+                            InstantiationUtil.deserializeObject(
+                                    serializedSplits.next(), classLoader);
+                    currentReader = new RecordReaderIterator<>(tableRead.createReader(split));
+                } catch (Exception e) {
+                    throw new RuntimeException(
+                            "Failed to read split during multivalue index build.", e);
+                }
+            }
+            return true;
+        }
+
+        @Override
+        public InternalRow next() {
+            if (!hasNext()) {
+                throw new NoSuchElementException();
+            }
+            return currentReader.next();
+        }
+
+        @Override
+        public void close() {
+            closeCurrentReader();
+        }
+
+        private void closeCurrentReader() {
+            if (currentReader != null) {
+                try {
+                    currentReader.close();
+                } catch (Exception e) {
+                    throw new RuntimeException(
+                            "Failed to close split reader during multivalue index build.", e);
+                } finally {
+                    currentReader = null;
+                }
+            }
+        }
     }
 
     /** Map global RowIDs to the original non-overlapping build ranges. */

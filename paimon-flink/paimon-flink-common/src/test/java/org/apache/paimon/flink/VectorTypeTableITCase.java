@@ -37,6 +37,9 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Random;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
 /** Test write and read table with vector type. */
 public class VectorTypeTableITCase extends CatalogITCaseBase {
 
@@ -48,7 +51,7 @@ public class VectorTypeTableITCase extends CatalogITCaseBase {
 
     @Override
     protected List<String> ddl() {
-        return Collections.singletonList(getCreateTableDdl());
+        return Collections.singletonList(getCreateTableDdl(testTblName, true));
     }
 
     @Test
@@ -137,6 +140,25 @@ public class VectorTypeTableITCase extends CatalogITCaseBase {
         checkTableSchema();
     }
 
+    @Test
+    public void testNotNullVector() throws Exception {
+        String tableName = "not_null_vector_table";
+        batchSql(getCreateTableDdl(tableName, false));
+
+        String nullVectorRow = makeValueStr(1, true);
+        assertThatThrownBy(() -> batchSql("INSERT INTO %s VALUES %s", tableName, nullVectorRow))
+                .hasStackTraceContaining("Column 'embed' is NOT NULL");
+        assertThat(paimonTable(tableName).schema().fields().get(2).type().isNullable()).isFalse();
+        assertThat(batchSql("SELECT * FROM %s", tableName)).isEmpty();
+
+        batchSql("INSERT INTO %s VALUES %s", tableName, makeValueStr(2, false));
+        List<Row> rows = batchSql("SELECT id, embed FROM %s", tableName);
+        assertThat(rows).hasSize(1);
+        Assertions.assertEquals(2, (int) rows.get(0).getFieldAs("id"));
+        Assertions.assertArrayEquals(
+                ArrayUtils.toObject(testVector), rows.get(0).getFieldAs("embed"));
+    }
+
     private void checkTableSchema() throws Exception {
         DataType vectorType = DataTypes.VECTOR(testVector.length, DataTypes.FLOAT());
         List<DataField> fields = paimonTable(testTblName).schema().fields();
@@ -158,19 +180,19 @@ public class VectorTypeTableITCase extends CatalogITCaseBase {
         return rows;
     }
 
-    private String getCreateTableDdl() {
+    private String getCreateTableDdl(String tableName, boolean nullable) {
         return String.format(
                 "CREATE TABLE IF NOT EXISTS `%s` ("
                         + "    `id` INT,"
                         + "    `data` STRING,"
-                        + "    `embed` ARRAY<FLOAT>"
+                        + "    `embed` ARRAY<FLOAT>%s"
                         + ") WITH ("
                         + "    'file.format' = 'json',"
                         + "    'file.compression' = 'none',"
                         + "    'vector-field' = 'embed',"
                         + "    'field.embed.vector-dim' = '%d'"
                         + ")",
-                testTblName, testVector.length);
+                tableName, nullable ? "" : " NOT NULL", testVector.length);
     }
 
     private String makeValueStr(int id, boolean nullVector) {

@@ -26,6 +26,7 @@ import org.apache.paimon.types.BooleanType;
 import org.apache.paimon.types.CharType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeChecks;
 import org.apache.paimon.types.DataTypeVisitor;
 import org.apache.paimon.types.DateType;
 import org.apache.paimon.types.DecimalType;
@@ -88,6 +89,9 @@ public class DataTypeToLogicalType implements DataTypeVisitor<LogicalType> {
 
     @Override
     public LogicalType visit(DecimalType decimalType) {
+        if (DataTypeChecks.isDecimal256(decimalType)) {
+            return visit(new VarCharType(decimalType.isNullable(), VarCharType.MAX_LENGTH));
+        }
         return new org.apache.flink.table.types.logical.DecimalType(
                 decimalType.isNullable(), decimalType.getPrecision(), decimalType.getScale());
     }

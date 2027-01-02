@@ -143,11 +143,9 @@ public class AppendOnlyFileStoreTable extends AbstractFileStoreTable {
         return coreOptions().dataEvolutionEnabled()
                 ? new DataEvolutionTableRead(
                         providerFactories,
-                        schema(),
-                        coreOptions(),
+                        this,
                         catalogEnvironment.dependencyReadContext(),
-                        () -> new AppendTableRead(providerFactories, schema()),
-                        fileIO())
+                        () -> new AppendTableRead(providerFactories, schema()))
                 : new AppendTableRead(providerFactories, schema());
     }
 

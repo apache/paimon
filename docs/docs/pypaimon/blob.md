@@ -80,6 +80,9 @@ finally:
     commit.close()
 ```
 
+Arrow BLOB values can contain payload bytes or serialized descriptors.
+Columns listed in `blob-descriptor-field` require serialized descriptors.
+
 For frame tables, configure `video-frame-field`. The high-level multimodal
 API creates `VideoFrameDescriptor` values, packs multiple complete videos in
 `.video` files, keeps frame ordinals out of the normal data file, and provides
@@ -92,24 +95,11 @@ and BLOB APIs. See
 
 ### Batch reading (recommended)
 
-Use `to_arrow_batch_reader` to read blob data in batches. When
-`blob_parallelism` is omitted, native reads use the Rust reader's default
-(currently 8 concurrent BLOB range reads per active split group) when the installed
-extension supports HTTP BLOB retries. Older extensions retain a default of 1,
-so upgrading PyPaimon alone does not introduce failures on throttled HTTP origins.
-Python reads, including native preparation fallback, also default to 1. Set
-`blob_parallelism=1` explicitly to keep BLOB reads serial within each split.
-
-Native execution that materializes BLOB payloads caps the combined range-read
-concurrency at 64 per read and reduces per-group concurrency when needed. BLOB
-reads with a LIMIT retain a single split group and check the row quota before
-materializing output payloads. Python parallel reads reduce per-split BLOB concurrency toward a total budget of 64,
-but keep at least one read per split worker: 65 split workers can therefore
-issue 65 concurrent reads. This is not a hard Python request limit. These rules
-apply to both `to_arrow_batch_reader` and `to_arrow`; row-by-row reading is unchanged.
-
-Set a positive `blob_parallelism` to override the per-group default within the
-backend's concurrency budget:
+Use `to_arrow_batch_reader()` to read BLOB data in batches. Both
+`to_arrow_batch_reader()` and `to_arrow()` accept a positive `blob_parallelism`
+value. The default is 8 concurrent BLOB reads per active split group, with
+a maximum of 64 across the read. Set `blob_parallelism=1` to read BLOBs
+serially within each group.
 
 ```python
 read_builder = table.new_read_builder()
@@ -201,15 +191,6 @@ data = blob.to_data()
 The factory auto-dispatches based on the bytes content (`BLOBDESC`,
 `VIDEOFRM`, or blob-view magic header). This mirrors Java's
 `Blob.fromBytes(...)`.
-
-## Python BLOB index cache
-
-Set `cache.blob-index.max-size` in Catalog options to limit parsed indexes per
-Catalog context (default: `64 mb`; `0 b` disables). The cache is process-local
-and only used by the Python BLOB reader.
-With caching enabled, concurrent readers of the same file share one in-flight
-index load. Failed loads can be retried; indexes exceeding the budget are shared
-only with current waiters and are not retained.
 
 ## See Also
 

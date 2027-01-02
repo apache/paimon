@@ -19,14 +19,14 @@ import shutil
 import tempfile
 import unittest
 
-from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
+from pypaimon.execution.python.catalog.filesystem_catalog import FileSystemCatalog
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
-from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
+from pypaimon.execution.python.manifest.manifest_file_meta import ManifestFileMeta
 from pypaimon.schema.schema import Schema
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.manifest.schema.simple_stats import SimpleStats

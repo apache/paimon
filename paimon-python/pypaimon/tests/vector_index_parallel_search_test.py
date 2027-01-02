@@ -27,7 +27,7 @@ from pypaimon.common.options.options import Options
 from pypaimon.globalindex.global_index_reader import _completed_future
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.execution.python.read.search.vector_search_read import BatchVectorSearchReadImpl, DataEvolutionVectorRead
-from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit, RawVectorSearchSplit
+from pypaimon.execution.python.read.search.vector_search_split import IndexVectorSearchSplit, RawVectorSearchSplit
 from pypaimon.tests.vector_search_filter_test import _StubTable, _field, _entry, _bitmap
 from pypaimon.utils.range import Range
 
@@ -82,7 +82,8 @@ def test_parallel_open_search_close_and_ordered_results(batch):
                 active.remove(self.index)
                 closed.add(self.index)
 
-    def factory(index_type, file_io, path, metas, options):
+    def factory(index_type, file_io, path, metas, options, *, metric_only):
+        assert not metric_only
         return Reader(int(metas[0].file_name))
 
     with mock.patch(MODULE + "._create_vector_reader", side_effect=factory), \
@@ -112,7 +113,8 @@ def test_raw_fallback_reads_index_metrics_in_parallel():
 
     readers = [mock.Mock(vector_metric=metric) for _ in splits]
 
-    def factory(index_type, file_io, path, metas, options):
+    def factory(index_type, file_io, path, metas, options, *, metric_only):
+        assert metric_only
         return readers[int(metas[0].file_name)]
 
     with mock.patch(MODULE + "._create_vector_reader", side_effect=factory), \
@@ -158,8 +160,11 @@ def test_parallel_failure_closes_all_started_readers(batch, failure):
         Reader.visit_vector_search = lambda self, q: _completed_future(None)
         Reader.visit_batch_vector_search = lambda self, q: _completed_future([None, None])
 
-    with mock.patch(MODULE + "._create_vector_reader", side_effect=lambda t, f, p, m, o:
-                    Reader(int(m[0].file_name))):
+    def factory(index_type, file_io, path, metas, options, *, metric_only):
+        assert not metric_only
+        return Reader(int(metas[0].file_name))
+
+    with mock.patch(MODULE + "._create_vector_reader", side_effect=factory):
         with pytest.raises(ValueError) as exc:
             list(read._search_index_splits(
                 splits, [[1.0], [2.0]] if batch else [1.0], 2, None, batch=batch))
@@ -189,6 +194,39 @@ def test_explicit_serial_and_single_split_fast_path(batch):
             assert list(read._search_index_splits(
                 splits, query, 2, None, batch=batch)) == [None] * count
         assert evaluate.call_count == count
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("filters, expected, workers", [
+    ([_bitmap(), _bitmap()], [], 0),
+    ([_bitmap(), None], [10], 0),
+    ([_bitmap(), _bitmap(11), _bitmap(), None], [11, 30], 2),
+    ([_bitmap(), None, _bitmap(21), None, None], [10, 21, 30, 40], 3),
+])
+def test_schedule_only_splits_with_candidates(batch, filters, expected, workers):
+    read, splits = make_read(batch, {"global-index.thread-num": "3"}, count=len(filters))
+    query = [[1.0], [2.0]] if batch else [1.0]
+    method = "_eval_batch" if batch else "_eval"
+
+    def evaluate(start, end, files, query, limit, include, lock):
+        row_id = start if include is None else next(iter(include))
+        assert start <= row_id <= end
+        return _completed_future([row_id] * len(query) if batch else row_id)
+
+    with mock.patch.object(read, "_pre_filters", return_value=filters), \
+            mock.patch.object(read, method, side_effect=evaluate) as eval_mock, \
+            mock.patch(MODULE + ".ThreadPoolExecutor") as executor:
+        submit = executor.return_value.__enter__.return_value.submit
+        submit.side_effect = lambda fn, i: _completed_future(fn(i))
+        results = list(read._search_index_splits(splits, query, 2, None, batch=batch))
+
+    assert eval_mock.call_count == len(expected)
+    if workers:
+        executor.assert_called_once_with(max_workers=workers)
+        assert submit.call_count == len(expected)
+    else:
+        executor.assert_not_called()
+    assert results == ([[row_id] * len(query) for row_id in expected] if batch else expected)
 
 
 @pytest.mark.parametrize("batch", [False, True])

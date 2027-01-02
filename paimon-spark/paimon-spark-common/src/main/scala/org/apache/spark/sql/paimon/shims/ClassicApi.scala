@@ -42,6 +42,8 @@ trait ClassicApi {
 
   def recacheByPlan(spark: SparkSession, plan: LogicalPlan): Unit
 
+  def uncacheQuery(spark: SparkSession, plan: LogicalPlan, cascade: Boolean): Unit
+
   def computeColumnStats(
       sparkSession: SparkSession,
       relation: LogicalPlan,

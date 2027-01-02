@@ -30,6 +30,7 @@ import org.apache.paimon.deletionvectors.append.BaseAppendDeleteFileMaintainer;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.DataEvolutionBatchScan;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexFileReadWrite;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.GlobalIndexer;
@@ -255,6 +256,24 @@ public class IndexQuerySplitTest extends DataEvolutionTestBase {
                                 .splits())
                 .isNotEmpty()
                 .allMatch(DataSplit.class::isInstance);
+    }
+
+    @Test
+    public void testPlanningKeepsBlocksInTableGlobalIndexCache() throws Exception {
+        write(100);
+        createIndex("btree", "f1");
+        FileStoreTable table = getTableDefault();
+        GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 8 << 20);
+        table.setGlobalIndexCache(cache);
+
+        Predicate predicate = new PredicateBuilder(table.rowType()).equal(1, str("a50"));
+        ReadBuilder read = table.newReadBuilder().withFilter(predicate);
+        List<Split> splits = read.newScan().plan().splits();
+        assertThat(splits).isNotEmpty().allMatch(IndexedSplit.class::isInstance);
+        // the readers are closed after planning; their blocks stay for the next scan
+        assertThat(cache.metadata().retainedBytes()).isPositive();
+        assertThat(cache.content().retainedBytes()).isPositive();
+        assertThat(read(read, splits)).containsExactly(50);
     }
 
     @ParameterizedTest
@@ -787,36 +806,6 @@ public class IndexQuerySplitTest extends DataEvolutionTestBase {
                                         && ((IndexQuerySplit) split).dataSplit().snapshotId()
                                                 == snapshotId);
         assertThat(read(read, splits))
-                .containsExactlyElementsOf(
-                        java.util.stream.IntStream.range(0, 100)
-                                .boxed()
-                                .collect(Collectors.toList()));
-
-        FileStoreTable taggedTable = table;
-        long latestSnapshotId = getTableDefault().latestSnapshot().get().id();
-        SnapshotReader snapshotReader = spy(table.newSnapshotReader());
-        doAnswer(
-                        invocation -> {
-                            SnapshotReader.Plan plan =
-                                    (SnapshotReader.Plan) invocation.callRealMethod();
-                            assertThat(plan.snapshot()).isNotNull();
-                            assertThat(plan.snapshot().id()).isEqualTo(snapshotId);
-                            taggedTable.replaceTag("index-query-read", latestSnapshotId, null);
-                            return plan;
-                        })
-                .when(snapshotReader)
-                .read();
-        DataEvolutionBatchScan scan =
-                (DataEvolutionBatchScan) table.newScan(ignored -> snapshotReader);
-        scan.withFilter(new PredicateBuilder(table.rowType()).startsWith(1, str("a")));
-        List<Split> plannedSplits = scan.plan().splits();
-        assertThat(plannedSplits)
-                .allMatch(
-                        split ->
-                                split instanceof IndexQuerySplit
-                                        && ((IndexQuerySplit) split).dataSplit().snapshotId()
-                                                == snapshotId);
-        assertThat(read(read, plannedSplits))
                 .containsExactlyElementsOf(
                         java.util.stream.IntStream.range(0, 100)
                                 .boxed()

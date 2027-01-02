@@ -28,15 +28,12 @@ from pypaimon.execution.python.read.reader.sparse_update_merge_function import (
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.table.row.key_value import KeyValue
+from pypaimon.execution.python.table.row.key_value import KeyValue
 from pypaimon.table.row.row_kind import RowKind
 
 
 pytestmark = [
-    pytest.mark.python_plan,
-    pytest.mark.python_read,
-    pytest.mark.python_write,
-    pytest.mark.python_commit,
+    pytest.mark.python_only,
 ]
 
 

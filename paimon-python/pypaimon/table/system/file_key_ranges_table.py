@@ -19,32 +19,7 @@
 
 from typing import List
 
-import pyarrow
-
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
-from pypaimon.schema.data_types import AtomicType, DataField, RowType
-from pypaimon.table.system.files_table import (
-    _data_file_format, _render_key,
-    _render_partition,
-    _metadata_file_path,
-)
-from pypaimon.table.system.system_table import SystemTable, metadata_snapshot
-
-
-TABLE_TYPE = RowType(False, [
-    DataField(0, "partition", AtomicType("STRING", nullable=True)),
-    DataField(1, "bucket", AtomicType("INT", nullable=False)),
-    DataField(2, "file_path", AtomicType("STRING", nullable=False)),
-    DataField(3, "file_format", AtomicType("STRING", nullable=False)),
-    DataField(4, "schema_id", AtomicType("BIGINT", nullable=False)),
-    DataField(5, "level", AtomicType("INT", nullable=False)),
-    DataField(6, "record_count", AtomicType("BIGINT", nullable=False)),
-    DataField(7, "file_size_in_bytes", AtomicType("BIGINT", nullable=False)),
-    DataField(8, "min_key", AtomicType("STRING", nullable=True)),
-    DataField(9, "max_key", AtomicType("STRING", nullable=True)),
-    DataField(10, "first_row_id", AtomicType("BIGINT", nullable=True)),
-])
+from pypaimon.table.system.system_table import SystemTable
 
 
 class FileKeyRangesTable(SystemTable):
@@ -53,86 +28,5 @@ class FileKeyRangesTable(SystemTable):
     def system_table_name(self) -> str:
         return "file_key_ranges"
 
-    def row_type(self) -> RowType:
-        return TABLE_TYPE
-
-    def primary_keys(self) -> List[str]:
+    def _primary_keys(self) -> List[str]:
         return ["file_path"]
-
-    def _build_arrow_table(self) -> pyarrow.Table:
-        snapshot = metadata_snapshot(self.base_table)
-        if snapshot is None:
-            return _empty_table()
-
-        manifest_list_manager = ManifestListManager(self.base_table)
-        manifest_files = manifest_list_manager.read_all(snapshot)
-        manifest_file_manager = ManifestFileManager(self.base_table)
-        entries = manifest_file_manager.read_entries_parallel(
-            manifest_files, drop_stats=False)
-
-        rows = {
-            "partition": [],
-            "bucket": [],
-            "file_path": [],
-            "file_format": [],
-            "schema_id": [],
-            "level": [],
-            "record_count": [],
-            "file_size_in_bytes": [],
-            "min_key": [],
-            "max_key": [],
-            "first_row_id": [],
-        }
-
-        for entry in entries:
-            meta = entry.file
-            rows["partition"].append(_render_partition(entry.partition))
-            rows["bucket"].append(int(entry.bucket))
-            rows["file_path"].append(_metadata_file_path(self.base_table, entry))
-            rows["file_format"].append(_data_file_format(meta.file_name))
-            rows["schema_id"].append(int(meta.schema_id))
-            rows["level"].append(int(meta.level))
-            rows["record_count"].append(int(meta.row_count))
-            rows["file_size_in_bytes"].append(int(meta.file_size))
-            rows["min_key"].append(_render_key(meta.min_key))
-            rows["max_key"].append(_render_key(meta.max_key))
-            rows["first_row_id"].append(
-                None if meta.first_row_id is None
-                else int(meta.first_row_id))
-
-        return pyarrow.table({
-            "partition": pyarrow.array(
-                rows["partition"], type=pyarrow.string()),
-            "bucket": pyarrow.array(rows["bucket"], type=pyarrow.int32()),
-            "file_path": pyarrow.array(
-                rows["file_path"], type=pyarrow.string()),
-            "file_format": pyarrow.array(
-                rows["file_format"], type=pyarrow.string()),
-            "schema_id": pyarrow.array(
-                rows["schema_id"], type=pyarrow.int64()),
-            "level": pyarrow.array(rows["level"], type=pyarrow.int32()),
-            "record_count": pyarrow.array(
-                rows["record_count"], type=pyarrow.int64()),
-            "file_size_in_bytes": pyarrow.array(
-                rows["file_size_in_bytes"], type=pyarrow.int64()),
-            "min_key": pyarrow.array(rows["min_key"], type=pyarrow.string()),
-            "max_key": pyarrow.array(rows["max_key"], type=pyarrow.string()),
-            "first_row_id": pyarrow.array(
-                rows["first_row_id"], type=pyarrow.int64()),
-        })
-
-
-def _empty_table() -> pyarrow.Table:
-    return pyarrow.table({
-        "partition": pyarrow.array([], type=pyarrow.string()),
-        "bucket": pyarrow.array([], type=pyarrow.int32()),
-        "file_path": pyarrow.array([], type=pyarrow.string()),
-        "file_format": pyarrow.array([], type=pyarrow.string()),
-        "schema_id": pyarrow.array([], type=pyarrow.int64()),
-        "level": pyarrow.array([], type=pyarrow.int32()),
-        "record_count": pyarrow.array([], type=pyarrow.int64()),
-        "file_size_in_bytes": pyarrow.array([], type=pyarrow.int64()),
-        "min_key": pyarrow.array([], type=pyarrow.string()),
-        "max_key": pyarrow.array([], type=pyarrow.string()),
-        "first_row_id": pyarrow.array([], type=pyarrow.int64()),
-    })

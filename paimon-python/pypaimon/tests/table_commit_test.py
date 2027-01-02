@@ -21,11 +21,10 @@ from unittest.mock import Mock
 
 from parameterized import parameterized
 
-from pypaimon.write.backend_dispatch import python_commit
-from pypaimon.execution.python.write.table_commit import PythonTableCommit
+from pypaimon.tests.commit_utils import python_commit
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.table_commit import BatchTableCommit, StreamTableCommit
+from pypaimon.execution.common.commit_message import CommitMessage
+from pypaimon.execution.python.write.table_commit import PythonBatchTableCommit, PythonStreamTableCommit
 
 
 class TestTableCommit(unittest.TestCase):
@@ -42,10 +41,9 @@ class TestTableCommit(unittest.TestCase):
         from pypaimon import CatalogFactory, Schema
 
         with TemporaryDirectory(prefix='paimon-uncertain-commit-') as warehouse:
-            catalog = CatalogFactory.create({'warehouse': warehouse})
+            catalog = CatalogFactory.create({'native.enabled': False, 'warehouse': warehouse})
             catalog.create_database('default', True)
-            options = {'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-                       'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'}
+            options = {}
             primary_keys = []
             if mode != 'append':
                 primary_keys = ['id']
@@ -70,14 +68,14 @@ class TestTableCommit(unittest.TestCase):
                         tuple(entry.partition.values), entry.bucket, entry.index_file)
                         for message in messages for entry in message.index_adds)
                 self.assertTrue(paths)
-                publish = python_commit(commit).file_store_commit.commit
+                publish = python_commit(commit).commit
 
                 def fail_commit(*args, **kwargs):
                     if published:
                         publish(*args, **kwargs)
                     raise OSError('Commit outcome is unknown')
 
-                with patch.object(python_commit(commit).file_store_commit, 'commit', side_effect=fail_commit):
+                with patch.object(python_commit(commit), 'commit', side_effect=fail_commit):
                     with self.assertRaisesRegex(OSError, 'Commit outcome is unknown'):
                         commit.commit(messages, 1) if stream else commit.commit(messages)
                 # An unknown commit outcome must never trigger explicit commit abort.
@@ -146,14 +144,14 @@ class TestTableCommit(unittest.TestCase):
         commit = cls.__new__(cls)
         commit.table = Mock()
         commit.table.identifier = 'default.test_table'
-        commit.table.options.native_commit_enabled.return_value = False
         commit.commit_user = 'test_user'
         commit.overwrite_partition = overwrite_partition
-        commit._python_commit = PythonTableCommit(Mock(), overwrite_partition)
+        commit._execution = Mock()
         commit._batch_committed = False
         commit._commit_callbacks = []
-        commit._native_commit = None
-        return commit, python_commit(commit).file_store_commit
+        from pypaimon.execution.python.write import builder
+        commit.table._write = builder
+        return commit, python_commit(commit)
 
     # -- Overwrite mode: should always call overwrite(), even with empty messages --
 
@@ -165,7 +163,7 @@ class TestTableCommit(unittest.TestCase):
     ])
     def test_overwrite_forwards_filtered_messages(self, name, msg_flags):
         """Overwrite mode should always call overwrite(), filtering out empty messages."""
-        commit, mock_fsc = self._create_commit(BatchTableCommit, overwrite_partition={'f0': 1})
+        commit, mock_fsc = self._create_commit(PythonBatchTableCommit, overwrite_partition={'f0': 1})
 
         messages = [
             CommitMessage(partition=(1,), bucket=0, new_files=[Mock()] if has_files else [])
@@ -188,7 +186,7 @@ class TestTableCommit(unittest.TestCase):
     ])
     def test_append_forwards_non_empty_messages(self, name, msg_flags):
         """Append mode should only call commit() when there are non-empty messages."""
-        commit, mock_fsc = self._create_commit(BatchTableCommit, overwrite_partition=None)
+        commit, mock_fsc = self._create_commit(PythonBatchTableCommit, overwrite_partition=None)
 
         messages = [
             CommitMessage(partition=(), bucket=0, new_files=[Mock()] if has_files else [])
@@ -207,7 +205,7 @@ class TestTableCommit(unittest.TestCase):
 
     def test_batch_commit_forwards_snapshot_properties(self):
         commit, mock_fsc = self._create_commit(
-            BatchTableCommit, overwrite_partition=None)
+            PythonBatchTableCommit, overwrite_partition=None)
         message = CommitMessage(
             partition=(), bucket=0, new_files=[Mock()])
 
@@ -221,7 +219,7 @@ class TestTableCommit(unittest.TestCase):
 
     def test_overwrite_forwards_snapshot_properties(self):
         commit, mock_fsc = self._create_commit(
-            BatchTableCommit, overwrite_partition={"dt": "2024-01-15"})
+            PythonBatchTableCommit, overwrite_partition={"dt": "2024-01-15"})
         message = CommitMessage(
             partition=("2024-01-15",), bucket=0, new_files=[Mock()])
 
@@ -236,11 +234,11 @@ class TestTableCommit(unittest.TestCase):
 
     def test_stream_commit_does_not_accept_overwrite_configuration(self):
         with self.assertRaises(TypeError):
-            StreamTableCommit(Mock(), 'job', {'dt': '2024-01-15'})
+            PythonStreamTableCommit(Mock(), 'job', {'dt': '2024-01-15'})
 
     def test_stream_commit_forwards_snapshot_properties(self):
         commit, mock_fsc = self._create_commit(
-            StreamTableCommit, overwrite_partition=None)
+            PythonStreamTableCommit, overwrite_partition=None)
         message = CommitMessage(
             partition=(), bucket=0, new_files=[Mock()])
 

@@ -51,6 +51,17 @@ public interface GlobalIndexer {
             @Nullable List<Range> rowRanges,
             ExecutorService executor);
 
+    /** Creates a reader with the catalog's metadata and content caches, when available. */
+    default GlobalIndexReader createReader(
+            GlobalIndexFileReader fileReader,
+            List<GlobalIndexIOMeta> files,
+            long totalRowCount,
+            @Nullable List<Range> rowRanges,
+            ExecutorService executor,
+            @Nullable GlobalIndexCache sharedCache) {
+        return createReader(fileReader, files, totalRowCount, rowRanges, executor);
+    }
+
     static GlobalIndexer create(String type, List<DataField> indexFields, Options options) {
         return GlobalIndexerFactoryUtils.load(type)
                 .create(indexFields, resolveOptions(type, indexFields, options));

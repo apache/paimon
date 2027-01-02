@@ -20,6 +20,7 @@ package org.apache.paimon.table.system;
 
 import org.apache.paimon.casting.CastExecutor;
 import org.apache.paimon.casting.CastExecutors;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
@@ -118,6 +119,11 @@ public class FileIndexesTable implements ReadonlyTable {
     }
 
     @Override
+    public Identifier identifier() {
+        return SystemTableLoader.systemTableIdentifier(storeTable, FILE_INDEXES);
+    }
+
+    @Override
     public RowType rowType() {
         return TABLE_TYPE;
     }
@@ -184,14 +190,9 @@ public class FileIndexesTable implements ReadonlyTable {
                 return Collections::emptyList;
             }
 
-            return () ->
-                    snapshotReader.partitions().stream()
-                            .map(
-                                    partition ->
-                                            // Keep file inventory planning aligned with FilesTable.
-                                            new FilesTable.FilesSplit(
-                                                    partition, bucketPredicate, null))
-                            .collect(Collectors.toList());
+            List<Split> splits =
+                    FilesTable.planFileMetadata(storeTable, snapshotReader, bucketPredicate, null);
+            return () -> splits;
         }
     }
 

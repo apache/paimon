@@ -892,7 +892,7 @@ public class LocalKvDb implements Closeable {
                 Map.Entry<File, SortLookupStoreReader> eldest = iterator.next();
                 iterator.remove();
                 try {
-                    eldest.getValue().closeInput();
+                    eldest.getValue().close();
                 } catch (IOException e) {
                     LOG.warn(
                             "Failed to close evicted reader for SST file: {}",

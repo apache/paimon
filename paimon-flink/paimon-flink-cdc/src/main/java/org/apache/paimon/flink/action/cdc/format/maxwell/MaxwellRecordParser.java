@@ -52,6 +52,9 @@ public class MaxwellRecordParser extends AbstractJsonRecordParser {
 
     private static final String FIELD_OLD = "old";
     private static final String FIELD_TYPE = "type";
+    private static final String OP_BOOTSTRAP_START = "bootstrap-start";
+    private static final String OP_BOOTSTRAP_INSERT = "bootstrap-insert";
+    private static final String OP_BOOTSTRAP_COMPLETE = "bootstrap-complete";
     private static final String OP_INSERT = "insert";
     private static final String OP_UPDATE = "update";
     private static final String OP_DELETE = "delete";
@@ -88,9 +91,13 @@ public class MaxwellRecordParser extends AbstractJsonRecordParser {
         }
 
         String operation = getAndCheck(FIELD_TYPE).asText();
+        if (OP_BOOTSTRAP_START.equals(operation) || OP_BOOTSTRAP_COMPLETE.equals(operation)) {
+            return Collections.emptyList();
+        }
         JsonNode data = getAndCheck(dataField());
         List<RichCdcMultiplexRecord> records = new ArrayList<>();
         switch (operation) {
+            case OP_BOOTSTRAP_INSERT:
             case OP_INSERT:
                 processRecord(data, RowKind.INSERT, records);
                 break;

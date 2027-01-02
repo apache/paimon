@@ -53,15 +53,21 @@ case "$suite" in
             modules+=("org.apache.paimon:paimon-flink-${version}")
         done
         ;;
-    spark3)
+    spark3-a|spark3-b)
+        # Split by measured module time (3.5 is the slowest); the two halves together
+        # cover ut, 3.2, 3.3, 3.4 and 3.5 exactly once.
         profiles="flink1,spark3,scala-${scala}"
-        for version in ut 3.5 3.4 3.3 3.2; do
+        versions=(3.2 3.5)
+        [[ "$suite" == spark3-b ]] && versions=(ut 3.3 3.4)
+        for version in "${versions[@]}"; do
             modules+=("org.apache.paimon:paimon-spark-${version}_${scala}")
         done
         ;;
-    spark4)
+    spark4-a|spark4-b)
         profiles=flink1,spark4
-        for version in ut 4.0 4.1; do
+        versions=(ut)
+        [[ "$suite" == spark4-b ]] && versions=(4.0 4.1)
+        for version in "${versions[@]}"; do
             modules+=("org.apache.paimon:paimon-spark-${version}_2.13")
         done
         ;;

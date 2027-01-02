@@ -21,9 +21,11 @@ from urllib.parse import urlparse
 import pyarrow
 import pyarrow.fs as pafs
 
-from pypaimon.table.object.object_split import ObjectSplit
+from pypaimon.common.uri_utils import local_path
+from pypaimon.execution.python.read.predicate import predicate_to_arrow
+from pypaimon.execution.python.table.object.object_split import ObjectSplit
 
-from pypaimon.table.object.object_table_read import OBJECT_TABLE_ARROW_SCHEMA
+from pypaimon.execution.python.table.object.object_table_read import OBJECT_TABLE_ARROW_SCHEMA
 
 
 def _normalize_path(path_str: str) -> str:
@@ -34,16 +36,23 @@ def _normalize_path(path_str: str) -> str:
     return path_str
 
 
-def _list_files_recursive(file_io, directory: str) -> list:
+def _list_files_recursive(file_io, directory: str, prefix=None) -> list:
     """Recursively list all files under a directory using FileIO.
 
-    Returns a list of (file_path, file_info) tuples.
+    Returns a list of (file_path, file_info, table_prefix) tuples.
     """
     results = []
     try:
         infos = file_io.list_status(directory)
-    except Exception:
+    except FileNotFoundError:
         return results
+
+    local_root = None
+    if prefix is None:
+        prefix = directory
+        parsed = urlparse(directory)
+        if parsed.scheme == "file" and parsed.path:
+            local_root = local_path(directory).as_posix().rstrip("/")
 
     directory_rstrip = directory.rstrip("/")
     for info in infos:
@@ -52,11 +61,16 @@ def _list_files_recursive(file_io, directory: str) -> list:
         if not full_path.startswith("/") and "://" not in full_path:
             full_path = "{}/{}".format(directory_rstrip, file_name)
 
+        # LocalFileIO lists decoded paths. Check the direct parent since a mount can remap the root.
+        table_prefix = prefix
+        if local_root is not None and full_path.rpartition("/")[0] == local_root:
+            table_prefix = local_root
+
         if info.type == pafs.FileType.Directory:
-            sub_results = _list_files_recursive(file_io, full_path)
+            sub_results = _list_files_recursive(file_io, full_path, table_prefix)
             results.extend(sub_results)
         elif info.type == pafs.FileType.File:
-            results.append((full_path, info))
+            results.append((full_path, info, table_prefix))
 
     return results
 
@@ -79,6 +93,7 @@ def _compute_relative_path(prefix: str, file_path: str) -> str:
 
 
 def to_arrow(self, splits: List[ObjectSplit]) -> pyarrow.Table:
+    limit = self.limit if self.predicate is None else None
     paths = []
     names = []
     lengths = []
@@ -88,11 +103,11 @@ def to_arrow(self, splits: List[ObjectSplit]) -> pyarrow.Table:
 
     for split in splits:
         file_entries = _list_files_recursive(split.file_io, split.location)
-        for file_path, file_info in file_entries:
-            if self.limit is not None and len(paths) >= self.limit:
+        for file_path, file_info, table_prefix in file_entries:
+            if limit is not None and len(paths) >= limit:
                 break
 
-            relative_path = _compute_relative_path(split.location, file_path)
+            relative_path = _compute_relative_path(table_prefix, file_path)
             file_name = file_path.split("/")[-1] if "/" in file_path else file_path
             file_size = getattr(file_info, "size", 0) or 0
             modification_time = getattr(file_info, "mtime_ns", 0) or 0
@@ -108,7 +123,7 @@ def to_arrow(self, splits: List[ObjectSplit]) -> pyarrow.Table:
             atimes.append(access_time)
             owners.append(owner)
 
-        if self.limit is not None and len(paths) >= self.limit:
+        if limit is not None and len(paths) >= limit:
             break
 
     result = pyarrow.table(
@@ -122,6 +137,12 @@ def to_arrow(self, splits: List[ObjectSplit]) -> pyarrow.Table:
         },
         schema=OBJECT_TABLE_ARROW_SCHEMA,
     )
+
+    if self.predicate is not None:
+        import pyarrow.dataset as ds
+        result = ds.dataset(result).to_table(filter=predicate_to_arrow(self.predicate, result.schema))
+        if self.limit is not None:
+            result = result.slice(0, self.limit)
 
     if self.projection:
         existing = [c for c in self.projection if c in result.column_names]

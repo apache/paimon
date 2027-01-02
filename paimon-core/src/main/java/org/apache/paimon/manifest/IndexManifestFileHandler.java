@@ -25,6 +25,7 @@ import org.apache.paimon.index.DeletionVectorMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.table.BucketMode;
+import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Triple;
 
 import org.apache.paimon.shade.guava30.com.google.common.collect.Iterables;
@@ -278,9 +279,33 @@ public class IndexManifestFileHandler {
         }
 
         private List<Integer> overlapFieldIds(GlobalIndexMeta meta) {
-            return CentroidIndexMeta.hasBitmapFields(meta)
+            return CentroidIndexMeta.hasScalarFields(meta)
                     ? Collections.singletonList(meta.indexFieldId())
                     : meta.getIndexedFieldIds();
+        }
+
+        // A shard append inherits one router's fields, but visibility requires every field
+        // in the partition. A concurrent field change must also cover disconnected ranges.
+        private static void checkCentroidFields(
+                IndexManifestEntry entry,
+                CentroidIndexMeta.ScalarFields scalarFields,
+                Map<Pair<BucketIdentifier, Integer>, Map<Integer, String>> definitions,
+                boolean adding) {
+            if (!CentroidIndexMeta.isRoutingModel(entry.indexFile())) {
+                return;
+            }
+            GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
+            Pair<BucketIdentifier, Integer> key = Pair.of(identifier(entry), meta.indexFieldId());
+            Map<Integer, String> fields = scalarFields.forRouter(entry);
+            Map<Integer, String> previous =
+                    adding ? definitions.putIfAbsent(key, fields) : definitions.get(key);
+            checkState(
+                    previous == null || previous.equals(fields),
+                    "Conflicting centroid scalar fields %s and %s on vector field %s. "
+                            + "Retry the operation against the latest snapshot.",
+                    previous,
+                    fields,
+                    meta.indexFieldId());
         }
 
         private void validateOverlaps(
@@ -289,10 +314,17 @@ public class IndexManifestFileHandler {
                 boolean fileLocalAdditions) {
             Map<BinaryRow, Map<List<Integer>, TreeRangeMap<Long, IndexManifestEntry>>> additions =
                     new HashMap<>();
+            Map<Pair<BucketIdentifier, Integer>, Map<Integer, String>> definitions =
+                    new HashMap<>();
+            CentroidIndexMeta.ScalarFields addedFields =
+                    fileLocalAdditions ? null : new CentroidIndexMeta.ScalarFields(addedIndexFiles);
             for (IndexManifestEntry entry : addedIndexFiles) {
                 GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
                 if (meta == null || fileLocal(meta) != fileLocalAdditions) {
                     continue;
+                }
+                if (addedFields != null) {
+                    checkCentroidFields(entry, addedFields, definitions, true);
                 }
                 TreeRangeMap<Long, IndexManifestEntry> ranges =
                         additions
@@ -309,6 +341,10 @@ public class IndexManifestFileHandler {
             if (additions.isEmpty()) {
                 return;
             }
+            CentroidIndexMeta.ScalarFields retainedFields =
+                    definitions.isEmpty()
+                            ? null
+                            : new CentroidIndexMeta.ScalarFields(retainedIndexFiles);
             for (IndexManifestEntry retained : retainedIndexFiles) {
                 Map<List<Integer>, TreeRangeMap<Long, IndexManifestEntry>> partition =
                         additions.get(retained.partition());
@@ -322,6 +358,9 @@ public class IndexManifestFileHandler {
                         partition.get(overlapFieldIds(retainedMeta));
                 if (ranges == null) {
                     continue;
+                }
+                if (retainedFields != null) {
+                    checkCentroidFields(retained, retainedFields, definitions, false);
                 }
                 Range<Long> range =
                         Range.closed(retainedMeta.rowRangeStart(), retainedMeta.rowRangeEnd());

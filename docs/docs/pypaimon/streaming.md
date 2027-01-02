@@ -33,7 +33,9 @@ real-time data pipelines and ETL jobs.
 
 ### Basic Streaming Read
 
-Use `StreamReadBuilder` to create a streaming scan that continuously polls for new snapshots:
+`StreamReadBuilder.new_streaming_scan()` returns the selected backend's scan.
+Native execution returns `pypaimon_rust.StreamTableScan` directly. Both backends
+support polling and manual checkpoints.
 
 ```python
 table = catalog.get_table('database_name.table_name')
@@ -61,18 +63,29 @@ asyncio.run(process_stream())
 
 ### Synchronous Streaming
 
-For simpler use cases, you can use the synchronous wrapper:
+Use `stream_sync()` to poll for plans from synchronous code. Call `close()`
+when you finish using the scan.
 
 ```python
-# Synchronous streaming
-for plan in scan.stream_sync():
-    arrow_table = table_read.to_arrow(plan.splits())
-    process(arrow_table)
+try:
+    for plan in scan.stream_sync():
+        arrow_table = table_read.to_arrow(plan.splits())
+        process(arrow_table)
+finally:
+    scan.close()
 ```
 
 ### Manual Position Control
 
-You can directly read and set the scan position via `next_snapshot_id`:
+With `with_consumer_id()`, requesting the next plan from the same iterator
+acknowledges the previous plan. Switching iterators leaves the last yielded
+plan unacknowledged and keeps the scan at its current position. A new iterator
+can retry a failed checkpoint write. For manual control, call `scan.plan()`
+once per poll and `scan.notify_checkpoint_complete(scan.checkpoint())` after
+processing the plan.
+
+`next_snapshot_id` reads the current checkpoint. Assigning it calls `restore()`
+and discards any pending acknowledgement.
 
 ```python
 # Save current position
@@ -111,24 +124,25 @@ Key points about streaming reads:
 
 ### Parallel Consumption
 
-For high-throughput streaming, you can run multiple consumers in parallel, each reading a disjoint subset of buckets.
-This is similar to Kafka consumer groups.
-
-**Using `with_buckets()` for explicit bucket assignment**:
+For a table with six fixed buckets, assign a disjoint set of buckets to each worker.
+Create a separate builder and scan for each worker. Calling `with_buckets()` twice on
+the same builder replaces the first filter with the second.
 
 ```python
-# Consumer 0 reads buckets 0, 1, 2
-stream_builder.with_buckets([0, 1, 2])
+# Worker 0
+builder0 = table.new_stream_read_builder().with_buckets([0, 1, 2])
+scan0 = builder0.new_streaming_scan()
 
-# Consumer 1 reads buckets 3, 4, 5
-stream_builder.with_buckets([3, 4, 5])
+# Worker 1
+builder1 = table.new_stream_read_builder().with_buckets([3, 4, 5])
+scan1 = builder1.new_streaming_scan()
 ```
 
-**Using `with_bucket_filter()` for custom filtering**:
+Alternatively, use `with_bucket_filter()` to assign even and odd buckets:
 
 ```python
-# Read only even buckets
-stream_builder.with_bucket_filter(lambda b: b % 2 == 0)
+even = table.new_stream_read_builder().with_bucket_filter(lambda b: b % 2 == 0)
+odd = table.new_stream_read_builder().with_bucket_filter(lambda b: b % 2 == 1)
 ```
 
 ### Row Kind Support

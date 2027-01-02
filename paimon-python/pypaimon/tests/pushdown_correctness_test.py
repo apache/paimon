@@ -52,7 +52,7 @@ import pyarrow as pa
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.predicate import Predicate
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
 from pypaimon.schema.data_types import AtomicType, DataField
@@ -222,9 +222,8 @@ class FilterManifestEntryUnitTest(unittest.TestCase):
         `id == 15` which key_stats [10,20] keeps. value_stats deliberately
         lies that val ∈ [99,99], so a (buggy) implementation that consulted
         value_stats anywhere — even AFTER the early return — would drop the
-        file (Equal.test_by_stats(99,99,[0]) is False). The correct
-        implementation reaches `primary_key_predicate.test_by_simple_stats`
-        which only ever touches key_stats, so the assertion is True.
+        file (Equal.test_by_stats(99,99,[0]) is False). The PK predicate only uses
+        key_stats, so the assertion is True.
         """
         table = self.catalog.get_table('default.pk_plain')
         pb = table.new_read_builder().new_predicate_builder()
@@ -241,8 +240,6 @@ class FilterManifestEntryUnitTest(unittest.TestCase):
             value_stats=_stats([99], [99], [self._val_field()]),
         )
         scanner = _build_pk_scanner(table, pred)
-        # PK predicate is now non-empty (id == 15) — exercises the path
-        # that calls primary_key_predicate.test_by_simple_stats(key_stats).
         self.assertIsNotNone(scanner.primary_key_predicate)
         self.assertTrue(scanner._filter_manifest_entry(entry),
                         "value_stats must NEVER be consulted on PK tables — "

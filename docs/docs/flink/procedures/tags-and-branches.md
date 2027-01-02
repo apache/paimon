@@ -244,7 +244,9 @@ To expire tags by time. Arguments:
 
 - `table`: the target table identifier. Cannot be empty.
 
-- `older_than`: tagCreateTime before which tags will be removed.
+- `older_than`: remove tags created before this cutoff. The procedure also removes
+  tags whose retention period has elapsed. If the creation time or retention period
+  is missing, the cutoff check uses the tag file's modification time.
 
 **Syntax**
 
@@ -255,7 +257,10 @@ CALL [catalog.]sys.expire_tags('identifier', 'older_than');
 **Example**
 
 ```sql
-CALL sys.expire_tags(table => 'default.T', older_than => '2024-09-06 11:00:00');
+-- Check tag creation and retention times before expiring tags.
+SELECT tag_name, create_time, time_retained FROM `default`.`T$tags`;
+
+CALL sys.expire_tags(`table` => 'default.T', older_than => '2024-09-06 11:00:00');
 ```
 
 ## trigger_tag_automatic_creation
@@ -273,7 +278,7 @@ CALL [catalog.]sys.trigger_tag_automatic_creation('identifier');
 **Example**
 
 ```sql
-CALL sys.trigger_tag_automatic_creation(table => 'default.T');
+CALL sys.trigger_tag_automatic_creation(`table` => 'default.T');
 ```
 
 ## create_branch
@@ -385,7 +390,7 @@ CALL sys.fast_forward(`table` => 'default.T', branch => 'branch1');
 
 ## merge_branch
 
-Merge data files from source branch into target branch for append-only tables. The table must be created with `'branch-merge.enabled' = 'true'`. This option enforces a pure-append table history by rejecting compaction and INSERT OVERWRITE, and it is incompatible with deletion vectors. Requires compatible schema history and consistent row-tracking settings between source and target. Arguments:
+Merge data files from source branch into target branch for append-only tables. Both branches must retain a complete append-only snapshot history from the first snapshot: the merge fails if either branch has expired snapshots or contains commits that rewrite or remove data, such as compaction, INSERT OVERWRITE, DELETE, or UPDATE. Data Evolution tables are not supported. Requires compatible schema history and consistent row-tracking settings between source and target. Arguments:
 
 - `table`: the table identifier. Cannot be empty.
 

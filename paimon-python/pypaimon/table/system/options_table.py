@@ -19,16 +19,7 @@
 
 from typing import List
 
-import pyarrow
-
-from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.table.system.system_table import SystemTable
-
-
-TABLE_TYPE = RowType(False, [
-    DataField(0, "key", AtomicType("STRING", nullable=False)),
-    DataField(1, "value", AtomicType("STRING", nullable=False)),
-])
 
 
 class OptionsTable(SystemTable):
@@ -37,18 +28,5 @@ class OptionsTable(SystemTable):
     def system_table_name(self) -> str:
         return "options"
 
-    def row_type(self) -> RowType:
-        return TABLE_TYPE
-
-    def primary_keys(self) -> List[str]:
+    def _primary_keys(self) -> List[str]:
         return ["key"]
-
-    def _build_arrow_table(self) -> pyarrow.Table:
-        schema = self.base_table.schema_manager.latest()
-        options = schema.options if schema is not None else {}
-        keys: List[str] = []
-        values: List[str] = []
-        for key, value in options.items():
-            keys.append(str(key))
-            values.append("" if value is None else str(value))
-        return pyarrow.table({"key": keys, "value": values})

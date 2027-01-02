@@ -72,6 +72,7 @@ import org.apache.paimon.table.sink.StreamWriteBuilder;
 import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.table.sink.WriteSelector;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.table.source.InnerTableRead;
 import org.apache.paimon.table.source.QueryAuthSplit;
 import org.apache.paimon.table.source.ReadBuilder;
@@ -1319,6 +1320,63 @@ public class PrimaryKeySimpleTableTest extends SimpleTableTestBase {
     }
 
     @Test
+    public void testDeletionVectorsSkipFullyDeletedFile() throws Exception {
+        FileStoreTable table =
+                createFileStoreTable(
+                        conf -> {
+                            conf.set(BUCKET, 1);
+                            conf.set(DELETION_VECTORS_ENABLED, true);
+                            // roll a new file every 1000 rows
+                            conf.set(TARGET_FILE_SIZE, MemorySize.ofBytes(1));
+                        });
+
+        StreamTableWrite write =
+                table.newWrite(commitUser).withIOManager(new IOManagerImpl(tempDir.toString()));
+        StreamTableCommit commit = table.newCommit(commitUser);
+        for (int i = 0; i < 3000; i++) {
+            write.write(rowData(1, i, i * 100L));
+        }
+        commit.commit(0, write.prepareCommit(true, 0));
+        // updating keys 0 to 999 deletes every row of the first file
+        for (int i = 0; i < 1000; i++) {
+            write.write(rowData(1, i, i * 100L + 1));
+        }
+        commit.commit(1, write.prepareCommit(true, 1));
+        write.close();
+        commit.close();
+
+        List<DataSplit> dataSplits = table.newSnapshotReader().read().dataSplits();
+        assertThat(dataSplits).hasSize(1);
+        DataSplit split = dataSplits.get(0);
+        DataFileMeta fullyDeleted = null;
+        for (int i = 0; i < split.dataFiles().size(); i++) {
+            DataFileMeta file = split.dataFiles().get(i);
+            DeletionFile deletionFile = split.deletionFiles().get().get(i);
+            if (deletionFile != null
+                    && Objects.equals(deletionFile.cardinality(), file.rowCount())) {
+                fullyDeleted = file;
+            }
+        }
+        assertThat(fullyDeleted).isNotNull();
+
+        // the fully deleted file is not opened, so reading does not need it
+        table.fileIO()
+                .delete(
+                        table.store()
+                                .pathFactory()
+                                .createDataFilePathFactory(split.partition(), split.bucket())
+                                .toPath(fullyDeleted),
+                        false);
+        List<String> result = getResult(table.newRead(), toSplits(dataSplits), BATCH_ROW_TO_STRING);
+        assertThat(result).hasSize(3000);
+        assertThat(result)
+                .contains(
+                        "1|0|1|binary|varbinary|mapKey:mapVal|multiset",
+                        "1|999|99901|binary|varbinary|mapKey:mapVal|multiset",
+                        "1|1000|100000|binary|varbinary|mapKey:mapVal|multiset");
+    }
+
+    @Test
     public void testDeletionVectorsWithParquetFilter() throws Exception {
         // RowGroup record range [pk] :
         //
@@ -1469,6 +1527,70 @@ public class PrimaryKeySimpleTableTest extends SimpleTableTestBase {
                 toSplits(table.newSnapshotReader().withFilter(predicate).read().dataSplits());
 
         assertThat(((DataSplit) splits.get(0)).dataFiles().size()).isEqualTo(1);
+    }
+
+    @Test
+    public void testDeletionVectorsCompactionSkipsFullyDeletedFile() throws Exception {
+        FileStoreTable table =
+                createFileStoreTable(
+                        conf -> {
+                            conf.set(BUCKET, 1);
+                            conf.set(DELETION_VECTORS_ENABLED, true);
+                            // roll a new file every 1000 rows
+                            conf.set(TARGET_FILE_SIZE, MemorySize.ofBytes(1));
+                        });
+
+        StreamTableWrite write =
+                table.newWrite(commitUser).withIOManager(new IOManagerImpl(tempDir.toString()));
+        StreamTableCommit commit = table.newCommit(commitUser);
+        for (int i = 0; i < 3000; i++) {
+            write.write(rowData(1, i, i * 100L));
+        }
+        commit.commit(0, write.prepareCommit(true, 0));
+        // updating keys 0 to 999 deletes every row of the first file
+        for (int i = 0; i < 1000; i++) {
+            write.write(rowData(1, i, i * 100L + 1));
+        }
+        commit.commit(1, write.prepareCommit(true, 1));
+
+        List<DataSplit> dataSplits = table.newSnapshotReader().read().dataSplits();
+        assertThat(dataSplits).hasSize(1);
+        DataSplit split = dataSplits.get(0);
+        DataFileMeta fullyDeleted = null;
+        for (int i = 0; i < split.dataFiles().size(); i++) {
+            DataFileMeta file = split.dataFiles().get(i);
+            if (split.deletionFiles().get().get(i) != null
+                    && Objects.equals(
+                            split.deletionFiles().get().get(i).cardinality(), file.rowCount())) {
+                fullyDeleted = file;
+            }
+        }
+        assertThat(fullyDeleted).isNotNull();
+
+        // the fully deleted file is not opened, so compaction does not need it
+        table.fileIO()
+                .delete(
+                        table.store()
+                                .pathFactory()
+                                .createDataFilePathFactory(split.partition(), split.bucket())
+                                .toPath(fullyDeleted),
+                        false);
+        write.compact(split.partition(), split.bucket(), true);
+        commit.commit(2, write.prepareCommit(true, 2));
+        write.close();
+        commit.close();
+
+        List<String> result =
+                getResult(
+                        table.newRead(),
+                        toSplits(table.newSnapshotReader().read().dataSplits()),
+                        BATCH_ROW_TO_STRING);
+        assertThat(result).hasSize(3000);
+        assertThat(result)
+                .contains(
+                        "1|0|1|binary|varbinary|mapKey:mapVal|multiset",
+                        "1|999|99901|binary|varbinary|mapKey:mapVal|multiset",
+                        "1|1000|100000|binary|varbinary|mapKey:mapVal|multiset");
     }
 
     @Test
@@ -4134,11 +4256,63 @@ public class PrimaryKeySimpleTableTest extends SimpleTableTestBase {
                 table.newRead()
                         .withFilter(nonPrimaryKeyFilter)
                         .withLimit(limit)
+                        .executeFilter()
                         .createReader(plan.splits());
         AtomicInteger cnt = new AtomicInteger(0);
         reader.forEachRemaining(row -> cnt.incrementAndGet());
         assertThat(cnt.get()).isEqualTo(limit);
         reader.close();
+    }
+
+    @Test
+    public void testLimitKeepsRowsMatchingFilter() throws Exception {
+        FileStoreTable table = createFileStoreTable();
+        writeOverlappingL0Records(table, 100);
+
+        // The reader may return rows which do not match, so it must not count them.
+        ReadBuilder readBuilder =
+                table.newReadBuilder()
+                        .withFilter(new PredicateBuilder(ROW_TYPE).equal(2, 100L))
+                        .withLimit(1);
+        List<Split> splits = readBuilder.newScan().plan().splits();
+        List<Integer> matching = new ArrayList<>();
+        try (RecordReader<InternalRow> reader = readBuilder.newRead().createReader(splits)) {
+            reader.forEachRemaining(
+                    row -> {
+                        if (row.getLong(2) == 100L) {
+                            matching.add(row.getInt(1));
+                        }
+                    });
+        }
+        assertThat(matching).containsExactly(99);
+
+        try (RecordReader<InternalRow> reader = readBuilder.newRead().createReader(splits.get(0))) {
+            matching.clear();
+            reader.forEachRemaining(
+                    row -> {
+                        if (row.getLong(2) == 100L) {
+                            matching.add(row.getInt(1));
+                        }
+                    });
+        }
+        assertThat(matching).containsExactly(99);
+    }
+
+    @Test
+    public void testLimitWithPartitionFilter() throws Exception {
+        FileStoreTable table = createFileStoreTable();
+        writeOverlappingL0Records(table, 100);
+
+        ReadBuilder readBuilder =
+                table.newReadBuilder()
+                        .withFilter(new PredicateBuilder(ROW_TYPE).equal(0, 1))
+                        .withLimit(10);
+        AtomicInteger cnt = new AtomicInteger(0);
+        try (RecordReader<InternalRow> reader =
+                readBuilder.newRead().createReader(readBuilder.newScan().plan())) {
+            reader.forEachRemaining(row -> cnt.incrementAndGet());
+        }
+        assertThat(cnt.get()).isEqualTo(10);
     }
 
     @Test
@@ -4199,6 +4373,7 @@ public class PrimaryKeySimpleTableTest extends SimpleTableTestBase {
                 table.newRead()
                         .withFilter(nonPrimaryKeyFilter)
                         .withLimit(limit)
+                        .executeFilter()
                         .createReader(split);
         AtomicInteger cnt = new AtomicInteger(0);
         reader.forEachRemaining(row -> cnt.incrementAndGet());

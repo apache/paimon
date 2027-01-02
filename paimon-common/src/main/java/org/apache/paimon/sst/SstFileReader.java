@@ -22,14 +22,12 @@ import org.apache.paimon.compression.BlockCompressionFactory;
 import org.apache.paimon.compression.BlockDecompressor;
 import org.apache.paimon.memory.MemorySlice;
 import org.apache.paimon.memory.MemorySliceInput;
-import org.apache.paimon.utils.ExceptionUtils;
 import org.apache.paimon.utils.FileBasedBloomFilter;
 import org.apache.paimon.utils.MurmurHashUtils;
 import org.apache.paimon.utils.Preconditions;
 
 import javax.annotation.Nullable;
 
-import java.io.Closeable;
 import java.io.IOException;
 import java.util.Comparator;
 import java.util.function.ToIntFunction;
@@ -43,7 +41,7 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
  *
  * <p>Note that this class is NOT thread-safe.
  */
-public class SstFileReader implements Closeable {
+public class SstFileReader {
 
     private final Comparator<MemorySlice> comparator;
     private final BlockCache blockCache;
@@ -227,41 +225,6 @@ public class SstFileReader implements Closeable {
             checkArgument(uncompressedLength == uncompressed.length);
             return MemorySlice.wrap(uncompressed);
         }
-    }
-
-    @Override
-    public void close() throws IOException {
-        // A failing bloom filter must not take the block cache down with it: both hold pages in
-        // the shared cache manager, and the caller above closes the file handle after this.
-        Throwable collected = null;
-        if (bloomFilter != null) {
-            try {
-                bloomFilter.close();
-            } catch (Throwable t) {
-                collected = ExceptionUtils.firstOrSuppressed(t, collected);
-            }
-        }
-        try {
-            blockCache.close();
-        } catch (Throwable t) {
-            collected = ExceptionUtils.firstOrSuppressed(t, collected);
-        }
-        if (collected != null) {
-            rethrowAsIOException(collected);
-        }
-    }
-
-    private static void rethrowAsIOException(Throwable failure) throws IOException {
-        if (failure instanceof IOException) {
-            throw (IOException) failure;
-        }
-        if (failure instanceof Error) {
-            throw (Error) failure;
-        }
-        if (failure instanceof RuntimeException) {
-            throw (RuntimeException) failure;
-        }
-        throw new IOException(failure);
     }
 
     /** An Iterator for range queries. */

@@ -31,9 +31,11 @@ public final class Partition implements AutoCloseable {
 
     private final Session session;
     private long pointer;
-    private boolean consumed;
 
     private Partition(Session session, long pointer) {
+        if (pointer == 0 || pointer == -1) {
+            throw new IllegalArgumentException("invalid partition pointer");
+        }
         this.session = session;
         this.pointer = pointer;
     }
@@ -46,30 +48,33 @@ public final class Partition implements AutoCloseable {
      * Consumes the partition as a stream of record batches. Closing the stream releases the native
      * partition.
      */
-    public ArrowBatchStream scanArrow(BufferAllocator allocator) throws IOException {
-        if (consumed) {
-            throw new IllegalStateException("partition already consumed");
+    public synchronized ArrowBatchStream scanArrow(BufferAllocator allocator) throws IOException {
+        if (pointer == 0) {
+            throw new IllegalStateException("partition already closed or consumed");
         }
-        consumed = true;
+        long sessionPtr = session.nativePointer();
         ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator);
         try {
-            NativePartition.scanArrow(
-                    session.nativePointer(), pointer, stream.memoryAddress());
-        } catch (RuntimeException e) {
+            // JNI takes ownership even when the scan fails. Until this point close() still
+            // owns the partition, including when stream allocation fails.
+            long partitionPtr = pointer;
+            pointer = 0;
+            NativePartition.scanArrow(sessionPtr, partitionPtr, stream.memoryAddress());
+        } catch (RuntimeException | Error failure) {
+            if (stream.snapshot().release != 0) {
+                stream.release();
+            }
             stream.close();
-            throw e;
+            throw failure;
         }
         return ArrowBatchStream.open(allocator, stream);
     }
 
     @Override
-    public void close() {
-        // Only free unconsumed partitions. scanArrow() transfers the native
-        // partition's ownership to the ArrowArrayStream; the stream's release
-        // callback frees it when the ArrowReader is closed.
-        if (pointer != 0 && !consumed) {
+    public synchronized void close() {
+        if (pointer != 0) {
             NativePartition.free(pointer);
+            pointer = 0;
         }
-        pointer = 0;
     }
 }

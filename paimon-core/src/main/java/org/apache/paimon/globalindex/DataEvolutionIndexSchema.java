@@ -19,10 +19,13 @@
 package org.apache.paimon.globalindex;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.globalindex.bitmap.MultiValueGlobalIndexerFactory;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.types.ArrayType;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.RowType;
 
 import java.io.FileNotFoundException;
@@ -44,6 +47,20 @@ public final class DataEvolutionIndexSchema {
     public DataEvolutionIndexSchema(FileStoreTable table) {
         this.table = table;
         this.readType = table.rowType();
+    }
+
+    boolean supportsColumnFilter(IndexFileMeta file) {
+        // Column-level coverage and search pre-filters cannot distinguish array children.
+        return isCompatible(file)
+                && !isArrayFieldIndex(
+                        file.indexType(),
+                        readType.getField(file.globalIndexMeta().indexFieldId()).type());
+    }
+
+    static boolean isArrayFieldIndex(String indexType, DataType type) {
+        return MultiValueGlobalIndexerFactory.IDENTIFIER.equals(indexType)
+                && type instanceof ArrayType
+                && ((ArrayType) type).getElementType() instanceof RowType;
     }
 
     public boolean isCompatible(IndexFileMeta file) {

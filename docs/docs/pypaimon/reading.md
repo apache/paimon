@@ -64,34 +64,24 @@ read_builder = read_builder.with_projection([
 ])
 ```
 
-Nested `ROW` fields use dot notation, for example
-`with_projection(['profile.name'])`. MAP subkeys use bracket notation;
-`with_projection(["attributes['sub.key']"])` treats `sub.key` as one literal
-key. Shared-shredding MAP files prune unselected keys; other layouts read the
-full MAP and extract the key.
-
-With Native runtime 0.5.0, ORC shared-shredding MAP files use the Python reader.
-This also applies to retained ORC files after the table's write format or MAP
-storage layout changes. Parquet shared-shredding MAP reads support Native execution.
-
-Limitations:
-
-- Data-evolution tables support MAP keys, but not nested ROW fields.
-- Filtering a projected MAP key is not supported.
-- MAP-key projection with query authorization is not supported.
-- `ARRAY<ROW>` paths are not supported.
-- `variant_get` projections with `not_like()` or `is_nan()` are not supported.
+Use dot notation for nested `ROW` fields and brackets for `MAP` keys.
+For example, `with_projection(['profile.name', "attributes['sub.key']"])`
+selects a nested field and a literal key containing a dot. Both work on
+Data Evolution tables. Filtering on a projected MAP key and projecting
+through `ARRAY<ROW>` are unsupported.
 
 ### Generate Splits
 
-Then you can step into Scan Plan stage to get `splits`:
+Create a plan with the same table you use for reading.
 
 ```python
-table_scan = read_builder.new_scan()
-splits = table_scan.plan().splits()
+plan = read_builder.new_scan().plan()
+splits = plan.splits()
 ```
 
-Finally, you can read data from the `splits` to various data format.
+For file-store tables, pass the plan to `to_arrow()`, `to_arrow_batch_reader()`
+or `to_iterator()`. To read a subset, pass a list of splits. For example,
+`read_builder.new_read().to_arrow(splits[:1])` reads the first split.
 
 ### Read Apache Arrow
 
@@ -127,10 +117,15 @@ for batch in table_read.to_arrow_batch_reader(splits):
 # f1: ["a","b","c"]
 ```
 
+With native execution, `to_arrow()` preserves the supplied split order.
+`to_arrow_batch_reader()` returns batches as they become available.
+The `parallelism` argument overrides the `read.parallelism` table option.
+
 ### Read Python Iterator
 
-You can read the data row by row into a native Python iterator.
-This is convenient for custom row-based processing logic.
+Use `to_iterator()` for row-by-row processing. The iterator reuses
+the current row, so copy any values you want to keep. Close the iterator
+if you stop early.
 
 ```python
 table_read = read_builder.new_read()
@@ -185,14 +180,13 @@ print(duckdb_con.query("SELECT * FROM duckdb_table WHERE f0 = 1").fetchdf())
 
 ### Incremental Read
 
-This API allows reading data committed between two snapshot timestamps. The steps are as follows.
+To read changes between two timestamps, set `incremental-between-timestamp`
+on a table copy. The value `"startMillis,endMillis"` excludes the start and
+includes the end. Equal bounds return no rows.
 
-- Set the option `incremental-between-timestamp` on a copied table via `table.copy({...})`. The value must
-  be a string: `"startMillis,endMillis"`, where `startMillis` is exclusive and `endMillis` is inclusive.
-- Use `SnapshotManager` to obtain snapshot timestamps or you can determine them by yourself.
-- Read the data as above.
-
-Example:
+An incremental read skips overwrite snapshots and can return repeated keys
+and retractions. To read the complete table at a particular snapshot, use
+`table.copy({"scan.snapshot-id": "42"})` instead.
 
 ```python
 from pypaimon import CatalogFactory
@@ -326,13 +320,10 @@ all_shards_data = pa.concat_tables([
 full_table_data = table_read.to_arrow(read_builder.new_scan().plan().splits())
 ```
 
-Key points about shard read:
-
-- **Shard Index**: Zero-based index of the shard to read (0 to total_shards-1)
-- **Total Shards**: Total number of shards to divide the data into
-- **Data Distribution**: Data is distributed evenly across shards, with remainder rows going to the last shard
-- **Parallel Processing**: Each shard can be processed independently for better performance
-- **Consistency**: Combining all shards should produce the complete table data
+Shard indexes start at zero. On append tables, `with_shard()` divides rows
+by position. On primary-key tables it assigns whole buckets. Filters and
+deletions can leave shards with different row counts. A limit applies to
+the selected shard.
 
 ### Explain Scan Plan
 
@@ -394,12 +385,6 @@ What the fields tell you:
 - **Split shape**: `raw-convertible` counts splits that can be read zero-copy (no merge, no deletion-vector apply); `with DV` counts splits whose files need a deletion vector applied; `all-above-L0` counts splits whose data lives entirely on L1+, i.e. the merge pipeline can skip the L0 buffer.
 - **File aggregates**: total file size + estimated rows (with the post-merge row estimate for primary-key tables in parentheses), plus a level histogram of where the data sits.
 
-:::info
-
-**Cost**: `explain()` reads the manifest list and manifest files but does not open any data files. It suppresses the manifest-reader's early bucket filter and forces single-threaded manifest decoding so the before/after counters are accurate. On tables where the early filter usually prunes aggressively (e.g. very wide HASH_FIXED tables with a tight predicate), this can make `explain()` measurably slower than a regular `new_scan().plan()`.
-
-:::
-
 `ExplainResult` is a plain dataclass — alongside the human-readable `__str__` shown above, every field (`partition_pruning`, `bucket_pruning`, `file_skipping`, `split_count`, `splits_raw_convertible`, `level_histogram`, `splits`, ...) is addressable in Python for programmatic use.
 
 #### CLI
@@ -423,10 +408,19 @@ paimon -c paimon.yaml table explain default.events --format json
 
 `--where` accepts the same SQL-like syntax as `paimon table read`. With `--format json`, the result is a structured dump of `ExplainResult` suitable for piping into `jq` or further processing.
 
+## Parquet page-index reads
+
+On row-tracking tables, native reads of contiguous `_ROW_ID` ranges use
+[Parquet page indexes](./writing#parquet-page-indexes) when available.
+This can reduce the bytes read but increase object-store requests. To disable
+it for a read, use `table.copy({"parquet.filter.columnindex.enabled": "false"})`.
+
 ## Predicate
 
 | Predicate kind        | Predicate method                              |
 |:----------------------|:----------------------------------------------|
+| TRUE                  | PredicateBuilder.always_true()                |
+| FALSE                 | PredicateBuilder.always_false()               |
 | p1 and p2             | PredicateBuilder.and_predicates([p1, p2])     |
 | p1 or p2              | PredicateBuilder.or_predicates([p1, p2])      |
 | f = literal           | PredicateBuilder.equal(f, literal)            |
@@ -446,3 +440,6 @@ paimon -c paimon.yaml table explain default.events --format json
 | f is not in [l1, l2]  | PredicateBuilder.is_not_in(f, [l1, l2])       |
 | lower \<= f \<= upper   | PredicateBuilder.between(f, lower, upper)     |
 | f \< lower or f > upper | PredicateBuilder.not_between(f, lower, upper) |
+
+**Limitations.**
+* Vector, full-text and hybrid searches do not support constant predicates (`always_true()` and `always_false()`).

@@ -25,9 +25,10 @@ from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon import CatalogFactory
 from pypaimon.catalog.catalog_exception import TableNotExistException
-from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
 from pypaimon.common.identifier import Identifier
 from pypaimon import Schema
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 import ray
@@ -648,7 +649,7 @@ class RESTTableReadWriteTest(RESTBaseTest):
         self.assertEqual(after.num_rows, 0, "Table should be empty after drop_partitions")
 
     def test_drop_partitions_table_not_exist(self):
-        with self.assertRaises(TableNotExistException):
+        with raises_catalog_error(self.rest_catalog, TableNotExistException, 404):
             self.rest_catalog.drop_partitions(
                 'default.non_existing_table',
                 [{'dt': '20250101'}],

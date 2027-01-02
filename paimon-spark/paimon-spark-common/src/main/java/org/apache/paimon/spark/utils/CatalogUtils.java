@@ -19,6 +19,7 @@
 package org.apache.paimon.spark.utils;
 
 import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.spark.util.DefaultValueConverter;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DecimalType;
@@ -279,6 +280,8 @@ public class CatalogUtils {
     public static SchemaChange toUpdateColumnDefaultValue(TableChange tableChange) {
         TableChange.UpdateColumnDefaultValue update =
                 (TableChange.UpdateColumnDefaultValue) tableChange;
-        return SchemaChange.updateColumnDefaultValue(update.fieldNames(), update.newDefaultValue());
+        return SchemaChange.updateColumnDefaultValue(
+                update.fieldNames(),
+                DefaultValueConverter.toPaimonDefaultValue(update.newDefaultValue()));
     }
 }

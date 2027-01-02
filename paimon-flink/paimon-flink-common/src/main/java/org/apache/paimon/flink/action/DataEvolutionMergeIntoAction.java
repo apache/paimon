@@ -43,7 +43,6 @@ import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.BlobType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
-import org.apache.paimon.types.DataTypeCasts;
 import org.apache.paimon.types.DataTypeFamily;
 import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.MapType;
@@ -389,14 +388,6 @@ public class DataEvolutionMergeIntoAction extends TableActionBase {
                 wholeCols.put(topCol, entry.getValue());
             } else {
                 // nested sub-field update
-                if (!nestedFieldEnabled) {
-                    throw new UnsupportedOperationException(
-                            "Updating a nested sub-field ('"
-                                    + entry.getKey()
-                                    + "') requires '"
-                                    + CoreOptions.DATA_EVOLUTION_NESTED_FIELD_ENABLED.key()
-                                    + "=true'.");
-                }
                 if (path.size() > 2) {
                     throw new UnsupportedOperationException(
                             "Sub-field-level data evolution only supports one level of nesting, "
@@ -409,6 +400,13 @@ public class DataEvolutionMergeIntoAction extends TableActionBase {
                             "Conflicting updates for column '" + topCol + "' in SET clause.");
                 }
                 String subName = path.get(1);
+                DataType topType = table.rowType().getField(topCol).type();
+                if (!(topType instanceof RowType) || !((RowType) topType).containsField(subName)) {
+                    throw new RuntimeException(
+                            String.format(
+                                    "Invalid column reference '%s' of table '%s' at matched-upsert action.",
+                                    entry.getKey(), identifier.getFullName()));
+                }
                 LinkedHashMap<String, String> subs =
                         nestedCols.computeIfAbsent(topCol, k -> new LinkedHashMap<>());
                 if (subs.containsKey(subName)) {
@@ -904,7 +902,7 @@ public class DataEvolutionMergeIntoAction extends TableActionBase {
                 }
                 if (!blobCompatible
                         && !structCompatible
-                        && !DataTypeCasts.supportsCompatibleCast(paimonType, targetField.type())) {
+                        && !supportsFlinkInput(paimonType, targetField.type())) {
                     throw new IllegalStateException(
                             String.format(
                                     "DataType incompatible of field %s: %s is not compatible with %s",
@@ -952,8 +950,7 @@ public class DataEvolutionMergeIntoAction extends TableActionBase {
             }
             MapType sourceMap = (MapType) source;
             MapType targetMap = (MapType) target;
-            return DataTypeCasts.supportsCompatibleCast(
-                            sourceMap.getKeyType(), targetMap.getKeyType())
+            return supportsFlinkInput(sourceMap.getKeyType(), targetMap.getKeyType())
                     && isBinaryType(sourceMap.getValueType());
         }
         return false;
@@ -973,7 +970,7 @@ public class DataEvolutionMergeIntoAction extends TableActionBase {
                 if (!isCompatiblePartialStruct((RowType) partField.type(), (RowType) fullSubType)) {
                     return false;
                 }
-            } else if (!DataTypeCasts.supportsCompatibleCast(partField.type(), fullSubType)) {
+            } else if (!supportsFlinkInput(partField.type(), fullSubType)) {
                 return false;
             }
         }
@@ -1007,7 +1004,7 @@ public class DataEvolutionMergeIntoAction extends TableActionBase {
                 if (!isFullyCompatibleStruct((RowType) sourceSubType, (RowType) targetSubType)) {
                     return false;
                 }
-            } else if (!DataTypeCasts.supportsCompatibleCast(sourceSubType, targetSubType)) {
+            } else if (!supportsFlinkInput(sourceSubType, targetSubType)) {
                 return false;
             }
         }

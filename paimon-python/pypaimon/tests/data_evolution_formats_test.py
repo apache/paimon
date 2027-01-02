@@ -26,11 +26,14 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import message_files, python_messages
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.execution.python.read.split_read import (SplitRead)
@@ -127,7 +130,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         tw.close()
         tc.close()
 
-        data_files = [nf for m in cmts for nf in m.new_files
+        data_files = [nf for m in cmts for nf in message_files(m)
                       if nf.file_name.endswith('.parquet')]
         self.assertGreater(len(data_files), 0)
         for file_meta in data_files:
@@ -157,7 +160,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         tw.close()
         tc.close()
 
-        data_files = [nf for m in cmts for nf in m.new_files
+        data_files = [nf for m in cmts for nf in message_files(m)
                       if nf.file_name.endswith('.parquet')]
         self.assertGreater(len(data_files), 0)
         for file_meta in data_files:
@@ -191,13 +194,13 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         tw.close()
         tc.close()
 
-        all_files = [nf for m in cmts for nf in m.new_files]
+        all_files = [nf for m in cmts for nf in message_files(m)]
         self.assertGreater(len([f for f in all_files if f.file_name.endswith('.parquet')]), 0)
         self.assertGreater(len([f for f in all_files if f.file_name.endswith('.blob')]), 0)
         for file_meta in all_files:
             self.assertEqual([], self._row_sidecar_files(file_meta))
 
-    @pytest.mark.python_read
+    @pytest.mark.usefixtures("python_catalog")
     def test_row_sidecar_serves_sparse_row_id_read(self):
         pa_schema = pa.schema([
             ('id', pa.int32()),
@@ -224,7 +227,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         tw.close()
         tc.close()
 
-        data_files = [nf for m in cmts for nf in m.new_files
+        data_files = [nf for m in cmts for nf in message_files(m)
                       if nf.file_name.endswith('.parquet')]
         self.assertEqual(1, len(data_files))
         sidecars = self._row_sidecar_files(data_files[0])
@@ -272,7 +275,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         tc.close()
 
         data_file = next(
-            nf for manifest in cmts for nf in manifest.new_files
+            nf for manifest in cmts for nf in message_files(manifest)
             if nf.file_name.endswith('.parquet'))
         self.assertEqual(1, len(self._row_sidecar_files(data_file)))
         os.remove(self._file_path(data_file))
@@ -321,7 +324,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
                 tc.close()
 
                 data_file = next(
-                    nf for manifest in cmts for nf in manifest.new_files
+                    nf for manifest in cmts for nf in message_files(manifest)
                     if nf.file_name.endswith('.parquet'))
                 self.assertEqual(
                     1, len(self._row_sidecar_files(data_file)))
@@ -377,7 +380,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         w1.write_arrow(pa.Table.from_pydict(
             {'score': [1.1, 2.2, 3.3]},
             schema=pa.schema([('score', pa.float64())])))
-        cmts = w0.prepare_commit() + w1.prepare_commit()
+        cmts = python_messages(w0.prepare_commit() + w1.prepare_commit())
         for m in cmts:
             for nf in m.new_files:
                 nf.first_row_id = 0
@@ -387,7 +390,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         c.close()
 
         # verify file format
-        all_files = [nf for m in cmts for nf in m.new_files]
+        all_files = [nf for m in cmts for nf in message_files(m)]
         for f in all_files:
             self.assertTrue(f.file_name.endswith('.parquet'),
                             f"Expected parquet file, got {f.file_name}")
@@ -429,7 +432,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         tc = wb.new_commit()
         tw.write_arrow(pa.Table.from_pydict(
             {'v': ['new1', 'new2']}, schema=pa.schema([('v', pa.string())])))
-        cmts = tw.prepare_commit()
+        cmts = python_messages(tw.prepare_commit())
         for m in cmts:
             for nf in m.new_files:
                 nf.first_row_id = 0
@@ -443,7 +446,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
             {'k': [10, 20], 'v': ['new1', 'new2']}, schema=pa_schema)
         self.assertEqual(actual, expect)
 
-    @pytest.mark.python_plan
+    @pytest.mark.usefixtures("python_catalog")
     def test_parquet_append_new_rows(self):
         """Append new rows (new first_row_id) with column subsets, merge-read all."""
         pa_schema = pa.schema([
@@ -479,7 +482,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         w_c.write_arrow(pa.Table.from_pydict(
             {'c': [0.3, 0.4]},
             schema=pa.schema([('c', pa.float32())])))
-        cmts = w_ab.prepare_commit() + w_c.prepare_commit()
+        cmts = python_messages(w_ab.prepare_commit() + w_c.prepare_commit())
         for m in cmts:
             for nf in m.new_files:
                 nf.first_row_id = 2
@@ -528,7 +531,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         tc.close()
 
         # verify we produced both parquet and blob files
-        all_files = [nf for m in cmts for nf in m.new_files]
+        all_files = [nf for m in cmts for nf in message_files(m)]
         parquet_files = [f for f in all_files if f.file_name.endswith('.parquet')]
         blob_files = [f for f in all_files if f.file_name.endswith('.blob')]
         self.assertGreater(len(parquet_files), 0)
@@ -540,7 +543,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         self.assertEqual(actual.column('id').to_pylist(), [1, 2, 3])
         self.assertEqual(actual.column('payload').to_pylist(), blobs)
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_blob_abort_preserves_prepared_files_until_committer_aborts(self):
         pa_schema = pa.schema([
             ('id', pa.int32()),
@@ -560,7 +563,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         }, schema=pa_schema))
         commit_messages = writer.prepare_commit()
 
-        all_files = [nf for msg in commit_messages for nf in msg.new_files]
+        all_files = [nf for msg in commit_messages for nf in message_files(msg)]
         parquet_files = [f for f in all_files if f.file_name.endswith('.parquet')]
         blob_files = [f for f in all_files if f.file_name.endswith('.blob')]
         self.assertGreater(len(parquet_files), 0)
@@ -614,7 +617,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         tw.write_arrow(pa.Table.from_pydict(
             {'name': ['Alice', 'Bob']},
             schema=pa.schema([('name', pa.string())])))
-        cmts = tw.prepare_commit()
+        cmts = python_messages(tw.prepare_commit())
         for m in cmts:
             for nf in m.new_files:
                 nf.first_row_id = 0
@@ -660,7 +663,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         tw.write_arrow(pa.Table.from_pydict(
             {'tag': ['t1', 't2']},
             schema=pa.schema([('tag', pa.string())])))
-        cmts = tw.prepare_commit()
+        cmts = python_messages(tw.prepare_commit())
         for m in cmts:
             for nf in m.new_files:
                 nf.first_row_id = 0
@@ -703,7 +706,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         tc.close()
 
         # verify blob files were produced
-        all_files = [nf for m in cmts for nf in m.new_files]
+        all_files = [nf for m in cmts for nf in message_files(m)]
         blob_files = [f for f in all_files if f.file_name.endswith('.blob')]
         self.assertGreaterEqual(len(blob_files), 2)
 
@@ -746,7 +749,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         w1.write_arrow(pa.Table.from_pydict(
             {'val': [1.5, 2.5, 3.5]},
             schema=pa.schema([('val', pa.float64())])))
-        cmts = w0.prepare_commit() + w1.prepare_commit()
+        cmts = python_messages(w0.prepare_commit() + w1.prepare_commit())
         for m in cmts:
             for nf in m.new_files:
                 nf.first_row_id = 0
@@ -756,7 +759,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         c.close()
 
         # verify vortex files
-        all_files = [nf for m in cmts for nf in m.new_files]
+        all_files = [nf for m in cmts for nf in message_files(m)]
         for f in all_files:
             self.assertTrue(f.file_name.endswith('.vortex'),
                             f"Expected vortex file, got {f.file_name}")
@@ -799,7 +802,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         tc = wb.new_commit()
         tw.write_arrow(pa.Table.from_pydict(
             {'v': ['new', 'new']}, schema=pa.schema([('v', pa.string())])))
-        cmts = tw.prepare_commit()
+        cmts = python_messages(tw.prepare_commit())
         for m in cmts:
             for nf in m.new_files:
                 nf.first_row_id = 0
@@ -848,7 +851,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
             {'x': [3]}, schema=pa.schema([('x', pa.int32())])))
         w_y.write_arrow(pa.Table.from_pydict(
             {'y': ['c']}, schema=pa.schema([('y', pa.string())])))
-        cmts = w_x.prepare_commit() + w_y.prepare_commit()
+        cmts = python_messages(w_x.prepare_commit() + w_y.prepare_commit())
         for m in cmts:
             for nf in m.new_files:
                 nf.first_row_id = 2
@@ -910,7 +913,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
     # Vector (vortex) file format for embedding columns
     # ------------------------------------------------------------------
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_vector_abort_preserves_prepared_files_until_committer_aborts(self):
         pa_schema = pa.schema([
             ('id', pa.int64()),
@@ -934,7 +937,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         }))
         commit_messages = writer.prepare_commit()
 
-        all_files = [nf for msg in commit_messages for nf in msg.new_files]
+        all_files = [nf for msg in commit_messages for nf in message_files(msg)]
         normal_files = [f for f in all_files if not DataFileMeta.is_vector_file(f.file_name)]
         vector_files = [f for f in all_files if DataFileMeta.is_vector_file(f.file_name)]
         self.assertGreater(len(normal_files), 0)
@@ -959,7 +962,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
                 f"Expected abort to delete {file_meta.file_name}",
             )
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_vector_close_failure_preserves_prepared_files(self):
         from unittest.mock import patch
 
@@ -985,11 +988,11 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         }))
         commit_messages = writer.prepare_commit()
 
-        all_files = [nf for msg in commit_messages for nf in msg.new_files]
+        all_files = [nf for msg in commit_messages for nf in message_files(msg)]
         for file_meta in all_files:
             self.assertTrue(table.file_io.exists(self._file_path(file_meta)))
 
-        data_writer = next(iter(writer._execution.file_store_write.data_writers.values()))
+        data_writer = next(iter(writer.file_store_write.data_writers.values()))
         with patch.object(
                 data_writer, '_close_current_writers',
                 side_effect=RuntimeError("Close error")):
@@ -1043,7 +1046,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         cmts = tw.prepare_commit()
 
         # should produce both normal and vector files
-        all_files = [nf for m in cmts for nf in m.new_files]
+        all_files = [nf for m in cmts for nf in message_files(m)]
         normal_files = [f for f in all_files if not DataFileMeta.is_vector_file(f.file_name)]
         vector_files = [f for f in all_files if DataFileMeta.is_vector_file(f.file_name)]
         self.assertGreater(len(normal_files), 0)
@@ -1210,7 +1213,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         tc.close()
 
         # verify two file types: .vortex + .vector.vortex
-        all_files = [nf for m in cmts for nf in m.new_files]
+        all_files = [nf for m in cmts for nf in message_files(m)]
         normal_files = [f for f in all_files if not DataFileMeta.is_vector_file(f.file_name)]
         vector_files = [f for f in all_files if DataFileMeta.is_vector_file(f.file_name)]
         self.assertGreater(len(normal_files), 0, "should produce normal vortex files")
@@ -1263,7 +1266,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         tc.close()
 
         # verify parquet + blob files
-        all_files = [nf for m in cmts for nf in m.new_files]
+        all_files = [nf for m in cmts for nf in message_files(m)]
         parquet_files = [f for f in all_files if f.file_name.endswith('.parquet')]
         blob_files = [f for f in all_files if f.file_name.endswith('.blob')]
         self.assertGreater(len(parquet_files), 0, "should produce parquet files")
@@ -1315,7 +1318,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         tc.close()
 
         # DedicatedFormatWriter produces parquet + blob + vector files
-        all_files = [nf for m in cmts for nf in m.new_files]
+        all_files = [nf for m in cmts for nf in message_files(m)]
         parquet_files = [f for f in all_files
                          if f.file_name.endswith('.parquet')
                          and not DataFileMeta.is_vector_file(f.file_name)]
@@ -1356,6 +1359,169 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         self.assertEqual(actual2.column('id').to_pylist(), [1, 2, 3, 4, 5])
         self.assertEqual(actual2.column('doc').to_pylist(),
                          [b'aaa', b'bbb', b'ccc', b'ddd', b'eee'])
+
+    def test_incremental_vector_blob_backfill_with_row_id(self):
+        self._check_incremental_backfill('parquet')
+
+    @unittest.skipUnless(
+        __import__('importlib').util.find_spec('vortex') is not None,
+        "vortex not installed")
+    def test_incremental_vortex_blob_backfill(self):
+        self._check_incremental_backfill('vortex')
+
+    def test_incremental_partitioned_backfill(self):
+        self._check_incremental_backfill('parquet', partitioned=True)
+
+    def _check_incremental_backfill(self, vector_format, partitioned=False):
+        data = pa.table({
+            'id': [10, 11],
+            'embedding': pa.array([[1., 2.], [3., 4.]], pa.list_(pa.float32(), 2)),
+            'v2': pa.array([[5., 6.], [7., 8.]], pa.list_(pa.float32(), 2)),
+            'image': pa.array([b'a', b'b'], pa.large_binary()),
+            'image2': pa.array([b'c', b'd'], pa.large_binary()),
+        })
+        if partitioned:
+            data = data.append_column('pt', ['x', 'x'])
+        schema = Schema.from_pyarrow_schema(data.schema, partition_keys=['pt'] if partitioned else [], options={
+            'row-tracking.enabled': 'true',
+            'data-evolution.enabled': 'true',
+            'vector.file.format': vector_format,
+            'read.batch-size': '1',
+        })
+        name = 'default.incremental_vector_blob_' + vector_format
+        if partitioned:
+            name += '_partitioned'
+        self.catalog.create_table(name, schema, False)
+        table = self.catalog.get_table(name)
+        builder = table.new_batch_write_builder()
+
+        def commit(batch, first_row_id=None):
+            writer = builder.new_write().with_write_type(batch.column_names)
+            committer = builder.new_commit()
+            try:
+                if partitioned:
+                    # Route the batch by pt without adding pt to the physical write columns.
+                    batch = batch.append_column('pt', ['x'] * batch.num_rows)
+                writer.write_arrow(batch)
+                messages = python_messages(writer.prepare_commit())
+                if first_row_id is not None:
+                    for message in messages:
+                        for file in message.new_files:
+                            file.first_row_id = first_row_id
+                committer.commit(messages)
+            finally:
+                writer.close()
+                committer.close()
+
+        commit(pa.table({'id': [9]}))
+        commit(data.select(['id']))
+        commit(data.select(['embedding', 'image']), first_row_id=1)
+
+        from pypaimon.execution.native.runtime import native_runtime_available
+        from pypaimon.table.source.split import DataSplit
+        from pypaimon.tests.split_utils import python_split
+
+        native = is_rust_table(table) and native_runtime_available()
+
+        def read_splits(reader, splits):
+            if not native:
+                return reader.new_read().to_arrow(splits)
+            with patch('pypaimon.execution.python.read.table_read.PythonTableRead',
+                       side_effect=AssertionError('unexpected Python column merge')):
+                return reader.new_read().to_arrow(splits)
+
+        def check(window, expected):
+            if partitioned:
+                expected['pt'] = ['x'] * len(expected['_ROW_ID'])
+            delta = table.copy({'incremental-between': window})
+            for columns in [list(expected), list(expected)[:2]] + [[col] for col in expected]:
+                with self.subTest(window=window, columns=columns):
+                    rb = delta.new_read_builder().with_projection(columns)
+                    splits = rb.new_scan().plan().splits()
+                    actual = read_splits(rb, splits)
+                    self.assertEqual(actual.to_pydict(), {col: expected[col] for col in columns})
+
+        # A transported batch split has neither incremental options nor a
+        # streaming flag. The dedicated files still define the row-ID range.
+        if native:
+            delta = table.copy({'incremental-between': '2,3'})
+            source, = delta.new_read_builder().new_scan().plan().splits()
+            source = python_split(source)
+            for fields in (['embedding'], ['image'], ['embedding', 'image']):
+                files = [f for f in source.files if set(f.write_cols).intersection(fields)]
+                split = DataSplit(files, source.partition, source.bucket, snapshot_id=source.snapshot_id,
+                                  bucket_path=source.bucket_path, total_buckets=source.total_buckets)
+                read = table.new_read_builder().with_projection(['_ROW_ID', '_SEQUENCE_NUMBER', 'id'] + fields)
+                result = read_splits(read, [split]).to_pydict()
+                self.assertEqual(result['_ROW_ID'], [1, 2])
+                self.assertEqual(result['_SEQUENCE_NUMBER'], [3, 3])
+                self.assertEqual(result['id'], [None, None])
+                for field in fields:
+                    self.assertEqual(result[field], data[field].to_pylist())
+
+        check('2,3', {'_ROW_ID': [1, 2], 'embedding': [[1., 2.], [3., 4.]], 'image': [b'a', b'b']})
+        commit(data.select(['embedding']).slice(0, 1), first_row_id=0)
+        check('3,4', {'_ROW_ID': [0], 'embedding': [[1., 2.]], 'v2': [None]})
+        commit(data.select(['v2']).slice(1, 1), first_row_id=2)
+        check('3,5', {'_ROW_ID': [0, 2], 'embedding': [[1., 2.], None], 'v2': [None, [7., 8.]]})
+        for window, count in [({}, 3), ({'incremental-between': '3,5'}, 2)]:
+            with self.subTest(empty_projection=window):
+                rb = table.copy(window).new_read_builder().with_projection([])
+                self.assertEqual(rb.new_read().to_arrow(rb.new_scan().plan().splits()).shape, (count, 0))
+        rb = table.copy({'incremental-between': '3,5'}).new_read_builder().with_projection(['_ROW_ID', 'embedding'])
+        splits = rb.new_scan().with_row_ranges([Range(2, 2)]).plan().splits()
+        self.assertEqual(rb.new_read().to_arrow(splits).to_pydict(), {'_ROW_ID': [2], 'embedding': [None]})
+        check('2,4', {'_ROW_ID': [0, 1, 2], 'embedding': [[1., 2.], [1., 2.], [3., 4.]],
+                      'image': [None, b'a', b'b']})
+
+        commit(data.select(['image']), first_row_id=1)
+        check('5,6', {'_ROW_ID': [1, 2], 'image': [b'a', b'b'], 'embedding': [None, None]})
+        delta = table.copy({'incremental-between': '5,6'})
+        pb = delta.new_read_builder().with_projection(['_SEQUENCE_NUMBER']).new_predicate_builder()
+        for seq, images in [(6, [b'a', b'b']), (5, [])]:
+            with self.subTest(sequence_filter=seq):
+                rb = delta.new_read_builder().with_projection(['image']).with_filter(pb.equal('_SEQUENCE_NUMBER', seq))
+                self.assertEqual(rb.new_read().to_arrow(rb.new_scan().plan().splits()).to_pydict(), {'image': images})
+        check('4,6', {'_ROW_ID': [1, 2], 'v2': [None, [7., 8.]], 'image': [b'a', b'b']})
+        commit(data.select(['embedding']).slice(0, 1), first_row_id=0)
+        check('5,7', {'_ROW_ID': [0, 1, 2], 'embedding': [[1., 2.], None, None],
+                      'image': [None, b'a', b'b']})
+        commit(data.select(['image', 'image2']), first_row_id=1)
+        check('7,8', {'_ROW_ID': [1, 2], 'image': [b'a', b'b'], 'image2': [b'c', b'd']})
+
+        if not partitioned:
+            # Row 2 gets its sequence from the BLOB at snapshot 3. The newer
+            # v2 file only supplies the vector column in this window.
+            check('2,5', {'_ROW_ID': [0, 1, 2], '_SEQUENCE_NUMBER': [4, 3, 3]})
+            check('3,5', {'_ROW_ID': [0, 2], '_SEQUENCE_NUMBER': [4, 5]})
+            check('5,6', {'_ROW_ID': [1, 2], '_SEQUENCE_NUMBER': [6, 6]})
+            check('4,6', {'_ROW_ID': [1, 2], '_SEQUENCE_NUMBER': [6, 6], 'v2': [None, [7., 8.]]})
+            check('6,8', {'_ROW_ID': [0, 1, 2], '_SEQUENCE_NUMBER': [7, 8, 8]})
+            commit(pa.table({'id': [12]}), first_row_id=0)
+            commit(data.select(['embedding', 'image']), first_row_id=1)
+            commit(data.select(['id']))
+            check('8,10', {'_ROW_ID': [0, 1, 2], 'id': [12, None, None],
+                           'embedding': [None, [1., 2.], [3., 4.]], 'image': [None, b'a', b'b']})
+            check('9,11', {'_ROW_ID': [1, 2, 3, 4], 'id': [None, None, 10, 11],
+                           'image': [b'a', b'b', None, None]})
+            # The first BLOB supplies tracking even when only the newer field is projected.
+            commit(data.select(['image']), first_row_id=1)
+            commit(data.select(['image2']), first_row_id=1)
+            check('11,13', {'_ROW_ID': [1, 2], '_SEQUENCE_NUMBER': [12, 12], 'image2': [b'c', b'd']})
+            delta = table.copy({'incremental-between': '11,13'})
+            rb = delta.new_read_builder().with_projection(['image2']).with_filter(pb.equal('_SEQUENCE_NUMBER', 12))
+            self.assertEqual(rb.new_read().to_arrow(rb.new_scan().plan().splits()).to_pydict(),
+                             {'image2': [b'c', b'd']})
+            commit(data.select(['embedding']), first_row_id=1)
+            commit(data.select(['v2']), first_row_id=1)
+            check('13,15', {'_ROW_ID': [1, 2], '_SEQUENCE_NUMBER': [14, 14], 'v2': [[5., 6.], [7., 8.]]})
+            commit(data.select(['embedding', 'v2']), first_row_id=1)
+            commit(data.select(['v2']), first_row_id=1)
+            check('15,17', {'_ROW_ID': [1, 2], '_SEQUENCE_NUMBER': [17, 17], 'v2': [[5., 6.], [7., 8.]]})
+        else:
+            commit(data.select(['image']).slice(0, 1), first_row_id=1)
+            commit(data.select(['image']).slice(1, 1), first_row_id=1)
+            check('8,10', {'_ROW_ID': [1], 'image': [b'b']})
 
     def test_blob_vector_partial_write_vector_only(self):
         """Blob+vector table with with_write_type(['embed']) — vector-only partial write.
@@ -1401,7 +1567,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
                           0.0, 0.5, 0.5,
                           0.5, 0.0, 0.5], type=pa.float32()), 3),
         }))
-        cmts = tw.prepare_commit()
+        cmts = python_messages(tw.prepare_commit())
 
         # should produce only vector files, no normal or blob files
         all_files = [nf for m in cmts for nf in m.new_files]
@@ -1488,7 +1654,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         w1.write_arrow(pa.Table.from_pydict(
             {'col_b': [float(i) for i in range(n)]},
             schema=pa.schema([('col_b', pa.float64())])))
-        cmts = w0.prepare_commit() + w1.prepare_commit()
+        cmts = python_messages(w0.prepare_commit() + w1.prepare_commit())
         for m in cmts:
             for nf in m.new_files:
                 nf.first_row_id = 0

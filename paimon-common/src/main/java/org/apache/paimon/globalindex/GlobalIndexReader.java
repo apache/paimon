@@ -73,6 +73,13 @@ public interface GlobalIndexReader
         return CompletableFuture.completedFuture(Optional.empty());
     }
 
+    /** Returns row IDs that match the term predicate, or an empty optional if unsupported. */
+    @Override
+    default CompletableFuture<Optional<GlobalIndexResult>> visitTextMatch(
+            FieldRef fieldRef, String query, boolean all, String options) {
+        return CompletableFuture.completedFuture(Optional.empty());
+    }
+
     @Override
     default CompletableFuture<Optional<GlobalIndexResult>> visitArrayContains(
             FieldRef fieldRef, Object literal) {
@@ -133,7 +140,7 @@ public interface GlobalIndexReader
     @Override
     default CompletableFuture<Optional<GlobalIndexResult>> visitNonFieldLeaf(
             LeafPredicate predicate) {
-        throw new UnsupportedOperationException();
+        return CompletableFuture.completedFuture(Optional.empty());
     }
 
     default CompletableFuture<Optional<ScoredGlobalIndexResult>> visitVectorSearch(
@@ -147,6 +154,18 @@ public interface GlobalIndexReader
      */
     default boolean visitBatchVectorRangeSearch(
             BatchVectorRangeSearch search, BatchVectorRangeSearch.Consumer consumer)
+            throws IOException {
+        return false;
+    }
+
+    /**
+     * Streams range hits in the requested metric's distance units, before converting to scores.
+     * Readers without distance support return false without delivering any hits.
+     */
+    default boolean visitBatchVectorRangeSearchWithDistances(
+            BatchVectorRangeSearch search,
+            String metric,
+            BatchVectorRangeSearch.DistanceConsumer consumer)
             throws IOException {
         return false;
     }

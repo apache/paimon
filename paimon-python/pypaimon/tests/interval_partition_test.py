@@ -26,7 +26,7 @@ import pytest
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.manifest.schema.manifest_entry import ManifestEntry
+from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.execution.python.read.interval_partition import IntervalPartition, default_key_comparator
 from pypaimon.execution.python.read.scanner.primary_key_table_split_generator import (PrimaryKeyTableSplitGenerator)
@@ -75,10 +75,14 @@ def test_signed_zero_key_ranges_keep_versions_in_one_split(type_name):
     assert not splits[0].raw_convertible
 
 
-def test_decimal_keys_keep_numeric_equality():
-    fields = _key_fields('DECIMAL(10, 2)')
+@pytest.mark.parametrize('type_name', ['DECIMAL(10, 2)', 'DECIMAL(76, 38)'])
+def test_decimal_keys_keep_numeric_equality(type_name):
+    fields = _key_fields(type_name)
     left = GenericRow([Decimal('-0'), 1], fields)
     right = GenericRow([Decimal('0'), 1], fields)
+    assert default_key_comparator(left, right) == 0
+    left = GenericRow([Decimal('1.0'), 1], fields)
+    right = GenericRow([Decimal('1.00'), 1], fields)
     assert default_key_comparator(left, right) == 0
 
 

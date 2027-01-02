@@ -23,8 +23,6 @@ import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Caffeine;
 import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.RemovalCause;
 
-import java.util.function.BiConsumer;
-
 /** Builder for a Caffeine cache. */
 public class CacheBuilder {
     private MemorySize memorySize;
@@ -39,22 +37,16 @@ public class CacheBuilder {
     }
 
     public Cache build() {
-        return build(
-                (key, value) -> {
-                    if (value != null) {
-                        value.callback.onRemoval(key);
-                    }
-                });
-    }
-
-    Cache build(BiConsumer<CacheKey, Cache.CacheValue> onRemoval) {
         return new CaffeineCache(
                 Caffeine.newBuilder()
                         .weigher(CacheBuilder::weigh)
                         .maximumWeight(memorySize.getBytes())
                         .removalListener(
-                                (CacheKey key, Cache.CacheValue value, RemovalCause cause) ->
-                                        onRemoval.accept(key, value))
+                                (CacheKey key, Cache.CacheValue value, RemovalCause cause) -> {
+                                    if (value != null) {
+                                        value.callback.onRemoval(key);
+                                    }
+                                })
                         .executor(Runnable::run)
                         .build());
     }

@@ -15,40 +15,31 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Scan / split implementation for system tables.
-
-System tables materialise their entire contents into a single PyArrow
-table that is shipped through a single :class:`SystemSplit`. This keeps
-the read pipeline trivially correct: there's no manifest pruning, no
-predicate pushdown and no parallelism to coordinate, only metadata
-that fits comfortably in memory.
-"""
+"""Single-split planning for system tables."""
 
 from typing import List, Optional, TYPE_CHECKING
 
-import pyarrow
-
-from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.read.plan import Plan
-from pypaimon.read.split import Split
+from pypaimon.table.source import TableScan
+from pypaimon.table.source.plan import SplitPlan as SystemPlan
+from pypaimon.table.source.split import Split
 from pypaimon.table.row.generic_row import GenericRow
 
-if TYPE_CHECKING:  # pragma: no cover - type-only import
-    from pypaimon.table.system.system_table import SystemTable
+if TYPE_CHECKING:
+    from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 
 
 class SystemSplit(Split):
-    """A single in-memory split carrying the whole system table."""
+    """One metadata read task, matching Java SingletonSplit."""
 
-    def __init__(self, arrow_table: pyarrow.Table):
-        self._arrow_table = arrow_table
+    def __init__(self, snapshot=None):
+        self.snapshot = snapshot
 
     @property
     def row_count(self) -> int:
-        return self._arrow_table.num_rows
+        return 1
 
     @property
-    def files(self) -> List[DataFileMeta]:
+    def files(self) -> List['DataFileMeta']:
         return []
 
     @property
@@ -59,16 +50,13 @@ class SystemSplit(Split):
     def bucket(self) -> int:
         return -1
 
-    def arrow_table(self) -> pyarrow.Table:
-        return self._arrow_table
 
+class SystemTableScan(TableScan):
+    def __init__(self, base_table=None):
+        self._base = base_table
 
-class SystemTableScan:
-    """Returns a one-element plan containing the entire system table."""
-
-    def __init__(self, system_table: "SystemTable"):
-        self.system_table = system_table
-
-    def plan(self) -> Plan:
-        from pypaimon.read.read_dispatch import plan_system_table
-        return plan_system_table(self)
+    def plan(self, *, all_files: bool = False) -> SystemPlan:
+        if self._base is None:
+            return SystemPlan([SystemSplit()])
+        snapshot = self._base.resolve_snapshot()
+        return SystemPlan([SystemSplit(snapshot)] if snapshot is not None else [])
