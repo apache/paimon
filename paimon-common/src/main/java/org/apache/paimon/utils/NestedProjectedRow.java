@@ -77,6 +77,17 @@ public class NestedProjectedRow implements InternalRow {
         this.variantProjections = variantProjections;
     }
 
+    // Collection consumers may retain more than one element at a time.
+    private NestedProjectedRow bind(InternalRow element) {
+        return new NestedProjectedRow(
+                        indexMapping,
+                        nestedProjections,
+                        nestedArity,
+                        elementProjections,
+                        variantProjections)
+                .replaceRow(element);
+    }
+
     public NestedProjectedRow replaceRow(InternalRow row) {
         this.row = row;
         return this;
@@ -448,7 +459,7 @@ public class NestedProjectedRow implements InternalRow {
         public InternalRow getRow(int pos, int numFields) {
             if (projection.rowProjection != null) {
                 InternalRow inner = array.getRow(pos, projection.rowArity);
-                return projection.rowProjection.replaceRow(inner);
+                return projection.rowProjection.bind(inner);
             }
             return array.getRow(pos, numFields);
         }

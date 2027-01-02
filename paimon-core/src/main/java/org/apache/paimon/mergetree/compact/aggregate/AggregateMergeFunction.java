@@ -27,15 +27,19 @@ import org.apache.paimon.mergetree.compact.MergeFunctionFactory;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldAggregatorFactory;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldLastNonNullValueAggFactory;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldLastValueAggFactory;
+import org.apache.paimon.mergetree.compact.aggregate.factory.FieldMergeMapWithKeyTimeAggFactory;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldPrimaryKeyAggFactory;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.ArrayUtils;
 
 import javax.annotation.Nullable;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -158,6 +162,44 @@ public class AggregateMergeFunction implements MergeFunction<KeyValue> {
         }
 
         @Override
+        public RowType adjustReadType(RowType readType) {
+            List<DataField> fields = null;
+            for (int i = 0; i < readType.getFieldCount(); i++) {
+                DataField field = readType.getFields().get(i);
+                if (!(field.type() instanceof MapType)) {
+                    continue;
+                }
+
+                DataType declared = declaredType(field);
+                if (declared.equals(field.type())) {
+                    continue;
+                }
+                String aggFuncName =
+                        getAggFuncName(field.name(), options, primaryKeys, options.sequenceField());
+                if (!FieldMergeMapWithKeyTimeAggFactory.NAME.equals(aggFuncName)) {
+                    continue;
+                }
+
+                DataType adjusted =
+                        FieldMergeMapWithKeyTimeAggFactory.adjustReadType(
+                                declared, (MapType) field.type(), options, field.name());
+                if (adjusted != field.type()) {
+                    if (fields == null) {
+                        fields = new ArrayList<>(readType.getFields());
+                    }
+                    fields.set(i, field.newType(adjusted));
+                }
+            }
+            return fields == null ? readType : readType.copy(fields);
+        }
+
+        private DataType declaredType(DataField field) {
+            return rowType.containsField(field.id())
+                    ? rowType.getField(field.id()).type()
+                    : field.type();
+        }
+
+        @Override
         public MergeFunction<KeyValue> create(@Nullable RowType readType) {
             RowType targetType = readType != null ? readType : rowType;
             List<String> fieldNames = targetType.getFieldNames();
@@ -170,8 +212,11 @@ public class AggregateMergeFunction implements MergeFunction<KeyValue> {
                 DataType fieldType = fieldTypes.get(i);
                 String aggFuncName =
                         getAggFuncName(fieldName, options, primaryKeys, sequenceFields);
+                DataType declared =
+                        readType == null ? fieldType : declaredType(readType.getFields().get(i));
                 fieldAggregators[i] =
-                        FieldAggregatorFactory.create(fieldType, fieldName, aggFuncName, options);
+                        FieldAggregatorFactory.create(
+                                declared, fieldType, fieldName, aggFuncName, options);
             }
 
             return new AggregateMergeFunction(
