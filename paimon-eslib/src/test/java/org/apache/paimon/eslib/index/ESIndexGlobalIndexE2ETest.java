@@ -28,6 +28,7 @@ import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.SeekableInputStreamWrapper;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.globalindex.GlobalIndexEvaluator;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.OffsetGlobalIndexReader;
@@ -40,20 +41,29 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.BatchVectorSearch;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.FullTextSearch;
+import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.predicate.VectorSearch;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 
+import org.elasticsearch.eslib.api.model.FieldIndexConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -72,6 +82,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -676,6 +687,7 @@ class ESIndexGlobalIndexE2ETest {
                                     new FieldRef(0, "value", DataTypes.BIGINT()), 3_000_000_000L)
                             .join();
             assertTrue(candidates.isPresent());
+            assertEquals(List.of(new Range(0, 1)), candidates.get().candidateRanges());
             assertEquals(3, candidates.get().results().getIntCardinality());
             assertTrue(contains(candidates.get().results(), 0L));
             assertTrue(contains(candidates.get().results(), 1L));
@@ -840,13 +852,55 @@ class ESIndexGlobalIndexE2ETest {
             assertTrue(nullRange.get().results().isEmpty());
 
             Optional<GlobalIndexResult> keywordRange = reader.visitGreaterThan(kRef, "a").join();
-            assertTrue(keywordRange.isPresent());
-            assertEquals(
-                    4,
-                    keywordRange.get().results().getIntCardinality(),
-                    "unsupported KEYWORD ordering must conservatively retain the whole shard");
+            assertCandidates(keywordRange, 4);
+            assertCandidates(reader.visitLessThan(kRef, "b").join(), 4);
+            assertCandidates(
+                    reader.visitBetween(
+                                    kRef,
+                                    BinaryString.fromString("a"),
+                                    BinaryString.fromString("b"))
+                            .join(),
+                    4);
         } finally {
             reader.close();
+        }
+    }
+
+    @Test
+    void widenedStringAndFullTextWithoutKeywordReturnCandidates(@TempDir java.nio.file.Path tmp)
+            throws IOException {
+        List<DataField> fields =
+                List.of(
+                        new DataField(0, "name", DataTypes.VARCHAR(16)),
+                        new DataField(1, "body", DataTypes.STRING()));
+        ESIndexOptions defaults = new ESIndexOptions(fields, new Options());
+        ESIndexOptions options =
+                ESIndexOptions.fromFieldConfigs(
+                        Map.of(
+                                "name",
+                                defaults.getConfig("name"),
+                                "name.keyword",
+                                defaults.getConfig("name.keyword"),
+                                "body",
+                                defaults.getConfig("body")));
+        ESIndexGlobalIndexWriter writer =
+                new ESIndexGlobalIndexWriter(new LocalDirWriter(tmp), fields, options);
+        BinaryString lake = BinaryString.fromString("lake");
+        BinaryString river = BinaryString.fromString("river");
+        writer.write(0, GenericRow.of(lake, river));
+        writer.write(1, GenericRow.of(river, lake));
+        GlobalIndexIOMeta meta = ioMeta(writer.finish().get(0));
+        List<DataField> current =
+                List.of(new DataField(0, "name", DataTypes.STRING()), fields.get(1));
+        try (ESIndexGlobalIndexReader reader =
+                new ESIndexGlobalIndexReader(
+                        new LocalFileReader(), List.of(meta), current, options)) {
+            FieldRef name = new FieldRef(0, "name", DataTypes.STRING());
+            FieldRef body = new FieldRef(1, "body", DataTypes.STRING());
+            assertCandidates(reader.visitEqual(name, lake).join(), 2);
+            assertCandidates(reader.visitEqual(body, lake).join(), 2);
+            assertCandidates(reader.visitNotEqual(body, lake).join(), 2);
+            assertCandidates(reader.visitNotIn(body, Arrays.asList(lake, river)).join(), 2);
         }
     }
 
@@ -984,6 +1038,52 @@ class ESIndexGlobalIndexE2ETest {
             assertTrue(contains(nullRows.get().results(), 1L));
         } finally {
             reader.close();
+        }
+    }
+
+    @Test
+    void emptyLikeMatchesOnlyEmptyStringsWhenExact(@TempDir java.nio.file.Path tmp)
+            throws IOException {
+        List<DataField> fields =
+                List.of(
+                        new DataField(0, "tag", DataTypes.STRING()),
+                        new DataField(1, "title", DataTypes.STRING()),
+                        new DataField(2, "body", DataTypes.STRING()),
+                        new DataField(3, "name", DataTypes.VARCHAR(12)));
+        Options config =
+                Options.fromMap(Map.of("global-index.es-index.fields.tag.type", "keyword"));
+        Map<String, FieldIndexConfig> configs =
+                new LinkedHashMap<>(new ESIndexOptions(fields, config).getFieldConfigs());
+        configs.remove("body.keyword");
+        ESIndexOptions options = ESIndexOptions.fromFieldConfigs(configs);
+        ESIndexGlobalIndexWriter writer =
+                new ESIndexGlobalIndexWriter(new LocalDirWriter(tmp), fields, options);
+        BinaryString empty = BinaryString.fromString("");
+        BinaryString lake = BinaryString.fromString("lake");
+        writer.write(0, GenericRow.of(empty, empty, empty, empty));
+        writer.write(1, GenericRow.of(lake, lake, lake, lake));
+        writer.write(2, GenericRow.of(null, null, null, null));
+        GlobalIndexIOMeta meta = ioMeta(writer.finish().get(0));
+        List<DataField> current =
+                List.of(
+                        fields.get(0),
+                        fields.get(1),
+                        fields.get(2),
+                        new DataField(3, "name", DataTypes.STRING()));
+        try (ESIndexGlobalIndexReader reader =
+                new ESIndexGlobalIndexReader(
+                        new LocalFileReader(), List.of(meta), current, options)) {
+            for (DataField field : current.subList(0, 2)) {
+                FieldRef ref = new FieldRef(field.id(), field.name(), field.type());
+                GlobalIndexResult result = reader.visitLike(ref, "").join().orElseThrow();
+                assertTrue(result.isExact(), field.name());
+                assertEquals(
+                        List.of(new Range(0, 0)), result.results().toRangeList(), field.name());
+            }
+            assertCandidates(
+                    reader.visitLike(new FieldRef(2, "body", DataTypes.STRING()), "").join(), 3);
+            assertCandidates(
+                    reader.visitLike(new FieldRef(3, "name", DataTypes.STRING()), "").join(), 3);
         }
     }
 
@@ -1480,6 +1580,12 @@ class ESIndexGlobalIndexE2ETest {
                     reader.visitEqual(new FieldRef(0, "tiny", DataTypes.TINYINT()), (byte) 1)
                             .join();
             assertTrue(tiny.isPresent());
+            assertTrue(tiny.get().isExact());
+            assertTrue(
+                    reader.visitLessThan(new FieldRef(0, "tiny", DataTypes.TINYINT()), (byte) 3)
+                            .join()
+                            .get()
+                            .isExact());
             assertTrue(contains(tiny.get().results(), 0L));
 
             Optional<GlobalIndexResult> small =
@@ -1491,6 +1597,7 @@ class ESIndexGlobalIndexE2ETest {
             FieldRef labels = new FieldRef(2, "labels", DataTypes.ARRAY(DataTypes.INT()));
             Optional<GlobalIndexResult> isNull = reader.visitIsNull(labels).join();
             assertTrue(isNull.isPresent());
+            assertTrue(isNull.get().isExact());
             assertEquals(1, isNull.get().results().getIntCardinality());
             assertTrue(contains(isNull.get().results(), 1L));
 
@@ -1511,6 +1618,18 @@ class ESIndexGlobalIndexE2ETest {
             assertTrue(contains(nonNullElement.get().results(), 3L));
         } finally {
             reader.close();
+        }
+
+        GlobalIndexIOMeta meta = ioMeta(entry);
+        GlobalIndexIOMeta legacy =
+                new GlobalIndexIOMeta(
+                        meta.filePath(), meta.fileSize(), legacyOffsets(meta.metadata()));
+        try (ESIndexGlobalIndexReader legacyReader =
+                new ESIndexGlobalIndexReader(
+                        new LocalFileReader(), List.of(legacy), fields, options)) {
+            FieldRef labels = new FieldRef(2, "labels", DataTypes.ARRAY(DataTypes.INT()));
+            assertCandidates(legacyReader.visitIsNull(labels).join(), 4);
+            assertCandidates(legacyReader.visitIsNotNull(labels).join(), 4);
         }
     }
 
@@ -1556,17 +1675,129 @@ class ESIndexGlobalIndexE2ETest {
                         new LocalFileReader(), List.of(ioMeta(entry)), fields, options);
         try {
             FieldRef ts = new FieldRef(0, "ts", DataTypes.TIMESTAMP(6));
-            Optional<GlobalIndexResult> fallback =
-                    reader.visitEqual(ts, Timestamp.fromEpochMillis(1_000L, 2_000)).join();
-            assertTrue(fallback.isPresent());
-            assertEquals(
-                    1,
-                    fallback.get().results().getIntCardinality(),
-                    "a lossy millisecond index must conservatively retain every row");
+            Timestamp subMs = Timestamp.fromEpochMillis(1_000L, 2_000);
+            assertCandidates(reader.visitEqual(ts, subMs).join(), 1);
+            assertCandidates(reader.visitNotEqual(ts, subMs).join(), 1);
+            assertCandidates(reader.visitLessOrEqual(ts, subMs).join(), 1);
+            assertCandidates(reader.visitGreaterThan(ts, subMs).join(), 1);
+            assertCandidates(
+                    reader.visitBetween(ts, Timestamp.fromEpochMillis(1_000L), subMs).join(), 1);
+            assertCandidates(
+                    reader.visitIn(ts, Arrays.asList(subMs, Timestamp.fromEpochMillis(2_000L)))
+                            .join(),
+                    1);
             assertTrue(reader.visitIsNotNull(ts).join().isPresent());
         } finally {
             reader.close();
         }
+    }
+
+    @Test
+    void subMillisecondTimestampLiteralsEvaluateExactlyOnMillisColumns(
+            @TempDir java.nio.file.Path tmp) throws IOException {
+        List<DataField> fields =
+                Arrays.asList(
+                        new DataField(0, "ts", DataTypes.TIMESTAMP(3)),
+                        new DataField(1, "ltz", DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3)),
+                        new DataField(2, "name", DataTypes.STRING()));
+        ESIndexOptions options = new ESIndexOptions(fields, new Options());
+        java.nio.file.Path archiveDir = tmp.resolve("timestamp-literal-subms");
+        Files.createDirectories(archiveDir);
+        ESIndexGlobalIndexWriter writer =
+                new ESIndexGlobalIndexWriter(new LocalDirWriter(archiveDir), fields, options);
+        Timestamp neg1000 = Timestamp.fromEpochMillis(-1_000L);
+        Timestamp ms1000 = Timestamp.fromEpochMillis(1_000L);
+        Timestamp ms2000 = Timestamp.fromEpochMillis(2_000L);
+        writer.write(0, GenericRow.of(neg1000, neg1000, BinaryString.fromString("past")));
+        writer.write(1, GenericRow.of(ms1000, ms1000, BinaryString.fromString("lake")));
+        writer.write(2, GenericRow.of(ms2000, ms2000, BinaryString.fromString("river")));
+        writer.write(3, GenericRow.of(null, null, BinaryString.fromString("empty")));
+        GlobalIndexIOMeta meta = ioMeta(writer.finish().get(0));
+
+        Timestamp negSubMs = Timestamp.fromEpochMillis(-1_000L, 1_000);
+        Timestamp subMs = Timestamp.fromEpochMillis(1_000L, 1_000);
+        Timestamp subMsHigher = Timestamp.fromEpochMillis(1_000L, 2_000);
+        Timestamp maxSubMs = Timestamp.fromEpochMillis(Long.MAX_VALUE, 1_000);
+        Timestamp maxSubMsHigher = Timestamp.fromEpochMillis(Long.MAX_VALUE, 2_000);
+        java.sql.Timestamp sqlSubMs = new java.sql.Timestamp(1_000L);
+        sqlSubMs.setNanos(1_000);
+
+        try (ESIndexGlobalIndexReader reader =
+                new ESIndexGlobalIndexReader(
+                        new LocalFileReader(), List.of(meta), fields, options)) {
+            for (DataField field : List.of(fields.get(0), fields.get(1))) {
+                FieldRef ref = new FieldRef(field.id(), field.name(), field.type());
+                assertExactRanges(reader.visitEqual(ref, ms1000).join(), new Range(1, 1));
+                assertExactRanges(
+                        reader.visitNotEqual(ref, ms1000).join(), new Range(0, 0), new Range(2, 2));
+
+                assertExactRanges(reader.visitEqual(ref, subMs).join());
+                assertExactRanges(reader.visitEqual(ref, sqlSubMs).join());
+                assertExactRanges(reader.visitNotEqual(ref, subMs).join(), new Range(0, 2));
+                assertExactRanges(reader.visitLessThan(ref, subMs).join(), new Range(0, 1));
+                assertExactRanges(reader.visitLessOrEqual(ref, subMs).join(), new Range(0, 1));
+                assertExactRanges(reader.visitGreaterThan(ref, subMs).join(), new Range(2, 2));
+                assertExactRanges(reader.visitGreaterOrEqual(ref, subMs).join(), new Range(2, 2));
+
+                assertExactRanges(reader.visitBetween(ref, ms1000, subMs).join(), new Range(1, 1));
+                assertExactRanges(reader.visitBetween(ref, subMs, ms2000).join(), new Range(2, 2));
+                assertExactRanges(reader.visitBetween(ref, subMs, subMsHigher).join());
+                assertExactRanges(reader.visitBetween(ref, maxSubMs, maxSubMsHigher).join());
+                assertExactRanges(
+                        reader.visitNotBetween(ref, ms1000, subMs).join(),
+                        new Range(0, 0),
+                        new Range(2, 2));
+                assertExactRanges(
+                        reader.visitNotBetween(ref, subMs, subMsHigher).join(), new Range(0, 2));
+                assertExactRanges(
+                        reader.visitNotBetween(ref, maxSubMs, maxSubMsHigher).join(),
+                        new Range(0, 2));
+
+                assertExactRanges(
+                        reader.visitIn(ref, Arrays.asList(subMs, ms2000)).join(), new Range(2, 2));
+                assertExactRanges(reader.visitIn(ref, List.of(subMs)).join());
+                assertExactRanges(
+                        reader.visitNotIn(ref, Arrays.asList(subMs, ms2000)).join(),
+                        new Range(0, 1));
+                assertExactRanges(reader.visitNotIn(ref, List.of(subMs)).join(), new Range(0, 2));
+
+                // Pre-1970 negative epoch millis still satisfy floor(ms) + positive nanos.
+                assertExactRanges(reader.visitLessThan(ref, negSubMs).join(), new Range(0, 0));
+                assertExactRanges(
+                        reader.visitGreaterOrEqual(ref, negSubMs).join(), new Range(1, 2));
+                assertExactRanges(
+                        reader.visitBetween(ref, negSubMs, ms1000).join(), new Range(1, 1));
+
+                assertExactRanges(reader.visitBetween(ref, subMsHigher, subMs).join());
+                assertExactRanges(
+                        reader.visitNotBetween(ref, subMsHigher, subMs).join(), new Range(0, 2));
+            }
+
+            // Unindexed timestamp column still declines rather than returning exact empty.
+            FieldRef missing = new FieldRef(9, "missing_ts", DataTypes.TIMESTAMP(3));
+            assertTrue(reader.visitEqual(missing, subMs).join().isEmpty());
+            assertTrue(reader.visitIn(missing, List.of(subMs)).join().isEmpty());
+
+            RowType rowType = new RowType(fields);
+            PredicateBuilder builder = new PredicateBuilder(rowType);
+            Predicate sameColumnOr =
+                    PredicateBuilder.or(builder.equal(0, ms2000), builder.equal(0, subMs));
+            Predicate combinedAnd =
+                    PredicateBuilder.and(
+                            builder.equal(0, subMs),
+                            builder.contains(2, BinaryString.fromString("ak")));
+            try (GlobalIndexEvaluator evaluator =
+                    new GlobalIndexEvaluator(rowType, ignored -> List.of(reader))) {
+                assertExactRanges(evaluator.evaluate(sameColumnOr), new Range(2, 2));
+                assertExactRanges(evaluator.evaluate(combinedAnd));
+            }
+        }
+    }
+
+    private static void assertExactRanges(Optional<GlobalIndexResult> result, Range... expected) {
+        GlobalIndexResult exact = result.orElseThrow();
+        assertTrue(exact.isExact());
+        assertEquals(Arrays.asList(expected), exact.results().toRangeList());
     }
 
     @Test
@@ -1615,6 +1846,30 @@ class ESIndexGlobalIndexE2ETest {
         } finally {
             reader.close();
         }
+    }
+
+    private static void assertCandidates(Optional<GlobalIndexResult> result, int rows) {
+        GlobalIndexResult candidates = result.orElseThrow();
+        assertFalse(candidates.isExact());
+        List<Range> expected = List.of(new Range(0, rows - 1));
+        assertEquals(expected, candidates.results().toRangeList());
+        assertEquals(expected, candidates.candidateRanges());
+    }
+
+    private static byte[] legacyOffsets(byte[] metadata) throws IOException {
+        Map<String, long[]> offsets = ESIndexFileMeta.read(metadata).fileOffsets();
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(bytes)) {
+            out.writeInt(offsets.size());
+            for (Map.Entry<String, long[]> entry : offsets.entrySet()) {
+                byte[] name = entry.getKey().getBytes(StandardCharsets.UTF_8);
+                out.writeInt(name.length);
+                out.write(name);
+                out.writeLong(entry.getValue()[0]);
+                out.writeLong(entry.getValue()[1]);
+            }
+        }
+        return bytes.toByteArray();
     }
 
     private static GlobalIndexIOMeta ioMeta(ResultEntry entry) throws IOException {

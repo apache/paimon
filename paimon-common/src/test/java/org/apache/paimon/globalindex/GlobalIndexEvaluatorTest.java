@@ -89,6 +89,200 @@ class GlobalIndexEvaluatorTest {
     }
 
     @Test
+    void testCandidateRangeOperations() {
+        GlobalIndexResult empty = GlobalIndexResult.createEmpty();
+        assertThat(empty.isExact()).isTrue();
+        assertThat(GlobalIndexResult.createCandidates(empty.results()).isExact()).isTrue();
+        assertThatThrownBy(
+                        () ->
+                                GlobalIndexResult.createCandidates(
+                                        RoaringNavigableMap64.bitmapOf(-1L, 0L, 1L)))
+                .isInstanceOf(IllegalArgumentException.class);
+        GlobalIndexResult left = GlobalIndexResult.createCandidates(resultOf(1, 3).results());
+        assertThat(left).isInstanceOf(BitmapGlobalIndexResult.class);
+        assertThat(left.offset(0)).isSameAs(left);
+        assertThat(left.candidateRanges()).containsExactly(new Range(1, 3));
+        GlobalIndexResult right = left.offset(2);
+        assertThat(right.results()).containsExactly(3L, 5L);
+        assertThat(right.candidateRanges()).containsExactly(new Range(3, 5));
+        GlobalIndexResult mixed =
+                GlobalIndexResult.createWithCandidates(
+                        resultOf(0, 1, 2, 3).results(),
+                        Arrays.asList(new Range(2, 3), new Range(1, 1)));
+        assertThat(mixed.candidateRanges()).containsExactly(new Range(1, 3));
+        assertThatThrownBy(() -> mixed.candidateRanges().clear())
+                .isInstanceOf(UnsupportedOperationException.class);
+
+        assertThat(left.and(right).results()).containsExactly(3L);
+        assertThat(left.and(right).candidateRanges()).containsExactly(new Range(1, 5));
+        assertThat(left.and(resultOf(2)).isExact()).isTrue();
+        assertThat(left.or(right).candidateRanges()).containsExactly(new Range(1, 5));
+        assertThat(left.andNot(right).results()).containsExactly(1L);
+        assertThat(left.andNot(right).candidateRanges()).containsExactly(new Range(1, 5));
+        assertThat(left.andNot(left).isExact()).isTrue();
+        assertThat(BitmapGlobalIndexResult.intersectSamePredicate(left, right).candidateRanges())
+                .containsExactly(new Range(3, 3));
+        assertThat(BitmapGlobalIndexResult.intersectSamePredicate(left, resultOf(1)).isExact())
+                .isTrue();
+    }
+
+    @Test
+    void testSamePredicatePreservesCustomExactIntersection() {
+        GlobalIndexResult right = resultOf(1, 2);
+        GlobalIndexResult left =
+                new GlobalIndexResult() {
+                    @Override
+                    public RoaringNavigableMap64 results() {
+                        return RoaringNavigableMap64.bitmapOf(1);
+                    }
+
+                    @Override
+                    public GlobalIndexResult and(GlobalIndexResult other) {
+                        assertThat(other).isSameAs(right);
+                        return this;
+                    }
+                };
+        try (GlobalIndexEvaluator evaluator =
+                new GlobalIndexEvaluator(
+                        rowType(),
+                        id -> Arrays.asList(readerReturning(left), readerReturning(right)))) {
+            assertThat(evaluator.evaluate(new PredicateBuilder(rowType()).equal(0, 1)).get())
+                    .isSameAs(left);
+        }
+    }
+
+    @Test
+    void testOffsetClipsCandidateRangesToSurvivingRows() {
+        GlobalIndexResult wide =
+                GlobalIndexResult.createCandidates(
+                        RoaringNavigableMap64.bitmapOf(0, Long.MAX_VALUE));
+        GlobalIndexResult narrowed = wide.and(GlobalIndexResult.create(resultOf(0).results()));
+        GlobalIndexResult shifted = narrowed.offset(1);
+        assertThat(shifted.results()).containsExactly(1L);
+        assertThat(shifted.isExact()).isFalse();
+        assertThat(shifted.candidateRanges()).containsExactly(new Range(1, 1));
+
+        GlobalIndexResult deferred = ((BitmapGlobalIndexResult) narrowed).offsetForUnion(1);
+        assertThat(deferred.results()).containsExactly(1L);
+        assertThat(deferred.isExact()).isFalse();
+        assertThat(deferred.candidateRanges()).containsExactly(new Range(1, 1));
+
+        GlobalIndexResult disjoint =
+                GlobalIndexResult.createWithCandidates(
+                                resultOf(5).results(), Collections.singletonList(new Range(0, 2)))
+                        .offset(10);
+        assertThat(disjoint.results()).containsExactly(15L);
+        assertThat(disjoint.isExact()).isTrue();
+
+        assertThatThrownBy(() -> wide.offset(1)).isInstanceOf(ArithmeticException.class);
+    }
+
+    @Test
+    void testScoredResultRejectsUnverifiedCandidates() {
+        ScoredGlobalIndexResult unverified =
+                new ScoredGlobalIndexResult() {
+                    @Override
+                    public ScoreGetter scoreGetter() {
+                        return rowId -> (float) rowId;
+                    }
+
+                    @Override
+                    public RoaringNavigableMap64 results() {
+                        return resultOf(0, 1).results();
+                    }
+
+                    @Override
+                    public List<Range> candidateRanges() {
+                        return Collections.singletonList(new Range(1, 1));
+                    }
+                };
+        ScoredGlobalIndexResult empty = ScoredGlobalIndexResult.createEmpty();
+        assertThatThrownBy(() -> unverified.offset(0))
+                .isInstanceOf(UnsupportedOperationException.class);
+        assertThatThrownBy(() -> unverified.offset(2))
+                .isInstanceOf(UnsupportedOperationException.class);
+        assertThatThrownBy(() -> unverified.or(empty))
+                .isInstanceOf(UnsupportedOperationException.class);
+        assertThatThrownBy(() -> empty.or(unverified))
+                .isInstanceOf(UnsupportedOperationException.class);
+        assertThatThrownBy(() -> unverified.topK(0))
+                .isInstanceOf(UnsupportedOperationException.class);
+        assertThatThrownBy(() -> unverified.topK(1))
+                .isInstanceOf(UnsupportedOperationException.class);
+        assertThatThrownBy(
+                        () -> ScoredGlobalIndexResult.merge(Collections.singletonList(unverified)))
+                .isInstanceOf(UnsupportedOperationException.class);
+        assertThatThrownBy(() -> ScoredGlobalIndexResult.merge(Arrays.asList(empty, unverified)))
+                .isInstanceOf(UnsupportedOperationException.class);
+    }
+
+    @Test
+    void testSamePredicateNormalizesExternalCandidateRanges() {
+        GlobalIndexResult unsorted =
+                new GlobalIndexResult() {
+                    @Override
+                    public RoaringNavigableMap64 results() {
+                        return RoaringNavigableMap64.bitmapOf(1, 3);
+                    }
+
+                    @Override
+                    public List<Range> candidateRanges() {
+                        return Arrays.asList(new Range(3, 3), new Range(1, 1));
+                    }
+                };
+        GlobalIndexResult single = GlobalIndexResult.createCandidates(resultOf(1).results());
+        for (GlobalIndexResult result :
+                Arrays.asList(
+                        BitmapGlobalIndexResult.intersectSamePredicate(unsorted, single),
+                        BitmapGlobalIndexResult.intersectSamePredicate(single, unsorted))) {
+            assertThat(result.results()).containsExactly(1L);
+            assertThat(result.isExact()).isFalse();
+            assertThat(result.candidateRanges()).containsExactly(new Range(1, 1));
+        }
+    }
+
+    @Test
+    void testSamePredicateProofDoesNotApplyAcrossColumns() {
+        GlobalIndexReader exact = readerReturning(resultOf(1));
+        GlobalIndexReader candidates =
+                readerReturning(GlobalIndexResult.createCandidates(resultOf(0, 1).results()));
+        PredicateBuilder builder = new PredicateBuilder(rowType());
+        Predicate a = builder.equal(0, 1);
+        Predicate b = builder.equal(1, 1);
+        Predicate c = builder.equal(2, 1);
+        try (GlobalIndexEvaluator evaluator =
+                new GlobalIndexEvaluator(
+                        rowType(),
+                        id -> {
+                            if (id == 0) {
+                                return Arrays.asList(candidates, exact);
+                            }
+                            return Collections.singletonList(
+                                    id == 1 ? candidates : readerReturning(resultOf()));
+                        })) {
+            GlobalIndexResult proven = evaluator.evaluate(a).get();
+            assertThat(proven.isExact()).isTrue();
+            assertThat(proven.results()).containsExactly(1L);
+            GlobalIndexResult and = evaluator.evaluate(PredicateBuilder.and(a, b)).get();
+            assertThat(and.results()).containsExactly(1L);
+            assertThat(and.candidateRanges()).containsExactly(new Range(0, 1));
+            GlobalIndexResult or = evaluator.evaluate(PredicateBuilder.or(a, b)).get();
+            assertThat(or.results()).containsExactly(0L, 1L);
+            assertThat(or.candidateRanges()).containsExactly(new Range(0, 1));
+            GlobalIndexResult clipped =
+                    evaluator
+                            .evaluateWithContributingFields(b, resultOf(1).results())
+                            .get()
+                            .result();
+            assertThat(clipped.results()).containsExactly(1L);
+            assertThat(clipped.candidateRanges()).containsExactly(new Range(0, 1));
+            GlobalIndexResult empty = evaluator.evaluate(PredicateBuilder.and(c, b)).get();
+            assertThat(empty.results()).isEmpty();
+            assertThat(empty.isExact()).isTrue();
+        }
+    }
+
+    @Test
     void testShortInFallsBackToIndividualComparisons() {
         GlobalIndexReader reader =
                 new StubGlobalIndexReader(null) {

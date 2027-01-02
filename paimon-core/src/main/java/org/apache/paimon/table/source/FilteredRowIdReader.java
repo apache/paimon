@@ -50,7 +50,6 @@ import org.apache.paimon.predicate.Or;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.predicate.PredicateVisitor;
-import org.apache.paimon.predicate.TextMatch;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
@@ -128,16 +127,8 @@ class FilteredRowIdReader {
         if (containsOr(filter)) {
             return exactOrMatches(scanner, rowType, filter, indexFiles, eligibleRows, schema);
         }
-        RoaringNavigableMap64 exact =
-                RoaringNavigableMap64.and(
-                        exactResultRows(rowType, filter, evaluation, indexFiles, schema),
-                        eligibleRows);
-        if (exact.isEmpty()) {
-            return exact;
-        }
-
-        Map<Integer, List<Range>> esRanges = esRangesByField(indexFiles, exact, schema);
-        return subtractRanges(exact, esRangesForPredicate(rowType, filter, esRanges), false);
+        return RoaringNavigableMap64.and(
+                exactResultRows(rowType, filter, evaluation, indexFiles, schema), eligibleRows);
     }
 
     /** Recover confirmed rows from an OR without treating unverified candidates as hits. */
@@ -151,22 +142,11 @@ class FilteredRowIdReader {
         if (!containsOr(filter)) {
             return new RoaringNavigableMap64();
         }
-        Map<Integer, List<Range>> esRanges = esRangesByField(indexFiles, eligibleRows, schema);
         Function<Predicate, RoaringNavigableMap64> lookup =
-                term -> {
-                    // Skip ES readers for this term without losing other shards of the same field.
-                    RoaringNavigableMap64 termEligible =
-                            subtractRanges(
-                                    eligibleRows,
-                                    esRangesForPredicate(rowType, term, esRanges),
-                                    true);
-                    if (termEligible.isEmpty()) {
-                        return new RoaringNavigableMap64();
-                    }
-                    return scanner.scanWithCoverage(term, termEligible)
-                            .map(e -> exactResultRows(rowType, term, e, indexFiles, schema))
-                            .orElseGet(RoaringNavigableMap64::new);
-                };
+                term ->
+                        scanner.scanWithCoverage(term, eligibleRows)
+                                .map(e -> exactResultRows(rowType, term, e, indexFiles, schema))
+                                .orElseGet(RoaringNavigableMap64::new);
 
         // A matching array predicate proves non-nullness for its own rows anywhere in
         // the filter. Resolve guards before combining branches so their order is irrelevant.
@@ -194,66 +174,6 @@ class FilteredRowIdReader {
                         });
         matches.and(eligibleRows);
         return matches;
-    }
-
-    // ES may return an entire shard for an unsupported predicate. Other shards stay exact.
-    private static Map<Integer, List<Range>> esRangesByField(
-            Set<IndexFileMeta> indexFiles,
-            RoaringNavigableMap64 rows,
-            DataEvolutionIndexSchema schema) {
-        if (rows.isEmpty()) {
-            return Collections.emptyMap();
-        }
-        Map<Integer, List<Range>> ranges = new HashMap<>();
-        for (IndexFileMeta file : indexFiles) {
-            if ("es-index".equals(file.indexType())
-                    && isEligibleSingleColumnIndex(file, rows, schema)) {
-                GlobalIndexMeta meta = file.globalIndexMeta();
-                ranges.computeIfAbsent(meta.indexFieldId(), id -> new ArrayList<>())
-                        .add(meta.rowRange());
-            }
-        }
-        return ranges;
-    }
-
-    private static boolean isEligibleSingleColumnIndex(
-            IndexFileMeta file, RoaringNavigableMap64 rows, DataEvolutionIndexSchema schema) {
-        GlobalIndexMeta meta = file.globalIndexMeta();
-        return (meta.extraFieldIds() == null || meta.extraFieldIds().length == 0)
-                && intersects(rows, meta.rowRange())
-                && schema.isCompatible(file);
-    }
-
-    private static List<Range> esRangesForPredicate(
-            RowType rowType, Predicate predicate, Map<Integer, List<Range>> rangesByField) {
-        if (rangesByField.isEmpty()) {
-            return Collections.emptyList();
-        }
-        List<Range> ranges = new ArrayList<>();
-        collectEsRanges(rowType, predicate, rangesByField, ranges);
-        return Range.sortAndMergeOverlap(ranges, true);
-    }
-
-    private static void collectEsRanges(
-            RowType rowType,
-            Predicate predicate,
-            Map<Integer, List<Range>> rangesByField,
-            List<Range> out) {
-        if (predicate instanceof CompoundPredicate) {
-            for (Predicate child :
-                    DataEvolutionGlobalIndexScanner.normalizedChildren(
-                            (CompoundPredicate) predicate)) {
-                collectEsRanges(rowType, child, rangesByField, out);
-            }
-            return;
-        }
-        if (predicate instanceof LeafPredicate
-                && ((LeafPredicate) predicate).function() instanceof TextMatch) {
-            return;
-        }
-        for (int id : collectFieldIds(rowType, predicate)) {
-            out.addAll(rangesByField.getOrDefault(id, Collections.emptyList()));
-        }
     }
 
     private static void collectArrayPredicates(
@@ -468,17 +388,17 @@ class FilteredRowIdReader {
         if (excluded == null) {
             return new RoaringNavigableMap64();
         }
-        return subtractRanges(matches, excluded, true);
+        return subtractRanges(matches, excluded);
     }
 
     private static RoaringNavigableMap64 subtractRanges(
-            RoaringNavigableMap64 rows, List<Range> ranges, boolean copyOnWrite) {
+            RoaringNavigableMap64 rows, List<Range> ranges) {
         RoaringNavigableMap64 result = rows;
         for (Range range : ranges) {
             if (!intersects(result, range)) {
                 continue;
             }
-            if (copyOnWrite && result == rows) {
+            if (result == rows) {
                 result = RoaringNavigableMap64.or(new RoaringNavigableMap64(), rows);
             }
             excludeRange(result, range.from, range.to);
@@ -520,7 +440,7 @@ class FilteredRowIdReader {
         return matches.contains(to) || matches.intersects(from, to);
     }
 
-    /** Metadata ranges with unverified candidates, or null if no hit can be proven. */
+    /** Ranges with unverified candidates, or null if no hit can be proven. */
     @Nullable
     private static List<Range> excludedCandidateRanges(
             RowType rowType,
@@ -532,15 +452,17 @@ class FilteredRowIdReader {
         Map<Integer, List<IndexFileMeta>> filesByField = new HashMap<>();
         for (IndexFileMeta file : indexFiles) {
             // Only single-column indexes covering surviving rows can contribute candidates.
-            if (isEligibleSingleColumnIndex(file, matches, schema)) {
+            GlobalIndexMeta meta = file.globalIndexMeta();
+            if ((meta.extraFieldIds() == null || meta.extraFieldIds().length == 0)
+                    && intersects(matches, meta.rowRange())
+                    && schema.isCompatible(file)) {
                 filesByField
-                        .computeIfAbsent(
-                                file.globalIndexMeta().indexFieldId(), id -> new ArrayList<>())
+                        .computeIfAbsent(meta.indexFieldId(), id -> new ArrayList<>())
                         .add(file);
             }
         }
         Range matchSpan = new Range(matches.toArray(1)[0], matches.last());
-        List<Range> excluded = new ArrayList<>();
+        List<Range> excluded = new ArrayList<>(evaluation.result().candidateRanges());
         for (Predicate evaluated : evaluation.evaluatedPredicates()) {
             if (!collectExclusions(
                     evaluated, rowType, filesByField, matchSpan, orFilter, excluded)) {
@@ -642,7 +564,9 @@ class FilteredRowIdReader {
     }
 
     private static boolean isExactStringMatch(String type, LeafFunction function) {
+        // ES reports conservative fallbacks through GlobalIndexResult.candidateRanges().
         return BitmapGlobalIndexerFactory.IDENTIFIER.equals(type)
+                || "es-index".equals(type)
                 || (FMGlobalIndexerFactory.IDENTIFIER.equals(type) && function instanceof Contains);
     }
 

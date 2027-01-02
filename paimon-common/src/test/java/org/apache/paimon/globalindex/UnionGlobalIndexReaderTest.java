@@ -45,6 +45,28 @@ class UnionGlobalIndexReaderTest {
     private static final FieldRef FIELD = new FieldRef(0, "tag", DataTypes.INT());
 
     @Test
+    void testCandidateShardKeepsItsOwnOffset() {
+        GlobalIndexResult exact = GlobalIndexResult.fromRange(new Range(0, 1));
+        GlobalIndexResult candidates = GlobalIndexResult.createCandidates(exact.results());
+        for (GlobalIndexResult second : Arrays.asList(exact, candidates)) {
+            GlobalIndexReader union =
+                    new UnionGlobalIndexReader(
+                            Arrays.asList(
+                                    new ConstantGlobalIndexReader(exact),
+                                    new OffsetGlobalIndexReader(
+                                            new ConstantGlobalIndexReader(second), 2, 3)));
+            GlobalIndexResult result = union.visitEqual(FIELD, 1).join().get();
+            assertThat(result.results()).containsExactly(0L, 1L, 2L, 3L);
+            if (second == exact) {
+                assertThat(result).isInstanceOf(BitmapGlobalIndexResult.class);
+                assertThat(result.isExact()).isTrue();
+            } else {
+                assertThat(result.candidateRanges()).containsExactly(new Range(2, 3));
+            }
+        }
+    }
+
+    @Test
     void testContiguousShardsShareOneAccumulator() {
         RoaringNavigableMap64 local = new RoaringNavigableMap64();
         local.addRange(new Range(0, 99_999));
@@ -198,6 +220,66 @@ class UnionGlobalIndexReaderTest {
                         Arrays.asList(topNShard(10, 2), topNShard(20, 5), topNShard(30, bitmap)));
         TopN topN = new TopN(FIELD, DESCENDING, NULLS_LAST, 1);
         assertThat(union.visitTopN(topN).join().get().results()).containsExactly(21L, 32L, 33L);
+    }
+
+    @Test
+    void testMixedExactAndCandidateShardsUseSingleBitmapAccumulator() {
+        RoaringNavigableMap64 candidateLocal = RoaringNavigableMap64.bitmapOf(0, 1, 2);
+        GlobalIndexResult candidate = GlobalIndexResult.createCandidates(candidateLocal);
+        GlobalIndexResult shifted = ((BitmapGlobalIndexResult) candidate).offsetForUnion(100L);
+        assertThat(shifted).isInstanceOf(BitmapGlobalIndexResult.class);
+        assertThat(shifted.candidateRanges()).containsExactly(new Range(100L, 102L));
+
+        List<RoaringNavigableMap64> accumulators = new ArrayList<>();
+        List<GlobalIndexReader> shards = new ArrayList<>();
+        shards.add(recordingShard(candidate, accumulators));
+        shards.add(recordingShard(GlobalIndexResult.fromRange(new Range(10, 12)), accumulators));
+        for (int i = 2; i < 64; i++) {
+            long start = i * 10L;
+            shards.add(
+                    new OffsetGlobalIndexReader(
+                            new ConstantGlobalIndexReader(
+                                    GlobalIndexResult.fromRange(new Range(0, 2))),
+                            start,
+                            start + 2));
+        }
+        GlobalIndexResult merged =
+                new UnionGlobalIndexReader(shards).visitIsNotNull(FIELD).join().get();
+        assertThat(merged).isInstanceOf(BitmapGlobalIndexResult.class);
+        assertThat(merged.isExact()).isFalse();
+        assertThat(merged.candidateRanges()).containsExactly(new Range(0L, 2L));
+        assertThat(merged.results().getLongCardinality()).isEqualTo(64L * 3L);
+        assertThat(merged.results().contains(632L)).isTrue();
+        assertThat(accumulators)
+                .hasSize(2)
+                .allSatisfy(rows -> assertThat(rows).isSameAs(merged.results()));
+    }
+
+    private static GlobalIndexReader recordingShard(
+            GlobalIndexResult result, List<RoaringNavigableMap64> accumulators) {
+        return new ConstantGlobalIndexReader(
+                new BitmapGlobalIndexResult() {
+                    @Override
+                    public RoaringNavigableMap64 results() {
+                        return result.results();
+                    }
+
+                    @Override
+                    public List<Range> candidateRanges() {
+                        return result.candidateRanges();
+                    }
+
+                    @Override
+                    public void addTo(RoaringNavigableMap64 union) {
+                        accumulators.add(union);
+                        BitmapGlobalIndexResult.super.addTo(union);
+                    }
+
+                    @Override
+                    public GlobalIndexResult or(GlobalIndexResult other) {
+                        throw new AssertionError("Unexpected pairwise bitmap union");
+                    }
+                });
     }
 
     private static GlobalIndexReader topNShard(long start, int key) {

@@ -928,6 +928,60 @@ class GlobalIndexQueryTest {
     }
 
     @Test
+    void testCandidateRangesAcrossShardsAndCompoundQueries() throws Exception {
+        RowType type = RowType.of(DataTypes.INT(), DataTypes.INT());
+        PredicateBuilder builder = new PredicateBuilder(type);
+        Predicate a = builder.equal(0, 1);
+        Predicate b = builder.equal(1, 2);
+        List<IndexFileMeta> files =
+                Arrays.asList(
+                        indexFile("bitmap", "exact", 0, 1, 0, null),
+                        indexFile("bitmap", "candidates", 2, 3, 0, null),
+                        indexFile("bitmap", "other", 0, 3, 1, null));
+        IndexPathFactory paths = mock(IndexPathFactory.class);
+        when(paths.toPath(any(IndexFileMeta.class)))
+                .thenAnswer(call -> new Path(call.<IndexFileMeta>getArgument(0).fileName()));
+        GlobalIndexer indexer = mock(GlobalIndexer.class);
+        when(indexer.createReader(any(), anyList(), anyLong(), anyList(), any(), any()))
+                .thenAnswer(
+                        call -> {
+                            List<GlobalIndexIOMeta> shard = call.getArgument(1);
+                            String name = shard.get(0).filePath().getName();
+                            if ("candidates".equals(name)) {
+                                return new ConstantGlobalIndexReader(
+                                        GlobalIndexResult.createCandidates(
+                                                RoaringNavigableMap64.bitmapOf(0, 1, 2)));
+                            }
+                            return new ConstantGlobalIndexReader(
+                                    GlobalIndexResult.fromRange(
+                                            "other".equals(name)
+                                                    ? new Range(1, 2)
+                                                    : new Range(0, 1)));
+                        });
+        GlobalIndexerFactory factory = mock(GlobalIndexerFactory.class);
+        when(factory.createForRead(anyList(), any(Options.class))).thenReturn(indexer);
+        Options options = new Options();
+        try (MockedStatic<GlobalIndexerFactoryUtils> factories =
+                mockStatic(GlobalIndexerFactoryUtils.class, CALLS_REAL_METHODS)) {
+            factories.when(() -> GlobalIndexerFactoryUtils.load("bitmap")).thenReturn(factory);
+            Predicate and = PredicateBuilder.and(a, b);
+            for (Predicate predicate : Arrays.asList(a, and, PredicateBuilder.or(a, b))) {
+                GlobalIndexResult result =
+                        GlobalIndexQuery.create(type, predicate, files, paths, options)
+                                .evaluateWithCoverage(
+                                        mock(FileIO.class),
+                                        options,
+                                        Collections.singletonList(new Range(0, 3)))
+                                .get()
+                                .result();
+                assertThat(result.candidateRanges()).containsExactly(new Range(2, 3));
+                assertThat(result.results().toRangeList())
+                        .containsExactly(predicate == and ? new Range(1, 2) : new Range(0, 3));
+            }
+        }
+    }
+
+    @Test
     void testMergesClippedBitmapShardsAcross32BitBoundary() throws Exception {
         long boundary = 1L << 32;
         RowType type = RowType.of(DataTypes.INT());

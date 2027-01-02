@@ -239,7 +239,9 @@ public class GlobalIndexEvaluator implements Closeable {
                                 if (compoundResult.isPresent()) {
                                     compoundResult =
                                             Optional.of(
-                                                    compoundResult.get().and(childResult.get()));
+                                                    BitmapGlobalIndexResult.intersectSamePredicate(
+                                                            compoundResult.get(),
+                                                            childResult.get()));
                                 } else {
                                     compoundResult = childResult;
                                 }

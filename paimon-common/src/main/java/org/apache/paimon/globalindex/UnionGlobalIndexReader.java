@@ -23,6 +23,7 @@ import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.predicate.VectorSearch;
 import org.apache.paimon.utils.IOUtils;
+import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import javax.annotation.Nullable;
@@ -328,10 +329,21 @@ public class UnionGlobalIndexReader
         if (allBitmaps) {
             // Inputs can be cached or shared between lookups. Only mutate our own accumulator.
             RoaringNavigableMap64 union = new RoaringNavigableMap64();
+            List<Range> candidateRanges = null;
             for (CompletableFuture<Optional<GlobalIndexResult>> future : futures) {
-                ((BitmapGlobalIndexResult) future.join().get()).addTo(union);
+                BitmapGlobalIndexResult current = (BitmapGlobalIndexResult) future.join().get();
+                current.addTo(union);
+                if (!current.isExact()) {
+                    if (candidateRanges == null) {
+                        candidateRanges = new ArrayList<>();
+                    }
+                    candidateRanges.addAll(current.candidateRanges());
+                }
             }
-            return Optional.of(GlobalIndexResult.create(union));
+            return Optional.of(
+                    candidateRanges == null
+                            ? GlobalIndexResult.create(union)
+                            : GlobalIndexResult.createWithCandidates(union, candidateRanges));
         }
 
         // Preserve the original merge order and semantics of TopN, scored and custom results.
