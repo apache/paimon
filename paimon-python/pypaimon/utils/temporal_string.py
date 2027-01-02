@@ -17,11 +17,13 @@
 
 """Java DateTimeUtils text shared by partition paths and row rendering."""
 
+from pypaimon.common.time_utils import submicrosecond_nanos
+
 
 def format_timestamp(value, precision, nanos=None):
     """Keep significant fraction digits, with declared precision as a minimum."""
     if nanos is None:
-        nanos = value.microsecond * 1000 + getattr(value, 'nanosecond', 0)
+        nanos = value.microsecond * 1000 + submicrosecond_nanos(value)
     return format_timestamp_parts(value.year, value.month, value.day, value.hour, value.minute,
                                   value.second, nanos, precision)
 

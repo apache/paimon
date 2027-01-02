@@ -102,6 +102,18 @@ class TimestampTest(unittest.TestCase):
                 result = GenericRowDeserializer.from_bytes(serialized, fields)
                 self.assertEqual(result.values[0], TS_2025_04_08_10_30_00_123456)
 
+    def test_timestamp_with_nanoseconds_of_second(self):
+        class FullNanosecondDatetime(datetime):
+            nanosecond = 123456789
+
+        value = FullNanosecondDatetime(1970, 1, 1, microsecond=123456)
+        fields = [DataField(0, "ts", AtomicType("TIMESTAMP(9)"))]
+        serialized = GenericRowSerializer.to_bytes(GenericRow([value], fields, RowKind.INSERT))
+        self.assertEqual(456789, struct.unpack_from('<I', serialized, 12)[0])
+        actual = GenericRowDeserializer.from_bytes(serialized, fields).values[0]
+        self.assertEqual(123456, actual.microsecond)
+        self.assertEqual(789, actual.nanosecond)
+
     def test_timestamp_non_compact_null(self):
         fields = [DataField(0, "ts", AtomicType("TIMESTAMP(6)"))]
         row = GenericRow([None], fields, RowKind.INSERT)
@@ -223,6 +235,23 @@ class TimestampTest(unittest.TestCase):
                 GenericRow([ts], fields, RowKind.INSERT))
             result = GenericRowDeserializer.from_bytes(serialized, fields)
             self.assertEqual(result.values[0], ts.astimezone(timezone.utc))
+
+    def test_timestamp_ltz_preserves_nanoseconds_across_utc_conversion(self):
+        class NanoDatetime(datetime):
+            pass
+
+        value = NanoDatetime(2025, 7, 19, 12, 34, 56, 123456, tzinfo=timezone(timedelta(hours=8)))
+        # Like proto-plus, only the original instance carries the additional precision.
+        value.nanosecond = 123456789
+        for type_name in ('TIMESTAMP_LTZ(9)', 'TIMESTAMP WITH LOCAL TIME ZONE(9)'):
+            with self.subTest(type=type_name):
+                fields = [DataField(0, "ts", AtomicType(type_name))]
+                serialized = GenericRowSerializer.to_bytes(GenericRow([value], fields, RowKind.INSERT))
+                self.assertEqual(456789, struct.unpack_from('<I', serialized, 12)[0])
+                actual = GenericRowDeserializer.from_bytes(serialized, fields).values[0]
+                self.assertEqual(datetime(2025, 7, 19, 4, 34, 56, 123456, tzinfo=timezone.utc),
+                                 actual.to_pydatetime(warn=False))
+                self.assertEqual(789, actual.nanosecond)
 
     def test_timestamp_ltz_compact_is_utc_aware(self):
         source_tz = timezone(timedelta(hours=8))

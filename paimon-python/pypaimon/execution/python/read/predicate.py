@@ -31,6 +31,7 @@ from pyarrow import dataset as pyarrow_dataset
 
 from pypaimon.common.predicate import (
     ARRAY_METHODS, ArrayLiterals, Predicate, TimeLiterals, TimestampLiterals, _null_literal)
+from pypaimon.common.time_utils import submicrosecond_nanos
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.execution.python.common.decimal_arrow_predicate import DecimalLiteral, decimal_arrow_expression
 from pypaimon.manifest.schema.simple_stats import SimpleStats
@@ -55,8 +56,7 @@ def _timestamp_literal_in_field_units(value, unit):
         offset = value.utcoffset()
         if offset is not None:
             micros -= (offset.days * 86400 + offset.seconds) * 1000000 + offset.microseconds
-        # Some datetime subclasses include the microseconds in their nanosecond attribute.
-        nanos = micros * 1000 + (getattr(value, 'nanosecond', 0) % 1000)
+        nanos = micros * 1000 + submicrosecond_nanos(value)
     scale = _TIMESTAMP_UNIT_SCALE[unit]
     ticks, remainder = divmod(nanos, 10 ** scale)
     if not remainder:

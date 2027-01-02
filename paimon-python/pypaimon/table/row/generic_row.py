@@ -22,7 +22,7 @@ from typing import Any, List
 from pypaimon.common.generic_row_codec import (  # noqa: F401
     GenericRowDeserializer, GenericRowSerializer, _datetime_to_millis_and_nanos,
     _decimal_to_unscaled_with_check, _is_ltz_type, _millis_nanos_to_datetime,
-    _normalize_ltz, _parse_type_precision_scale)
+    _normalize_timestamp, _parse_type_precision_scale)
 from pypaimon.schema.data_types import DataField
 from pypaimon.table.row.internal_row import InternalRow, RowKind
 
