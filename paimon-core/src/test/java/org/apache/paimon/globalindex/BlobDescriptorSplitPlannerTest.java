@@ -74,6 +74,23 @@ class BlobDescriptorSplitPlannerTest {
     }
 
     @Test
+    void testEmptyDeletionVectorsAllowSplitting() {
+        DataSplit input =
+                DataSplit.builder()
+                        .withPartition(BinaryRow.EMPTY_ROW)
+                        .withBucket(0)
+                        .withBucketPath("bucket-0")
+                        .withDataFiles(
+                                Arrays.asList(
+                                        file("base.parquet", 0, 20),
+                                        file("a.blob", 0, 10),
+                                        file("b.blob", 10, 10)))
+                        .withDataDeletionFiles(Collections.nCopies(3, null))
+                        .build();
+        assertThat(BlobDescriptorSplitPlanner.split(input, 1)).hasSize(2);
+    }
+
+    @Test
     void testUnsupportedLayoutsKeepOriginalSplit() {
         DataFileMeta base = file("base.parquet", 100, 100);
         DataFileMeta a = file("a.blob", 110, 30);

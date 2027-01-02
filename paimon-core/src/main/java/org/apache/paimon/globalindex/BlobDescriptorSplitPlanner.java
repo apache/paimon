@@ -28,6 +28,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Objects;
 
 /** Bounded row-range splits for the single-normal-file descriptor scan layout. */
 class BlobDescriptorSplitPlanner {
@@ -63,7 +64,8 @@ class BlobDescriptorSplitPlanner {
         DataSplit split = (DataSplit) input;
         if (split.dataFiles().size() <= maxFiles + 1L
                 || split.isStreaming()
-                || split.deletionFiles().isPresent()) {
+                || split.deletionFiles().orElse(Collections.emptyList()).stream()
+                        .anyMatch(Objects::nonNull)) {
             return Collections.singletonList(input);
         }
         DataFileMeta normal = null;
