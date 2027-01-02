@@ -339,6 +339,9 @@ public class DateTimeUtils {
                     }
                     second = Integer.parseInt(v.substring(colon2 + 1, dot).trim());
                     milli = parseFraction(v.substring(dot + 1, end).trim());
+                    if (milli < 0) {
+                        return null;
+                    }
                 }
             }
         }
@@ -398,28 +401,22 @@ public class DateTimeUtils {
         return true;
     }
 
-    /**
-     * Parses a fraction, multiplying the first character by {@code multiplier}, the second
-     * character by {@code multiplier / 10}, the third character by {@code multiplier / 100}, and so
-     * forth.
-     *
-     * <p>For example, {@code parseFraction("1234", 100)} yields {@code 123}.
-     */
+    /** Returns the fraction rounded to milliseconds, or -1 for a non-digit. */
     private static int parseFraction(String v) {
         int multiplier = 100;
         int r = 0;
         for (int i = 0; i < v.length(); i++) {
             char c = v.charAt(i);
-            int x = c < '0' || c > '9' ? 0 : (c - '0');
-            r += multiplier * x;
-            if (multiplier < 10) {
-                // We're at the last digit. Check for rounding.
-                if (i + 1 < v.length() && v.charAt(i + 1) >= '5') {
-                    ++r;
-                }
-                break;
+            if (c < '0' || c > '9') {
+                return -1;
             }
-            multiplier /= 10;
+            // Only the first four digits affect rounding, but all digits must be valid.
+            if (i < 3) {
+                r += multiplier * (c - '0');
+                multiplier /= 10;
+            } else if (i == 3 && c >= '5') {
+                ++r;
+            }
         }
         return r;
     }

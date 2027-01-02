@@ -37,6 +37,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
+import java.time.DateTimeException;
 import java.time.LocalDateTime;
 import java.util.Arrays;
 import java.util.Base64;
@@ -60,6 +61,13 @@ public class TypeUtilsTest {
     @AfterAll
     public static void tearDown() {
         TimeZone.setDefault(originalTimeZone);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"12:34:56.1x3", "12:34:56.123x", "12:34:56.1234x"})
+    public void testInvalidTimeFraction(String value) {
+        assertThatThrownBy(() -> TypeUtils.castFromString(value, DataTypes.TIME(3)))
+                .isInstanceOf(DateTimeException.class);
     }
 
     @Test
