@@ -20,7 +20,9 @@ package org.apache.paimon.spark;
 
 import org.apache.paimon.bucket.BucketFunction;
 import org.apache.paimon.bucket.BucketFunctionFactory;
+import org.apache.paimon.bucket.StaticBucketFunctionFactory;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.RowType;
 
 import java.util.Collections;
@@ -38,6 +40,33 @@ public class ShiftedBucketFunctionFactory implements BucketFunctionFactory {
         if (!bucketKeyType.getFieldNames().equals(Collections.singletonList("id"))) {
             throw new IllegalArgumentException("Expected the schema's id bucket key");
         }
-        return (row, numBuckets) -> Math.floorMod(row.getInt(0) + 1, numBuckets);
+        int shift = Integer.parseInt(tableOptions.toMap().getOrDefault("test.bucket-shift", "1"));
+        return (row, numBuckets) -> Math.floorMod(row.getInt(0) + shift, numBuckets);
+    }
+
+    /** A constant shift, independent of table and read options. */
+    public static class Fixed extends StaticBucketFunctionFactory {
+        @Override
+        public String identifier() {
+            return "spark-test-fixed";
+        }
+
+        @Override
+        public BucketFunction create(DataType keyType) {
+            return (row, numBuckets) -> Math.floorMod(row.getInt(0) + 1, numBuckets);
+        }
+    }
+
+    /** Another immutable provider with a different mapping. */
+    public static class Reverse extends StaticBucketFunctionFactory {
+        @Override
+        public String identifier() {
+            return "spark-test-reverse";
+        }
+
+        @Override
+        public BucketFunction create(DataType keyType) {
+            return (row, numBuckets) -> Math.floorMod(row.getInt(0) - 1, numBuckets);
+        }
     }
 }

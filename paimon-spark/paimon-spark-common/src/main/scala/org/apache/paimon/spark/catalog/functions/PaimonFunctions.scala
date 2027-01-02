@@ -31,6 +31,7 @@ import org.apache.paimon.types.{ArrayType, DataType => PaimonDataType, DataTypeC
 import org.apache.paimon.utils.ProjectedRow
 
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.connector.catalog.Identifier
 import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, ScalarFunction, UnboundFunction}
 import org.apache.spark.sql.types.{DataType, StructType}
 import org.apache.spark.sql.types.DataTypes.{IntegerType, StringType}
@@ -80,6 +81,17 @@ object PaimonFunctions {
 
   @Nullable
   def load(name: String): UnboundFunction = FUNCTIONS.get(name)
+
+  @Nullable
+  def load(ident: Identifier, catalogName: String): UnboundFunction = {
+    val function = load(ident.name(), catalogName)
+    // Spark resolves partition transforms in the empty namespace. Keep generated names out of sys.
+    if (function == null && ident.namespace().isEmpty) {
+      CustomBucketTransform.load(ident.name())
+    } else {
+      function
+    }
+  }
 
   @Nullable
   def load(name: String, catalogName: String): UnboundFunction = {

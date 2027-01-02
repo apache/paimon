@@ -19,6 +19,7 @@
 package org.apache.paimon.bucket;
 
 import org.apache.paimon.factories.Factory;
+import org.apache.paimon.factories.FactoryUtil;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.types.RowType;
 
@@ -42,4 +43,12 @@ public interface BucketFunctionFactory extends Factory {
      * @return a non-null bucket function
      */
     BucketFunction create(RowType bucketKeyType, Options tableOptions);
+
+    static BucketFunctionFactory discover(String provider) {
+        ClassLoader classLoader = Thread.currentThread().getContextClassLoader();
+        if (classLoader == null) {
+            classLoader = BucketFunction.class.getClassLoader();
+        }
+        return FactoryUtil.discoverFactory(classLoader, BucketFunctionFactory.class, provider);
+    }
 }

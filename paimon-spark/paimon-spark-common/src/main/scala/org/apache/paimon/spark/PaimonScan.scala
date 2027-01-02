@@ -21,10 +21,11 @@ package org.apache.paimon.spark
 import org.apache.paimon.CoreOptions.BucketFunctionType
 import org.apache.paimon.partition.PartitionPredicate
 import org.apache.paimon.predicate.{FullTextSearch, HybridSearch, Predicate, TopN, VectorSearch}
-import org.apache.paimon.spark.catalog.functions.BucketFunction
+import org.apache.paimon.spark.catalog.functions.{BucketFunction, CustomBucketTransform}
 import org.apache.paimon.spark.commands.BucketExpression.quote
 import org.apache.paimon.spark.read.{BinPackingSplits, VariantExtractionInfo}
 import org.apache.paimon.table.{BucketMode, FileStoreTable, InnerTable}
+import org.apache.paimon.table.FallbackReadFileStoreTable.FallbackSplit
 import org.apache.paimon.table.source.{DataSplit, Split}
 import org.apache.paimon.types.DataTypeChecks
 
@@ -60,11 +61,10 @@ case class PaimonScan(
     table match {
       case fileStoreTable: FileStoreTable =>
         val bucketSpec = fileStoreTable.bucketSpec()
-        // todo introduce bucket transform for different bucket function type
         if (
           bucketSpec.getBucketMode != BucketMode.HASH_FIXED ||
-          coreOptions.bucketFunctionProvider().isPresent || coreOptions
-            .bucketFunctionType() != BucketFunctionType.DEFAULT
+          (!coreOptions.bucketFunctionProvider().isPresent &&
+            coreOptions.bucketFunctionType() != BucketFunctionType.DEFAULT)
         ) {
           None
         } else if (!BucketFunction.supportsTable(fileStoreTable)) {
@@ -86,10 +86,12 @@ case class PaimonScan(
           extractBucketNumber() match {
             case Some(num) =>
               val bucketKey = bucketSpec.getBucketKeys.get(0)
-              if (requiredSchema.exists(f => conf.resolver(f.name, bucketKey))) {
-                Some(Expressions.bucket(num, quote(bucketKey)))
-              } else {
+              if (!requiredSchema.exists(f => conf.resolver(f.name, bucketKey))) {
                 None
+              } else if (coreOptions.bucketFunctionProvider().isPresent) {
+                CustomBucketTransform.create(fileStoreTable, num, bucketKey)
+              } else {
+                Some(Expressions.bucket(num, quote(bucketKey)))
               }
 
             case _ => None
@@ -103,7 +105,8 @@ case class PaimonScan(
   /** Extract the bucket number from the splits only if all splits have the same totalBuckets number. */
   private def extractBucketNumber(): Option[Int] = {
     val splits = inputSplits
-    if (splits.exists(!_.isInstanceOf[DataSplit])) {
+    // A fallback split may use a different branch's bucket mapping despite an equal bucket count.
+    if (splits.exists(s => !s.isInstanceOf[DataSplit] || s.isInstanceOf[FallbackSplit])) {
       None
     } else {
       val deduplicated =
@@ -132,7 +135,8 @@ case class PaimonScan(
   // Since Spark 3.4
   override def outputOrdering(): Array[SortOrder] = {
     if (
-      coreOptions.pkClusteringMergeOnRead() || !shouldDoBucketedScan ||
+      coreOptions.bucketFunctionProvider().isPresent || coreOptions.pkClusteringMergeOnRead() ||
+      !shouldDoBucketedScan ||
       inputPartitions.exists(!_.isInstanceOf[PaimonBucketedInputPartition])
     ) {
       return Array.empty

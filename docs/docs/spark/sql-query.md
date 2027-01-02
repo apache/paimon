@@ -124,6 +124,18 @@ Grouped mode requires Spark 3.3 or later and a supported fixed-bucket layout. If
 bucketing is disabled, or the scan cannot report a supported bucket layout, Paimon uses regular
 split packing. Grouping does not guarantee that every join can avoid a shuffle.
 
+For a custom `bucket-function.provider`, extend `StaticBucketFunctionFactory` to opt in.
+Implement `create(DataType keyType)` using only the single key's type. The provider identifier
+must fix all hash parameters across tables and releases. For example, use a new identifier for
+each hash seed. Providers that depend on table options should keep implementing
+`BucketFunctionFactory` directly. They use regular split packing because read options and table
+properties can change without rewriting existing files.
+
+Spark can avoid shuffling two inputs when the provider, key type and physical bucket count
+match. Spark 4 can also use the same bucket function to shuffle one input to match the other.
+Paimon reports no sort order for custom buckets. Fallback branch reads use regular split
+packing, as do Spark 3.3 custom bucket scans that expose partition keys for runtime filtering.
+
 **Migration:** Enabling Spark V2 bucketing alone, including its default of `true` in Spark 4.1,
 no longer opts Paimon into grouped scans. Workloads that depend on bucket distribution to avoid
 shuffles must also enable `scan.preserve-data-grouping`. The former Paimon adaptive rule that

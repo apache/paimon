@@ -16,3 +16,5 @@
 # under the License.
 
 org.apache.paimon.spark.ShiftedBucketFunctionFactory
+org.apache.paimon.spark.ShiftedBucketFunctionFactory$Fixed
+org.apache.paimon.spark.ShiftedBucketFunctionFactory$Reverse
