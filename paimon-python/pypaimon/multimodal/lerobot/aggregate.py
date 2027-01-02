@@ -67,6 +67,7 @@ _STATS = ("min", "max", "mean", "std", "count")
 _QUANTILES = {"q01", "q10", "q50", "q90", "q99"}
 _DATASET_ID_COLUMN = "dataset_id"
 _INITIAL_APPEND_PROPERTY = "pypaimon.lerobot.initial-append"
+_PUBLICATION_CHANGED = "Dataset publication changed. Check Dataset IDs before retrying."
 _READ_CONTROL_STATS_COLUMN = "__paimon_lerobot_read_control_stats"
 _READ_CONTROL_STATS_DESCRIPTION = "pypaimon.lerobot.read-control-stats"
 _EPISODE_VARIANT_GROUPS = ("meta", "data", "videos", "stats")
@@ -106,52 +107,32 @@ def _next_dataset_uuid(previous=None):
 
 
 def _recover_incomplete_append(connection, table_name):
-    """Restore component snapshots to the Dataset table's committed counts."""
-    from pypaimon.multimodal.lerobot.dataset import (
-        _read_arrow, _source_dataset_ranges,
-    )
+    """Only the first import into a precreated group needs an empty baseline."""
+    from pypaimon.multimodal.lerobot.dataset import _read_arrow
 
-    frames = _resolve_import_target(connection, table_name, append=True).raw_table
+    table, _ = _resolve_import_target(connection, table_name, append=True)
+    frames = table.raw_table
     identifiers = _companion_table_identifiers(frames)
     datasets = connection.catalog.get_table(identifiers["datasets"])
     episodes = connection.catalog.get_table(identifiers["episodes"])
-    source_rows = _read_arrow(datasets, ["id", "info"]).sort_by("id").to_pylist()
-    if not source_rows:
-        rollbacks = _initial_append_rollbacks(frames, episodes, datasets)
-        if not rollbacks:
-            return []
-        marker = rollbacks[0][1].latest_snapshot().properties[_INITIAL_APPEND_PROPERTY]
-        # Advance the Dataset UUID before rolling back components: a timed-out
-        # REST request may still publish against the previous empty snapshot.
-        fence = datasets.copy({"snapshot.ignore-empty-commit": "false"})
-        with closing(fence.new_batch_write_builder().new_commit()) as commit:
-            _commit_messages(commit, [], snapshot_properties={_INITIAL_APPEND_PROPERTY: marker})
-        source_rows = _read_arrow(datasets, ["id", "info"]).sort_by("id").to_pylist()
-        if not source_rows:
-            rollbacks = _initial_append_rollbacks(frames, episodes, datasets)
-            for _, table, snapshot_id in rollbacks:
-                table.rollback_to(snapshot_id)
-            return [name for name, _, _ in rollbacks]
-    ranges = _source_dataset_ranges(source_rows)
-    expected = {"frames": ranges[-1][4], "episodes": ranges[-1][2]}
-    restored = []
-    for name, table in (("frames", frames), ("episodes", episodes)):
-        latest = table.latest_snapshot()
-        if (latest.next_row_id if latest is not None else 0) == expected[name]:
-            continue
-        if latest is None or latest.next_row_id < expected[name]:
-            raise RuntimeError(
-                "LeRobot %s has fewer rows than Dataset metadata; rollback "
-                "cannot restore the group." % name)
-        previous = next((snapshot for snapshot in reversed(table.snapshot_manager().list_snapshots())
-                         if snapshot.next_row_id == expected[name]), None)
-        if previous is None:
-            raise RuntimeError(
-                "LeRobot %s has no retained snapshot with %d rows."
-                % (name, expected[name]))
-        table.rollback_to(previous.id)
-        restored.append(name)
-    return restored
+    if _read_arrow(datasets, ["id"]).num_rows:
+        return []
+    rollbacks = _initial_append_rollbacks(frames, episodes, datasets)
+    return _restore_initial_append(frames, episodes, datasets, rollbacks) if rollbacks else []
+
+
+def _restore_initial_append(frames, episodes, datasets, rollbacks):
+    # Advance the Dataset UUID before rolling back a timed-out first import.
+    marker = rollbacks[0][1].latest_snapshot().properties[_INITIAL_APPEND_PROPERTY]
+    fence = datasets.copy({"snapshot.ignore-empty-commit": "false"})
+    with closing(fence.new_batch_write_builder().new_commit()) as commit:
+        _commit_messages(commit, [], snapshot_properties={_INITIAL_APPEND_PROPERTY: marker})
+    if datasets.latest_snapshot().next_row_id:
+        return []
+    rollbacks = _initial_append_rollbacks(frames, episodes, datasets)
+    for _, table, snapshot_id in rollbacks:
+        table.rollback_to(snapshot_id)
+    return [name for name, _, _ in rollbacks]
 
 
 def _initial_append_rollbacks(frames, episodes, datasets):
@@ -198,7 +179,7 @@ def _recover_failed_append(connection, table_name):
         except Exception as recovery_error:
             raise RuntimeError(
                 "LeRobot append failed and automatic recovery failed: %s. "
-                "Call recover_lerobot_append after resolving the cause."
+                "Inspect the table group before retrying."
                 % recovery_error) from error
         raise
 
@@ -644,7 +625,7 @@ def _resolve_import_target(connection, table_name, append):
                 if Identifier.from_string(identifiers[name]) != Identifier.from_string(expected):
                     raise ValueError("LeRobot target %s has an invalid %s companion: expected %s, found %s."
                                      % (prefix, name, expected, identifiers[name]))
-        return table
+        return table, snapshot
     if _table_exists(connection.catalog, frames_name):
         raise ValueError("LeRobot target %s already exists; use a new target table." % frames_name)
 
@@ -653,7 +634,7 @@ def _resolve_import_target(connection, table_name, append):
         if _table_exists(connection.catalog, companion):
             raise ValueError(
                 "LeRobot target %s is incomplete. %s already exists without %s." % (prefix, companion, frames_name))
-    return None
+    return None, None
 
 
 def _open_import_dataset(stack, source, info, *, download_videos, episodes=None):
@@ -665,7 +646,7 @@ def _open_import_dataset(stack, source, info, *, download_videos, episodes=None)
     return dataset
 
 
-def _read_append_target(connection, table, options, tag_name):
+def _read_append_target(connection, table, options, tag_name, *, dry_run, dataset_snapshot):
     from pypaimon.multimodal.lerobot.dataset import _read_arrow, _source_dataset_ranges
 
     if options:
@@ -689,31 +670,53 @@ def _read_append_target(connection, table, options, tag_name):
                                  % (tag_name, component.identifier))
     if _DATASET_ID_COLUMN not in _target_schema(tables["episodes"]).names:
         raise ValueError("LeRobot append requires a source-local table group.")
-    dataset_snapshot = tables["datasets"].latest_snapshot()
+    # A timed-out publication may have completed during source preflight.
+    if tables["datasets"].latest_snapshot() != dataset_snapshot:
+        raise RuntimeError(_PUBLICATION_CHANGED)
     if dataset_snapshot is None or dataset_snapshot.next_row_id == 0:
         source_rows = []
     else:
-        source_rows = _read_arrow(tables["datasets"], [
+        source_rows = _read_arrow(tables["datasets"].copy_with_snapshot(dataset_snapshot), [
             "id", "info", "tasks", "subtasks", "stats",
         ]).sort_by("id").to_pylist()
     ranges = _source_dataset_ranges(source_rows) if source_rows else []
     expected_counts = {"frames": ranges[-1][4] if ranges else 0,
                        "episodes": ranges[-1][2] if ranges else 0,
                        "datasets": len(source_rows)}
+    unpublished = False
     for name, component in components.items():
         snapshot = component.latest_snapshot()
-        if (snapshot.next_row_id if snapshot is not None else 0) != expected_counts[name]:
-            instruction = "call recover_lerobot_append before appending."
-            if not source_rows:
+        actual = snapshot.next_row_id if snapshot is not None else 0
+        if source_rows and name != "datasets" and actual > expected_counts[name]:
+            unpublished = True
+            continue
+        if actual != expected_counts[name]:
+            if not source_rows and not dry_run:
                 try:
-                    recoverable = bool(_initial_append_rollbacks(frames, tables["episodes"], tables["datasets"]))
-                except RuntimeError:
-                    recoverable = False
-                if not recoverable:
-                    instruction = "no valid initial import boundary; inspect existing data manually."
-            raise ValueError(
-                "LeRobot group %s has incomplete %s data; %s" % (table.identifier, name, instruction))
-    return components, source_rows, ranges
+                    rollbacks = _initial_append_rollbacks(frames, tables["episodes"], tables["datasets"])
+                except RuntimeError as error:
+                    raise ValueError("LeRobot group %s has incomplete %s data; inspect existing data manually."
+                                     % (table.identifier, name)) from error
+                if rollbacks:
+                    if not _restore_initial_append(frames, tables["episodes"], tables["datasets"], rollbacks):
+                        raise RuntimeError("The first import committed during recovery. "
+                                           "Check Dataset IDs before retrying.")
+                    break
+            raise ValueError("LeRobot group %s has incomplete %s data; inspect existing data manually."
+                             % (table.identifier, name))
+    return components, source_rows, ranges, dataset_snapshot if unpublished else None
+
+
+def _fence_dataset_commit(datasets, previous):
+    if datasets.latest_snapshot() != previous:
+        raise RuntimeError(_PUBLICATION_CHANGED)
+    # Advance the REST snapshot UUID to reject a delayed publication from the previous writer.
+    target = datasets.copy({"snapshot.ignore-empty-commit": "false", "commit.max-retries": "0"})
+    with closing(target.new_batch_write_builder().new_commit()) as commit:
+        snapshot_id = _commit_messages(commit, [])
+    latest = target.latest_snapshot()
+    if snapshot_id != previous.id + 1 or latest.id != snapshot_id or latest.next_row_id != previous.next_row_id:
+        raise RuntimeError(_PUBLICATION_CHANGED)
 
 
 def _plan_append_changes(components, target_schema, metadata, plans, ranges, schema_evolution):
@@ -809,7 +812,8 @@ def _load_source_plan(source, ordinal, name, resources, *, open_source, extra_da
 def _import_sources(connection, table_name, sources, batch_size, options,
                     source_options, tag_name, parallelism=1,
                     dataset_name=None, extra_dataset_fields=None,
-                    schema_evolution=True, append=False, max_parallelism=None, *, dry_run=False):
+                    schema_evolution=True, append=False, max_parallelism=None, *, dry_run=False,
+                    expected_datasets_snapshot_uuid=None):
     from pypaimon.multimodal.lerobot.api import _create_target_table, _plan_target_table
 
     use_ray = parallelism != 1
@@ -819,7 +823,10 @@ def _import_sources(connection, table_name, sources, batch_size, options,
             _require_ray()
         sources = [_ray_source_uri(source) for source in sources]
     _validate_source_kerberos(sources, source_options, "LeRobot")
-    table = _resolve_import_target(connection, table_name, append)
+    table, dataset_snapshot = _resolve_import_target(connection, table_name, append)
+    if expected_datasets_snapshot_uuid is not None and (
+            dataset_snapshot is None or dataset_snapshot.uuid != expected_datasets_snapshot_uuid):
+        raise RuntimeError(_PUBLICATION_CHANGED)
     with ExitStack() as stack:
         resources = [stack.enter_context(ExitStack()) for _ in sources]
         open_source = partial(connection.catalog._source_file_io, source_options)
@@ -832,7 +839,8 @@ def _import_sources(connection, table_name, sources, batch_size, options,
             plans = list(map_sources(load, sources, range(len(sources)), names, resources))
         source_rows = ()
         if append:
-            components, source_rows, ranges = _read_append_target(connection, table, options, tag_name)
+            components, source_rows, ranges, fence = _read_append_target(
+                connection, table, options, tag_name, dry_run=dry_run, dataset_snapshot=dataset_snapshot)
         previous = source_rows[-1]["id"] if source_rows else None
         for plan in plans:
             previous = _next_dataset_uuid(previous)
@@ -879,6 +887,8 @@ def _import_sources(connection, table_name, sources, batch_size, options,
             table = _create_target_table(connection, frames_name, frames_schema)
             tables = _prepare_metadata_tables(connection, companions)
         else:
+            if fence is not None and connection.catalog.supports_version_management():
+                _fence_dataset_commit(components["datasets"], fence)
             for name, component_changes in changes.items():
                 if component_changes:
                     connection.catalog.alter_table(components[name].identifier, component_changes)
@@ -893,7 +903,8 @@ def _import_sources(connection, table_name, sources, batch_size, options,
                 plan["episode_offset"] += episode_offset
             metadata["datasets_table"] = pa.Table.from_pylist(
                 metadata["datasets_table"].to_pylist(), schema=_target_schema(tables["datasets"]))
-            stack.enter_context(_recover_failed_append(connection, table_name))
+            if not source_rows:
+                stack.enter_context(_recover_failed_append(connection, table_name))
         episode_schema = _target_schema(tables["episodes"])
         frames, episodes = table.raw_table, tables["episodes"]
         if not append:

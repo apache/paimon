@@ -370,33 +370,15 @@ its original column types. For example, reading a `BIGINT` as an `INT` keeps
 only the low 32 bits. Reopen the table to read the full values, or use the
 original snapshot or a Tag to read the data as it was before the append.
 
-Recovery rolls unfinished Frame and Episode commits back to the Dataset metadata
-boundary. For an empty group, only the recorded initial import can be rolled back.
-Recovery blocks delayed Dataset commits before rolling back a first import.
-If recovery fails, keep writes paused and rerun it after resolving the error.
-A Dataset commit can succeed even if its response is lost; recovery returning
-`[]` does not mean the import failed. Record Dataset IDs before appending and
-compare them after recovery, with group writes paused:
+For nonempty groups, PyPaimon reads only Dataset IDs published in `_datasets`.
+An interrupted append can leave unpublished rows in `_frames` and `_episodes`.
+These rows still occupy storage and appear in direct table scans.
+After a timeout, stop the previous writer and check a snapshot of `_datasets`.
+If the source was published, do not retry. Otherwise, pass the snapshot UUID
+as `expected_datasets_snapshot_uuid` when available. This detects changes
+between your check and the retry. REST catalogs also reject delayed publication
+requests by advancing the snapshot UUID when unpublished rows remain.
 
-```python
-def dataset_ids():
-    table = conn.catalog.get_table("default.robot_merged_datasets")
-    builder = table.new_read_builder().with_projection(["id"])
-    rows = builder.new_read().to_arrow(builder.new_scan().plan().splits())
-    return set(rows["id"].to_pylist())
-
-
-# Before the append.
-before = dataset_ids()
-
-# After an append error, reopen the Dataset table after recovery.
-conn.recover_lerobot_append("robot_merged")
-published_ids = dataset_ids() - before
-```
-
-Retry only if `published_ids` is empty. New IDs mean the sources were published;
-retrying would duplicate them. For a first import into an empty group, any Dataset
-row means publication succeeded. Keep writes paused until this check finishes.
 Nullable columns and widened physical types published before a failed append
 remain in the live schema and are reused on retry. Widening preserves existing
 feature comments, and a pre-append Tag still uses its historical schema.

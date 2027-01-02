@@ -50,7 +50,7 @@ from pypaimon.multimodal.lerobot.dataset import (
     _TEMPORAL_READER,
     _collate_lerobot_batch,
     _load_source_group,
-    _read_arrow,
+    _read_source_episodes,
     _target_schema,
 )
 from pypaimon.multimodal.lerobot.reader import _PaimonTableFrameReader
@@ -271,8 +271,8 @@ class PaimonMultiLeRobotDataset(MultiLeRobotDataset, _MultiDataset):
         self._datasets = []
         episodes_table = group[1]
         source_local = "dataset_id" in _target_schema(episodes_table).names
-        projection = _EPISODE_CONTROL_COLUMNS + (["dataset_id"] if source_local else [])
-        episode_data = _read_arrow(episodes_table, projection)
+        episode_data = _read_source_episodes(
+            episodes_table, _EPISODE_CONTROL_COLUMNS, self.repo_ids if source_local else None)
         ordering = [("dataset_id", "ascending")] if source_local else []
         episode_data = episode_data.sort_by(ordering + [("episode_index", "ascending")])
         if episode_data.num_rows != group[3][-1][2]:
