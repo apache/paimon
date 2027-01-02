@@ -2299,6 +2299,73 @@ public class PrimaryKeySimpleTableTest extends SimpleTableTestBase {
         commit.close();
     }
 
+    @ParameterizedTest
+    @EnumSource(
+            value = CoreOptions.ChangelogProducer.class,
+            names = {"NONE", "LOOKUP"})
+    public void testSequenceGroupDeleteThenInsertWithAggregation(
+            CoreOptions.ChangelogProducer changelogProducer) throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {
+                            DataTypes.INT(),
+                            DataTypes.INT(),
+                            DataTypes.INT(),
+                            DataTypes.INT(),
+                            DataTypes.INT(),
+                            DataTypes.INT()
+                        },
+                        new String[] {"pt", "a", "b", "seq1", "c", "seq2"});
+        FileStoreTable table =
+                createFileStoreTable(
+                        options -> {
+                            options.set(MERGE_ENGINE, PARTIAL_UPDATE);
+                            options.set("fields.seq1.sequence-group", "b");
+                            options.set("fields.b.aggregate-function", "sum");
+                            options.set("fields.seq2.sequence-group", "c");
+                            options.set(PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP, "seq1");
+                            options.set(CHANGELOG_PRODUCER, changelogProducer);
+                        },
+                        rowType);
+        StreamTableWrite write =
+                table.newWrite(commitUser).withIOManager(IOManager.create(tempDir.toString()));
+        StreamTableCommit commit = table.newCommit(commitUser);
+
+        // the other keys keep this file at the top level, out of the later compactions
+        for (int i = 1; i <= 1000; i++) {
+            write.write(GenericRow.of(1, i, 10, 1, 20, 1));
+        }
+        commit.commit(0, write.prepareCommit(true, 0));
+        write.write(GenericRow.ofKind(RowKind.DELETE, 1, 1, 10, 3, null, null));
+        commit.commit(1, write.prepareCommit(true, 1));
+        assertThat(readFirstKey(table, rowType)).isEmpty();
+
+        // neither the other group nor an older row restores the record
+        write.write(GenericRow.of(1, 1, null, null, 21, 2));
+        commit.commit(2, write.prepareCommit(true, 2));
+        assertThat(readFirstKey(table, rowType)).isEmpty();
+        write.write(GenericRow.of(1, 1, 11, 2, null, null));
+        commit.commit(3, write.prepareCommit(true, 3));
+        assertThat(readFirstKey(table, rowType)).isEmpty();
+
+        write.write(GenericRow.of(1, 1, 12, 4, null, null));
+        commit.commit(4, write.prepareCommit(true, 4));
+        assertThat(readFirstKey(table, rowType)).containsExactly("+I[1, 1, 12, 4, 21, 2]");
+
+        write.close();
+        commit.close();
+    }
+
+    private List<String> readFirstKey(FileStoreTable table, RowType rowType) throws Exception {
+        return getResult(
+                        table.newRead(),
+                        toSplits(table.newSnapshotReader().read().dataSplits()),
+                        row -> internalRowToString(row, rowType))
+                .stream()
+                .filter(row -> row.startsWith("+I[1, 1, "))
+                .collect(Collectors.toList());
+    }
+
     @Test
     public void testPartialUpdateRemoveRecordOnSequenceGroup() throws Exception {
         RowType rowType =

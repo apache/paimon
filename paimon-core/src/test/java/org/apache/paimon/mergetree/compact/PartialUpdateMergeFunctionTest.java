@@ -1536,6 +1536,70 @@ public class PartialUpdateMergeFunctionTest {
     }
 
     @Test
+    public void testSequenceGroupDeleteRestartsAggregates() {
+        Options options = new Options();
+        options.set("fields.f2,f3.sequence-group", "f1,f4");
+        options.set("fields.f1.aggregate-function", "sum");
+        options.set("fields.f4.aggregate-function", "first_value");
+        options.set("partial-update.remove-record-on-sequence-group", "f2");
+        MergeFunction<KeyValue> function =
+                PartialUpdateMergeFunction.factory(
+                                options,
+                                RowType.of(
+                                        DataTypes.INT(),
+                                        DataTypes.INT(),
+                                        DataTypes.INT(),
+                                        DataTypes.INT(),
+                                        DataTypes.INT()),
+                                ImmutableList.of("f0"))
+                        .create();
+        function.reset();
+        add(function, 1, 10, 1, 1, 7);
+        add(function, RowKind.DELETE, 1, 10, 2, 1, 7);
+        validate(function, 1, 10, 2, 1, 7);
+
+        // an older row neither restores the record nor counts after it is restored
+        add(function, 1, 5, 1, 9, 6);
+        assertThat(function.getResult().valueKind()).isEqualTo(RowKind.DELETE);
+
+        add(function, 1, 3, 2, 2, 8);
+        assertThat(function.getResult().valueKind()).isEqualTo(RowKind.INSERT);
+        validate(function, 1, 3, 2, 2, 8);
+        add(function, 1, 4, 3, 1, 9);
+        validate(function, 1, 7, 3, 1, 8);
+    }
+
+    @Test
+    public void testSequenceGroupDeleteRestartsAggregatesOfAllDeleteGroups() {
+        Options options = new Options();
+        options.set("fields.f2.sequence-group", "f1");
+        options.set("fields.f4.sequence-group", "f3");
+        options.set("fields.f1.aggregate-function", "sum");
+        options.set("fields.f3.aggregate-function", "sum");
+        options.set("partial-update.remove-record-on-sequence-group", "f2,f4");
+        MergeFunction<KeyValue> function =
+                PartialUpdateMergeFunction.factory(
+                                options,
+                                RowType.of(
+                                        DataTypes.INT(),
+                                        DataTypes.INT(),
+                                        DataTypes.INT(),
+                                        DataTypes.INT(),
+                                        DataTypes.INT()),
+                                ImmutableList.of("f0"))
+                        .create();
+        function.reset();
+        add(function, 1, 10, 1, 20, 1);
+        add(function, RowKind.DELETE, 1, 10, 2, 20, 1);
+
+        // one group restores the record, the other one follows
+        add(function, 1, null, null, 5, 2);
+        validate(function, 1, null, 2, 5, 2);
+        add(function, 1, 3, 3, null, null);
+        validate(function, 1, 3, 3, 5, 2);
+    }
+
+    @Test
     public void testSequenceGroupDeleteSurvivesMergeBoundaryAndReset() {
         MergeFunction<KeyValue> function = createSequenceGroupDeleteFunction();
         function.reset();

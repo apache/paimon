@@ -288,7 +288,8 @@ schema above, using `profile_version` allows an accepted profile delete to remov
 While merging a deleted row, subsequent retractions or updates to other groups do not cancel
 the whole-row deletion. An `INSERT` or `UPDATE_AFTER` for a configured deletion group can
 restore the row only when its group version passes the normal newer-or-equal comparison.
-An older update or a group with all-null ordering fields cannot restore the row.
+An older update or a group with all-null ordering fields cannot restore the row. Aggregated
+fields of all configured deletion groups start again from that record.
 
 `partial-update.remove-record-on-delete` cannot be combined with sequence groups. Neither
 whole-row removal option can be combined with `ignore-delete`.

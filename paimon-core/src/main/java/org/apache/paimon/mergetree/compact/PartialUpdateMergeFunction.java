@@ -135,6 +135,8 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     private final List<WrapperWithFieldIndex<FieldAggregator>> fieldAggregators;
     private final boolean removeRecordOnDelete;
     private final Map<Integer, FieldsComparator> deleteGroupComparators;
+    private final Map<WrapperWithFieldIndex<FieldAggregator>, FieldsComparator>
+            deleteGroupAggregators;
     private final boolean[] nullables;
     private final boolean[] isSequenceField;
 
@@ -168,8 +170,17 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
         this.fieldSequenceEnabled = fieldSequenceEnabled;
         this.removeRecordOnDelete = removeRecordOnDelete;
         this.deleteGroupComparators = new HashMap<>();
+        this.deleteGroupAggregators = new HashMap<>();
         for (int field : sequenceGroupPartialDelete) {
-            deleteGroupComparators.put(field, fieldSeqComparators.get(field));
+            FieldsComparator comparator = fieldSeqComparators.get(field);
+            deleteGroupComparators.put(field, comparator);
+            for (WrapperWithFieldIndex<FieldAggregator> aggregator : this.fieldAggregators) {
+                FieldsComparator other = fieldSeqComparators.get(aggregator.fieldIndex);
+                if (other != null
+                        && Arrays.equals(other.compareFields(), comparator.compareFields())) {
+                    deleteGroupAggregators.put(aggregator, comparator);
+                }
+            }
         }
         this.nullables = nullables;
         this.isSequenceField = new boolean[getters.length];
@@ -269,6 +280,9 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
     }
 
     private void updateWithSequenceGroup(KeyValue kv) {
+        if (currentDeleteRow) {
+            restartDeletedAggregates(kv);
+        }
 
         Iterator<WrapperWithFieldIndex<FieldsComparator>> comparatorIter =
                 fieldSeqComparators.iterator();
@@ -332,6 +346,29 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                 }
             }
         }
+    }
+
+    /**
+     * The record was removed by a sequence group, so an update which restores it starts new
+     * aggregates for these groups instead of accumulating onto the deleted values.
+     */
+    private void restartDeletedAggregates(KeyValue kv) {
+        if (deleteGroupComparators.values().stream().noneMatch(c -> acceptsUpdate(kv, c))) {
+            return;
+        }
+        deleteGroupAggregators.forEach(
+                (aggregator, comparator) -> {
+                    // a NOT NULL field can only be cleared if this record sets it again
+                    if (nullables[aggregator.fieldIndex] || acceptsUpdate(kv, comparator)) {
+                        row.setField(aggregator.fieldIndex, null);
+                        aggregator.getValue().reset();
+                    }
+                });
+    }
+
+    private boolean acceptsUpdate(KeyValue kv, FieldsComparator comparator) {
+        return !isEmptySequenceGroup(kv, comparator, new boolean[getters.length])
+                && comparator.compare(kv.value(), row) >= 0;
     }
 
     private boolean isEmptySequenceGroup(
