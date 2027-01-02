@@ -6,7 +6,7 @@ before opening an upstream PR, once GitHub Actions is enabled in the fork.
 Both push and PR runs select tests by changed paths. Updating a PR cancels its
 previous CI run; push and publishing runs are not cancelled in progress.
 
-The entry point calls `ci-java.yml`, `ci-python.yml`, `ci-docs.yml` and
+The entry point calls `ci-java.yml`, `apache/paimon-rust`'s `ci-python.yml`, `ci-docs.yml` and
 `ci-licensing.yml`. `publish-snapshot*.yml`, `release*.yml` and
 `maintenance-stale-pr.yml` have separate publishing or maintenance triggers.
 
@@ -35,7 +35,9 @@ oversized files do not block the full CI run.
 
 Java changes retain the artifact licensing check. Changes to `docs/**` build the
 website; other Markdown-only changes skip expensive jobs. Changes to
-`paimon-python/**` and Java/Python `JavaPy*` test fixtures run Python checks.
+Java/Python `JavaPy*` test fixtures run the PyPaimon checks in `apache/paimon-rust`.
+The reusable workflow tests this Java revision against the SDK and native wheel
+from the same Rust commit. It restores the SDK next to the Java fixtures.
 Root POM changes also run Python to validate its Java build. Mixed changes take
 the union of all required groups. Changes to CI routing or execution scripts
 validate every consumer, including Python and documentation.

@@ -59,7 +59,6 @@ class SelectionTest(unittest.TestCase):
         self.assertFalse(result['java'])
         self.assertFalse(result['python'])
         self.assertFalse(result['licensing'])
-        self.assertFalse(plan.select(['paimon-python/README.md'])['python'])
 
     def test_mixed_changes_take_union(self):
         self.assertEqual(self.suites(['docs/intro.md', 'paimon-spark/pom.xml',
@@ -67,7 +66,8 @@ class SelectionTest(unittest.TestCase):
                          {'core', *plan.SPARK, 'flink1-common',
                           'flink1-connectors', 'flink2', 'e2e-flink1',
                           'e2e-flink2', 'iceberg'})
-        result = plan.select(['paimon-python/setup.py', 'paimon-core/Change.java'])
+        result = plan.select(['paimon-core/src/test/java/org/apache/paimon/JavaPyE2ETest.java',
+                              'paimon-core/Change.java'])
         self.assertTrue(result['python'])
         self.assertTrue(result['java'])
 
@@ -96,8 +96,8 @@ class SelectionTest(unittest.TestCase):
                          {'e2e-flink1', 'e2e-flink2'})
         self.assertEqual(self.suites(['tools/compatibility/run-table-compatibility.sh']),
                          {'core'})
-        self.assertTrue(plan.select(['.github/workflows/ci-python.yml'])['python'])
-        self.assertFalse(plan.select(['.github/workflows/ci-python.yml'])['java'])
+        fixture = 'paimon-core/src/test/resources/compatibility/manifest-sidecar-v1'
+        self.assertTrue(plan.select([fixture])['python'])
         self.assertTrue(plan.select(['.github/workflows/ci-docs.yml'])['docs'])
         self.assertFalse(plan.select(['.github/workflows/release-java.yml'])['java'])
 
