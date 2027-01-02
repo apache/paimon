@@ -23,7 +23,6 @@ import org.apache.paimon.flink.metrics.FlinkMetricRegistry;
 import org.apache.paimon.flink.source.assigners.FIFOSplitAssigner;
 import org.apache.paimon.flink.source.assigners.PreAssignSplitAssigner;
 import org.apache.paimon.flink.source.assigners.SplitAssigner;
-import org.apache.paimon.globalindex.DataEvolutionBatchScan;
 import org.apache.paimon.table.ChainGroupReadTable;
 import org.apache.paimon.table.source.InnerTableScan;
 import org.apache.paimon.table.source.ReadBuilder;
@@ -169,8 +168,8 @@ public class StaticFileStoreSource extends FlinkSource {
         if (skipPreloadTargetSnapshot && scan instanceof ChainGroupReadTable.ChainTableBatchScan) {
             ((ChainGroupReadTable.ChainTableBatchScan) scan).skipPreloadTargetSnapshot();
         }
-        if (scan instanceof DataEvolutionBatchScan) {
-            ((DataEvolutionBatchScan) scan).withParallelism(context.currentParallelism());
+        if (scan instanceof InnerTableScan) {
+            ((InnerTableScan) scan).withParallelism(context.currentParallelism());
         }
         // register scan metrics
         if (context.metricGroup() != null) {

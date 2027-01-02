@@ -292,7 +292,7 @@ public class DataEvolutionBatchScan implements DataTableScan {
         return batchScan.topNPartitions(num, partitionFieldCount);
     }
 
-    /** Target reader parallelism for batch descriptor scans. */
+    @Override
     public DataEvolutionBatchScan withParallelism(int parallelism) {
         this.parallelism = parallelism;
         return this;
