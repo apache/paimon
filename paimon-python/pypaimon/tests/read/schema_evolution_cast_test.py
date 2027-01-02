@@ -31,7 +31,7 @@ import pytest
 from pypaimon.tests.table_utils import python_table
 from pypaimon import Schema
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.schema.data_types import AtomicType, DataField, MapType, PyarrowFieldParser, RowType
+from pypaimon.schema.data_types import AtomicType, DataField, MapType, PyarrowFieldParser, RowType, field_data_type
 from pypaimon.schema.schema_change import SchemaChange
 
 
@@ -255,7 +255,7 @@ def test_timestamp_declared_precision_reads_old_rest_files(rest_catalog, mode, p
     catalog.alter_table('default.t', [SchemaChange.update_column_type(
         'v', AtomicType('%s(%d)' % (type_name, precision)))], False)
     table = catalog.get_table('default.t')
-    target_type = PyarrowFieldParser.from_paimon_type(table.field_dict['v'].type)
+    target_type = PyarrowFieldParser.from_paimon_type(field_data_type(table.field_dict['v']))
     ticks_per_second = {'s': 1, 'ms': 1000, 'us': 1000000, 'ns': 1000000000}[target_type.unit]
     quantum = 10 ** (9 - precision)
     expected = [None if value is None else (value // quantum * quantum) // (1000000000 // ticks_per_second)

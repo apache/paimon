@@ -183,8 +183,7 @@ def test_assignment_uses_dedicated_constructor_and_precomputed_arrow_hashes(
     core.assign.return_value = pa.array([1, 0], type=pa.int32())
     batch = pa.record_batch([[2, 1], ['west', 'west']], names=['id', 'p'])
     hashes = pa.chunked_array([pa.array([42], type=pa.int32()), pa.array([-3], type=pa.int32())])
-    with patch('pypaimon.execution.native.table._native_table',
-               return_value=native_table), \
+    with patch.object(table, '_native', native_table, create=True), \
             patch.object(table, 'new_batch_write_builder', side_effect=AssertionError('Python write builder')), \
             patch('pypaimon.execution.python.write.dynamic_bucket.DynamicBucketAssigner.__init__',
                   side_effect=AssertionError('Python index restoration')):
@@ -215,8 +214,7 @@ def test_dynamic_errors_never_replay_python(tmp_path, sdk, operation, phase):
             sdk.DynamicBucketAssigner.side_effect = failure
     else:
         getattr(core, operation).side_effect = failure
-    with patch('pypaimon.execution.native.table._native_table',
-               return_value=native_table), \
+    with patch.object(table, '_native', native_table, create=True), \
             patch('pypaimon.execution.python.write.input_routing.PythonDynamicBucketAssignerRouter.__init__',
                   side_effect=AssertionError('Python replay')), \
             patch('pypaimon.execution.python.write.input_routing.PythonDynamicBucketAssigner.__init__',

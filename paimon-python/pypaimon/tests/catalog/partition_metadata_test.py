@@ -158,7 +158,7 @@ def _with_index_entries(table, entries):
         data = json.loads(stream.read())
     data['indexManifest'] = name
     table.file_io.overwrite_file_utf8(path, json.dumps(data))
-    return table._copy_with_snapshot(table.snapshot_manager().get_latest_snapshot())
+    return table.copy_with_snapshot(table.latest_snapshot(), full_scan=True)
 
 
 @pytest.mark.parametrize('typ,value,canonical,legacy', [

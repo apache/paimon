@@ -34,7 +34,7 @@ from pypaimon.table.table_factory import is_rust_table
 from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import DataEvolutionGlobalIndexScanner
-from pypaimon.schema.data_types import PyarrowFieldParser, VectorType
+from pypaimon.schema.data_types import PyarrowFieldParser, VectorType, field_data_type
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.execution.common.read import ReadBuilder
@@ -478,13 +478,15 @@ class JavaPyReadWriteTest(unittest.TestCase):
 
         # Verify data
         self.assertEqual(len(res), 7)
-        self.assertEqual(table.fields[4].type.type, "TIMESTAMP(6)")
-        self.assertEqual(table.fields[5].type.type, "TIMESTAMP(6) WITH LOCAL TIME ZONE")
-        self.assertEqual(table.fields[6].type.type, "TIME(0)")
-        self.assertEqual(table.fields[7].type.type, "BINARY(20)")
+        fields = table.fields
+        self.assertEqual(field_data_type(fields[4]).type, "TIMESTAMP(6)")
+        self.assertEqual(field_data_type(fields[5]).type, "TIMESTAMP(6) WITH LOCAL TIME ZONE")
+        self.assertEqual(field_data_type(fields[6]).type, "TIME(0)")
+        self.assertEqual(field_data_type(fields[7]).type, "BINARY(20)")
         from pypaimon.schema.data_types import RowType
-        self.assertIsInstance(table.fields[8].type, RowType)
-        metadata_fields = table.fields[8].type.fields
+        metadata = field_data_type(fields[8])
+        self.assertIsInstance(metadata, RowType)
+        metadata_fields = metadata.fields
         self.assertEqual(len(metadata_fields), 3)
         self.assertEqual(metadata_fields[0].name, 'source')
         self.assertEqual(metadata_fields[1].name, 'created_at')
@@ -1064,10 +1066,10 @@ class JavaPyReadWriteTest(unittest.TestCase):
 
     def test_read_vector_append_table(self):
         table = self.catalog.get_table('default.mixed_test_vector_append_tablej_avro')
-        embedding_field = next(field for field in table.fields if field.name == 'embedding')
-        self.assertIsInstance(embedding_field.type, VectorType)
-        self.assertEqual(embedding_field.type.length, 3)
-        self.assertEqual(embedding_field.type.element.type, 'FLOAT')
+        embedding_type = field_data_type(table.field_dict['embedding'])
+        self.assertIsInstance(embedding_type, VectorType)
+        self.assertEqual(embedding_type.length, 3)
+        self.assertEqual(embedding_type.element.type, 'FLOAT')
 
         read_builder = table.new_read_builder()
         table_scan = read_builder.new_scan()
@@ -1092,9 +1094,9 @@ class JavaPyReadWriteTest(unittest.TestCase):
         from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 
         table = self.catalog.get_table('default.vector_dedicated_test')
-        embedding_field = next(field for field in table.fields if field.name == 'embedding')
-        self.assertIsInstance(embedding_field.type, VectorType)
-        self.assertEqual(embedding_field.type.length, 3)
+        embedding_type = field_data_type(table.field_dict['embedding'])
+        self.assertIsInstance(embedding_type, VectorType)
+        self.assertEqual(embedding_type.length, 3)
 
         read_builder = table.new_read_builder()
         table_scan = read_builder.new_scan()
@@ -1197,12 +1199,13 @@ class JavaPyReadWriteTest(unittest.TestCase):
     def test_read_multi_vector_dedicated_file(self):
         """Read a table with multiple vector columns in a single .vector.vortex file written by Java."""
         table = self.catalog.get_table('default.multi_vector_dedicated_test')
-        embed1_field = next(f for f in table.fields if f.name == 'embed1')
-        embed2_field = next(f for f in table.fields if f.name == 'embed2')
-        self.assertIsInstance(embed1_field.type, VectorType)
-        self.assertIsInstance(embed2_field.type, VectorType)
-        self.assertEqual(embed1_field.type.length, 3)
-        self.assertEqual(embed2_field.type.length, 2)
+        fields = table.field_dict
+        embed1_type = field_data_type(fields['embed1'])
+        embed2_type = field_data_type(fields['embed2'])
+        self.assertIsInstance(embed1_type, VectorType)
+        self.assertIsInstance(embed2_type, VectorType)
+        self.assertEqual(embed1_type.length, 3)
+        self.assertEqual(embed2_type.length, 2)
 
         read_builder = table.new_read_builder()
         splits = read_builder.new_scan().plan().splits()

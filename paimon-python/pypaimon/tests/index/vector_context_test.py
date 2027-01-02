@@ -68,7 +68,7 @@ def test_native_vector_search_uses_the_bound_table(batch, declaration):
     core.execute.return_value = [selection(scores) for scores in expected] if batch else selection(expected[0])
     queries = [[1.0, 0.0], [0.0, 1.0]] if batch else [1.0, 0.0]
     with patch.object(loader, 'load', side_effect=AssertionError('Python catalog was reconstructed')), \
-            patch.object(native_vector_search, '_native_table', return_value=native_table) as resolve:
+            patch.object(table, '_native', native_table, create=True):
         if batch:
             builder._query_vectors = queries
             result = native_vector_search.batch_vector_query(builder).execute()
@@ -76,13 +76,12 @@ def test_native_vector_search_uses_the_bound_table(batch, declaration):
             builder._query_vector = queries
             result = native_vector_search.vector_query(builder).execute()
     assert result is not None
-    resolve.assert_called_once()
-    resolved_table = resolve.call_args[0][0]
+    factory = native_table.new_batch_vector_search_builder if batch else native_table.new_vector_search_builder
+    factory.assert_called_once_with()
     core.with_snapshot.assert_not_called()
     core.with_vector_column.assert_called_once_with('embedding')
     core.with_limit.assert_called_once_with(2)
-    assert resolved_table is table
-    assert resolved_table.options.to_map() == values
+    assert table.options.to_map() == values
     core.with_options.assert_called_once_with({'ivf-flat.metric': 'l2'})
     core.with_filter.assert_called_once_with(builder._filter)
     core.with_partition_filter.assert_called_once_with(builder._partition_filter)

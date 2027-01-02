@@ -18,7 +18,6 @@
 """Parallel Rust preparation preserves shard IDs, commit ownership and REST snapshots."""
 
 import json
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pyarrow as pa
@@ -29,7 +28,6 @@ from pypaimon.execution.python.common.external_path_provider import IndexPathPro
 from pypaimon.execution.python.rest.api_response import GetTableSnapshotResponse
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
-from pypaimon.execution.native.table import (_native_table)
 from pypaimon.catalog.metadata import TableSnapshot
 from pypaimon.tests.index import generic_index_build_test as generic
 from pypaimon.tests.index import sorted_index_build_test as indexes
@@ -136,13 +134,14 @@ def test_typed_build_parallelism_uses_existing_option_conversion(rest_catalog, k
     table = _table(catalog)
     # Observe the control passed over FFI while retaining the real Rust builder.
     captured = []
+    factory = type(table._native).new_global_index_build_builder
 
-    def native_table(source):
-        native = Mock(wraps=_native_table(source).new_global_index_build_builder())
+    def observe(handle):
+        native = Mock(wraps=factory(handle))
         captured.append(native)
-        return SimpleNamespace(new_global_index_build_builder=lambda: native)
+        return native
 
-    with patch('pypaimon.execution.native.write.native_index_build._native_table', side_effect=native_table):
+    with patch.object(type(table._native), 'new_global_index_build_builder', observe):
         messages = _build(table, kind, {PARALLELISM: value})
     assert captured[0].with_options.call_args[0][0].get(PARALLELISM) == expected
     assert len(indexes._message_files(messages)) == (5 if kind == 'full-text' else 4)

@@ -25,7 +25,6 @@ import pytest
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.rest.api_response import GetTableSnapshotResponse, ErrorResponse
-from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.catalog.metadata import TableSnapshot
 from pypaimon.execution.common.search_builders import FullTextSearchBuilderImpl
@@ -312,7 +311,7 @@ def test_no_full_text_definition_is_empty_in_every_mode(rest_catalog, mode):
 def test_scan_read_plan_pins_snapshot_and_accepts_reader_filters(rest_catalog):
     catalog, _ = rest_catalog
     table = _table(catalog)
-    native = (_native_table(table).new_full_text_search_builder()
+    native = (table._native.new_full_text_search_builder()
               .with_query('content', match_query('paimon')).with_limit(64))
     plan = native.new_full_text_scan().scan()
     before = table.snapshot_manager().get_latest_snapshot().id
@@ -322,7 +321,7 @@ def test_scan_read_plan_pins_snapshot_and_accepts_reader_filters(rest_catalog):
     assert set(reader.read_plan(plan).row_ids()) == {0, 1, 2, 4, 5, 6, 7}
     assert set(native.execute().row_ids()) == {0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11}
     predicate = table.new_read_builder().new_predicate_builder().equal('id', 0)
-    changed = (_native_table(table).new_full_text_search_builder()
+    changed = (table._native.new_full_text_search_builder()
                .with_query('content', match_query('paimon')).with_limit(64))
     changed.with_filter(predicate)
     filtered = changed.new_full_text_read().read_plan(plan)
@@ -414,7 +413,7 @@ def test_composite_scalar_indexes_are_excluded_from_search_pre_filters(rest_cata
     table = _table(catalog, {'scalar-index.search-mode': mode})
     # Python intentionally supports single-column builds. Seed a composite
     # definition through Rust to exercise Java-compatible search exclusion.
-    messages = (_native_table(table).new_global_index_build_builder()
+    messages = (table._native.new_global_index_build_builder()
                 .with_index_columns(['label', 'id']).with_index_type('btree').build())
     indexes._commit(table, messages)
     pb = table.new_read_builder().new_predicate_builder()
@@ -433,7 +432,7 @@ def test_schema_only_rename_retains_read_schema_for_unindexed_rows(rest_catalog,
     table = catalog.get_table('default.indexes')
     assert table.table_schema.id > snapshot.schema_id
     assert set(_compare(table, column='body')) == {0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11}
-    native = (_native_table(table).new_full_text_search_builder()
+    native = (table._native.new_full_text_search_builder()
               .with_query('body', match_query('paimon')).with_limit(64))
     plan = native.new_full_text_scan().scan()
     assert set(native.new_full_text_read().read_plan(plan).row_ids()) == {0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11}

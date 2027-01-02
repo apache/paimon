@@ -21,6 +21,7 @@ import pyarrow as pa
 import pytest
 
 import pypaimon.multimodal as pmm
+from pypaimon.schema.data_types import field_data_type
 from pypaimon.table.source.split import split_files
 from pypaimon.execution.common.row_id import message_snapshot
 from pypaimon.execution.python.common import table_options as py_options
@@ -187,6 +188,22 @@ def test_add_columns_schema_only_updates_the_existing_facade(frames):
     assert frames.scan().select(["caption"]).to_arrow()["caption"].to_pylist() == [None] * 5
     frames.merge_columns(pa.table({"id": [0], "caption": ["hello"]}), on="id")
     assert _rows(frames, ["id", "caption"])[0] == {"id": 0, "caption": "hello"}
+
+
+def test_add_columns_refreshes_branch_defaults_and_preserves_overrides(frames):
+    frames.catalog.create_tag(frames.identifier, "base", _snapshot(frames))
+    frames.catalog.create_branch(frames.identifier, "features", tag_name="base")
+    view = frames.copy({"read.batch-size": None}).copy({"branch": "features", "read.parallelism": "3"})
+    assert "read.batch-size" not in view.raw_table.options()
+    with patch.object(view, "catalog", wraps=view.catalog) as catalog:
+        view.add_columns(pa.schema([("caption", pa.string())]))
+        catalog.get_table.assert_not_called()
+
+    assert view.raw_table.current_branch() == "features"
+    assert "caption" in view.raw_table.field_names
+    assert "caption" not in frames.raw_table.field_names
+    assert view.raw_table.options()["read.parallelism"] == "3"
+    assert view.raw_table.options()["read.batch-size"] == "2"
 
 
 def test_add_columns_preserves_deleted_rows_and_crosses_file_groups(frames):
@@ -1057,7 +1074,8 @@ def test_row_id_updates_reject_recreated_branch_with_same_schema_id_and_differen
     current = connection.get_table(identifier)
     assert stale.raw_table.table_schema.id == current.raw_table.table_schema.id
     assert stale.raw_table.field_names == current.raw_table.field_names
-    assert [field.type for field in stale.raw_table.fields] == [field.type for field in current.raw_table.fields]
+    assert [field_data_type(field) for field in stale.raw_table.fields] == [
+        field_data_type(field) for field in current.raw_table.fields]
     assert stale.raw_table.field_dict["label"].id != current.raw_table.field_dict["label"].id
     snapshot, files = _snapshot(current), set(_files(current))
     with patch.object(type(frames.raw_table), "new_batch_write_builder",

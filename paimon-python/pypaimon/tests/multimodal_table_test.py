@@ -28,6 +28,7 @@ from unittest.mock import DEFAULT, patch
 import pyarrow as pa
 import pytest
 import pypaimon.multimodal as pmm
+from pypaimon.schema.data_types import field_data_type
 from pypaimon.table.source.split import split_files
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.catalog.catalog_utils import get_table_if_exists
@@ -1698,7 +1699,7 @@ class MultimodalTableTest(unittest.TestCase):
         )
 
         types_by_name = {
-            field.name: str(field.type) for field in table.raw_table.fields
+            field.name: str(field_data_type(field)) for field in table.raw_table.fields
         }
         self.assertEqual("BOOLEAN NOT NULL", types_by_name["flag"])
         self.assertEqual("TINYINT", types_by_name["tiny"])

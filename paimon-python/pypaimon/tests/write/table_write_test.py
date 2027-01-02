@@ -28,6 +28,7 @@ from contextlib import contextmanager
 from unittest.mock import Mock, patch
 
 from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner
+from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon import CatalogFactory, Schema
 from pypaimon.schema.arrow_schema import read_arrow_schema
@@ -996,7 +997,9 @@ class TableWriteTest(unittest.TestCase):
             'id': list(range(8)), 'dt': ['p'] * 8, 'value': ['old'] * 8,
         }, schema=self.postpone_pa_schema)
         self._commit_arrow(table, data, fixed_bucket=True)
-        writer = PostponeFixedBucketFileStoreWrite(table, 'test-user')
+        # Writer restore must see the complete layout regardless of the read window.
+        selected = table.copy({'scan.file-creation-time-millis': '4102444800000'})
+        writer = PostponeFixedBucketFileStoreWrite(selected, 'test-user')
         try:
             with patch.object(writer, '_load_seq_number_stats', wraps=writer._load_seq_number_stats) as restore:
                 for bucket in (3, 0):
@@ -1090,7 +1093,7 @@ class TableWriteTest(unittest.TestCase):
         }, schema=pa_schema)
 
         planner = PythonPostponeBucketPlanner(
-            table, known_num_buckets={})
+            python_table(table), known_num_buckets={})
         stats = planner.input_partition_stats(data)
         self.assertEqual((1000, 32000), stats[()])
         self.assertEqual(2, planner.plan(stats)[()])
@@ -1108,7 +1111,7 @@ class TableWriteTest(unittest.TestCase):
             'value': ['x', 'y'],
         }, schema=self.postpone_pa_schema)
         planner = PythonPostponeBucketPlanner(
-            table,
+            python_table(table),
             known_num_buckets={('known',): 2}
         )
 
@@ -1150,7 +1153,7 @@ class TableWriteTest(unittest.TestCase):
         }, schema=pa_schema)
 
         planner = PythonPostponeBucketPlanner(
-            table, known_num_buckets={})
+            python_table(table), known_num_buckets={})
         self.assertEqual((1, 176), planner.input_partition_stats(data)[()])
 
     def test_postpone_size_inference_supports_nested_vector(self):
@@ -1169,14 +1172,10 @@ class TableWriteTest(unittest.TestCase):
         }, schema=pa_schema)
 
         planner = PythonPostponeBucketPlanner(
-            table, known_num_buckets={})
+            python_table(table), known_num_buckets={})
         self.assertEqual((1, 80), planner.input_partition_stats(data)[()])
 
     def test_postpone_default_bucket_function_matches_java(self):
-        from pypaimon.execution.python.write.row_key_extractor import (
-            PostponeFixedBucketRowKeyExtractor,
-        )
-
         pa_schema = pa.schema([
             pa.field('key', pa.string(), nullable=False),
             pa.field('value', pa.string(), nullable=False),
@@ -1186,15 +1185,14 @@ class TableWriteTest(unittest.TestCase):
             pa_schema,
             primary_keys=['key'],
         )
-        extractor = PostponeFixedBucketRowKeyExtractor(
-            table, {(): 4})
+        router = table._write.create_input_router(table, bucket_plan(table, {(): 4}))
         data = pa.RecordBatch.from_pydict({
             'key': ['hello-java'],
             'value': ['v'],
         }, schema=pa_schema)
 
         # Java BinaryRow hash -201703277 maps to bucket 1 of 4.
-        self.assertEqual([1], extractor.extract_partition_bucket_batch(data)[1])
+        self.assertEqual([1], router.route(data).to_pylist())
 
     def test_postpone_bucket_key_hashes_match_java(self):
         from pypaimon.schema.data_types import (
@@ -2164,7 +2162,6 @@ class TableWriteTest(unittest.TestCase):
         pa_schema = pa.schema([('name', pa.string())])
         schema = Schema.from_pyarrow_schema(pa_schema, partition_keys=[])
         self.catalog.create_table('default.test_rolling_recursion', schema, True)
-        from pypaimon.tests.table_utils import python_table
         table = python_table(self.catalog.get_table('default.test_rolling_recursion'))
 
         row_value = 'x' * 100

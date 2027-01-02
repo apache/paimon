@@ -89,7 +89,7 @@ def _delete(table, row_ids):
 
 def _rows(table, snapshot=None):
     if snapshot is not None:
-        table = table._copy_with_snapshot(snapshot)
+        table = table.copy_with_snapshot(snapshot, full_scan=True)
     builder = table.new_read_builder()
     return builder.new_read().to_arrow(builder.new_scan().plan().splits()).sort_by('id').to_pylist()
 

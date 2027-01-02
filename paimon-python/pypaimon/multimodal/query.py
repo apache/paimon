@@ -27,7 +27,7 @@ from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.projection_parser import resolve_projection_columns
 from pypaimon.common.read_projection import project_columns, table_read_fields
 from pypaimon.common.where_parser import parse_where_clause
-from pypaimon.schema.data_types import is_array_blob_type, is_blob_type, is_map_blob_type
+from pypaimon.schema.data_types import blob_column_names
 from pypaimon.table.special_fields import SpecialFields
 
 
@@ -312,9 +312,9 @@ class ScanQuery:
             override_num_blocks=override_num_blocks,
             **read_args)
         setattr(ds, "_paimon_blob_file_io", read_table.file_io)
-        setattr(ds, "_paimon_blob_columns", self._readable_blob_columns())
+        blobs, map_blob_cols, array_blob_cols = blob_column_names(read_table.fields)
+        setattr(ds, "_paimon_blob_columns", blobs)
         setattr(ds, "_paimon_descriptor_columns", read_table.options.blob_descriptor_fields())
-        map_blob_cols, array_blob_cols = self._nested_blob_columns()
         setattr(ds, "_paimon_map_blob_columns", map_blob_cols)
         setattr(ds, "_paimon_array_blob_columns", array_blob_cols)
         return ds
@@ -353,7 +353,7 @@ class ScanQuery:
         plan = builder.new_scan().plan()
         descriptors = table._read.blob_as_descriptor
         if descriptors:
-            maps, arrays = self._nested_blob_columns()
+            _, maps, arrays = blob_column_names(table.fields)
             known = table.options.blob_descriptor_fields()
         else:
             # Native payload reads leave only video frames as descriptors.
@@ -398,18 +398,8 @@ class ScanQuery:
 
         return read_builder, scalar_indices, blob_indices
 
-    def _nested_blob_columns(self):
-        return (
-            [field.name for field in self._table.fields if is_map_blob_type(field.type)],
-            [field.name for field in self._table.fields if is_array_blob_type(field.type)],
-        )
-
     def _readable_blob_columns(self) -> List[str]:
-        return [
-            field.name for field in self._table.fields
-            if (is_blob_type(field.type) or is_map_blob_type(field.type)
-                or is_array_blob_type(field.type))
-        ]
+        return blob_column_names(self._table.fields)[0]
 
     def _resolve_blob_columns(self, columns) -> List[str]:
         all_blob = self._readable_blob_columns()

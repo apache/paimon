@@ -94,7 +94,7 @@ def _evolved(catalog, mode, view='snapshot'):
     _commit(latest, _write(latest, data))
     historical = latest.copy({'scan.snapshot-id': '1'})
     if view == 'empty':
-        historical = historical._copy_with_snapshot(None)
+        historical = historical.copy_with_snapshot(None, full_scan=True)
     options = {}
     return latest.copy(options), historical.copy(options)
 

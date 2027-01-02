@@ -103,7 +103,7 @@ from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.globalindex.index_types import VINDEX_IDENTIFIERS
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField
-from pypaimon.execution.native.write import builder as native_write, native_index_build
+from pypaimon.execution.native.write import builder as native_write
 
 runtime = ModuleType('pypaimon_rust')
 runtime.__path__ = []
@@ -135,7 +135,7 @@ def copy_table(values):
     return copied
 table.copy_without_time_travel = copy_table
 # An empty Native result is a successful build/drop, never a Python fallback.
-with patch.object(native_index_build, '_native_table', return_value=native_table):
+with patch.object(table, '_native', native_table, create=True):
     for kind in ('btree', 'bitmap', 'full-text') + VINDEX_IDENTIFIERS:
         for request in (GlobalIndexBuilder, GlobalIndexDropper):
             assert request(table, 'embedding', index_type=kind).build() == []

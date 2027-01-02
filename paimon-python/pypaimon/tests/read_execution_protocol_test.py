@@ -27,6 +27,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.schema.data_types import AtomicType, DataField, field_data_type
 from pypaimon.tests.split_utils import SCAN_PLANS
 from pypaimon.execution.native.read import table_read as native_read_api
 from pypaimon.execution.python.read.table_scan import PythonTableScan
@@ -37,13 +38,28 @@ pytestmark = pytest.mark.execution_defaults
 
 
 @pytest.mark.parametrize('native', [False, True])
+def test_read_distinguishes_default_and_explicit_projections(tmp_path, native):
+    table = _table(tmp_path, native)
+    builder = table.new_read_builder()
+    full = builder.new_read()
+    empty = builder.with_read_type([]).new_read()
+    explicit = builder.with_read_type(table.fields).new_read()
+    reset = builder.with_projection(None).new_read()
+    default = None if native else table.fields
+    assert full._read_options.read_type == reset._read_options.read_type == default
+    assert empty._read_options.read_type == []
+    assert explicit._read_options.read_type == table.fields
+    assert builder.read_type() == table.fields
+    assert full.to_arrow(builder.new_scan().plan()).column_names == ['id']
+
+
+@pytest.mark.parametrize('native', [False, True])
 def test_explicit_read_type_binds_renamed_field_by_id(tmp_path, native):
     from dataclasses import replace
-    from pypaimon.schema.data_types import AtomicType
 
     table = _table(tmp_path, native)
     source = table.fields[0]
-    renamed = replace(source, name='renamed')
+    renamed = DataField(source.id, 'renamed', field_data_type(source))
     builder = table.new_read_builder().with_read_type([renamed, source]).with_filter('id > 1')
     with pytest.raises(ValueError, match='Conflicting read types'):
         builder.with_read_type([source, replace(renamed, type=AtomicType('BIGINT'))])
@@ -59,11 +75,11 @@ def test_explicit_read_type_binds_renamed_field_by_id(tmp_path, native):
 @pytest.mark.parametrize('streaming', [False, True])
 @pytest.mark.parametrize('explicit_output', [False, True])
 def test_renamed_field_binds_before_output_projection(tmp_path, native, streaming, explicit_output):
-    from dataclasses import replace
     from pypaimon.common.read_projection import OutputProjection
 
     table = _table(tmp_path, native)
-    renamed = replace(table.fields[0], name='renamed')
+    source = table.fields[0]
+    renamed = type(source)(source.id, 'renamed', source.data_type() if native else source.type)
     builder = table.new_stream_read_builder() if streaming else table.new_read_builder()
     output = OutputProjection([('alias', ['renamed'])], named=True) if explicit_output else None
     builder.with_read_type([renamed], output)
@@ -100,12 +116,11 @@ def test_filter_captures_membership_before_worker_handoff(tmp_path, native, meth
 
 @pytest.mark.parametrize("native", [False, True])
 def test_explicit_projection_rejects_ambiguous_source_names(tmp_path, native):
-    from dataclasses import replace
     from pypaimon.common.read_projection import OutputProjection
 
     table = _table(tmp_path, native, extra_column=True)
     builder = table.new_read_builder()
-    left, right = (replace(field, name="same") for field in table.fields)
+    left, right = (DataField(field.id, "same", field_data_type(field)) for field in table.fields)
     projection = OutputProjection([("x", ["same"])], named=True)
     with pytest.raises(ValueError, match="Ambiguous.*same"):
         builder.with_read_type([left, right], projection)
@@ -188,7 +203,7 @@ def test_native_worker_captures_planning_inputs_without_the_builder(tmp_path):
             read.to_ray(plan, concurrency=2)
             to_ray.assert_called_once_with(read, plan, concurrency=2)
 
-    standalone = table._native_table().new_read_builder().new_read()
+    standalone = table._native.new_read_builder().new_read()
     for method in ('to_torch', 'to_ray'):
         assert method in dir(reader)
         assert method not in dir(standalone)

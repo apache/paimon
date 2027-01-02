@@ -396,7 +396,7 @@ def _check_widened_frame_indexes(table, changes):
         return
     from pypaimon.table.system.system_table_loader import load
 
-    _, view = table.snapshot_view(None)
+    view = table.copy_with_snapshot(table.latest_snapshot(), full_scan=True)
     builder = load("table_indexes", view).new_read_builder()
     builder.with_filter(builder.new_predicate_builder().is_in("index_type", [BTREE_IDENTIFIER, BITMAP_IDENTIFIER]))
     builder.with_projection(["index_type", "index_field_id", "index_field_name"])

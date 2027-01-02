@@ -54,7 +54,7 @@ def _table(catalog, name, bucket, engine='deduplicate', primary_key=True, extra=
         schema, primary_keys=['pt', 'id'] if primary_key else [],
         partition_keys=['pt'] if primary_key else [], options=options), False)
     table = catalog.get_table('default.' + name)
-    assert all(field.type.nullable for field in table.fields)
+    assert all(field.is_nullable() for field in table.fields)
     return table
 
 
@@ -116,7 +116,7 @@ def test_nullable_composite_keys_across_writer_restarts(rest_catalog, bucket, en
     assert _read(table) == expected
     assert _read(table, 'id') == [expected[0], expected[2]]
     assert _read(table, 'pt') == expected[:2]
-    assert _read(table._copy_with_snapshot(first)) == [(None, None, 10), (1, None, 100), (1, 0, 1)]
+    assert _read(table.copy_with_snapshot(first, full_scan=True)) == [(None, None, 10), (1, None, 100), (1, 0, 1)]
 
 
 @pytest.mark.parametrize('bucket', [3, -1], ids=['fixed', 'dynamic'])

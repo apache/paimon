@@ -75,7 +75,8 @@ def _write(table, rows):
 def _read(table, native, predicate=None, projection=None):
     from pypaimon.execution.native.rust_table import RustTable
     if native and type(table) is FileStoreTable:
-        table = RustTable(table.file_io, table.identifier, table.table_path, table.table_schema)
+        from pypaimon.tests.table_utils import rust_table
+        table = rust_table(table)
     elif not native and type(table) is RustTable:
         from pypaimon.tests.table_utils import python_table
         table = python_table(table)

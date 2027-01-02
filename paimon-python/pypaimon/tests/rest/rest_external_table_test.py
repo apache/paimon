@@ -33,7 +33,6 @@ from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
 from pypaimon.execution.python.rest.table_metadata import TableMetadata
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.options import Options
-from pypaimon.execution.native.table import _native_table
 from pypaimon.execution.python.schema_manager import SchemaManager
 from pypaimon.execution.python.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
 from pypaimon.execution.python.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
@@ -118,7 +117,7 @@ def test_external_snapshots_use_filesystem(external_table, existing_snapshot, by
         assert environment.supports_version_management
         assert environment.catalog_context() is catalog.context
         if isinstance(table, RustTable):
-            assert table._native_table().is_external()
+            assert table._native.is_external()
         else:
             assert json.loads(environment.rest_table_response)['isExternal'] is True
         assert table.file_io.properties.to_map()['opaque.file-io.option'] == 'preserved'
@@ -178,12 +177,12 @@ def test_external_writer_reuses_pickled_table(external_table):
     catalog, filesystem, server = external_table
     catalog = CatalogFactory.create({**catalog.context.options.to_map(), 'native.enabled': True})
     table = catalog.get_table('default.external')
-    handle = _native_table(table)
+    handle = table._native
     assert handle.uuid() == table.uuid()
-    assert _native_table(table) is handle
+    assert table._native is handle
     with patch.object(server, '_table_handle', wraps=server._table_handle) as lookup:
         worker = pickle.loads(pickle.dumps(table))
-        restored = _native_table(worker)
+        restored = worker._native
         assert restored is worker._native
         assert restored.uuid() == handle.uuid()
         assert restored.identifier_parts() == ('default', 'external')

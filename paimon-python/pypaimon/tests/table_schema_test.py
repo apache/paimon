@@ -169,7 +169,7 @@ class SchemaPrimaryKeyNullabilityTest(unittest.TestCase):
                 writer.close()
                 commit.close()
 
-            self.assertEqual([field.type.nullable for field in table.fields], [False, True])
+            self.assertEqual([field.is_nullable() for field in table.fields], [False, True])
             self.assertTrue(bigint.nullable)
             reader = table.new_read_builder()
             rows = reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pylist()

@@ -16,7 +16,7 @@
 # under the License.
 
 from typing import Any, List
-from pypaimon.schema.data_types import DataField
+from pypaimon.schema.data_types import DataField, field_data_type
 from pypaimon.table.row.internal_row import InternalRow
 from pypaimon.table.row.row_kind import RowKind
 
@@ -49,7 +49,7 @@ class BinaryRow(InternalRow):
         return GenericRowDeserializer.parse_field_value(self.actual_data, 0,
                                                         GenericRowDeserializer.calculate_bit_set_width_in_bytes(
                                                             self.arity),
-                                                        index, self.fields[index].type)
+                                                        index, field_data_type(self.fields[index]))
 
     def get_blob(self, pos: int):
         from pypaimon.table.row.blob import Blob

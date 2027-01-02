@@ -116,7 +116,7 @@ class FileStoreTableTest(unittest.TestCase):
                 CoreOptions.SCAN_SNAPSHOT_ID.key(): "1",
             })
 
-        self.assertEqual(current_schema.fields, copied_table.table_schema.fields)
+        self.assertEqual(self.table.fields, copied_table.fields)
         self.assertEqual(current_schema.id, copied_table.table_schema.id)
         self.assertEqual(
             "1",
@@ -128,14 +128,14 @@ class FileStoreTableTest(unittest.TestCase):
         for selector in ('incremental-between', 'incremental-between-timestamp'):
             with self.subTest(selector=selector):
                 selected = self.table.copy({selector: '1,2'})
-                pinned = selected._copy_with_snapshot(None)
+                pinned = selected.copy_with_snapshot(None, full_scan=True)
                 self.assertTrue(pinned.is_snapshot_pinned())
                 self.assertIsNone(pinned.resolve_snapshot())
                 self.assertEqual([], pinned.new_read_builder().new_scan().plan().splits())
                 self.assertIn(selector, selected.table_schema.options)
 
     def test_incremental_selector_copy_invalidates_pinned_snapshot(self):
-        pinned = self.table._copy_with_snapshot(None)
+        pinned = self.table.copy_with_snapshot(None, full_scan=True)
         for selector in ('incremental-between', 'incremental-between-timestamp', 'incremental-to-auto-tag'):
             for copy in (pinned.copy, pinned.copy_without_time_travel):
                 with self.subTest(selector=selector, copy=copy.__name__):

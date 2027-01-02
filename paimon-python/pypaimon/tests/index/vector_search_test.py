@@ -26,7 +26,6 @@ import pytest
 
 from pypaimon.tests.table_utils import python_table
 from pypaimon import Schema
-from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.tests import primary_key_global_index_golden_test
 
@@ -155,7 +154,7 @@ def test_empty_search_keeps_batch_arity(vector_table, rest_catalog, empty):
 
 
 def test_scan_plan_is_reusable_and_snapshot_pinned(vector_table):
-    table = _native_table(vector_table)
+    table = vector_table._native
     builder = table.new_vector_search_builder().with_vector_column('embedding')
     scan = builder.new_vector_search_scan()
     plan = scan.scan()
@@ -243,7 +242,6 @@ def test_java_pk_index_results_are_physical_selections(pk_vector_table, filtered
 
 @pytest.mark.parametrize('batch', [False, True])
 def test_search_failure_is_propagated_without_retry(vector_table, batch):
-    from pypaimon.execution.native.read import native_vector_search
     from pypaimon.execution.python.read.search.vector_search_read import (
         DataEvolutionVectorRead,
         BatchVectorSearchReadImpl,
@@ -252,7 +250,8 @@ def test_search_failure_is_propagated_without_retry(vector_table, batch):
     builder = (table.new_batch_vector_search_builder().with_vector_column('embedding')
                .with_query_vectors([[1, 0], [0, 1]]).with_limit(3)) if batch else _single(table)
     method = 'execute_batch_local' if batch else 'execute_local'
-    with patch.object(native_vector_search, '_native_table', side_effect=RuntimeError('unavailable')), \
+    factory = 'new_batch_vector_search_builder' if batch else 'new_vector_search_builder'
+    with patch.object(type(table._native), factory, side_effect=RuntimeError('unavailable')), \
             patch.object(DataEvolutionVectorRead, 'read_plan', side_effect=AssertionError('Python search retried')), \
             patch.object(BatchVectorSearchReadImpl, 'read_batch_plan',
                          side_effect=AssertionError('Python batch search retried')):
@@ -263,8 +262,8 @@ def test_search_failure_is_propagated_without_retry(vector_table, batch):
 @pytest.mark.python_only
 def test_explicit_disable_uses_python(vector_table):
     table = vector_table
-    from pypaimon.execution.native.read import native_vector_search
-    with patch.object(native_vector_search, '_native_table', side_effect=AssertionError('Native search ran')):
+    with patch('pypaimon.execution.native.read.native_vector_search._native_vector_builder',
+               side_effect=AssertionError('Native search ran')):
         assert len(_single(table).execute_local().results()) == 3
 
 
@@ -304,9 +303,8 @@ def test_indexed_search_and_raw_tail_match_python(vector_table, mode, filtered):
 
 def test_fork_safety_error_does_not_fall_back(vector_table):
     from pypaimon_rust import ForkSafetyError
-    from pypaimon.execution.native.read import native_vector_search
     table = vector_table
-    with patch.object(native_vector_search, '_native_table', side_effect=ForkSafetyError('unsafe fork')):
+    with patch('pypaimon_rust.Table.new_vector_search_builder', side_effect=ForkSafetyError('unsafe fork')):
         with pytest.raises(ForkSafetyError, match='unsafe fork'):
             _single(table).execute_local()
 
@@ -323,7 +321,7 @@ def test_mixed_index_metrics_are_rejected(vector_table, filtered, mode):
     for native in (False, True):
         table = vector_table.copy({'vector-index.search-mode': mode})
         if native:
-            direct = (_native_table(table).new_vector_search_builder().with_vector_column('embedding')
+            direct = (table._native.new_vector_search_builder().with_vector_column('embedding')
                       .with_query_vector([1, 0]).with_limit(3))
             if filtered:
                 direct.with_filter(predicate)
@@ -404,7 +402,7 @@ def test_range_filter_without_a_scalar_index(vector_table, mode, probes):
     assert all(len(scores) == 3 for scores in expected)
     if probes == 1:
         expected = [{}, {}]
-    direct_table = _native_table(native)
+    direct_table = native._native
     direct = configure(direct_table.new_batch_vector_search_builder().with_vector_column('embedding')
                        .with_query_vectors(queries).with_limit(3), direct=True).execute()
     for result, scores in zip(direct, expected):
@@ -467,7 +465,7 @@ def test_scalar_candidates_obey_refinement_switch(rest_catalog, mode, refine, un
     expected = [_scores(configure(_single(classic, query, 1)).execute_local()) for query in queries]
     count = 1 if refine or (unindexed_tail and mode != 'fast') else 0
     assert [len(scores) for scores in expected] == [count, count]
-    direct_table = _native_table(native)
+    direct_table = native._native
     for query, scores in zip(queries, expected):
         result = configure(direct_table.new_vector_search_builder().with_vector_column('embedding')
                            .with_query_vector(vector=query).with_limit(1), direct=True).execute()
@@ -504,7 +502,7 @@ def test_partition_filter_does_not_make_exact_scalar_index_inexact(vector_table,
 
     expected = _scores(configure(_single(classic)).execute_local())
     assert len(expected) == 1
-    direct = configure(_native_table(native).new_vector_search_builder().with_vector_column('embedding')
+    direct = configure(native._native.new_vector_search_builder().with_vector_column('embedding')
                        .with_query_vector(vector=[1, 0]).with_limit(3), direct=True).execute()
     _assert_scores(direct.row_ids(), expected)
     with patch.object(DataEvolutionVectorRead, 'read_plan', side_effect=AssertionError('Python search ran')), \
@@ -560,7 +558,7 @@ def test_unsupported_conjunct_on_same_indexed_field_is_not_exact(rest_catalog, m
     # FM can evaluate isNull but declines startsWith on the SAME field.
     # Its contributing field ID must not mark this conjunction exact.
     impossible = predicates.and_predicates([is_null, predicates.startswith('name', 'a')])
-    direct_table = _native_table(native)
+    direct_table = native._native
     for predicate, count in [(is_null, 1), (impossible, 0)]:
         direct = (direct_table.new_vector_search_builder().with_vector_column('embedding')
                   .with_query_vector(vector=[1, 0]).with_limit(2)
@@ -634,7 +632,7 @@ def test_scalar_unindexed_ranges_follow_both_search_modes(
     # FULL/DETAIL retain their own uncovered ranges independently of scalar FAST.
     count = int(scalar_mode != 'fast' if vector_covers_tail else vector_mode != 'fast')
     assert [len(scores) for scores in expected] == [count, count]
-    direct_table = _native_table(native)
+    direct_table = native._native
     for query, scores in zip(queries, expected):
         result = configure(direct_table.new_vector_search_builder().with_vector_column('embedding')
                            .with_query_vector(vector=query).with_limit(10), direct=True).execute()
@@ -707,7 +705,7 @@ def test_raw_scalar_prefilter_keeps_uncovered_rows_with_overlapping_scalar_file(
     queries = [[0, 0], [1, 0]]
     expected = [_scores(configure(_single(classic, query, 10)).execute_local()) for query in queries]
     assert [len(scores) for scores in expected] == [2, 2]
-    direct_table = _native_table(native)
+    direct_table = native._native
     direct = configure(direct_table.new_batch_vector_search_builder().with_vector_column('embedding')
                        .with_query_vectors(queries).with_limit(10), direct=True).execute()
     for result, scores in zip(direct, expected):

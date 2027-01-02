@@ -75,7 +75,7 @@ def test_catalog_snapshot_failure_never_reads_disk(rest_source, code):
         # Test the binding directly too: a native error must not become a stale
         # filesystem plan before TableScan gets a chance to fall back.
         with pytest.raises(Exception, match='snapshot unavailable|does not exist|permission'):
-            table._native_table().new_read_builder().new_scan().plan()
+            table._native.new_read_builder().new_scan().plan()
         with pytest.raises(Exception):
             table.new_read_builder().new_scan().plan()
 
@@ -105,7 +105,7 @@ def test_dynamic_branch_uses_native_catalog(rest_source, rest_catalog, from_tag)
     catalog.create_branch(table.identifier, 'dev', tag_name='first' if from_tag else None)
     branch = table.copy({'branch': 'dev'})
     with patch.object(server, '_table_snapshot_handle', wraps=server._table_snapshot_handle) as load:
-        plan = branch._native_table().new_read_builder().new_scan().plan()
+        plan = branch._native.new_read_builder().new_scan().plan()
         load.assert_called()
         assert all(call.args[2] == 'dev' for call in load.call_args_list)
     assert plan_snapshot_id(plan) == (1 if from_tag else None)
@@ -117,7 +117,7 @@ def test_dynamic_branch_uses_native_catalog(rest_source, rest_catalog, from_tag)
 
 def test_resolved_rest_table_keeps_refreshable_file_io(rest_source, rest_catalog):
     from pypaimon.execution.python.rest.api_response import GetTableTokenResponse
-    from pypaimon.execution.native.table import (_resolved_schema_json)
+    from pypaimon.execution.native.catalog.rust_catalog import schema_json
     from pypaimon_rust.datafusion import PaimonCatalog
     table, server, _ = rest_source
     catalog, _ = rest_catalog
@@ -126,7 +126,7 @@ def test_resolved_rest_table_keeps_refreshable_file_io(rest_source, rest_catalog
     expired = server._mock_response(GetTableTokenResponse(token={}, expires_at_millis=0), 200)
     with patch.object(server, '_table_token_handle', return_value=expired):
         rt = PaimonCatalog(options).get_table('default.t')
-        resolved = rt.copy_with_resolved_schema(_resolved_schema_json(table))
+        resolved = rt.copy_with_resolved_schema(schema_json(table.table_schema))
     assert resolved.latest_snapshot().id == 2
     denied = server._mock_response(ErrorResponse('TABLE', 't', 'token denied', 403), 403)
     with patch.object(server, '_table_token_handle', return_value=denied) as refresh:
@@ -321,9 +321,9 @@ def test_repeated_plans_reuse_remote_file_sizes(rest_source, rest_catalog, tmp_p
         table = CatalogFactory.create(options).get_table(table.identifier)
         with patch.object(catalog_server, '_table_snapshot_handle',
                           return_value=catalog_server._mock_response(reply, 200)):
-            first = table._native_table().new_read_builder().new_scan().plan()
+            first = table._native.new_read_builder().new_scan().plan()
             initial = requests.copy()
-            second = table.copy({'read.batch-size': '1'})._native_table().new_read_builder().new_scan().plan()
+            second = table.copy({'read.batch-size': '1'})._native.new_read_builder().new_scan().plan()
         manifest_lists = ['/bucket/t/manifest/' + name
                           for name in (snapshot.base_manifest_list, snapshot.delta_manifest_list)]
         assert all(initial['GET', path] > 0 for path in manifest_lists), initial

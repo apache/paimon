@@ -520,8 +520,6 @@ def distributed_read_by_row_id(
     # Typed empty block so all output blocks share one schema.
     empty_out = _read_output_schema(table, read_cols).empty_table()
 
-    # The caller pinned the resolved snapshot, including any retained tag metadata.
-    table = table.pin_read_view()
     planner = capture_row_id_plan(table)
     group_count = len(planner)
     if not group_count:

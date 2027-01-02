@@ -235,7 +235,8 @@ def _rewrite_group(
     from pypaimon.ray.datasource import RayDatasource
     from pypaimon.ray.split_provider import PreResolvedSplitProvider
 
-    read_type = [SpecialFields.ROW_ID] + [table.field_dict[name] for name in group.columns]
+    fields = table.field_dict
+    read_type = [SpecialFields.ROW_ID] + [fields[name] for name in group.columns]
     provider = PreResolvedSplitProvider(table, group.staged, read_type)
     splits = provider.read_input()
     if is_native_plan(splits):

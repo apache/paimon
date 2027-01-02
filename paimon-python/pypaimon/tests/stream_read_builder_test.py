@@ -179,8 +179,8 @@ class TestStreamFactory:
         from pypaimon.execution.native import read as native_builder
         mock_scan_table._read = native_builder
         builder = native_builder.NativeStreamReadBuilder(mock_scan_table)
-        with patch.object(mock_scan_table, '_native_table', create=True,
-                          side_effect=ImportError('optional native runtime unavailable')):
+        with patch.object(mock_scan_table, '_native', create=True) as native:
+            native.new_read_builder.side_effect = ImportError('optional native runtime unavailable')
             with pytest.raises(ImportError, match='optional native runtime unavailable'):
                 builder.new_streaming_scan()
 
@@ -190,8 +190,8 @@ class TestStreamFactory:
         mock_scan_table._read = native_builder
         native = MagicMock()
         native.plan.side_effect = failure
-        with patch.object(mock_scan_table, '_native_table', create=True) as native_table:
-            configured = native_table.return_value.new_read_builder.return_value.with_read_type.return_value
+        with patch.object(mock_scan_table, '_native', create=True) as native_table:
+            configured = native_table.new_read_builder.return_value.with_read_type.return_value
             configured.new_stream_scan.return_value = native
             bucket_filter = MagicMock(return_value=True)
             scan = (native_builder.NativeStreamReadBuilder(mock_scan_table)
@@ -200,7 +200,7 @@ class TestStreamFactory:
                     .with_consumer_id("reader")
                     .new_streaming_scan())
             assert scan is native
-            native_table.return_value.new_read_builder.return_value.with_read_type.assert_called_once_with(None)
+            native_table.new_read_builder.return_value.with_read_type.assert_called_once_with(None)
             configured.new_stream_scan.assert_called_once_with()
             assert scan.poll_interval == 0.25
             native.with_bucket_filter.assert_called_once_with(bucket_filter)

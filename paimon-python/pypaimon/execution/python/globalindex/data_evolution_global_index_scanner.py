@@ -39,7 +39,7 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.globalindex.data_evolution_global_index_coverage import DataEvolutionGlobalIndexCoverage
 from pypaimon.common.predicate_utils import predicate_field_names
-from pypaimon.schema.data_types import AtomicType, DataField
+from pypaimon.schema.data_types import AtomicType, DataField, field_data_type
 from pypaimon.utils.range import Range
 
 
@@ -246,10 +246,10 @@ class DataEvolutionGlobalIndexScanner:
                 or lower.field_path or upper.field_path
                 or len(lower.literals or ()) != 1 or len(upper.literals or ()) != 1):
             return predicate
-        field = next((f for f in self._fields if f.name == lower.field), None)
-        if field is None or not isinstance(field.type, AtomicType):
+        data_type = next((field_data_type(f) for f in self._fields if f.name == lower.field), None)
+        if not isinstance(data_type, AtomicType):
             return predicate
-        bits = {'TINYINT': 8, 'SMALLINT': 16, 'INT': 32, 'BIGINT': 64}.get(field.type.type)
+        bits = {'TINYINT': 8, 'SMALLINT': 16, 'INT': 32, 'BIGINT': 64}.get(data_type.type)
         lo, hi = lower.literals[0], upper.literals[0]
         if bits is None or type(lo) is not int or type(hi) is not int:
             return predicate
@@ -604,7 +604,7 @@ def _create_inner_readers(
     if index_type == 'btree':
         from pypaimon.execution.python.globalindex.btree.lazy_filtered_btree_reader import LazyFilteredBTreeReader
         from pypaimon.execution.python.globalindex.key_serializer import create_serializer
-        key_serializer = create_serializer(field.type)
+        key_serializer = create_serializer(field_data_type(field))
         return [LazyFilteredBTreeReader(
             key_serializer=key_serializer,
             file_io=file_io,
@@ -618,7 +618,7 @@ def _create_inner_readers(
     if index_type == 'bitmap':
         from pypaimon.execution.python.globalindex.bitmap.lazy_filtered_bitmap_reader import LazyFilteredBitmapReader
         from pypaimon.execution.python.globalindex.key_serializer import create_serializer
-        key_serializer = create_serializer(field.type)
+        key_serializer = create_serializer(field_data_type(field))
         return [LazyFilteredBitmapReader(
             key_serializer=key_serializer,
             file_io=file_io,

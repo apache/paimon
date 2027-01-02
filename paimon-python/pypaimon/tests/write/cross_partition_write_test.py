@@ -125,7 +125,7 @@ def test_cross_partition_historical_writer_restores_latest_locations(
     if engine == 'aggregation':
         options['fields.v.aggregate-function'] = 'sum'
     table = _table(tmp_path, options, rest_client)
-    empty = table._copy_with_snapshot(None)
+    empty = table.copy_with_snapshot(None, full_scan=True)
 
     def append(view, data):
         builder = view.new_batch_write_builder()
@@ -140,7 +140,7 @@ def test_cross_partition_historical_writer_restores_latest_locations(
             commit.close()
 
     append(table, [('x', 'a', 1, 10)])
-    historical = table._copy_with_snapshot(table.snapshot_manager().get_latest_snapshot())
+    historical = table.pin_read_view()
     append(table, [('x', 'b', 2, 20)])
     view = empty if captured_empty else historical
     # The second key is absent from the selected read view but already has a

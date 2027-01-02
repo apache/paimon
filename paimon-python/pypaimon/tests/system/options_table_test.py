@@ -61,7 +61,7 @@ class OptionsTableTest(unittest.TestCase):
         row_type = table.row_type()
         self.assertEqual(["key", "value"], [f.name for f in row_type.fields])
         for field in row_type.fields:
-            self.assertFalse(field.type.nullable,
+            self.assertFalse(field.is_nullable(),
                              "{} should be NOT NULL".format(field.name))
         self.assertEqual(["key"], table.primary_keys())
 

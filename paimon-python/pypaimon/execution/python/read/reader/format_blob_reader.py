@@ -37,6 +37,7 @@ from pypaimon.schema.data_types import (
     PyarrowFieldParser,
     AtomicType,
     MapType,
+    field_data_type,
     is_array_blob_type,
     is_map_blob_type,
 )
@@ -104,15 +105,11 @@ class FormatBlobReader(RecordBatchReader):
             full_fields_map = {field.name: field for field in full_fields}
             projected_data_fields = [full_fields_map[name] for name in read_fields]
             self._data_field = projected_data_fields[0]
-            if isinstance(self._data_field.type, MapType) and not is_map_blob_type(
-                self._data_field.type
-            ):
-                raise ValueError(
-                    "Map-Blob value type must be BLOB, but is "
-                    f"{self._data_field.type.value}."
-                )
-            self._is_array_blob = is_array_blob_type(self._data_field.type)
-            self._is_map_blob = is_map_blob_type(self._data_field.type)
+            data_type = field_data_type(self._data_field)
+            self._is_array_blob = is_array_blob_type(data_type)
+            self._is_map_blob = is_map_blob_type(data_type)
+            if isinstance(data_type, MapType) and not self._is_map_blob:
+                raise ValueError(f"Map-Blob value type must be BLOB, but is {data_type.value}.")
             self._schema = PyarrowFieldParser.from_paimon_schema(projected_data_fields)
 
             # Drop the shared stream: descriptor/concurrent reads yield BlobRefs
@@ -463,22 +460,14 @@ class BlobRecordIterator:
         self.file_io = file_io
         self.file_path = file_path
         self.input_stream = input_stream
-        if isinstance(field, DataField):
-            self.field = field
-        else:
-            self.field = DataField(0, field, AtomicType("BLOB"))
+        self.field = DataField(0, field, AtomicType("BLOB")) if isinstance(field, str) else field
         self.field_name = self.field.name
-        if isinstance(self.field.type, MapType) and not is_map_blob_type(self.field.type):
-            raise ValueError(
-                f"Map-Blob value type must be BLOB, but is {self.field.type.value}."
-            )
-        self.is_array_blob = is_array_blob_type(self.field.type)
-        self.is_map_blob = is_map_blob_type(self.field.type)
-        self.map_key_serializer = (
-            create_map_blob_key_serializer(self.field.type.key)
-            if self.is_map_blob
-            else None
-        )
+        data_type = field_data_type(self.field)
+        self.is_array_blob = is_array_blob_type(data_type)
+        self.is_map_blob = is_map_blob_type(data_type)
+        if isinstance(data_type, MapType) and not self.is_map_blob:
+            raise ValueError(f"Map-Blob value type must be BLOB, but is {data_type.value}.")
+        self.map_key_serializer = create_map_blob_key_serializer(data_type.key) if self.is_map_blob else None
         self.blob_as_descriptor = blob_as_descriptor
         self.blob_lengths = blob_lengths
         self.blob_offsets = blob_offsets

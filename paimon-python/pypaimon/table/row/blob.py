@@ -415,7 +415,7 @@ class BlobViewStruct:
             upstream,
             field_name: str,
     ) -> int:
-        from pypaimon.schema.data_types import is_blob_type
+        from pypaimon.schema.data_types import field_data_type, is_blob_type
 
         identifier = cls._coerce_identifier(identifier)
         if not isinstance(field_name, str):
@@ -430,7 +430,7 @@ class BlobViewStruct:
             raise ValueError(
                 f"Cannot find blob field {field_name} in upstream table {identifier.get_full_name()}."
             )
-        if not is_blob_type(matched_field.type):
+        if not is_blob_type(field_data_type(matched_field)):
             raise ValueError(
                 f"Field {field_name} in upstream table {identifier.get_full_name()} is not a BLOB field."
             )

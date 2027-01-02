@@ -358,9 +358,9 @@ def test_authorized_delete_still_requires_deletion_vectors(rest_catalog, operati
 def test_guarded_native_update_resolves_the_rest_table_instead_of_switching_to_python(rest_catalog):
     catalog, _ = rest_catalog
     table = _table(catalog)
-    with patch('pypaimon.execution.native.table._native_table') as create:
+    with patch.object(table, '_native') as native:
         update = table.new_batch_write_builder().with_commit_user('test').new_update().with_update_type(['value'])
-    create.assert_called_with(table)
+    native.new_batch_write_builder.return_value.with_commit_user.assert_called_once_with('test')
     update._update.with_update_type.assert_called_once_with(['value'])
 
 
@@ -564,13 +564,13 @@ def _merge_source_view(catalog, view):
         'query-auth.enabled': 'true',
     }), False)
     source = catalog.get_table('default.source')
-    captured_empty = source._copy_with_snapshot(None)
+    captured_empty = source.copy_with_snapshot(None, full_scan=True)
     _append(source, [dict(id=1, value=11, name='source-old')])
     first = source.snapshot_manager().get_latest_snapshot()
     if view == 'snapshot-id':
         selected = source.copy({'scan.snapshot-id': str(first.id)})
     elif view == 'captured':
-        selected = source._copy_with_snapshot(first)
+        selected = source.copy_with_snapshot(first, full_scan=True)
     elif view == 'captured-empty':
         selected = captured_empty
     else:
@@ -655,7 +655,7 @@ def test_historical_schema_updates_keep_whole_table_authorization(
     catalog.alter_table('default.t', [SchemaChange.add_column('extra', AtomicType('INT'))])
     latest = catalog.get_table('default.t')
     historical = latest.copy({'scan.snapshot-id': str(snapshot.id), 'query-auth.enabled': 'on'})
-    historical = historical._copy_with_snapshot(snapshot)
+    historical = historical.copy_with_snapshot(snapshot, full_scan=True)
     assert historical.table_schema.id != latest.table_schema.id
     before = _files(latest)
     builder = historical.new_batch_write_builder()

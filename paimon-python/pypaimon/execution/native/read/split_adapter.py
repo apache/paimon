@@ -47,7 +47,7 @@ def _adapt_split(table, split):
     native = plan_split(base)
     if not selectors:
         return native
-    select = table._native_table().select_split
+    select = table._native.select_split
     for selector in selectors:
         if isinstance(selector, SlicedSplit):
             native = select(native, file_slices=selector.shard_file_idx_map())

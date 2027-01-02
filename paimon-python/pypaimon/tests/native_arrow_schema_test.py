@@ -18,6 +18,7 @@
 """Table-facing adapters must use the native schema even for types without a Python mapping."""
 
 import json
+import pickle
 from types import SimpleNamespace
 
 import pyarrow as pa
@@ -31,7 +32,7 @@ from pypaimon.multimodal.connection import MultimodalConnection, connect
 from pypaimon.multimodal.lerobot.episode_scan import _EpisodePlan
 from pypaimon.multimodal.temporal import TemporalAlignment
 from pypaimon.ray.datasource import RayDatasource
-from pypaimon.ray.split_provider import PreResolvedSplitProvider
+from pypaimon.ray.split_provider import CatalogSplitProvider, PreResolvedSplitProvider
 from pypaimon.schema.data_types import AtomicType, DataField, MultisetType
 
 pytestmark = pytest.mark.execution_defaults
@@ -104,10 +105,9 @@ def test_ray_read_task_preserves_column_comments_with_and_without_rows(tmp_path)
         assert block.column('ts').to_pylist() == values
 
 
-def test_native_table_keeps_schema_until_public_field_access(tmp_path, monkeypatch):
-    import pickle
+def test_native_table_uses_sdk_fields_without_decoding_types(tmp_path, monkeypatch):
     from pypaimon import Table
-    from pypaimon.execution.native import schema as native_schema
+    from pypaimon.schema.data_types import DataTypeParser
     from pypaimon.schema.schema_change import SchemaChange
     from pypaimon.schema.table_schema import TableSchema
     import pypaimon_rust
@@ -124,11 +124,24 @@ def test_native_table_keeps_schema_until_public_field_access(tmp_path, monkeypat
 
     with monkeypatch.context() as guard:
         guard.setattr(TableSchema, 'from_json', unexpected)
-        guard.setattr(native_schema, 'data_fields', unexpected)
+        guard.setattr(DataTypeParser, 'parse_data_type', unexpected)
         guard.setattr(DataField, 'to_dict', unexpected)
         table = catalog.get_table('db.events')
         assert isinstance(table, Table)
         assert isinstance(table.schema(), pypaimon_rust.TableSchema)
+        assert isinstance(table.table_schema, pypaimon_rust.TableSchema)
+        assert table.table_schema == table.schema()
+        assert all(isinstance(field, pypaimon_rust.DataField) for field in table.fields)
+        assert table.fields == table.table_schema.fields
+        assert table.field_dict['id'] == table.fields[1]
+        assert table.primary_keys_fields == table.fields[:2]
+        assert table.partition_keys_fields == table.fields[:1]
+        assert table.row_type().fields == table.fields
+        assert table.fields is not table.fields
+        assert table.field_dict is not table.field_dict
+        projected = table.new_read_builder().with_projection(['payload'])
+        assert projected.read_type() == projected._output_fields() == [table.fields[2]]
+        assert table.new_read_builder().new_predicate_builder().equal('id', 1).index == 1
         assert table.full_name() == 'db.events'
         assert table.field_names == ['dt', 'id', 'payload']
         assert table.partition_keys == ['dt']
@@ -144,9 +157,12 @@ def test_native_table_keeps_schema_until_public_field_access(tmp_path, monkeypat
     restored = pickle.loads(pickle.dumps(copied))
     assert isinstance(restored.schema(), pypaimon_rust.TableSchema)
     assert restored.schema().to_schema() == copied.schema().to_schema()
-    assert isinstance(restored.table_schema, TableSchema)
+    assert isinstance(restored.table_schema, pypaimon_rust.TableSchema)
+    assert restored.table_schema == restored.schema()
+    assert restored.fields == restored.schema().fields
+    assert isinstance(restored.field_dict['id'], pypaimon_rust.DataField)
     assert restored.row_type().fields == table.fields
-    assert restored.fields[1].type == AtomicType('BIGINT', False)
+    assert restored.fields[1].data_type() == 'BIGINT NOT NULL'
     assert restored.primary_keys_fields == restored.fields[:2]
     assert restored.trimmed_primary_keys_fields == restored.fields[1:2]
     assert restored.partition_keys_fields == restored.fields[:1]
@@ -157,7 +173,9 @@ def test_native_table_keeps_schema_until_public_field_access(tmp_path, monkeypat
         catalog.alter_table('db.events', [SchemaChange.add_column('score', AtomicType('INT'))])
         latest = table.copy_with_latest_schema()
         assert latest.field_names[-1] == 'score'
-        assert latest.field_dict['score'].type == AtomicType('INT')
+        assert latest.table_schema == latest.schema()
+        assert latest.fields[:-1] == table.fields
+        assert latest.field_dict['score'].data_type() == 'INT'
         assert 'score' not in table.field_dict
         changed = latest.schema_manager.commit_changes([SchemaChange.rename_column('score', 'points')])
         assert changed.fields[-1].name == 'points'
@@ -169,6 +187,34 @@ def test_native_table_keeps_schema_until_public_field_access(tmp_path, monkeypat
         assert latest.schema_manager.latest() == changed
 
 
+def test_default_arrow_read_does_not_convert_python_fields(events, monkeypatch):
+    from pypaimon.schema.data_types import DataTypeParser
+
+    batch = pa.table({'episode_index': [1], 'ts': [10], 'bag': [[('apple', 2)]]},
+                     schema=events.raw_table.new_read_builder().arrow_schema())
+    events.add(batch)
+
+    def unexpected(*args):
+        raise AssertionError('Default Arrow read materialized Python fields')
+
+    monkeypatch.setattr(DataTypeParser, 'parse_data_type', unexpected)
+    table = events.raw_table.copy({})
+    builder = table.new_read_builder()
+    plan = builder.new_scan().plan()
+    read = pickle.loads(pickle.dumps(builder.new_read()))
+    assert read._read_options.read_type is None
+    assert read._read_options.output_schema().names == batch.schema.names
+    assert read.to_arrow(plan).to_pylist() == batch.to_pylist()
+    projected = table.new_read_builder().with_projection(['ts']).with_filter(
+        PredicateBuilder(table.fields).equal('ts', 10))
+    assert projected.new_read().to_arrow(projected.new_scan().plan()).to_pydict() == {'ts': [10]}
+
+    provider = CatalogSplitProvider(table.full_name(), table.catalog_context().options.to_map())
+    assert provider.arrow_schema().names == batch.schema.names
+    worker = provider.reader_factory(None)()
+    assert worker.to_arrow(provider.read_input()).to_pylist() == batch.to_pylist()
+
+
 def test_native_append_schema_has_no_primary_keys(tmp_path):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True})
     catalog.create_database('db', True)
@@ -177,4 +223,4 @@ def test_native_append_schema_has_no_primary_keys(tmp_path):
     assert table.primary_keys == table.trimmed_primary_keys == []
     assert table.primary_keys_fields == table.trimmed_primary_keys_fields == []
     assert not table.is_primary_key_table
-    assert table.table_schema.logical_bucket_key_fields == []
+    assert table.table_schema.bucket_keys == ['id']

@@ -22,14 +22,13 @@ from pypaimon.common.read_projection import table_read_fields
 from pypaimon.execution.common.merge_inputs import check_merge_backend, _is_table_like
 from pypaimon.execution.common.write import BatchUpdate, StreamUpdate
 from pypaimon.execution.native.write.builder import prepare_native
-from pypaimon.schema.data_types import ArrayType, MapType, RowType
+from pypaimon.schema.data_types import ArrayType, MapType, RowType, field_data_type
 from pypaimon.snapshot.snapshot import validate_commit_identifier
 
 
 def worker_update(table, commit_user, plan, *, columns=None, stream=False):
     """A distributed plan carries its own snapshot, independent of the table view."""
-    from pypaimon.execution.native.table import _native_table
-    native = _native_table(table)
+    native = table._native
     builder = native.new_stream_write_builder() if stream else native.new_batch_write_builder()
     if commit_user is not None:
         builder.with_commit_user(commit_user)
@@ -49,8 +48,9 @@ def shard_updator(table, update, projection, shard, shard_count):
         names = set(projection)
         # SDK name projections widen top-level fields only. Structured read types
         # also allow missing children in older files to be read as NULL.
-        simple = (f.name for f in table_read_fields(table) if not isinstance(f.type, (RowType, ArrayType, MapType)))
-        if len(names) == len(projection) and names.issubset(simple):
+        simple = {f.name for f in table_read_fields(table)
+                  if f.name in names and not isinstance(field_data_type(f), (RowType, ArrayType, MapType))}
+        if len(simple) == len(projection):
             return update.new_shard_updator(shard, shard_count, projection=projection).with_pyarrow_reader()
 
     # Aliases, repeated columns and nested paths need a separate output mapping.

@@ -106,7 +106,8 @@ class RowRangesTableTest(BatchModeMixin, DataEvolutionTestBase, unittest.TestCas
     def test_overlapping_file_metadata(self):
         from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
         from pypaimon.execution.python.read.system.row_ranges import build_row_ranges
-        table = self._create_table(partition_keys=['id'])
+        from pypaimon.tests.table_utils import python_table
+        table = python_table(self._create_table(partition_keys=['id']))
         self._write_arrow(table, pa.table({'id': [1, 1, 2, 2], 'v': [10, 20, 30, 40]}))
         entries = ManifestFileManager(table).read_snapshot(table.latest_snapshot())
         first, second = sorted(entries, key=lambda entry: entry.partition.values)

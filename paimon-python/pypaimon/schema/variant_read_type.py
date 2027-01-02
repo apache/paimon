@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional
 
 import pyarrow
 
-from pypaimon.schema.data_types import AtomicType, DataField, RowType
+from pypaimon.schema.data_types import AtomicType, DataField, RowType, field_data_type
 
 
 VARIANT_METADATA_PREFIX = '__VARIANT_METADATA'
@@ -40,16 +40,17 @@ def with_variant_extractions(
         options = normalized.get((field.name,))
         nested = {path[1:]: options for path, options in normalized.items()
                   if len(path) > 1 and path[0] == field.name}
-        if nested and isinstance(field.type, RowType):
-            children = with_variant_extractions(field.type.fields, nested)
-            fields.append(DataField(field.id, field.name, RowType(field.type.nullable, children),
+        data_type = field_data_type(field) if nested or options is not None else None
+        if nested and isinstance(data_type, RowType):
+            children = with_variant_extractions(data_type.fields, nested)
+            fields.append(DataField(field.id, field.name, RowType(data_type.nullable, children),
                                     field.description, field.default_value))
             projected.update(path for path in normalized if path[0] == field.name)
             continue
         if options is None:
             fields.append(field)
             continue
-        if not isinstance(field.type, AtomicType) or field.type.type.upper() != 'VARIANT':
+        if not isinstance(data_type, AtomicType) or data_type.type.upper() != 'VARIANT':
             raise ValueError("Variant extraction column %r must be VARIANT" % field.name)
         if options['target_type'] != pyarrow.float32():
             raise ValueError("Variant extraction target type must be float32")
@@ -70,7 +71,7 @@ def with_variant_extractions(
                     VARIANT_METADATA_PREFIX, path, str(fail_on_error).lower())))
         projected.add((field.name,))
         fields.append(DataField(
-            field.id, field.name, RowType(field.type.nullable, children),
+            field.id, field.name, RowType(data_type.nullable, children),
             field.description, field.default_value))
     missing = set(normalized) - projected
     if missing:

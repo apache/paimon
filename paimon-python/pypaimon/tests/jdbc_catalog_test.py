@@ -35,7 +35,7 @@ from pypaimon.catalog.catalog_exception import (
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.execution.python.catalog.jdbc_catalog import JdbcCatalog, _convert_qmark_placeholders
 from pypaimon.catalog.property_change import PropertyChange
-from pypaimon.schema.data_types import AtomicType, DataField
+from pypaimon.schema.data_types import AtomicType, DataField, field_data_type
 from pypaimon.schema.schema_change import SchemaChange
 
 
@@ -160,8 +160,8 @@ class JdbcCatalogTest(unittest.TestCase):
             with table.catalog_environment.catalog_loader.load() as loaded:
                 self.assertIs(loaded.context.blob_index_cache, cache)
         self.assertEqual(table.fields[0].name, "f0")
-        self.assertTrue(isinstance(table.fields[0].type, AtomicType))
-        self.assertEqual(table.fields[0].type.type, "INT")
+        self.assertTrue(isinstance(field_data_type(table.fields[0]), AtomicType))
+        self.assertEqual(field_data_type(table.fields[0]).type, "INT")
 
         with sqlite3.connect(self.jdbc_path) as conn:
             properties = dict(

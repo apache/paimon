@@ -28,8 +28,7 @@ from pypaimon.table import sink
 
 
 def new_builder(table, stream, user=None, overwrite=None, restore=None, *, fixed_bucket=False):
-    from pypaimon.execution.native.table import _native_table
-    native = _native_table(table)
+    native = table._native
     if fixed_bucket:
         builder = native.new_postpone_fixed_bucket_write_builder()
     elif stream:
@@ -116,7 +115,7 @@ class NativePostponeFixedBucketWriteBuilder(NativeBatchWriteBuilder):
         from pypaimon.common.read_projection import table_arrow_schema
 
         validate_bucket_plan(self.table, bucket_plan)
-        fields = [self.table.field_dict[name] for name in self.table.partition_keys]
+        fields = self.table.partition_keys_fields
         schema = table_arrow_schema(self.table, fields)
         # The count is positional because a partition may also be named total_buckets.
         columns = [pa.array([key[i] for key in bucket_plan], type=field.type) for i, field in enumerate(schema)]
@@ -148,7 +147,7 @@ def prepare_native(factory, *args, preserve_user_errors=False, **kwargs):
 
 def validate_restore_snapshot(owner, snapshot_id):
     if owner._fixed_bucket:
-        owner.table._native_table().new_stream_write_builder().with_restore_snapshot(snapshot_id)
+        owner.table._native.new_stream_write_builder().with_restore_snapshot(snapshot_id)
     else:
         owner._context = new_builder(owner.table, owner._stream, owner.commit_user,
                                      owner.static_partition, snapshot_id)
@@ -212,8 +211,7 @@ def delete_planned_rows(table, plan, row_ids):
 
 
 def create_postpone_bucket_planner(table, bucket_plan=None, *, overwrite=False):
-    from pypaimon.execution.native.table import _native_table
-    builder = _native_table(table).new_postpone_fixed_bucket_write_builder()
+    builder = table._native.new_postpone_fixed_bucket_write_builder()
     if bucket_plan is not None:
         builder.with_bucket_plan(bucket_plan)
     elif overwrite:
@@ -223,22 +221,19 @@ def create_postpone_bucket_planner(table, bucket_plan=None, *, overwrite=False):
 
 def create_input_router(table, bucket_plan=None):
     from pypaimon_rust.datafusion import BucketRouter
-    from pypaimon.execution.native.table import _native_table
-    router = BucketRouter(_native_table(table).schema())
+    router = BucketRouter(table._native.schema())
     return router if bucket_plan is None else router.with_bucket_plan(bucket_plan)
 
 
 def create_dynamic_bucket_assigner_router(table, num_channels, num_assigners):
     from pypaimon_rust.datafusion import DynamicBucketAssignerRouter
-    from pypaimon.execution.native.table import _native_table
-    return DynamicBucketAssignerRouter(_native_table(table).schema(), num_channels, num_assigners)
+    return DynamicBucketAssignerRouter(table._native.schema(), num_channels, num_assigners)
 
 
 def create_dynamic_bucket_assigner(table, num_channels, num_assigners, assign_id,
                                    ignore_existing=False, base_snapshot_id=None):
     from pypaimon_rust.datafusion import DynamicBucketAssigner
-    from pypaimon.execution.native.table import _native_table
-    return DynamicBucketAssigner(_native_table(table), num_channels, num_assigners, assign_id,
+    return DynamicBucketAssigner(table._native, num_channels, num_assigners, assign_id,
                                  restore_snapshot_id=base_snapshot_id, overwrite=ignore_existing)
 
 
@@ -280,7 +275,7 @@ def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snaps
 
 
 def check_update_access(table):
-    table._native_table()._authorize_update()
+    table._native._authorize_update()
 
 
 def build_global_index(request, partition_filter, *, execute, execution, concurrency, ray_remote_args):

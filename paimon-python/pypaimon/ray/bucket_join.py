@@ -54,10 +54,10 @@ def _plan_splits_by_bucket(table, projection, expected_total_buckets):
     schema_id = table.schema().id
     if table.options.get(CoreOptions.BUCKET) != expected_total_buckets:
         raise ValueError("Bucket count changed before planning (rescale in progress)")
-    table = table._pin_latest_snapshot()
-    if table is None:
+    snapshot = table.latest_snapshot()
+    if snapshot is None:
         return {}, schema_id
-    rb = table.new_read_builder()
+    rb = table.copy_with_snapshot(snapshot, full_scan=True).new_read_builder()
     scan = (rb.with_projection(projection) if projection is not None else rb).new_scan()
     return table._read.group_by_bucket(scan), schema_id
 

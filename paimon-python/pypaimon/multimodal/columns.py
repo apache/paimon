@@ -149,10 +149,7 @@ class _ColumnUpdate:
         self.schema_changed = None
         self.owner.catalog.alter_table(self.owner.identifier, changes)
         self.schema_changed = True
-        # Only this operation's schema addition needs a new table definition.
-        # Ordinary calls keep the caller's existing handle, like add/update/merge.
-        raw = self.owner.catalog.get_table(self.owner.identifier).copy_without_time_travel(
-            getattr(self.raw, "_applied_dynamic_options", {}))
+        raw = self.raw.copy_with_latest_schema()
         raw._write.check_update_access(raw)
         self.raw = self.owner.raw_table = self.owner.table = raw
         self.added_columns = tuple(field.name for field in fields)

@@ -71,7 +71,7 @@ def test_write_error_cannot_trigger_python_replay():
     with patch('pypaimon.execution.native.write.builder.create_native_write', return_value=native), \
             patch.object(table_write, 'new_writer') as python_write:
         from pypaimon.execution.native.write.builder import NativeBatchWriteBuilder
-        with patch('pypaimon.execution.native.table._native_table', return_value=Mock()):
+        with patch.object(table, '_native', Mock(), create=True):
             writer = NativeBatchWriteBuilder(table).with_commit_user('writer').new_write()
         with pytest.raises(OSError) as caught:
             writer.write_arrow_batch('batch')

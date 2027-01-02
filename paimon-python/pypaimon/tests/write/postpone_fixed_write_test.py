@@ -478,13 +478,11 @@ def test_concurrent_bucket_owners_cannot_silently_lose_update(
 
 
 def test_disjoint_bucket_owners_can_commit_concurrently(tmp_path, rest_client):
-    from pypaimon.execution.python.write.row_key_extractor import PostponeFixedBucketRowKeyExtractor
-
     table = _table(tmp_path, {}, rest_client)
-    extractor = PostponeFixedBucketRowKeyExtractor(table, {('a',): 3})
+    router = table._write.create_input_router(table, bucket_plan(table, {('a',): 3}))
+    buckets = router.route(_batch([(i, 'a', i) for i in range(50)]))
     representatives = {}
-    for i in range(50):
-        _, bucket = extractor.extract_partition_bucket_row(dict(id=i, p='a', v=i))
+    for i, bucket in enumerate(buckets.to_pylist()):
         representatives.setdefault(bucket, i)
     assert set(representatives) == {0, 1, 2}
     builders = [table.new_postpone_fixed_bucket_write_builder() for _ in representatives]

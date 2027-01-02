@@ -30,7 +30,6 @@ from pypaimon.tests.commit_utils import python_messages
 from pypaimon.tests.table_utils import python_table
 from pypaimon import Schema
 from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
-from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.tests.read import query_auth_test
 
@@ -191,7 +190,7 @@ def test_empty_incremental_window_has_zero_statistics(rest_catalog, window, limi
     assert plan.splits() == []
     assert plan.snapshot_id() is None
     expected = plan.stats().to_dict()
-    reference = table._copy_with_snapshot(None).new_read_builder()
+    reference = table.copy_with_snapshot(None, full_scan=True).new_read_builder()
     if limit is not None:
         reference.with_limit(limit)
     assert expected == reference.new_scan().plan().stats().to_dict()
@@ -229,13 +228,13 @@ def test_explain_records_cross_schema_overwrite_netting(rest_catalog):
 def test_explain_keeps_empty_and_historical_snapshot_metadata(rest_catalog):
     catalog, _ = rest_catalog
     table, schema = _create(catalog)
-    empty = table._copy_with_snapshot(None)
+    empty = table.copy_with_snapshot(None, full_scan=True)
     result = _native_explain(empty.new_read_builder())
     assert result.snapshot_id is None
     assert result.file_count == 0
     _append(table, [{'id': 1, 'value': 10}], schema)
     first = table.snapshot_manager().get_latest_snapshot()
-    historical = table._copy_with_snapshot(first)
+    historical = table.copy_with_snapshot(first, full_scan=True)
     _append(table, [{'id': 2, 'value': 20}], schema)
     result = _native_explain(historical.new_read_builder())
     assert result.snapshot_id == 1
@@ -271,7 +270,7 @@ def test_stats_are_readonly_and_normal_planning_stays_lightweight(rest_catalog):
     catalog, _ = rest_catalog
     table, schema = _create(catalog)
     _append(table, [{'id': i, 'value': i} for i in range(3)], schema)
-    scan = _native_table(table).new_read_builder().new_scan()
+    scan = table._native.new_read_builder().new_scan()
     plan = scan.plan()
     stats = plan.stats()
     assert stats.manifest_entries_read == stats.manifest_entries_after_manifest_filters == 1

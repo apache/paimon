@@ -30,7 +30,7 @@ def supports_row_id_projection(read):
 
 
 def preload_torch_descriptors(dataset, max_bytes):
-    from pypaimon.schema.data_types import is_blob_type
+    from pypaimon.schema.data_types import field_data_type, is_blob_type
 
     read = dataset.table_read
     options = read._read_options
@@ -38,13 +38,13 @@ def preload_torch_descriptors(dataset, max_bytes):
     if projection and (projection.named or projection.columns != [(f.name, [f.name]) for f in options.fields]):
         raise ValueError("cache_blob_descriptors requires a flat projection")
     data = read.preload_blob_descriptors(dataset._row_id_index, max_bytes)
-    name = next(field.name for field in options.fields if is_blob_type(field.type))
+    name = next(field.name for field in options.fields if is_blob_type(field_data_type(field)))
     return data.combine_chunks(), name, data.nbytes
 
 
 def read_cached_blobs(dataset, refs):
     limit = min(MAX_TOTAL_BLOB_WORKERS, dataset._blob_parallelism or 1)
-    return dataset.table_read._read_options.table._native_table().file_io().read_blobs(refs, parallelism=limit)
+    return dataset.table_read._read_options.table._native.file_io().read_blobs(refs, parallelism=limit)
 
 
 def read_torch_rows(dataset, row_ids):

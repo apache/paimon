@@ -276,12 +276,11 @@ def test_captured_hybrid_routes_keep_native_range_semantics(filesystem_catalog):
 
 
 def test_captured_hybrid_text_route_uses_native_index(filesystem_catalog):
-    from pypaimon.execution.native.table import _native_table
 
     table = _table(filesystem_catalog)
     indexes._append(table, ROWS, SCHEMA)
     table.create_global_index('embedding', 'ivf-flat', options=CENTROID)
-    build = _native_table(table).new_global_index_build_builder()
+    build = table._native.new_global_index_build_builder()
     indexes._commit(table, build.with_index_column('status').with_index_type('full-text').build())
     builder = (table.new_hybrid_search_builder().with_limit(2).add_vector_route('embedding', [0, 0], 1)
                .add_full_text_route('status', '{"match":{"query":"keep"}}', 1))

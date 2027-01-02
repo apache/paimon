@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from pypaimon.common.identifier import Identifier
     from pypaimon.execution.common.read import StreamReadBuilder
     from pypaimon.schema.data_types import DataField, RowType
+    from pypaimon_rust import DataField as RustDataField
     from pypaimon.schema.table_schema import TableSchema
     from pypaimon.snapshot.snapshot import Snapshot
     from pypaimon.table.source.batch_vector_search_builder import BatchVectorSearchBuilder
@@ -59,13 +60,14 @@ class TableOptions(CoreOptions):
 class Table(ABC):
     """Public table API. Use the table's factories to obtain matching readers and writers.
 
-    Metadata such as fields and keys is exposed as Python attributes. Operations
-    unavailable for a particular table type raise NotImplementedError.
+    Native tables expose SDK DataField objects. Use field_data_type(field)
+    for a Python logical type across backends. Unsupported operations raise
+    NotImplementedError.
     """
 
     identifier: "Identifier"
     file_io: "FileIO"
-    fields: List["DataField"]
+    fields: List[Union["DataField", "RustDataField"]]
     field_names: List[str]
     partition_keys: List[str]
     primary_keys: List[str]
@@ -128,7 +130,7 @@ class Table(ABC):
         return self.copy(options)
 
     def copy_with_latest_schema(self) -> "Table":
-        """Refresh the write schema without changing the branch or effective options."""
+        """Refresh the branch schema, overlaying current options and keeping the read snapshot."""
         raise self._unsupported("schema refresh")
 
     def path_factory(self):
@@ -164,19 +166,13 @@ class Table(ABC):
         """Capture the selected files while retaining this table's read schema."""
         return self if self.is_snapshot_pinned() else self.copy_with_snapshot(self.resolve_snapshot())
 
-    def copy_with_snapshot(self, snapshot: Optional["Snapshot"]) -> "Table":
-        """Pin the resolved snapshot while retaining the current read schema."""
-        raise self._unsupported("snapshot pinning")
+    def copy_with_snapshot(self, snapshot: Optional["Snapshot"], *, full_scan: bool = False) -> "Table":
+        """Keep the current schema and pin reads to a snapshot, or to an empty view for None.
 
-    def snapshot_view(self, snapshot_id: Optional[int]):
-        """An explicit version selects historical fields. Pinning alone keeps the table schema."""
-        table = self
-        snapshot = table.latest_snapshot() if snapshot_id is None else table.snapshot(snapshot_id)
-        if snapshot_id is not None and snapshot.schema_id != table.schema().id:
-            if snapshot.schema_id is None:
-                raise ValueError(f"Snapshot {snapshot.id} does not contain a schema ID.")
-            table = table._with_snapshot_schema(snapshot)
-        return snapshot, table._copy_with_snapshot(snapshot)
+        By default the scan keeps its startup window. Set full_scan=True to read
+        all live rows at the selected snapshot.
+        """
+        raise self._unsupported("snapshot pinning")
 
     def rollback_to(self, target: Union[int, str]) -> None:
         """Roll back to a snapshot ID or tag name."""

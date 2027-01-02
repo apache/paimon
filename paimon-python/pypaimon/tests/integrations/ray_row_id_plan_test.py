@@ -204,7 +204,7 @@ def test_ray_callbacks_route_read_update_and_delete_with_captured_core_plans(tmp
                 'pypaimon.execution.python.write.row_id_plan.validate_live_row_ids',
                 side_effect=AssertionError('Python deletion-vector validation')))
         source = _dataset(pa.table({'_ROW_ID': pa.array([3, 0, 3], type=pa.int64())}))
-        read = distributed_read_by_row_id(source, table, ['id', 'value'], num_partitions=2)
+        read = distributed_read_by_row_id(source, table.pin_read_view(), ['id', 'value'], num_partitions=2)
         rows = pa.concat_tables(list(read.iter_batches())).sort_by('id')
         assert rows.to_pydict() == {'id': [1, 4], 'value': [0, 0], '_ROW_ID': [0, 3]}
 
@@ -243,7 +243,7 @@ def test_ray_callbacks_route_read_update_and_delete_with_captured_core_plans(tmp
         # Routing uses physical ranges; the selected read retains the anchor
         # deletion vectors and removes the deleted IDs at the actual reader.
         source = _dataset(pa.table({'_ROW_ID': pa.array([0, 1, 2, 3], type=pa.int64())}))
-        read = distributed_read_by_row_id(source, table, ['id', 'value'], num_partitions=2)
+        read = distributed_read_by_row_id(source, table.pin_read_view(), ['id', 'value'], num_partitions=2)
         rows = pa.concat_tables(list(read.iter_batches())).sort_by('id')
         assert rows.to_pydict() == {'id': [1, 4], 'value': [8, 9], '_ROW_ID': [0, 3]}
 

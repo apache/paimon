@@ -92,17 +92,15 @@ def _request(tmp_path):
 
 @pytest.fixture
 def native_protocol(monkeypatch):
-    module = 'pypaimon.execution.native.write.native_index_build'
     core = Mock()
     shards = [SimpleNamespace(ordinal=ordinal) for ordinal in range(3)]
     core.plan.return_value = SimpleNamespace(shards=lambda: shards, replacement_messages=lambda: [])
     core.build_shard.side_effect = lambda shard: ['message-' + str(shard.ordinal)]
-    native_table = SimpleNamespace(new_global_index_build_builder=lambda: core)
     scheduler = _Ray()
     # Retain lazy imports between cases instead of restoring all of sys.modules,
     # which leaves stale package attributes for Python 3.10's mock resolver.
     monkeypatch.setitem(sys.modules, 'ray', scheduler)
-    with patch(module + '._native_table', return_value=native_table), \
+    with patch('pypaimon_rust.Table.new_global_index_build_builder', return_value=core), \
             patch('pypaimon.execution.python.globalindex.create_global_index.PythonGlobalIndexBuilder',
                   side_effect=AssertionError('Python index execution')):
         yield core, shards, scheduler

@@ -26,7 +26,6 @@ from pypaimon.tests.commit_utils import python_messages
 from pypaimon.tests.table_utils import python_table
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
-from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.tests.index import sorted_index_build_test as index_tests
 
@@ -63,7 +62,7 @@ def _table(catalog, options=None):
 
 
 def _builder(table, kind, rows_per_shard=100):
-    return (_native_table(table).new_global_index_build_builder()
+    return (table._native.new_global_index_build_builder()
             .with_index_column('name' if kind == 'full-text' else 'embedding')
             .with_index_type(' ' + kind.upper() + ' ')
             .with_options(_options(kind, rows_per_shard)))
@@ -86,7 +85,7 @@ def test_build_requires_row_tracking_not_read_optimization_options(rest_catalog,
     assert sum(file.row_count for file in files) == 32
     assert {file.index_type for file in files} == {kind}
     index_tests._commit(table, messages)
-    native = _native_table(table).new_global_index_build_builder().with_index_column(column).with_index_type(kind)
+    native = table._native.new_global_index_build_builder().with_index_column(column).with_index_type(kind)
     assert native.with_options({str(key): str(value) for key, value in options.items()}).build() == []
     # Build messages remain usable after the caller enables query optimizations.
     readable = table.copy({'global-index.enabled': 'true'})

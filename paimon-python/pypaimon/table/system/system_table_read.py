@@ -89,4 +89,4 @@ class SystemTableRead(TableRead):
         table = self.system_table.base_table
         if split.snapshot is None:
             return table
-        return table._copy_with_snapshot(split.snapshot)
+        return table.copy_with_snapshot(split.snapshot, full_scan=True)

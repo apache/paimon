@@ -34,15 +34,13 @@ from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilder, Hyb
 
 @pytest.fixture
 def search_table(tmp_path):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse'), 'native.enabled': True})
     catalog.create_database('default', True)
     catalog.create_table('default.search', Schema.from_pyarrow_schema(
         pa.schema([('embedding', pa.list_(pa.float32())), ('body', pa.string())]),
         options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
                  'vector-index.search-mode': 'full', 'full-text-index.search-mode': 'full'}), False)
-    from pypaimon.execution.native.rust_table import RustTable
-    table = catalog.get_table('default.search')
-    return RustTable(table.file_io, table.identifier, table.table_path, table.table_schema)
+    return catalog.get_table('default.search')
 
 
 def _builder(table):

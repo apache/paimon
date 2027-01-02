@@ -26,7 +26,6 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.tests.commit_utils import is_native_writer, python_messages
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.execution.native.table import _native_table
 
 pytestmark = pytest.mark.execution_defaults
 
@@ -150,7 +149,7 @@ def test_native_write_commit_and_truncate_keep_rest_binding(tmp_path, rest_clien
     if copied_branch:
         table.branch_manager().create_branch('dev')
         table = table.copy({'branch': 'dev'})
-    assert _native_table(table) is table._native
+    assert table._native is not None
     assert table.uuid() == rest_client.get_table(table.identifier).uuid()
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()

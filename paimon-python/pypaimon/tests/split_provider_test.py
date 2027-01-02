@@ -92,7 +92,7 @@ class SplitProviderTest(unittest.TestCase):
 
         self.assertIsNone(provider._table_cached)
         self.assertIsNone(provider._splits_cached)
-        self.assertIsNone(provider._read_type_cached)
+        self.assertIsNone(provider._read_builder)
 
         table = provider.table()
         self.assertIsNotNone(table)

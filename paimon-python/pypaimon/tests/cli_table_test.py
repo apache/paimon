@@ -32,6 +32,7 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.cli.cli import main
+from pypaimon.cli.cli_table import table_at_snapshot
 from pypaimon.common.json_util import JSON
 from pypaimon.data.timestamp import Timestamp
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
@@ -40,7 +41,7 @@ from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
 from pypaimon.execution.python.manifest.manifest_file_meta import ManifestFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
-from pypaimon.schema.data_types import DataField
+from pypaimon.schema.data_types import DataField, field_data_type
 from pypaimon.execution.python.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot import Snapshot
@@ -416,7 +417,7 @@ class CliTableTest(unittest.TestCase):
             self._append_table_row(identifier, id=2, pt=pt)
 
             # Time travel preserves the current partition options, including overrides.
-            _, historical = table.snapshot_view(1)
+            historical = table_at_snapshot(table, 1)
             assert historical.table_schema.options[option] == value
             assert table.copy({'scan.snapshot-id': '1'}).table_schema.options[option] == value
 
@@ -2416,7 +2417,7 @@ class CliTableTest(unittest.TestCase):
 
         table = self.catalog.get_table('test_db.alter_col_type')
         score_field = table.field_dict['score']
-        self.assertEqual(score_field.type.type, 'BIGINT')
+        self.assertEqual(field_data_type(score_field).type, 'BIGINT')
 
     def test_cli_table_alter_column_comment(self):
         """Test table alter alter-column to change column comment via CLI."""

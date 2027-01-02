@@ -43,7 +43,7 @@ from pypaimon.schema.data_types import (ArrayType, AtomicInteger, AtomicType,
                                         PyarrowFieldParser, RowType,
                                         VectorType, collect_field_ids,
                                         current_highest_field_id,
-                                        reassign_field_id)
+                                        field_data_type, reassign_field_id)
 from pypaimon.schema.schema_change import SchemaChange
 
 
@@ -259,7 +259,7 @@ class SchemaEvolutionNestedSubfieldTest(_NestedBase):
 
     def _mv_subfield_names(self, table_name):
         mv = self.catalog.get_table('default.{}'.format(table_name)).field_dict['mv']
-        return [sf.name for sf in mv.type.fields]
+        return [sf.name for sf in field_data_type(mv).fields]
 
     def _top_level_names(self, table_name):
         schema = self.catalog.get_table(
@@ -363,7 +363,7 @@ class SchemaEvolutionNestedSubfieldTest(_NestedBase):
             [SchemaChange.update_column_nullability(
                 ['mv', 'latest_value'], False)], False)
         mv = self.catalog.get_table('default.nsub_nullability').field_dict['mv']
-        lv = next(sf for sf in mv.type.fields if sf.name == 'latest_value')
+        lv = next(sf for sf in field_data_type(mv).fields if sf.name == 'latest_value')
         self.assertFalse(lv.type.nullable)
 
     def test_unsupported_subfield_cast_rejected(self):
@@ -489,7 +489,7 @@ class SchemaEvolutionNestedContainerTest(_NestedBase):
             [SchemaChange.add_column(['arr', 'placeholder', 'b'], AtomicType('INT')),
              SchemaChange.add_column(['arr', 'element', 'c'], AtomicType('INT'))],
             False)
-        nested = self.catalog.get_table('default.ntok_arr').field_dict['arr'].type.element
+        nested = field_data_type(self.catalog.get_table('default.ntok_arr').field_dict['arr']).element
         self.assertEqual([field.name for field in nested.fields], ['a', 'b', 'c'])
 
     def test_array_element_type_update(self):
@@ -591,7 +591,7 @@ class SchemaEvolutionNestedContainerTest(_NestedBase):
             [SchemaChange.add_column(['m', 'placeholder', 'b'], AtomicType('INT')),
              SchemaChange.add_column(['m', 'value', 'c'], AtomicType('INT'))],
             False)
-        nested = self.catalog.get_table('default.ntok_m').field_dict['m'].type.value
+        nested = field_data_type(self.catalog.get_table('default.ntok_m').field_dict['m']).value
         self.assertEqual([field.name for field in nested.fields], ['a', 'b', 'c'])
 
 

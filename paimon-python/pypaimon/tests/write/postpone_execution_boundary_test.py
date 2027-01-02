@@ -107,8 +107,8 @@ def test_ray_explicit_plan_keeps_resolved_counts(tmp_path, forbid_python_executi
 @pytest.mark.parametrize('failure', [RuntimeError('metadata unavailable'), ValueError('conflicting bucket counts')])
 def test_metadata_preparation_failure_propagates_before_input(tmp_path, forbid_python_execution, failure):
     table = _table(tmp_path)
-    with patch('pypaimon.execution.native.table._native_table') as native:
-        builder = native.return_value.new_postpone_fixed_bucket_write_builder.return_value
+    with patch.object(table, '_native') as native:
+        builder = native.new_postpone_fixed_bucket_write_builder.return_value
         builder.new_bucket_planner.side_effect = failure
         with pytest.raises(type(failure)) as raised:
             table._write.create_postpone_bucket_planner(table)

@@ -34,7 +34,7 @@ def _table():
     options = CoreOptions.from_dict({"snapshot.ignore-empty-commit": "false"})
     from pypaimon.execution.native.write import builder
     return SimpleNamespace(options=options, identifier='test', new_snapshot_commit=Mock(),
-                           _table_type_name=Table._table_type_name, _write=builder, _native_table=Mock())
+                           _table_type_name=Table._table_type_name, _write=builder, _native=Mock())
 
 
 def _message():
@@ -292,8 +292,7 @@ def test_writer_does_not_construct_python_writer_or_file_index(
     native_table, builder = _core_builder()
     expected = [object()]
     builder.new_write.return_value.prepare_commit.return_value = expected
-    with patch('pypaimon.execution.native.table._native_table',
-               return_value=native_table), \
+    with patch.object(table, '_native', native_table, create=True), \
             patch('pypaimon.execution.python.write.table_write.PythonTableWrite.__init__',
                   side_effect=AssertionError('Python data writer was constructed')), \
             patch('pypaimon.execution.python.write.row_id_file_index.RowIdFileIndex.from_table',
@@ -341,7 +340,7 @@ def test_stream_mutations_keep_stream_builder_without_an_update_projection(tmp_p
     builder.with_commit_user.return_value = builder
     writer = builder.new_update.return_value
     batch = pa.record_batch({'id': [1], 'value': [10]})
-    with patch('pypaimon.execution.native.table._native_table', return_value=native):
+    with patch.object(table, '_native', native, create=True):
         update = table.new_stream_write_builder().new_update()
         update.update_by_arrow_with_row_id(batch, identifier)
         writer.update_by_arrow_with_row_id.assert_called_once_with(batch, identifier)
@@ -369,7 +368,7 @@ def test_row_id_updater_does_not_construct_python_updater_or_file_index(tmp_path
     native_table, builder = _core_builder()
     expected = [object()]
     builder.new_update.return_value.new_update_by_row_id.return_value.update_columns.return_value = expected
-    with patch('pypaimon.execution.native.table._native_table', return_value=native_table), \
+    with patch.object(table, '_native', native_table, create=True), \
             patch('pypaimon.execution.python.write.table_update_by_row_id.PythonTableUpdateByRowId.__init__',
                   side_effect=AssertionError('Python row-id updater was constructed')), \
             patch('pypaimon.execution.python.write.row_id_file_index.RowIdFileIndex.from_table',
@@ -391,7 +390,7 @@ def test_merge_does_not_construct_python_writer_or_file_index(tmp_path):
     native, builder = _core_builder()
     expected = [object()]
     builder.new_update.return_value.merge_from.return_value = expected
-    with patch('pypaimon.execution.native.table._native_table', return_value=native), \
+    with patch.object(table, '_native', native, create=True), \
             patch('pypaimon.execution.python.write.table_write.PythonTableWrite.__init__',
                   side_effect=AssertionError('Python writer was constructed')), \
             patch('pypaimon.execution.python.write.row_id_file_index.RowIdFileIndex.from_table',

@@ -3658,8 +3658,8 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             GlobalIndexSearchMode.FULL.value,
         )
         self.assertEqual(
-            plan.context.scan_table.table_schema.fields,
-            plan.context.table.table_schema.fields,
+            plan.context.scan_table.fields,
+            plan.context.table.fields,
         )
         self.assertEqual(
             plan.context.scan_table.table_schema.id,

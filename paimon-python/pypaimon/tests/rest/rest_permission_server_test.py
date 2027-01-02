@@ -40,7 +40,7 @@ from pypaimon.management.permission_resource import PermissionResource
 from pypaimon.management.policy_type import PolicyType
 from pypaimon.management.resource_type import ResourceType
 from pypaimon.management.row_filter import RowFilter
-from pypaimon.schema.data_types import AtomicType
+from pypaimon.schema.data_types import AtomicType, field_data_type
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_function_test import _mock_function
@@ -436,7 +436,7 @@ def test_schema_changes_cannot_orphan_policies(rest, policy, column, other):
     catalog.policy_management().create_policy(policy)
     table = catalog.get_table('default.users')
     schema = table.schema()
-    column_type = table.field_dict[column].type
+    column_type = field_data_type(table.field_dict[column])
     for changes in ([SchemaChange.set_option('query-auth.enabled', 'false')],
                     [SchemaChange.remove_option('query-auth.enabled')],
                     [SchemaChange.rename_column(column, 'renamed')],
@@ -514,7 +514,7 @@ def test_float_literals_block_widening_unless_exact(rest):
     policies.create_policy(DataPolicy.row_filter(
         _table('metrics'), _row_filter('FIELD_REF', 'v', 'FLOAT', literal=1.5), 'analyst'))
     catalog.alter_table('default.metrics', widen)
-    assert [field.type.type for field in catalog.get_table('default.metrics').fields] == ['DOUBLE']
+    assert [field_data_type(field).type for field in catalog.get_table('default.metrics').fields] == ['DOUBLE']
 
 
 def test_instants_take_a_leap_second_only_at_the_end_of_a_day(rest):

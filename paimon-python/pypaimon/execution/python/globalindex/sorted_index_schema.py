@@ -20,7 +20,7 @@
 from pypaimon.execution.python.globalindex.index_file_utils import index_field_ids
 from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
 from pypaimon.globalindex.index_types import BITMAP_IDENTIFIER, BTREE_IDENTIFIER
-from pypaimon.schema.data_types import AtomicType
+from pypaimon.schema.data_types import AtomicType, field_data_type
 
 SORTED_INDEX_IDENTIFIERS = (BTREE_IDENTIFIER, BITMAP_IDENTIFIER)
 
@@ -40,7 +40,12 @@ def compatible_index_files(table, files):
 
 def _key_types(fields):
     # Renames and nullability changes do not change the serialized keys.
-    return {field.id: field.type.type for field in fields if isinstance(field.type, AtomicType)}
+    types = {}
+    for field in fields:
+        data_type = field_data_type(field)
+        if isinstance(data_type, AtomicType):
+            types[field.id] = data_type.type
+    return types
 
 
 def _same_keys(current, source, keys):

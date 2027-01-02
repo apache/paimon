@@ -19,8 +19,7 @@
 
 import pyarrow
 
-from pypaimon.execution.native.table import _native_table
-from pypaimon.execution.native.schema import arrow_schema, data_fields
+from pypaimon.execution.native.schema import arrow_schema
 from pypaimon.schema.data_types import RowType
 from pypaimon.table.system.system_table import SystemTable
 
@@ -43,11 +42,11 @@ def system_table_type(table):
     from pypaimon_rust import SystemRead
     name = table.system_table_name()
     if name in ('audit_log', 'binlog'):
-        fields = _native_table(table.base_table).new_system_read(name).read_type()
+        fields = table.base_table._native.new_system_read(name).read_type()
     else:
         # Describing fixed fields needs no grant. Reading always goes through SystemRead.
         fields = SystemRead.declared_fields(name)
-    return RowType(False, data_fields(fields))
+    return RowType(False, fields)
 
 
 def read_system_table(read, splits):
@@ -55,7 +54,7 @@ def read_system_table(read, splits):
         return arrow_schema(read.read_type).empty_table()
     table = read.system_table
     base = read._base_table(splits[0])
-    reader = _native_table(base).new_system_read(table.system_table_name())
+    reader = base._native.new_system_read(table.system_table_name())
     if base.is_snapshot_pinned():
         reader.with_snapshot(base.resolve_snapshot())
     if read.predicate is not None:

@@ -45,9 +45,11 @@ from pypaimon.execution.native.rust_table import RustTable
 
 handle = Mock()
 handle.branch.return_value = 'main'
-table = RustTable(RustFileIO(handle, Options({})), Identifier('db', 't'), '/db/t', TableSchema(), native=handle)
+handle.schema.return_value = TableSchema()
+handle.location.return_value = '/db/t'
+table = RustTable(RustFileIO(handle, Options({})), Identifier('db', 't'), handle)
 assert not hasattr(table, 'catalog_environment')
-assert table._native_table() is handle
+assert table._native is handle
 handle._with_catalog.assert_not_called()
 assert RustTable.__module__ == 'pypaimon.execution.native.rust_table'
 """

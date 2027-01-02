@@ -29,8 +29,6 @@ class SchemaTable(Table):
         self._set_schema(schema)
 
     def _set_schema(self, schema):
-        self.table_schema = schema
-        self._field_dict = None
         self.field_names = schema.field_names
         self.primary_keys = schema.primary_keys
         self.partition_keys = schema.partition_keys
@@ -41,22 +39,29 @@ class SchemaTable(Table):
 
     @property
     def fields(self):
-        return self.table_schema.fields
+        return self.schema().fields
 
     @property
     def field_dict(self):
-        if self._field_dict is None:
-            self._field_dict = {field.name: field for field in self.fields}
-        return self._field_dict
+        return {field.name: field for field in self.fields}
 
     @property
     def primary_keys_fields(self):
-        return [self.field_dict[name] for name in self.primary_keys]
+        if not self.primary_keys:
+            return []
+        fields = self.field_dict
+        return [fields[name] for name in self.primary_keys]
 
     @property
     def partition_keys_fields(self):
-        return [self.field_dict[name] for name in self.partition_keys]
+        if not self.partition_keys:
+            return []
+        fields = self.field_dict
+        return [fields[name] for name in self.partition_keys]
 
     @property
     def trimmed_primary_keys_fields(self):
-        return [self.field_dict[name] for name in self.trimmed_primary_keys]
+        if not self.trimmed_primary_keys:
+            return []
+        fields = self.field_dict
+        return [fields[name] for name in self.trimmed_primary_keys]

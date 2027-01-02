@@ -16,14 +16,14 @@
 # under the License.
 
 from copy import copy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Dict, List, Optional
 
 import pyarrow as pa
 
 from pypaimon.common.options import CoreOptions, Options
 from pypaimon.common.json_util import json_field
-from pypaimon.schema.data_types import DataField, PyarrowFieldParser, VectorType
+from pypaimon.schema.data_types import DataField, PyarrowFieldParser, VectorType, field_data_type
 
 
 @dataclass
@@ -59,11 +59,11 @@ class Schema:
             pk_set = set(self.primary_keys)
             normalized_fields = []
             for field in self.fields:
-                if field.name in pk_set and field.type.nullable != primary_key_nullable:
+                if field.name in pk_set and field.is_nullable() != primary_key_nullable:
                     # A type instance may be shared with another field or schema.
-                    field_type = copy(field.type)
+                    field_type = copy(field_data_type(field))
                     field_type.nullable = primary_key_nullable
-                    field = replace(field, type=field_type)
+                    field = DataField(field.id, field.name, field_type, field.description, field.default_value)
                 normalized_fields.append(field)
             self.fields = normalized_fields
 
@@ -80,7 +80,7 @@ class Schema:
                             comment: Optional[str] = None):
         fields = PyarrowFieldParser.to_paimon_schema(pa_schema)
         if options and options.get(CoreOptions.VECTOR_FILE_FORMAT.key()):
-            vectors = [field.name for field in fields if isinstance(field.type, VectorType)]
+            vectors = [field.name for field in fields if isinstance(field_data_type(field), VectorType)]
             if vectors and len(fields) == len(vectors):
                 raise ValueError("Table with VECTOR type column must have other normal columns.")
             if set(vectors).intersection(partition_keys or []):

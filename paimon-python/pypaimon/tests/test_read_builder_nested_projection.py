@@ -33,7 +33,7 @@ from pypaimon.execution.python.read.table_read import PythonReader as TableRead
 from pypaimon.execution.native import read as native_read
 from pypaimon.execution.native.read import NativeReadBuilder as ReadBuilder
 from pypaimon.execution.native.read import NativeStreamReadBuilder as StreamReadBuilder
-from pypaimon.schema.data_types import AtomicType, DataField, RowType
+from pypaimon.schema.data_types import AtomicType, DataField, RowType, field_data_type
 
 
 class _ReadBuilderTestBase(unittest.TestCase):
@@ -395,12 +395,8 @@ class ReadBuilderProjectionFieldIdTest(_ReadBuilderTestBase):
             ['mv.latest_version', 'mv.latest_value'])
         leaf_ids = [f.id for f in rb.read_type()[0].type.fields]
         # Look up the actual leaf IDs from the table schema for assertion
-        mv_field = next(f for f in self.table.fields if f.name == 'mv')
-        sub_v = next(f for f in mv_field.type.fields
-                     if f.name == 'latest_version')
-        sub_x = next(f for f in mv_field.type.fields
-                     if f.name == 'latest_value')
-        self.assertEqual(leaf_ids, [sub_v.id, sub_x.id])
+        children = field_data_type(self.table.field_dict['mv']).fields
+        self.assertEqual(leaf_ids, [f.id for f in children if f.name in ('latest_version', 'latest_value')])
 
 
 class StreamReadBuilderNestedProjectionTest(_ReadBuilderTestBase):

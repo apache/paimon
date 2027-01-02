@@ -28,7 +28,7 @@ from pypaimon.common.read_support import managed_arrow_reader
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.common.uri_utils import table_relative_path
-from pypaimon.schema.data_types import PyarrowFieldParser, is_blob_type
+from pypaimon.schema.data_types import PyarrowFieldParser, field_data_type, is_blob_type
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.table.row.blob import Blob, BlobData, BlobDescriptor
 from pypaimon.table.special_fields import SpecialFields
@@ -251,7 +251,7 @@ class BlobStore:
         read_builder = read_table.new_read_builder().with_projection(
             self._projection(True, columns))
         if prefix:
-            key_type = PyarrowFieldParser.from_paimon_type(read_table.field_dict[self.key_column].type)
+            key_type = PyarrowFieldParser.from_paimon_type(field_data_type(read_table.field_dict[self.key_column]))
             if pa.types.is_string(key_type) or pa.types.is_large_string(key_type):
                 builder = PredicateBuilder(read_table.fields)
                 predicate = builder.startswith(self.key_column, prefix)
@@ -702,4 +702,4 @@ def _bytes_value(value) -> bytes:
 
 
 def _is_blob_field(field) -> bool:
-    return is_blob_type(field.type)
+    return is_blob_type(field_data_type(field))

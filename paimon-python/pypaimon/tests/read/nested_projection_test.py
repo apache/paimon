@@ -30,7 +30,7 @@ from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.data.map_shared_shredding import is_map_selected_keys_field
 from pypaimon.ray.split_provider import CatalogSplitProvider, PreResolvedSplitProvider
 from pypaimon.common.read_projection import output_schema
-from pypaimon.schema.data_types import AtomicType, DataField, MultisetType, PyarrowFieldParser, RowType
+from pypaimon.schema.data_types import AtomicType, DataField, MultisetType, PyarrowFieldParser, RowType, field_data_type
 
 
 @pytest.mark.execution_defaults
@@ -95,7 +95,7 @@ def test_selected_map_value_retains_required_child_on_native_read(tmp_path):
         result = reader.new_read().to_arrow(reader.new_scan().plan().splits())
     assert result.column(0).to_pylist() == [{'x': 5}, None]
     assert result.column(0).type.field('x').nullable
-    assert not table.fields[0].type.value.fields[0].type.nullable
+    assert not field_data_type(table.fields[0]).value.fields[0].type.nullable
 
 
 def _table(tmp_path, mode, shredded, variant_shredded=False, catalog=None):

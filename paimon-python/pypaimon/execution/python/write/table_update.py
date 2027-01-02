@@ -330,7 +330,7 @@ class PythonTableUpdate:
         return context.table.copy_without_time_travel({
             CoreOptions.SCALAR_INDEX_SEARCH_MODE.key():
                 GlobalIndexSearchMode.FULL.value,
-        })._copy_with_snapshot(snapshot)
+        }).copy_with_snapshot(snapshot, full_scan=True)
 
     def _build_predicate_update_table(
             self,
@@ -611,7 +611,7 @@ class ShardTableUpdator:
         snapshot = TimeTravelUtil.resolve_snapshot(table)
         self.table: FileStoreTable = table.copy_without_time_travel({
             CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(): GlobalIndexSearchMode.FULL.value,
-        })._copy_with_snapshot(snapshot)
+        }).copy_with_snapshot(snapshot, full_scan=True)
         self.projection = projection
         self.write_cols = list(write_cols) if write_cols is not None else list(table.field_names)
         self.commit_user = commit_user

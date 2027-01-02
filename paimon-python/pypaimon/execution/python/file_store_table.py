@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from copy import copy
 from typing import List, Optional
 
 from pypaimon.utils import path_options
@@ -52,6 +53,17 @@ class FileStoreTable(SchemaTable):
         self._applied_dynamic_options = {}
         self._init_from_schema(file_io, identifier, table_path, table_schema)
         self.schema_manager = SchemaManager(file_io, table_path, branch=self.current_branch())
+
+    def _set_schema(self, schema):
+        self.table_schema = schema
+        self._field_dict = None
+        super()._set_schema(schema)
+
+    @property
+    def field_dict(self):
+        if self._field_dict is None:
+            self._field_dict = super().field_dict
+        return self._field_dict
 
     @classmethod
     def from_path(cls, table_path: str, file_io_options: Optional[dict] = None) -> 'FileStoreTable':
@@ -394,8 +406,7 @@ class FileStoreTable(SchemaTable):
         if table.identifier == self.identifier:
             return table
 
-        from pypaimon.snapshot.time_travel_util import SCAN_KEYS
-        if any(key in table.table_schema.options for key in SCAN_KEYS):
+        if any(key in table.table_schema.options for key in time_travel_util.TIME_TRAVEL_KEYS):
             return table
 
         env = table.catalog_environment
@@ -435,43 +446,30 @@ class FileStoreTable(SchemaTable):
         """Copy this table while preserving its already resolved schema."""
         return self._copy(options, resolve_time_travel=False)
 
-    def _copy_read_state(self, view):
-        view._read_snapshot = self._read_snapshot
+    def copy_with_snapshot(self, snapshot, *, full_scan=False) -> 'FileStoreTable':
+        mode = None
+        if not full_scan:
+            from pypaimon.execution.python.read.scan_config import validate_scan_options
+            validate_scan_options(self)
+            if snapshot is not None:
+                mode = py_options.startup_mode(self.options)
 
-    def copy_with_snapshot(self, snapshot) -> 'FileStoreTable':
-        """Pin the snapshot without widening delta or file-filtered scans to full reads."""
-        from pypaimon.execution.python.read.scan_config import validate_scan_options
-        # Validate the user's selectors before a snapshot id replaces them.
-        validate_scan_options(self)
-        if snapshot is None:
-            return self._copy_with_snapshot(None)
-        mode = py_options.startup_mode(self.options)
+        if mode in (StartupMode.FROM_FILE_CREATION_TIME, StartupMode.LATEST_DELTA, StartupMode.INCREMENTAL):
+            options = {}
+        else:
+            options = time_travel_util.full_snapshot_options(
+                self.table_schema.options, snapshot.id if snapshot is not None else None)
         if mode == StartupMode.FROM_CREATION_TIMESTAMP:
             from pypaimon.execution.python.snapshot.time_travel_util import resolve_creation_timestamp_snapshot
             cutoff = self.options.get(py_options.SCAN_CREATION_TIME_MILLIS)
             start = resolve_creation_timestamp_snapshot(self.snapshot_manager(), cutoff)
             if start is None or start.id > snapshot.id:
-                # The timestamp fell outside the retained snapshots. Freeze the
-                # fallback file filter even if a later commit changes that range.
-                return self.copy_without_time_travel({
+                # Keep the original file filter even if a later commit changes the retained range.
+                options = {
                     CoreOptions.SCAN_MODE.key(): StartupMode.FROM_FILE_CREATION_TIME.value,
                     py_options.SCAN_CREATION_TIME_MILLIS.key(): None,
                     py_options.SCAN_FILE_CREATION_TIME_MILLIS.key(): str(cutoff),
-                }).copy_with_snapshot(snapshot)
-        if mode in (StartupMode.FROM_FILE_CREATION_TIME, StartupMode.LATEST_DELTA, StartupMode.INCREMENTAL):
-            table = self.copy_without_time_travel({})
-            table._read_snapshot = snapshot
-            return table
-        return self._copy_with_snapshot(snapshot)
-
-    def _pin_latest_snapshot(self):
-        snapshot = self.latest_snapshot()
-        return None if snapshot is None else self._copy_with_snapshot(snapshot)
-
-    def _copy_with_snapshot(self, snapshot):
-        """Keep one resolved read view, including tag metadata and empty tables."""
-        options = time_travel_util.full_snapshot_options(
-            self.table_schema.options, snapshot.id if snapshot is not None else None)
+                }
         table = self.copy_without_time_travel(options)
         table._read_snapshot = snapshot
         return table
@@ -531,32 +529,26 @@ class FileStoreTable(SchemaTable):
         # Cumulative copy() overrides include explicit removals.
         new_table._applied_dynamic_options = {**self._applied_dynamic_options, **options}
         if self.is_snapshot_pinned() and time_travel_util.SNAPSHOT_SELECTION_KEYS.isdisjoint(options):
-            self._copy_read_state(new_table)
-        elif resolve_time_travel and any(key in new_options for key in time_travel_util.SCAN_KEYS):
-            schema = new_table._try_time_travel()
-            if schema is not None:
-                new_table._set_schema(schema)
+            new_table._read_snapshot = self._read_snapshot
+        elif resolve_time_travel and any(key in new_options for key in time_travel_util.TIME_TRAVEL_KEYS):
+            new_table._try_time_travel()
         return new_table
 
-    def _try_time_travel(self) -> Optional[TableSchema]:
-        """Resolve on the target branch, leaving unresolved selectors for scan planning."""
+    def _try_time_travel(self):
+        """Keep the selected snapshot with the schema resolved on this branch."""
         from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 
         try:
             snapshot = TimeTravelUtil.try_travel_to_snapshot(
                 self.options, self.tag_manager(), self.snapshot_manager())
-            return None if snapshot is None else self._snapshot_schema(snapshot)
         except Exception:
-            return None
-
-    def _with_snapshot_schema(self, snapshot):
-        return self._with_schema(self._snapshot_schema(snapshot))
-
-    def _with_schema(self, schema: "TableSchema") -> "Table":
-        view = type(self)(self.file_io, self.identifier, self.location(), schema, self.catalog_environment)
-        view._applied_dynamic_options = {
-            key: schema.options.get(key) for key in self._applied_dynamic_options}
-        return view
+            # Unresolved selectors are reported at scan planning.
+            return
+        if snapshot is not None:
+            if snapshot.schema_id is None:
+                raise ValueError(f"Snapshot {snapshot.id} does not contain a schema ID.")
+            self._set_schema(self._snapshot_schema(snapshot))
+            self._travel_snapshot = snapshot
 
     def copy_with_latest_schema(self) -> Table:
         latest = self.schema_manager.latest()
@@ -565,9 +557,9 @@ class FileStoreTable(SchemaTable):
         options = {**latest.options, **self.table_schema.options}
         if latest.id == self.table_schema.id and options == self.table_schema.options:
             return self
-        view = self._with_schema(latest.copy(new_options=options))
-        if self.is_snapshot_pinned():
-            self._copy_read_state(view)
+        view = copy(self)
+        view._set_schema(latest.copy(new_options=options))
+        view._applied_dynamic_options = {key: options.get(key) for key in self._applied_dynamic_options}
         return view
 
     def _snapshot_schema(self, snapshot) -> TableSchema:

@@ -21,6 +21,7 @@ from copy import copy
 from typing import TYPE_CHECKING, Any, Dict, Optional
 import uuid
 
+from pypaimon.schema.data_types import blob_column_names
 from pypaimon.table.source.plan import resolve_read_input
 from pypaimon.table.special_fields import SpecialFields
 
@@ -97,8 +98,8 @@ def read_search_result(query, result, concurrency, remote_args, override_num_blo
             dataset.context.execution_options.preserve_order = True
 
     setattr(dataset, "_paimon_blob_file_io", lookup._table.file_io)
-    setattr(dataset, "_paimon_blob_columns", query._readable_blob_columns())
-    maps, arrays = query._nested_blob_columns()
+    blobs, maps, arrays = blob_column_names(lookup._table.fields)
+    setattr(dataset, "_paimon_blob_columns", blobs)
     setattr(dataset, "_paimon_map_blob_columns", maps)
     setattr(dataset, "_paimon_array_blob_columns", arrays)
     return dataset

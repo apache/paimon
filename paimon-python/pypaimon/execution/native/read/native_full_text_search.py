@@ -17,13 +17,12 @@
 
 """Local full-text search delegated to Rust core."""
 
-from pypaimon.execution.native.table import _native_table
 from pypaimon.execution.native.read.native_search_plan import configure_search
 
 
 def _native_full_text_builder(builder):
     table = builder._table
-    native = _native_table(table).new_full_text_search_builder()
+    native = table._native.new_full_text_search_builder()
     native.with_query(builder._text_columns()[0].name, builder._query)
     if builder._limit is not None:
         native.with_limit(builder._limit)

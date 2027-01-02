@@ -59,15 +59,16 @@ class _ReadOptions:
 
     def with_projection(
         self: _Builder,
-        projection: Union[List[str], Dict[str, str]],
+        projection: Optional[Union[List[str], Dict[str, str]]],
     ) -> _Builder:
         """Select columns, nested ROW fields and MAP keys by name.
 
+        None restores the default full read.
         A mapping assigns output aliases to columns or to native float32
         ``variant_get`` and ``try_variant_get`` expressions.
         """
         fields, self._output_projection = parse_projection(self.table, projection)
-        self._read_type = tuple(fields)
+        self._read_type = None if fields is None else tuple(fields)
         return self
 
     def with_read_type(self: _Builder, read_type: List[DataField],

@@ -24,6 +24,7 @@ from pypaimon.execution.python.schema.data_file import data_file_fields
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexColumnUpdateAction
 from pypaimon.execution.python.read.predicate import evaluate
+from pypaimon.schema.data_types import field_data_type
 from pypaimon.table.special_fields import SpecialFields
 
 logger = logging.getLogger(__name__)
@@ -88,7 +89,7 @@ def key_indexes_are_fresh(table, snapshot, match_keys, partition_predicate):
 
         schema = table.table_schema
         schemas = {schema.id: schema}
-        key_types = {field.id: field.type for field in schema.fields if field.id in key_ids}
+        key_types = {field.id: field_data_type(field) for field in schema.fields if field.id in key_ids}
         for index, baseline in baselines:
             meta = index.index_file.global_index_meta
             indexed_keys = key_ids.intersection([meta.index_field_id] + (meta.extra_field_ids or []))
@@ -101,7 +102,7 @@ def key_indexes_are_fresh(table, snapshot, match_keys, partition_predicate):
                 file_schema = schemas[file.schema_id]
                 if file_schema is None:
                     return False
-                historical_types = {field.id: field.type for field in file_schema.fields}
+                historical_types = {field.id: field_data_type(field) for field in file_schema.fields}
                 if any(historical_types.get(key) != key_types[key] for key in indexed_keys):
                     return False
                 known_names = {field.name for field in file_schema.fields} | SpecialFields.SYSTEM_FIELD_NAMES

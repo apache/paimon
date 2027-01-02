@@ -43,11 +43,7 @@ from pypaimon.daft.daft_predicate_visitor import convert_filters_to_paimon
 from pypaimon.table.source.plan import is_native_plan
 from pypaimon.table.source.split import DataSplit, is_native_split, split_partition
 from pypaimon.utils.path import to_file_io_path
-from pypaimon.schema.data_types import (
-    is_array_blob_type,
-    is_blob_type,
-    is_map_blob_type,
-)
+from pypaimon.schema.data_types import blob_column_names
 from pypaimon.utils.arrow_utils import cast_arrow
 
 if TYPE_CHECKING:
@@ -420,20 +416,11 @@ class PaimonDataSource(DataSource):
         # Daft decodes the Parquet schema before applying the projection.
         self._needs_time_promotion = pa_schema != table_schema
 
-        self._scalar_blob_column_names = {
-            field.name for field in table.fields if is_blob_type(field.type)
-        }
-        self._array_blob_column_names = {
-            field.name for field in table.fields if is_array_blob_type(field.type)
-        }
-        self._map_blob_column_names = {
-            field.name for field in table.fields if is_map_blob_type(field.type)
-        }
-        self._has_blob_columns = bool(
-            self._scalar_blob_column_names
-            or self._array_blob_column_names
-            or self._map_blob_column_names
-        )
+        blobs, maps, arrays = blob_column_names(table.fields)
+        self._scalar_blob_column_names = set(blobs).difference(maps, arrays)
+        self._array_blob_column_names = set(arrays)
+        self._map_blob_column_names = set(maps)
+        self._has_blob_columns = bool(blobs)
 
         if self._has_blob_columns:
             require_file_range_reads()

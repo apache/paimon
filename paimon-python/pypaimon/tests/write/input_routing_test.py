@@ -53,14 +53,14 @@ def sdk(monkeypatch):
 
 def test_bucket_router_selection_finishes_before_input(tmp_path):
     table = _table(tmp_path)
-    with patch('pypaimon.execution.native.table._native_table',
-               side_effect=RuntimeError('unsupported table environment')) as prepare:
+    with patch.object(table, '_native', create=True) as native:
+        native.schema.side_effect = RuntimeError('unsupported table environment')
         if isinstance(table, RustTable):
             with pytest.raises(RuntimeError, match='unsupported table environment'):
                 table._write.create_input_router(table)
         else:
             assert isinstance(table._write.create_input_router(table), FixedBucketInputRouter)
-    assert prepare.call_count == int(isinstance(table, RustTable))
+    assert native.schema.call_count == int(isinstance(table, RustTable))
 
 
 @pytest.mark.parametrize('bucket', ['4', '-2'])
@@ -89,8 +89,7 @@ def test_router_passes_arrow_without_python_row_hashing(tmp_path, sdk):
     buckets = pa.array([2, 1], type=pa.int32())
     sdk.BucketRouter.return_value.route.return_value = buckets
     native_table = Mock()
-    with patch('pypaimon.execution.native.table._native_table',
-               return_value=native_table), \
+    with patch.object(table, '_native', native_table, create=True), \
             patch.object(FixedBucketInputRouter, '_binary_row_hash_code',
                          side_effect=AssertionError('Python input hashing')):
         router = table._write.create_input_router(table)
@@ -191,8 +190,8 @@ def test_postpone_planner_combines_worker_batches_in_core(tmp_path, partition):
 @pytest.mark.execution_defaults
 def test_planner_uses_sdk_builder_directly(tmp_path):
     table = _table(tmp_path, bucket='-2')
-    with patch('pypaimon.execution.native.table._native_table') as native:
-        builder = native.return_value.new_postpone_fixed_bucket_write_builder.return_value
+    with patch.object(table, '_native') as native:
+        builder = native.new_postpone_fixed_bucket_write_builder.return_value
         planner = table._write.create_postpone_bucket_planner(table, overwrite=True)
         builder.with_overwrite.assert_called_once_with()
         assert planner is builder.new_bucket_planner.return_value
@@ -215,8 +214,7 @@ def test_planner_pickle_keeps_resolved_counts_and_worker_failures(tmp_path):
     table = _table(tmp_path, bucket='-2')
     planner = table._write.create_postpone_bucket_planner(table, overwrite=True)
     expected = planner.plan(planner.input_statistics(pa.table({'id': list(range(13)), 'p': ['west'] * 13})))
-    with patch('pypaimon.execution.native.table._native_table',
-               side_effect=AssertionError('Reloaded table on worker')):
+    with patch.object(table, '_native', None):
         restored = pickle.loads(pickle.dumps(planner))
         assert restored.current_plan().equals(expected)
     failure = RuntimeError('worker statistics failed')

@@ -96,8 +96,8 @@ def test_function_metadata_round_trip(rest_client):
         page = rest_client.list_function_details_paged("default")
         assert page.elements == [stored]
         assert rest_client.list_functions_paged_globally().elements == [identifier]
-        assert stored.input_params() == function.input_params()
-        assert stored.return_params() == function.return_params()
+        assert [f.to_dict() for f in stored.input_params()] == [f.to_dict() for f in function.input_params()]
+        assert [f.to_dict() for f in stored.return_params()] == [f.to_dict() for f in function.return_params()]
         return stored
 
     assert check_metadata() == function

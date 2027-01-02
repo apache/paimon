@@ -22,7 +22,6 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.native.table import _native_table
 from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.table.source.split import is_native_split, split_partition
 from pypaimon.execution.python.table.format.format_table import FormatTable
@@ -79,12 +78,11 @@ def test_rest_format_table_shares_metadata_and_stages_files(rest_catalog, manage
                   side_effect=AssertionError('Python reader')):
         table = cat.get_table('default.t')
         assert type(table) is RustTable
-        base = _native_table(table)
+        base = table._native
         assert table.table_type is base.table_type() is TableType.FORMAT_TABLE
-        assert base is table._native
         with pytest.raises(ValueError, match='metastore.partitioned-table'):
             table.copy({'metastore.partitioned-table': None if managed else 'true'})
-        assert _native_table(table) is base
+        assert table._native is base
         batch = table.new_batch_write_builder()
         messages = _prepare(batch, pa.table({'id': [1, 2], 'dt': ['a/b', 'b']}, schema=schema))
         from pypaimon_rust import TwoPhaseCommitMessage
@@ -239,11 +237,11 @@ def test_filesystem_object_workers_use_the_planned_directory(tmp_path):
     table = catalog.get_table('default.t')
     assert type(table) is RustTable
     assert table.location() == str(root)
-    native = _native_table(table)
-    assert _native_table(table.copy({})) is native
+    native = table._native
+    assert table.copy({})._native.location() == native.location()
     view = table.copy({'test.option': 'value'}).copy({'test.option': None})
     assert 'test.option' not in view.options()
-    assert _native_table(table) is native
+    assert table._native is native
     builder = table.new_read_builder().with_filter('length = 3').with_projection(['name']).with_limit(1)
     plan = builder.new_scan().plan()
     with patch.object(type(table.file_io), '__reduce_ex__', side_effect=AssertionError('plan retained FileIO')):
@@ -251,7 +249,7 @@ def test_filesystem_object_workers_use_the_planned_directory(tmp_path):
     assert isinstance(plan, Plan)
     worker, splits = pickle.loads(pickle.dumps((builder, plan.splits())))
     assert len(splits) == 1 and is_native_split(splits[0])
-    assert _native_table(worker.table) is not native
+    assert worker.table._native is not native
     # Enumeration is deferred to the worker, even when the catalog entry is gone.
     catalog.drop_table('default.t')
     (root / 'a').write_bytes(b'text')

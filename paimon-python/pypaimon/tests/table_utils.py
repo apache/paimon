@@ -48,7 +48,7 @@ def python_table(table):
             loader = RESTCatalogLoader(table.catalog_context())
         environment = CatalogEnvironment(
             table.identifier, table.uuid() if rest else None,
-            None if rest and table._native_table().is_external() else loader,
+            None if rest and table._native.is_external() else loader,
             supports_version_management=rest, catalog_context=table.catalog_context())
     else:
         environment = table.catalog_environment
@@ -56,9 +56,15 @@ def python_table(table):
 
 
 def rust_table(table):
+    from pypaimon_rust import Table
+    from pypaimon.execution.native.catalog.rust_catalog import _options_to_native, schema_json
     from pypaimon.execution.native.rust_table import RustTable
-    return RustTable(table.file_io, table.identifier, table.table_path,
-                     table.table_schema)
+    if isinstance(table, RustTable):
+        return table
+    native = Table.from_resolved_schema(
+        table.table_path, schema_json(table.table_schema), branch=table.current_branch(),
+        options=_options_to_native(table.file_io.properties.to_map()))
+    return RustTable(table.file_io, table.identifier, native)
 
 
 def partition_rows(table):

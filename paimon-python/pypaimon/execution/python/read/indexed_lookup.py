@@ -51,7 +51,7 @@ def new_indexed_lookup(table, key):
     snapshot = table.resolve_snapshot()
     if snapshot is None:
         raise ValueError("A complete single-column BTree or Bitmap index is required; use an ordinary Ray join")
-    table = table._copy_with_snapshot(snapshot)
+    table = table.copy_with_snapshot(snapshot, full_scan=True)
     # A past writer may have used IGNORE without persisting it in the table options.
     freshness_view = table.copy_without_time_travel({"global-index.column-update-action": "IGNORE"})
     if not key_indexes_are_fresh(freshness_view, snapshot, [key], None):

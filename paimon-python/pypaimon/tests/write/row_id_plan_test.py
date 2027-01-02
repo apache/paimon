@@ -105,6 +105,7 @@ def test_distributed_lookup_selects_only_the_routed_group(table):
     _append(table, [1, 2])
     _append(table, [3])
     source = Mock()
+    table = table.pin_read_view()
     plan_type = type(capture_row_id_plan(table))
     select = plan_type.select
 
@@ -113,6 +114,7 @@ def test_distributed_lookup_selects_only_the_routed_group(table):
         return select(plan, ids)
 
     with patch("ray.put", side_effect=lambda x: x), patch("ray.get", side_effect=lambda x: x) as get, \
+            patch.object(type(table), "pin_read_view", side_effect=AssertionError("Pinned twice")), \
             patch.object(plan_type, "select", select_group):
         distributed_read_by_row_id(source, table, ["id"], num_partitions=1)
         assign = source.map_batches.call_args[0][0]
@@ -369,7 +371,7 @@ def test_unchanged_plan_retains_native_splits(table):
 
         split, = captured.plan().splits()
         assert split.data_files()
-        with patch.object(table, '_native_table', side_effect=AssertionError('looked up split schema')):
+        with patch.object(table, '_native', None):
             restored, = pickle.loads(pickle.dumps(captured.plan())).splits()
         assert restored.serialize() == split.serialize()
         assert captured.for_split(split).first_row_ids() == [0]
@@ -405,7 +407,7 @@ def test_planned_native_factory_applies_plan_before_creating_writer(table):
     core = Mock()
     update = core.new_batch_write_builder.return_value.new_update.return_value
     update.with_plan.return_value = update
-    with patch('pypaimon.execution.native.table._native_table', return_value=core):
+    with patch.object(table, '_native', core, create=True):
         operation = table._write.create_row_id_update(table, 'user', (1 << 63) - 1, captured)
     update.with_plan.assert_called_once()
     wire, = update.with_plan.call_args.args
@@ -532,7 +534,7 @@ def test_mutation_plan_retains_bucket_and_external_layout(table, layout, authori
                       snapshot_id=read_plan.snapshot_id(), bucket_path=source.bucket_path)
     grant = TableQueryAuthResult(['restricted-row-filter'], {})
     selected = QueryAuthSplit(split, grant) if authorized else split
-    native = Split.deserialize(serialize_split_v1(selected), schema=table._native_table().schema())
+    native = Split.deserialize(serialize_split_v1(selected), schema=table._native.schema())
     captured = capture_row_id_plan(table, Plan(read_plan.snapshot_id(), [native]))
     transported = pickle.loads(pickle.dumps(captured.for_group(0).plan()))[0]
     assert transported.bucket_path() == native.bucket_path()

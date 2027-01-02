@@ -139,7 +139,8 @@ for view in (table, Table.from_path(table.location(), {'native.enabled': sys.arg
 class CustomTable(expected):
     pass
 
-custom = CustomTable(table.file_io, table.identifier, table.location(), table.schema())
+custom = (CustomTable(table.file_io, table.identifier, table._native) if native else
+          CustomTable(table.file_io, table.identifier, table.location(), table.schema()))
 assert not is_rust_table(custom)
 assert len(db.catalog.list_partitions_paged('default.docs').elements) == 2
 for name in ('manifests', 'files'):
@@ -169,7 +170,7 @@ assert is_rust_table(registered) == native
 assert registered.field_names == table.field_names
 if native:
     for view in (registered, registered.copy({}), pickle.loads(pickle.dumps(registered))):
-        assert view._native_table() is view._native
+        assert view._native is not None
         assert view.uuid() == registered.uuid()
         assert not hasattr(view, 'catalog_environment')
     assert 'pypaimon.execution.python.catalog.catalog_environment' not in sys.modules

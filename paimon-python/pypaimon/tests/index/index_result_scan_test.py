@@ -121,7 +121,7 @@ def test_supplied_pk_splits_precede_ordinary_planning_hints(source, hint):
 def test_core_search_result_passes_directly_to_scan_and_scored_splits_round_trip(source):
     from pypaimon_rust.datafusion import GlobalIndexResult, Split
     table, _ = source
-    native = text._native_table(table)
+    native = table._native
     result = text._native(table).execute()
     assert isinstance(result, GlobalIndexResult)
     scan = native.new_read_builder().with_projection(['id']).new_scan().with_global_index_result(result)
@@ -323,7 +323,7 @@ def test_all_core_searches_return_one_result_for_read_and_scan(rest_catalog, fam
     import pyarrow as pa
     from pypaimon_rust.datafusion import GlobalIndexResult
     table = hybrid._table(rest_catalog[0])
-    native = text._native_table(table)
+    native = table._native
     if family == 'vector':
         results = [(native.new_vector_search_builder().with_vector_column('embedding')
                     .with_query_vector([0., 0.]).with_limit(3).execute())]

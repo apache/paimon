@@ -25,7 +25,7 @@ import pytest
 
 from pypaimon import Schema
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.schema.data_types import AtomicType, PyarrowFieldParser
+from pypaimon.schema.data_types import AtomicType, PyarrowFieldParser, field_data_type
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.tests.read.schema_evolution_cast_test import _read, _table, _write
 
@@ -66,7 +66,7 @@ def test_decimal_schema_changes_read_mixed_rest_files(rest_catalog, mode, source
     _table(catalog, mode, source, values)
     catalog.alter_table('default.t', [SchemaChange.update_column_type('v', AtomicType(target))], False)
     table = catalog.get_table('default.t')
-    target_arrow = PyarrowFieldParser.from_paimon_type(table.field_dict['v'].type)
+    target_arrow = PyarrowFieldParser.from_paimon_type(field_data_type(table.field_dict['v']))
     expected = [None if value is None else Decimal(value) for value in expected]
     # Read both old and new schema files, with a batch size smaller than the input.
     _write(table, pa.table({'id': [len(values)], 'v': pa.array([expected[0]], type=target_arrow)}))

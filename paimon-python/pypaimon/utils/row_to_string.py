@@ -38,6 +38,7 @@ it would have emitted anyway:
 
 from typing import Any, Optional
 
+from pypaimon.schema.data_types import field_data_type
 from pypaimon.utils.temporal_string import format_time, format_timestamp
 from pypaimon.table.row.generic_row import _parse_type_precision_scale
 
@@ -56,13 +57,14 @@ def cast_row_to_string(row) -> Optional[str]:
     fields = getattr(row, "fields", None) or []
     # on the declared type, not on the value, so every manifest of a table
     # answers the same way no matter which stats happen to be null
-    if any(_is_unsupported(field.type) for field in fields):
+    types = [field_data_type(field) for field in fields]
+    if any(_is_unsupported(data_type) for data_type in types):
         return None
     parts = []
     for i in range(len(fields)):
         value = row.get_field(i)
         parts.append("null" if value is None
-                     else cast_value_to_string(value, fields[i].type))
+                     else cast_value_to_string(value, types[i]))
     return "{" + ", ".join(parts) + "}"
 
 

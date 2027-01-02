@@ -26,7 +26,6 @@ import pytest
 
 from pypaimon import Schema
 from pypaimon.execution.python.rest.api_response import ErrorResponse
-from pypaimon.execution.native.table import (_native_table)
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.common.search_builders import FullTextSearchBuilderImpl
 from pypaimon.tests.index import vector_search_test as vectors
@@ -60,7 +59,7 @@ def _builder(table, text='Paimon', limit=10):
 
 
 def _native(table, text='Paimon', limit=10):
-    return (_native_table(table).new_full_text_search_builder()
+    return (table._native.new_full_text_search_builder()
             .with_query('content', match_query(text)).with_limit(limit))
 
 
@@ -189,7 +188,7 @@ def test_pk_plan_validates_source_family_and_reader_requirements(source, case):
         with pytest.raises(Exception, match='Global full-text read requires global row-ID sources'):
             reader.read_plan(plan)
     else:
-        reader = (_native_table(table).new_full_text_search_builder()
+        reader = (table._native.new_full_text_search_builder()
                   .with_query('id', match_query('Paimon')).with_limit(10))
         with pytest.raises(Exception, match='character string'):
             reader.new_full_text_read()

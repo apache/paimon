@@ -27,7 +27,8 @@ class _IndexRequest:
         if partition_filter is not None and partitions is not None:
             raise ValueError("partition_filter and partitions are mutually exclusive.")
         self._table = table
-        self._index_columns = _normalize_index_columns(index_column, table.field_dict)
+        fields = table.field_dict
+        self._index_columns = _normalize_index_columns(index_column, fields)
         self._index_type = index_type.lower().strip()
         self._partition_filter = partition_filter
         self._partitions = partitions
@@ -35,7 +36,7 @@ class _IndexRequest:
         if len(self._index_columns) > 1 and self._index_type in SINGLE_COLUMN_INDEX_TYPES:
             raise ValueError("Index type '%s' requires exactly one index column." % self._index_type)
         for column in self._index_columns:
-            if column not in self._table.field_dict:
+            if column not in fields:
                 raise ValueError(
                     "Column '%s' does not exist in table '%s'."
                     % (column, self._table.identifier)

@@ -28,10 +28,9 @@ def test_public_index_contracts_and_native_plans_do_not_load_python_execution():
 import importlib.abc
 import pickle
 import sys
-from contextlib import ExitStack
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 class RejectPythonExecution(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
@@ -39,7 +38,9 @@ class RejectPythonExecution(importlib.abc.MetaPathFinder):
             raise AssertionError('Native index planning imported Python execution: ' + fullname)
 
 sys.meta_path.insert(0, RejectPythonExecution())
+from pypaimon_rust import Table
 from pypaimon.common.identifier import Identifier
+from pypaimon.execution.native.catalog.rust_catalog import schema_json
 from pypaimon.common.options import Options
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.native.file_io import RustFileIO
@@ -75,8 +76,9 @@ schema = TableSchema(fields=[
     'pk-full-text.index.columns': 'body',
 })
 
-with TemporaryDirectory() as directory, ExitStack() as stack:
-    table = RustTable(RustFileIO(object(), Options({})), Identifier('default', 'indexed'), directory, schema)
+with TemporaryDirectory() as directory:
+    native_table = Mock(wraps=Table.from_resolved_schema(directory, schema_json(schema)))
+    table = RustTable(RustFileIO(native_table, Options({})), Identifier('default', 'indexed'), native_table)
     predicate = PredicateBuilder(table.fields).greater_than('id', 0)
     native_plan = SimpleNamespace(splits=lambda: [], snapshot_id=lambda: 7, stats=lambda: None)
     core_scan = Mock(spec=['plan'])
@@ -85,8 +87,7 @@ with TemporaryDirectory() as directory, ExitStack() as stack:
     core_builder.with_filter.return_value = core_builder
     core_builder.with_projection.return_value = core_builder
     core_builder.new_scan.return_value = core_scan
-    stack.enter_context(patch('pypaimon.execution.native.rust_table.RustTable._native_table',
-                              return_value=Mock(new_read_builder=Mock(return_value=core_builder))))
+    native_table.new_read_builder.return_value = core_builder
     scan = table.new_read_builder().with_filter(predicate).new_scan()
     plan = scan.plan()
     assert plan is native_plan and plan.snapshot_id() == 7 and plan.splits() == []
@@ -105,12 +106,8 @@ with TemporaryDirectory() as directory, ExitStack() as stack:
     search_builder.new_full_text_scan.return_value.scan.return_value = search_plan
     search_builder.new_vector_search_read.return_value = reader
     search_builder.new_full_text_read.return_value = reader
-    native_table = Mock()
     native_table.new_vector_search_builder.return_value = search_builder
     native_table.new_full_text_search_builder.return_value = search_builder
-    for module in ('native_vector_search', 'native_full_text_search'):
-        prefix = 'pypaimon.execution.native.read.' + module
-        stack.enter_context(patch(prefix + '._native_table', return_value=native_table))
     search_builder.with_query_vector.return_value = search_builder
     for family in ('vector', 'text'):
         if family == 'vector':

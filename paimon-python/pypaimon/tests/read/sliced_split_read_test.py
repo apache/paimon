@@ -201,7 +201,7 @@ def test_reselecting_scored_split_preserves_wire_scores():
 
     data = IndexedSplit(_data_split(), [Range(100, 102)], [0.25, 0.5, 0.75])
     original = Split.deserialize(serialize_split_v1(data))
-    table = _test_table(True)._native_table()
+    table = _test_table(True)._native
     for start, scores in [(100, [0.25, 0.5, 0.75]), (101, [0.5, 0.75])]:
         selected = table.select_split(original, row_ranges=[(start, 102)])
         restored = deserialize_split_v1(selected.serialize(), [])
@@ -311,13 +311,11 @@ def test_sliced_transport_keeps_the_selected_snapshot_and_schema(rest_catalog, t
 
 def _test_table(tracked):
     from pypaimon_rust import Table
-    from pypaimon.schema.table_schema import TableSchema
     schema = {'version': 3, 'id': 0, 'fields': [{'id': 0, 'name': 'id', 'type': 'INT'}],
               'highestFieldId': 0, 'primaryKeys': [], 'partitionKeys': [], 'timeMillis': 1,
               'options': {'row-tracking.enabled': str(tracked).lower()}}
     native = Table.from_resolved_schema('memory:/table', json.dumps(schema))
-    return RustTable(None, Identifier('default', 'table'), 'memory:/table',
-                     TableSchema.from_json(native.schema_json()), native=native)
+    return RustTable(None, Identifier('default', 'table'), native)
 
 
 def _data_split():
@@ -384,11 +382,11 @@ def test_file_slices_reuse_captured_files_and_the_readers_coordinate_system():
         assert local.row_ranges() == [(5, 6)]
         assert tracked.row_ranges() == [(201, 202)]
     table = _test_table(True)
-    with patch.object(type(table._native_table()), 'new_read_builder',
+    with patch.object(type(table._native), 'new_read_builder',
                       side_effect=AssertionError('constructed a table reader to build the index')):
         index = table._row_id_index([sliced])
         assert index.row_ids_at([0, 1]).to_pylist() == [201, 202]
-    with patch.object(table, '_native_table', side_effect=AssertionError('resolved an already selected split')):
+    with patch.object(table, '_native', None):
         assert read_split(table, tracked) is tracked
         assert table._row_id_index([tracked]).row_ids_at([1, 0]).to_pylist() == [202, 201]
     assert native.row_ranges() is None

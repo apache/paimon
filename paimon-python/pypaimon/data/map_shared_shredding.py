@@ -43,7 +43,7 @@ def is_map_selected_keys_field(field) -> bool:
 
 def map_selected_keys_field(field, keys, value_type=None):
     """Build the temporary ROW used by selected-key MAP reads."""
-    from pypaimon.schema.data_types import DataField, MapType, RowType
+    from pypaimon.schema.data_types import DataField, MapType, RowType, field_data_type
 
     if not keys:
         raise ValueError("Selected MAP keys must not be empty")
@@ -62,9 +62,10 @@ def map_selected_keys_field(field, keys, value_type=None):
                     key))
 
     if value_type is None:
-        if not isinstance(field.type, MapType):
+        data_type = field_data_type(field)
+        if not isinstance(data_type, MapType):
             raise TypeError("Selected-key projection requires a MAP field")
-        value_type = field.type.value
+        value_type = data_type.value
     children = []
     for index, key in enumerate(keys):
         child_type = copy(value_type)
@@ -73,6 +74,6 @@ def map_selected_keys_field(field, keys, value_type=None):
     return DataField(
         field.id,
         field.name,
-        RowType(field.type.nullable, children),
+        RowType(field.is_nullable(), children),
         _SELECTED_KEYS_PREFIX + _SELECTED_KEYS_DELIMITER.join(keys),
     )
