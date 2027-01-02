@@ -19,6 +19,8 @@ import sys
 from contextlib import closing
 from unittest.mock import patch
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 import pypaimon.multimodal as pm
@@ -191,3 +193,32 @@ def test_append_snapshot_precondition(tmp_path, rest_client):
     with pytest.raises(RuntimeError, match="Check Dataset IDs"):
         conn.append_to_lerobot("robot", second, expected_datasets_snapshot_uuid=snapshot.uuid)
     assert rows(conn, "robot_datasets").num_rows == 2
+
+
+@pytest.mark.parametrize("combined", [False, True])
+def test_unpublished_episodes_in_shared_file(tmp_path, combined):
+    pytest.importorskip("torch")
+    pytest.importorskip("datasets")
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    roots = [tmp_path / key for key in "abc"]
+    uris = [source(root, frames=n) for root, n in zip(roots, [5, 7, 9])]
+    ids = [aggregate._next_dataset_uuid() for _ in roots]
+    ids.sort()
+    with patch.object(aggregate, "_next_dataset_uuid", side_effect=ids[::2]):
+        conn.load_from_lerobot("robot", uris[::2])
+
+    # Store published and unpublished Episodes together using the legacy flat stats layout.
+    parts = []
+    for root, identifier in zip(roots, ids):
+        data = pq.read_table(root / "meta/episodes/chunk-000/file-000.parquet")
+        parts.append(data.append_column("dataset_id", pa.array([identifier] * data.num_rows)))
+    conn.create_table("flat_episodes", data=pa.concat_tables(parts), options={
+        "row-tracking.enabled": "true", "data-evolution.enabled": "true", "bucket": "-1"})
+    table = conn.get_table("robot_frames").copy({"pypaimon.lerobot.episodes-table": "default.flat_episodes"})
+    builder = type(conn.get_table("flat_episodes").raw_table.new_read_builder())
+    cls = LegacyMultiDataset if combined else pm.PaimonMultiLeRobotDataset
+    # Simulate a scan that cannot prune any rows in this file.
+    with patch.object(builder, "with_filter", lambda self, predicate: self), closing(cls(table)) as dataset:
+        assert len(dataset) == 14
+        if combined:
+            assert dataset.meta.stats["index"]["count"].item() == 14

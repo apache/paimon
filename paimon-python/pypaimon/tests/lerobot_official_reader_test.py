@@ -342,8 +342,7 @@ def test_official_multi_common_features_and_metadata_reads(tmp_path):
     add_frame_feature(inputs[1], "temperature", "float32", [20.] * 5)
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
     conn.load_from_lerobot("robot", inputs)
-    with patch.object(dataset_module, "_read_arrow", wraps=dataset_module._read_arrow) as reads, \
-            patch("pypaimon.multimodal.lerobot.dataset_adapter._read_arrow", reads):
+    with patch.object(dataset_module, "_read_arrow", wraps=dataset_module._read_arrow) as reads:
         dataset = pm.PaimonMultiLeRobotDataset(conn.get_table("robot_frames"))
     try:
         for suffix in ("_datasets", "_episodes"):

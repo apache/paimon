@@ -1790,15 +1790,10 @@ def _merged_source_stats(sources, episodes_table, *, dataset_index=None):
         if all(field in columns for field in fields):
             fields_by_name[name] = fields
     projection = [field for fields in fields_by_name.values() for field in fields]
-    predicate = None
-    if projection and dataset_index is not None:
-        projection.append("dataset_id")
-        predicate = episodes_table.new_read_builder().new_predicate_builder().equal(
-            "dataset_id", selected[0]["id"])
-    episode_stats = _read_arrow(episodes_table, projection, predicate) if projection else None
-    if episode_stats is not None and dataset_index is not None:
-        episode_stats = episode_stats.filter(
-            pc.equal(episode_stats["dataset_id"], selected[0]["id"]))
+    if not projection:
+        return _numpy_stats(merged)
+    ids = [source["id"] for source in selected] if "dataset_id" in columns else None
+    episode_stats = _read_source_episodes(episodes_table, projection, ids)
     for name, fields in fields_by_name.items():
         parts = []
         for row in episode_stats.select(fields).to_pylist():
@@ -1830,6 +1825,15 @@ def _read_arrow(table, projection=None, predicate=None):
         builder = builder.with_filter(predicate)
     plan = builder.new_scan().plan()
     return builder.new_read().to_arrow(plan)
+
+
+def _read_source_episodes(table, projection, dataset_ids):
+    if dataset_ids is None:
+        return _read_arrow(table, projection)
+    predicate = table.new_read_builder().new_predicate_builder().is_in("dataset_id", dataset_ids)
+    data = _read_arrow(table, [*projection, "dataset_id"], predicate)
+    # A single file can contain both published and unpublished sources.
+    return data.filter(pc.is_in(data["dataset_id"], value_set=pa.array(dataset_ids, type=pa.string())))
 
 
 def _episode_dataset(table, datasets=None, dataset_id=None, _data=None):
