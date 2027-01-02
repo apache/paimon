@@ -19,10 +19,13 @@ import os
 import shutil
 import tempfile
 import unittest
+from pathlib import Path
+from shutil import SameFileError
 
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.options import Options
 from pypaimon.execution.python.common.options import CatalogOptions
+from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO
 from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.execution.python.filesystem.resolving_file_io import ResolvingFileIO
 
@@ -68,7 +71,6 @@ class ResolvingFileIOTest(unittest.TestCase):
     def test_pyarrow_reader_resolves_each_file_path(self):
         import pyarrow as pa
         import pyarrow.parquet as pq
-        from pathlib import Path
         from pypaimon.execution.python.read.reader.format_pyarrow_reader import (FormatPyArrowReader)
         from pypaimon.schema.data_types import AtomicType, DataField
 
@@ -192,6 +194,52 @@ class ResolvingFileIOReadWriteTest(unittest.TestCase):
         entries = self.resolving.list_status(self.temp_dir)
         names = sorted([os.path.basename(e.path) for e in entries])
         self.assertEqual(names, ["a.txt", "b.txt"])
+
+    def test_copy_files_to_local_uri(self):
+        source = Path(self.temp_dir) / "source"
+        source.mkdir()
+        names = ["a#1", "a#2", "a%23"]
+        for name in names:
+            (source / name).write_bytes(name.encode())
+
+        for cached in ("false", "true"):
+            with self.subTest(cached=cached):
+                target = Path(self.temp_dir) / ("target #" + cached)
+                target.mkdir()
+                (target / "a").write_bytes(b"other")
+                opts = Options({"resolving-file-io.enabled": "true", "local-cache.enabled": cached})
+                file_io = CachingFileIO.wrap_with_caching_if_needed(
+                    FileIO.get(source.as_uri(), opts), opts, CachingFileIO.create_cache_manager(opts))
+                self.addCleanup(file_io.close)
+                self.assertIsInstance(file_io, CachingFileIO if cached == "true" else ResolvingFileIO)
+                file_io.copy_files(source.as_uri(), target.as_uri(), overwrite=True)
+                expected = {name: name.encode() for name in names}
+                expected["a"] = b"other"
+                self.assertEqual({p.name: p.read_bytes() for p in target.iterdir()}, expected)
+
+    def test_copy_files_to_same_local_directory(self):
+        source = Path(self.temp_dir)
+        child = source / "a#1"
+        child.write_bytes(b"keep")
+        for overwrite, error in [(False, FileExistsError), (True, SameFileError)]:
+            # The second path only refers to the source once its missing parent exists.
+            for target in (source, source / str(overwrite) / ".."):
+                with self.subTest(target=target, overwrite=overwrite):
+                    with self.assertRaises(error):
+                        self.resolving.copy_files(str(source), target.as_uri(), overwrite)
+                    self.assertEqual(child.read_bytes(), b"keep")
+
+    def test_copy_files_to_local_uri_preserves_directory_conflict(self):
+        source = Path(self.temp_dir) / "source"
+        target = Path(self.temp_dir) / "target"
+        source.mkdir()
+        (source / "a#1").write_bytes(b"new")
+        (target / "a#1").mkdir(parents=True)
+        child = target / "a#1" / "a#1"
+        child.write_bytes(b"old")
+        with self.assertRaises(OSError):
+            self.resolving.copy_files(str(source), target.as_uri(), overwrite=True)
+        self.assertEqual(child.read_bytes(), b"old")
 
     def test_get_file_status(self):
         path = os.path.join(self.temp_dir, "status.txt")

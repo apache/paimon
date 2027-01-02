@@ -615,6 +615,10 @@ class CachingFileIO(PythonFileIO):
 
     def copy_files(self, source_directory: str, target_directory: str, overwrite: bool = False):
         from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.filesystem.resolving_file_io import ResolvingFileIO
+        if isinstance(self._delegate, ResolvingFileIO) and self._delegate._try_copy_local_files_to_uri(
+                source_directory, target_directory, overwrite, self.copy_file):
+            return
         # Let the local implementation escape literal filenames before joining a file URI.
         if (isinstance(self._delegate, LocalFileIO) and self._delegate._is_plain_local
                 and isinstance(target_directory, str) and target_directory.lower().startswith("file:")):
