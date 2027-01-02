@@ -44,6 +44,11 @@ public interface InnerTableScan extends TableScan {
         return this;
     }
 
+    /** Hints at the number of readers available for split planning. */
+    default InnerTableScan withParallelism(int parallelism) {
+        return this;
+    }
+
     default InnerTableScan withLimit(long limit) {
         return this;
     }

@@ -91,6 +91,8 @@ public class DataEvolutionBatchScan implements DataTableScan {
     private Predicate filter;
     private TopN topN;
     private Long pushDownLimit;
+    private int parallelism = 1;
+    private boolean readsBlob = true;
     // set when part of the filter reaches the reader only, so limit/TopN must not prune ahead of it
     private boolean rowIdFilterDeferred;
     private RowRangeIndex pushedRowRangeIndex;
@@ -175,6 +177,7 @@ public class DataEvolutionBatchScan implements DataTableScan {
 
     @Override
     public InnerTableScan withReadType(@Nullable RowType readType) {
+        readsBlob = readType == null || !readType.getBlobFieldIndices().isEmpty();
         batchScan.withReadType(readType);
         return this;
     }
@@ -329,6 +332,12 @@ public class DataEvolutionBatchScan implements DataTableScan {
     }
 
     @Override
+    public DataEvolutionBatchScan withParallelism(int parallelism) {
+        this.parallelism = parallelism;
+        return this;
+    }
+
+    @Override
     public Plan plan() {
         return table.coreOptions()
                         .toConfiguration()
@@ -390,7 +399,12 @@ public class DataEvolutionBatchScan implements DataTableScan {
         }
 
         if (rowRangeIndex == null) {
-            return batchScan.plan();
+            Plan plan = batchScan.plan();
+            if (canSplitBlobDescriptors()) {
+                List<Split> splits = BlobDescriptorSplitPlanner.plan(plan.splits(), parallelism);
+                return () -> splits;
+            }
+            return plan;
         }
 
         List<Split> splits = batchScan.withRowRangeIndex(rowRangeIndex).plan().splits();
@@ -759,6 +773,15 @@ public class DataEvolutionBatchScan implements DataTableScan {
         } catch (IOException e) {
             throw new RuntimeException(e);
         }
+    }
+
+    private boolean canSplitBlobDescriptors() {
+        return parallelism > 1
+                && readsBlob
+                && table.coreOptions().blobAsDescriptor()
+                && !queryAuthEnabled()
+                && pushDownLimit == null
+                && topN == null;
     }
 
     private boolean canPushDownGlobalIndexTopN() {
