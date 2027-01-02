@@ -474,6 +474,39 @@ const sidebars = {
   },
   {
     type: "category",
+    label: "Paimon Rust",
+    link: {type: "doc", id: "rust/index"},
+    items: [
+      "rust/getting-started",
+      "rust/architecture",
+      "rust/incremental-reading",
+      "rust/streaming-reading",
+      "rust/compaction",
+      {type: "doc", id: "rust/sql", label: "DataFusion SQL"},
+      {type: "doc", id: "rust/benchmark", label: "TPC-DS Benchmark"},
+      {
+        type: "category",
+        label: "Language Bindings",
+        items: [
+          "rust/c-binding",
+          "rust/go-binding",
+          {type: "doc", id: "rust/python-binding", label: "Python Native APIs"}
+        ]
+      },
+      "rust/contributing",
+      {
+        type: "category",
+        label: "Rust Releases",
+        link: {type: "doc", id: "rust/releases"},
+        items: [
+          "rust/release/creating-a-release",
+          "rust/release/verifying-a-release-candidate"
+        ]
+      }
+    ]
+  },
+  {
+    type: "category",
     "label": "Ecosystem",
     "collapsed": true,
     "link": {

@@ -40,7 +40,11 @@ definitions and the REST specifications run the interoperability workflow.
 It checks out a pinned commit of `apache/paimon-rust` and builds the SDK
 and native wheel together, then runs the mixed tests with this Java revision.
 Update the Rust checkout SHA in `ci-python.yml` to test a newer SDK.
-Python-only CI and release jobs run in `apache/paimon-rust`.
+Changes confined to that workflow run only the interoperability checks.
+
+This repository tests Java interoperability on Python 3.11 with the native
+extension. `apache/paimon-rust` runs the full Python version matrix, including
+pure Python tests on 3.6 and 3.7, and publishes the packages.
 Root POM changes also run Python to validate its Java build. Mixed changes take
 the union of all required groups. Changes to CI routing or execution scripts
 validate every consumer, including Python and documentation.
@@ -62,8 +66,8 @@ Java dependency caches are isolated by suite, JDK and Scala. This prevents a
 small group's cache from permanently starving other groups of their dependencies.
 Pull requests only restore these caches; pushes save them.
 Failed Java jobs upload Surefire reports with a seven-day retention period.
-Python builds only the Java modules used by the mixed-language tests and their
-dependencies; its Python version and compatibility coverage is preserved.
+The interoperability job builds only the Java modules used by the
+mixed-language tests and their dependencies.
 
 ## Required checks and maintenance
 
