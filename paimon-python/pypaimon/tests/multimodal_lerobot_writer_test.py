@@ -35,8 +35,7 @@ from pypaimon.multimodal.lerobot import PaimonLeRobotWriter
 from pypaimon.multimodal.lerobot.metadata import _append_arrow, _overwrite_arrow
 from pypaimon.multimodal.lerobot.writer import _aggregate_stats, _read_arrow
 from pypaimon.multimodal.table import _target_schema
-from pypaimon.table.source.plan import SplitPlan, plan_snapshot_id
-from pypaimon.read.table_scan import TableScan
+from pypaimon.common.read_support import managed_arrow_reader
 from pypaimon.execution.common.commit import BatchCommit
 
 try:
@@ -857,19 +856,17 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
         datasets = self.connection.get_table("split_order_datasets").raw_table
         _overwrite_arrow(datasets, _read_arrow(datasets).cast(_target_schema(datasets)))
         get_table = self.connection.catalog.get_table
-        plan_scan = TableScan.plan
         observed = []
 
         def small_splits(identifier):
             table = get_table(identifier)
             return table.copy({"source.split.target-size": "1 b"}) if table.table_path == episodes_path else table
 
-        def reverse_splits(scan):
-            plan = plan_scan(scan)
-            if scan.table.table_path == episodes_path:
-                self.assertEqual(3, len(plan.splits()))
-                return SplitPlan(list(reversed(plan.splits())), plan_snapshot_id(plan))
-            return plan
+        def reverse_splits(read, plan, **options):
+            self.assertEqual(episodes_path, read._read_options.table.table_path)
+            splits = plan.splits()
+            self.assertEqual(3, len(splits))
+            return managed_arrow_reader(read, list(reversed(splits)), **options)
 
         def record_aggregation(parts, mapping):
             if len(parts) == 2:
@@ -877,7 +874,7 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
             return _aggregate_stats(parts, mapping)
 
         with patch.object(self.connection.catalog, "get_table", side_effect=small_splits), \
-                patch.object(TableScan, "plan", reverse_splits), \
+                patch("pypaimon.multimodal.lerobot.writer.managed_arrow_reader", reverse_splits), \
                 patch("pypaimon.multimodal.lerobot.writer._aggregate_stats", side_effect=record_aggregation):
             resumed = PaimonLeRobotWriter(self.connection, "split_order", fps=10, features=features)
         self.assertEqual([10, 0], observed)

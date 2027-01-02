@@ -15,21 +15,19 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Shared requests keep Native planning independent of Python execution."""
+"""Scan selectors, native SDK binding and Python file scanner inputs."""
 
 from copy import copy
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
-from pypaimon.execution.native import read as native_builder
-from pypaimon.read.scan_request import ScanRequest
+from pypaimon.execution.python.read.scan_request import ScanRequest
 from pypaimon.execution.python.read.scanner.file_scanner import FileScanner, apply_push_down_limit
-from pypaimon.read.read_builder import ReadBuilder
+from pypaimon.execution.python.read.builder import PythonReadBuilder as ReadBuilder
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.utils.range import Range
 
@@ -46,9 +44,8 @@ class _Split:
 
 def _builder():
     table = SimpleNamespace(
-        is_primary_key_table=False, partition_keys=['pt'],
-        options=CoreOptions.from_dict({'data-evolution.enabled': 'true'}),
-        _read=native_builder)
+        is_primary_key_table=False, partition_keys=['pt'], fields=[DataField(0, 'pt', AtomicType('INT'))],
+        options=CoreOptions.from_dict({'data-evolution.enabled': 'true'}))
     return ReadBuilder(table).with_limit(10)
 
 
@@ -60,8 +57,8 @@ def test_scan_captures_projection_and_partition_spec_on_creation():
     scan = builder.new_scan()
     builder.with_partition_filter({'pt': 'three'})
     fields.clear()
-    assert [field.name for field in scan._request.read_type] == ['pt']
-    assert scan._request.partition_filter == {'pt': 'one'}
+    assert [field.name for field in scan.read_type] == ['pt']
+    assert scan.partition_filter == {'pt': 'one'}
 
 
 def test_scan_copy_and_empty_selection_are_independent_of_input_edits():
@@ -71,42 +68,37 @@ def test_scan_copy_and_empty_selection_are_independent_of_input_edits():
     ranges.clear()
     copied = copy(scan).with_row_ranges(ranges).with_shard(1, 2)
     ranges.append(Range(0, 0))
-    assert scan._request.row_ranges == ((1, 5),)
-    assert scan._request.shard is None
-    assert copied._request.row_ranges == ()
-    assert copied._request.shard == (1, 2)
-    with patch('pypaimon.execution.native.read.create_scan', side_effect=[object(), object()]):
-        assert copied._execution is not scan._execution
+    assert scan.row_ranges == ((1, 5),)
+    assert scan.shard is None
+    assert copied.row_ranges == ()
+    assert copied.shard == (1, 2)
+    assert copied._request() != scan._request()
 
 
 def test_scan_keeps_arrow_chunks_until_execution():
     ids = pa.chunked_array([[3, 1], [2, 3]], type=pa.int64())
     scan = _builder().new_scan().with_row_ranges(ids)
-    assert scan._request.row_ranges is ids
-    assert copy(scan)._request.row_ranges is ids
+    assert scan.row_ranges is ids
+    assert copy(scan).row_ranges is ids
 
 
 def test_invalid_changes_do_not_replace_a_configured_request():
-    scan = _builder().new_scan().with_slice(0, 1).with_global_index_result(object())
-    request = scan._request
-    with pytest.raises(ValueError, match='with_shard and with_slice'):
+    scan = _builder().new_scan().with_row_position_slice(0, 1).with_global_index_result(object())
+    request = vars(scan).copy()
+    with pytest.raises(ValueError, match='with_shard and with_row_position_slice'):
         scan.with_shard(0, 2)
     with pytest.raises(ValueError, match='mutually exclusive'):
         scan.with_row_ranges([])
     with pytest.raises(ValueError, match='chunk_size'):
         scan.with_chunk_shuffle(1, 0)
-    assert scan._request is request
+    assert vars(scan) == request
 
 
 def test_planner_receives_limit_and_selection_once_per_plan():
     scan = _builder().new_scan().with_shard(1, 3).with_row_ranges([Range(1, 3)])
-    with patch('pypaimon.execution.native.read.create_scan') as native:
-        assert scan.plan() is native.return_value.plan.return_value
-        before = native.call_args.args[0]._request
-        scan.with_row_ranges([]).with_shard(0, 2)
-        assert scan.plan() is native.return_value.plan.return_value
-    assert native.call_count == 2
-    after = native.call_args.args[0]._request
+    before = scan._request()
+    scan.with_row_ranges([]).with_shard(0, 2)
+    after = scan._request()
     assert before.row_ranges == ((1, 3),) and before.shard == (1, 3)
     assert after.row_ranges == () and after.shard == (0, 2)
     assert before.read_limit == after.read_limit == 10
@@ -154,7 +146,8 @@ def test_chunk_validation_keeps_the_original_filter_and_empty_range_selection():
         FileScanner._validate_chunk_shuffle_compat(scanner)
 
 
-def test_scan_request_does_not_parse_table_options():
-    table = SimpleNamespace(is_primary_key_table=False,
-                            _read=SimpleNamespace(create_scan=lambda scan: None))
-    assert ReadBuilder(table).new_scan()._request == ScanRequest()
+def test_scan_request_does_not_create_file_scanner():
+    scan = _builder().new_scan()
+    assert scan.read_predicate is None
+    assert scan.row_ranges is None
+    assert '_execution' not in vars(scan)

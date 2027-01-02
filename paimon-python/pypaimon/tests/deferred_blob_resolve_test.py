@@ -20,7 +20,6 @@ import os
 import shutil
 import tempfile
 import unittest
-from copy import copy
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -238,8 +237,8 @@ class DeferredBlobResolveTest(unittest.TestCase):
         splits = builder.new_scan().plan().splits()
         self.assertEqual([5, 5], [split.merged_row_count() for split in splits])
         original = builder.new_read()
-        limited = copy(original)
-        limited.limit = 2
+        from pypaimon.common.read_support import copy_reader
+        limited = copy_reader(original, limit=2)
 
         result = limited.to_arrow(splits, parallelism=2)
         self.assertEqual(2, result.num_rows)

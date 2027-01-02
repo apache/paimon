@@ -22,6 +22,7 @@ from pypaimon.common.read_projection import table_read_fields
 from pypaimon.execution.common.merge_inputs import check_merge_backend, _is_table_like
 from pypaimon.execution.common.write import BatchUpdate, StreamUpdate
 from pypaimon.execution.native.write.builder import prepare_native
+from pypaimon.schema.data_types import ArrayType, MapType, RowType, field_data_type
 from pypaimon.snapshot.snapshot import validate_commit_identifier
 
 
@@ -45,7 +46,11 @@ def shard_updator(table, update, projection, shard, shard_count):
         return update.new_shard_updator(shard, shard_count).with_pyarrow_reader()
     if isinstance(projection, (list, tuple)):
         names = set(projection)
-        if len(names) == len(projection) and names.issubset(field.name for field in table_read_fields(table)):
+        # SDK name projections widen top-level fields only. Structured read types
+        # also allow missing children in older files to be read as NULL.
+        simple = {f.name for f in table_read_fields(table)
+                  if f.name in names and not isinstance(field_data_type(f), (RowType, ArrayType, MapType))}
+        if len(simple) == len(projection):
             return update.new_shard_updator(shard, shard_count, projection=projection).with_pyarrow_reader()
 
     # Aliases, repeated columns and nested paths need a separate output mapping.

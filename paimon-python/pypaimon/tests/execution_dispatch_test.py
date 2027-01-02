@@ -159,7 +159,7 @@ from pypaimon.execution.native.read import native_search_plan
     assert result.returncode == 0, result.stderr
 
 
-def test_shared_scan_requests_and_update_authorization_do_not_load_backends():
+def test_shared_scan_selectors_and_update_authorization_do_not_load_backends():
     source = '''
 import importlib.abc
 import sys
@@ -167,23 +167,19 @@ from types import SimpleNamespace
 
 class BlockExecution(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.startswith(('pypaimon.execution.', 'pypaimon_rust')):
+        if fullname.startswith(('pypaimon.execution.python', 'pypaimon.execution.native', 'pypaimon_rust')):
             raise AssertionError('Shared request loaded an executor: ' + fullname)
 
 sys.meta_path.insert(0, BlockExecution())
-from pypaimon.read.read_builder import ReadBuilder
+from pypaimon.utils.sharding import validate_shard
 
-table = SimpleNamespace(_read=SimpleNamespace(create_scan=lambda scan: None))
-scan = ReadBuilder(table).new_scan()
-request = scan.with_shard(1, 3)._request
-assert request.shard == (1, 3)
+validate_shard(1, 3)
 try:
-    scan.with_shard(3, 3)
+    validate_shard(3, 3)
 except ValueError:
     pass
 else:
     raise AssertionError('Invalid shard request was accepted')
-assert scan._request == request
 from pypaimon.multimodal.columns import _validate_update
 checked = []
 table = SimpleNamespace(options=dict, is_snapshot_pinned=lambda: False,

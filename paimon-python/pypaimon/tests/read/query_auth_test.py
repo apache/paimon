@@ -94,7 +94,7 @@ def _read(table, projection=None, predicate=None, limit=None):
             stack.enter_context(patch.object(
                 type(plan), 'splits', side_effect=AssertionError('Materialized authorized plan')))
             stack.enter_context(patch(
-                'pypaimon.read.table_read.TableRead._output_arrow_schema',
+                'pypaimon.execution.native.read.NativeReadContext.output_schema',
                 side_effect=AssertionError('Python recomputed an authorized native schema')))
         return builder.new_read().to_arrow(plan)
 
@@ -187,7 +187,7 @@ def test_plan_retains_captured_policy(guarded_table, mode):
         splits = pickle.loads(pickle.dumps(splits))
     with ExitStack() as stack:
         if mode == 'setup-failure':
-            stack.enter_context(patch('pypaimon.execution.native.read.table_read.native_read',
+            stack.enter_context(patch('pypaimon.execution.native.read.table_read.new_read_builder',
                                       side_effect=RuntimeError('setup failed')))
             with pytest.raises(RuntimeError, match='setup failed'):
                 builder.new_read().to_arrow(splits)
@@ -260,7 +260,7 @@ def test_setup_failure_propagates_and_new_read_applies_mask_before_limit(guarded
             'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
             side_effect=AssertionError('Native plan fell back')):
         splits = scan.plan().splits()
-    with patch('pypaimon.execution.native.read.table_read.native_read', side_effect=RuntimeError('setup failed')):
+    with patch('pypaimon.execution.native.read.table_read.new_read_builder', side_effect=RuntimeError('setup failed')):
         with pytest.raises(RuntimeError, match='setup failed'):
             builder.new_read().to_arrow(splits)
     assert builder.new_read().to_arrow(splits).to_pylist() == [{'id': 2}]
@@ -288,7 +288,6 @@ def test_explicit_partition_selector_rejects_a_masked_operand(rest_catalog):
 
 
 def test_pk_row_kind_does_not_shift_a_hidden_string_filter(rest_catalog):
-    from pypaimon.read.table_read import TableRead
     catalog, server = rest_catalog
     schema = pa.schema([('id', pa.int32()), ('secret', pa.string())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
@@ -311,7 +310,7 @@ def test_pk_row_kind_does_not_shift_a_hidden_string_filter(rest_catalog):
     builder = table.new_read_builder().with_projection(['id']).with_filter(predicate)
     plan = builder.new_scan().plan()
     assert any(not split_raw(split) for split in plan.splits())
-    reader = TableRead(table, predicate, builder.read_type(), include_row_kind=True)
+    reader = table._read.reader_type(table, predicate, builder.read_type(), include_row_kind=True)
     rows = reader.to_arrow(plan.splits()).sort_by([('id', 'ascending')]).to_pylist()
     assert rows == [{'_row_kind': '+I', 'id': 1}, {'_row_kind': '+I', 'id': 2}]
 

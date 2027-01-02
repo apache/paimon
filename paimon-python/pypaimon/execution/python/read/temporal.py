@@ -50,19 +50,17 @@ def payload_cache():
 
 
 def _payload_reader(builder, cache):
-    from pypaimon.common.read_projection import OutputProjection
-    from pypaimon.read.table_read import TableRead
-    paths = builder._output_name_paths()
-    if paths is None:
+    from pypaimon.execution.python.read.table_read import PythonReader
+    projection = builder.output_projection()
+    if projection is None or projection.nested_name_paths() is None:
         read = builder.new_read()
     else:
         # Python Data Evolution readers need the whole ROW. Extract the
         # requested leaves with the regular output projection after masking.
-        columns = [(field.name, path) for field, path in zip(builder._output_fields(), paths)]
-        roots = list(dict.fromkeys(path[0] for path in paths))
+        roots = [field.name for field in builder.read_type()]
         fields = builder.table.new_read_builder().with_projection(roots).read_type()
-        read = TableRead(builder.table, builder._predicate, fields,
-                         output_projection=OutputProjection(columns, named=True))
+        read = PythonReader(builder.table, builder._predicate, fields,
+                            output_projection=projection._replace(named=True))
     read._execution._parquet_row_group_cache = cache
     return read
 
@@ -116,7 +114,7 @@ def payload_read(query, plan_builder, read_projection, cache, schema, visible_pa
         list(dict.fromkeys(read_projection + [_ROW_ID])))
     projected_schema = PyarrowFieldParser.from_paimon_schema(
         projected_builder._output_fields())
-    projected_paths = projected_builder._output_name_paths()
+    projected_paths = projected_builder.output_projection().nested_name_paths()
     if projected_paths is not None:
         table_names = set(_table_schema(query).names)
         for field, path in zip(projected_schema, projected_paths):
@@ -153,7 +151,7 @@ def _plan_with_internal_row_id(
     scan = builder.new_scan()
     if empty:
         auth_result = resolve_auth_result(
-            scan._execution._query_auth_fn, scan._request.read_type)
+            scan._query_auth_fn, scan.read_type)
         masking = _masking_rules([auth_result])
         if _ROW_ID in masking:
             raise ValueError(
@@ -161,14 +159,14 @@ def _plan_with_internal_row_id(
         return [], masking
 
     auth_results = []
-    query_auth = scan._execution._query_auth_fn
+    query_auth = scan._query_auth_fn
     if query_auth is not None:
         def capture_auth(select):
             result = query_auth(select)
             auth_results.append(result)
             return result
 
-        scan._execution._query_auth_fn = capture_auth
+        scan._query_auth_fn = capture_auth
     plan = _checked_plan(scan, expected_snapshot_id)
     splits = plan.splits()
     auth_results.extend(

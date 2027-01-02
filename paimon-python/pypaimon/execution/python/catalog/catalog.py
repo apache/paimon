@@ -46,7 +46,7 @@ def list_partitions_from_file_system(table: Table) -> 'PagedList[Partition]':
 
     table._require_file_store("partition listing")
     scan = table.new_read_builder().new_scan()
-    files = scan._execution.plan_files(include_level0=True)
+    files = scan.plan_files(include_level0=True)
     paths = table.path_factory()
     return PagedList([
         Partition(spec=paths.partition_spec(entry.partition.values), record_count=entry.record_count,

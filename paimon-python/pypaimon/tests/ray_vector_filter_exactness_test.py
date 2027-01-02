@@ -25,7 +25,7 @@ pytest.importorskip("ray")
 from pypaimon.ray.search_execution import RaySearchTaskExecutor
 from pypaimon.tests.search_execution_test_helpers import task_parts
 
-from pypaimon.read.table_read import TableRead
+from pypaimon.execution.python.read.table_read import PythonReader as TableRead
 from pypaimon.execution.python.read.search.vector_search_read import AbstractVectorSearchReadImpl
 from pypaimon.tests import ray_vector_search_test as ray_fixtures
 from pypaimon.tests import vector_filter_exactness_test as fixtures

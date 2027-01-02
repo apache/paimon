@@ -32,7 +32,7 @@ from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.write import builder as python_write
 from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
 from pypaimon.execution.python.write.table_update import PythonBatchTableUpdate, PythonTableUpdate
-from pypaimon.read.read_builder import ReadBuilder
+from pypaimon.execution.common.read import ReadBuilder
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.tests.data_evolution_test_helpers import (
     BatchModeMixin,

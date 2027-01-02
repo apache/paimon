@@ -32,10 +32,10 @@ import torch
 from torch.utils.data import Dataset, IterableDataset
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.common.read_support import close_read_source
+from pypaimon.common.read_support import close_read_source, copy_reader
 from pypaimon.utils.sharding import shard_range
 from pypaimon.table.source.split import PlannedSplit
-from pypaimon.read.table_read import TableRead
+from pypaimon.table.source import TableRead
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.arrow_utils import as_array
 
@@ -183,7 +183,7 @@ class TorchDataset(Dataset):
         self._data = None
         self._row_ids = None
         self._row_id_index = None
-        table = table_read.table
+        table = table_read._read_options.table
         if (table.options.get(CoreOptions.ROW_TRACKING_ENABLED)
                 and table._read.torch.supports_row_id_projection(table_read)):
             index = table._row_id_index(splits)
@@ -194,17 +194,17 @@ class TorchDataset(Dataset):
         if self._row_id_index is not None:
             # An empty plan stays empty under any predicate. No system column read is needed.
             count = self._row_id_index.position_count()
-            if count == 0 or (count is not None and table_read.predicate is None):
+            if count == 0 or (count is not None and table_read._read_options.predicate is None):
                 self._row_ids = self._row_id_index
             if cache_blob_descriptors:
                 if self._row_ids is None:
                     raise ValueError("cache_blob_descriptors requires disjoint ranges without deletions")
                 self._data, self._blob_name, self.descriptor_cache_bytes = (
-                    table_read.table._read.torch.preload_torch_descriptors(
+                    table._read.torch.preload_torch_descriptors(
                         self, descriptor_cache_max_bytes or 64 * 1024 * 1024))
             elif self._row_ids is None:
-                row_id_read = TableRead(**table_read._read_options(
-                    read_type=[SpecialFields.ROW_ID], include_row_kind=False, output_projection=None))
+                row_id_read = copy_reader(
+                    table_read, read_type=[SpecialFields.ROW_ID], include_row_kind=False, output_projection=None)
                 row_id_table = row_id_read.to_arrow(splits)
                 self._row_ids = as_array(row_id_table.column(SpecialFields.ROW_ID.name))
                 if pc.count_distinct(self._row_ids).as_py() != len(
@@ -240,6 +240,8 @@ class TorchDataset(Dataset):
         # and name-mangled slots. object.__getstate__ requires Python 3.11.
         from copyreg import _slotnames
         state = dict(self.__dict__, _io_session=None, _scalar_cache=None)
+        # Reopen the unlimited point reader only if a worker requests rows.
+        state.pop('_row_id_read', None)
         if state.get('_shared_metadata') is not None:
             state['_data'] = _ReopenSharedMetadata(state['_shared_metadata'])
         slots = {name: getattr(self, name) for name in _slotnames(type(self))
@@ -321,7 +323,7 @@ class TorchDataset(Dataset):
         data = self._data.take(positions)
         names = data.column_names
         columns = [
-            self.table_read.table._read.torch.read_cached_blobs(self, column.chunk(0))
+            self.table_read._read_options.table._read.torch.read_cached_blobs(self, column.chunk(0))
             if name == self._blob_name else column.to_pylist()
             for name, column in zip(names, data.columns)
         ]
@@ -337,7 +339,7 @@ class TorchDataset(Dataset):
         """
         if (self._row_ids is None or isinstance(self._row_ids, pa.Array)
                 or self.table_read.limit is not None
-                or self.table_read.table.options.query_auth_enabled):
+                or self.table_read._read_options.table.options.query_auth_enabled):
             raise ValueError("Row ID lookup requires an unrestricted range-indexed Dataset")
         if isinstance(row_ids, (str, bytes, bytearray)):
             raise TypeError("Expected an iterable of integer row IDs")
@@ -354,7 +356,7 @@ class TorchDataset(Dataset):
         return self._read_row_ids(requested) if len(requested) else []
 
     def _read_row_ids(self, row_ids):
-        return self.table_read.table._read.torch.read_torch_rows(self, row_ids)
+        return self.table_read._read_options.table._read.torch.read_torch_rows(self, row_ids)
 
     def _normalize_index(self, index) -> int:
         index = operator.index(index)
@@ -380,7 +382,7 @@ class _BaseTorchIterDataset(IterableDataset):
     ):
         self.table_read = table_read
         self.splits = splits
-        self.field_names = table_read._output_arrow_schema().names
+        self.field_names = table_read._read_options.output_schema().names
         self.auto_detect_rank = auto_detect_rank
         self.sharding_rank = sharding_rank
         self.sharding_world_size = sharding_world_size
@@ -536,7 +538,7 @@ class TorchIterDataset(_BaseTorchIterDataset):
         splits_to_process = self._worker_splits(worker_info)
 
         if self.prefetch_concurrency > 1:
-            yield from self.table_read.table._read.torch.prefetch_rows(self, splits_to_process)
+            yield from self.table_read._read_options.table._read.torch.prefetch_rows(self, splits_to_process)
         else:
             yield from self._row_dicts(self.table_read.to_iterator(splits_to_process))
 
@@ -692,7 +694,7 @@ class TorchBatchIterDataset(_BaseTorchIterDataset):
     def _prepare_batches(self, raw_batches, worker_id):
         if self.batch_size is None:
             return raw_batches
-        return self.table_read.table._data.rebatch(raw_batches, self.batch_size)
+        return self.table_read._read_options.table._data.rebatch(raw_batches, self.batch_size)
 
     def _arrow_batches_for_splits(
         self, splits: List[PlannedSplit]
@@ -717,7 +719,7 @@ class TorchShuffledBatchIterDataset(_TorchShuffleMixin, TorchBatchIterDataset):
         self._init_shuffle(seed, buffer_size, max_buffer_input_splits)
 
     def _prepare_batches(self, raw_batches, worker_id):
-        return self.table_read.table._data.shuffle_batches(
+        return self.table_read._read_options.table._data.shuffle_batches(
             raw_batches, self.buffer_size, self._shuffle_seed(worker_id),
             batch_size=self.batch_size)
 
@@ -851,7 +853,7 @@ class TorchShuffledIterDataset(_TorchShuffleMixin, _BaseTorchIterDataset):
         worker_id: int,
     ) -> Iterator[dict]:
         try:
-            yield from self.table_read.table._data.shuffle_rows(
+            yield from self.table_read._read_options.table._data.shuffle_rows(
                 rows, self.buffer_size, self._shuffle_seed(worker_id))
         finally:
             close_read_source(rows, sys.exc_info()[1])

@@ -65,9 +65,7 @@ def _append(table, rows, schema, overwrite=False):
 
 def _native_explain(builder, verbose=False):
     with patch('pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan_with_stats',
-               side_effect=AssertionError('explain fell back to Python')), \
-            patch('pypaimon.diagnostics.scan_stats.ScanStats.from_native',
-                  side_effect=AssertionError('explain converted SDK counters to Python ScanStats')):
+               side_effect=AssertionError('explain fell back to Python')):
         result = builder.explain(verbose)
     assert result.native_planned
     assert 'pruning not tracked' not in str(result)
@@ -132,13 +130,13 @@ def test_explain_preserves_limit_stopping_without_row_filter(rest_catalog, limit
     with patch(
             'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan_with_stats',
             side_effect=AssertionError('Python stats ran')):
-        plan, stats = scan.scan_with_stats()
-    assert stats.entries_after_stats is None
-    assert stats.planning_counters['final_files'] == expected_files
-    assert pickle.loads(pickle.dumps(stats)) == stats
+        plan = scan.plan()
+    stats = plan.stats()
+    assert stats.final_files == expected_files
+    assert pickle.loads(pickle.dumps(plan)).stats().to_dict() == stats.to_dict()
     if limit is not None:
-        assert stats.planning_counters['limit_early_stopped']
-        assert stats.planning_counters['split_candidates_built'] == limit
+        assert stats.limit_early_stopped
+        assert stats.split_candidates_built == limit
     assert len(plan.splits()) == expected_files
     assert [[f.path for f in split.files()] for split in plan.splits()] == [
         [f.path for f in split.files()] for split in reader.new_scan().plan().splits()]
@@ -156,11 +154,9 @@ def test_statistics_follow_distributed_limit(rest_catalog, selection, limit):
     if selection.endswith('shard'):
         scan.with_shard(0, 1 if selection == 'whole_shard' else 2)
     else:
-        scan.with_slice(0 if selection == 'whole_slice' else 1, 3)
+        scan.with_row_position_slice(0 if selection == 'whole_slice' else 1, 3)
     with patch('pypaimon.execution.python.read.scanner.file_scanner.apply_push_down_limit',
-               side_effect=AssertionError('Python reapplied the distributed LIMIT')), \
-            patch('pypaimon.diagnostics.scan_stats.ScanStats.from_native',
-                  side_effect=AssertionError('planning eagerly converted Native statistics')):
+               side_effect=AssertionError('Python reapplied the distributed LIMIT')):
         plan = scan.plan()
     counters = plan.stats().to_dict()
     assert counters['manifest_entries_read'] == counters['split_candidates_built'] == 3
@@ -190,10 +186,9 @@ def test_empty_incremental_window_has_zero_statistics(rest_catalog, window, limi
     with patch(
             'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan_with_stats',
             side_effect=AssertionError('Python stats ran')):
-        plan, stats = scan.scan_with_stats()
+        plan = scan.plan()
     assert plan.splits() == []
     assert plan.snapshot_id() is None
-    assert stats.native_planned
     expected = plan.stats().to_dict()
     reference = table.copy_with_snapshot(None, full_scan=True).new_read_builder()
     if limit is not None:
@@ -202,10 +197,6 @@ def test_empty_incremental_window_has_zero_statistics(rest_catalog, window, limi
     assert expected['final_files'] == expected['manifest_entries_read'] == 0
     assert expected['limit'] == limit
     assert expected['limit_early_stopped'] is False
-    for name in ['entries_potential_total', 'entries_after_partition', 'entries_after_bucket',
-                 'entries_after_stats', 'partition_keys_before', 'partition_keys_after',
-                 'buckets_seen', 'buckets_after_pruning']:
-        assert getattr(stats, name) is None
     explanation = _native_explain(reader)
     assert explanation.planning_counters == expected
     assert 'Native planning counters' in str(explanation)
@@ -286,8 +277,7 @@ def test_stats_are_readonly_and_normal_planning_stays_lightweight(rest_catalog):
     assert plan.snapshot_id() == 1
     with pytest.raises(AttributeError):
         stats.manifest_entries_read = 100
-    with patch('pypaimon.diagnostics.scan_stats.ScanStats.from_native',
-               side_effect=AssertionError('ordinary plan requested statistics')):
+    with patch.object(type(plan), 'stats', side_effect=AssertionError('ordinary plan requested statistics')):
         ordinary = table.new_read_builder().new_scan().plan()
         assert ordinary.snapshot_id() == 1
         assert isinstance(ordinary, type(plan))
@@ -316,9 +306,9 @@ def test_incremental_explain_reports_only_the_selected_window(rest_catalog, chan
     with patch(
             'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan_with_stats',
             side_effect=AssertionError('Python stats ran')):
-        plan, stats = scan.scan_with_stats()
-    assert stats.native_planned
-    assert stats.planning_counters['manifest_entries_read'] == stats.planning_counters['final_files'] == 2
+        plan = scan.plan()
+    stats = plan.stats()
+    assert stats.manifest_entries_read == stats.final_files == 2
     assert plan.snapshot_id() == 3
     assert all(split.is_streaming() for split in plan.splits())
     assert all(file.file_name.startswith('changelog-') == changelog
@@ -347,11 +337,10 @@ def test_data_evolution_explain_tracks_projection_with_limit(rest_catalog, limit
     with patch(
             'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan_with_stats',
             side_effect=AssertionError('Python stats ran')):
-        plan, stats = scan.scan_with_stats()
-    assert stats.native_planned
-    assert stats.entries_potential_total is None
-    assert stats.planning_counters['manifest_entries_read'] == (0 if limit == 0 else 2)
-    assert stats.planning_counters['final_files'] == (0 if limit == 0 else 1)
+        plan = scan.plan()
+    stats = plan.stats()
+    assert stats.manifest_entries_read == (0 if limit == 0 else 2)
+    assert stats.final_files == (0 if limit == 0 else 1)
     assert len(plan.splits()) == (0 if limit == 0 else 1)
 
 
@@ -370,8 +359,8 @@ def test_explain_preserves_the_authorized_plan_and_captured_policy(guarded_table
     with patch(
             'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan_with_stats',
             side_effect=AssertionError('Python stats ran')):
-        plan, stats = scan.scan_with_stats()
-    assert stats.native_planned
+        plan = scan.plan()
+    assert plan.stats().final_splits == len(plan)
     assert plan.splits()
     assert all(is_native_split(split) for split in plan.splits())
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse()

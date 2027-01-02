@@ -81,7 +81,7 @@ with TemporaryDirectory() as directory:
     table = RustTable(RustFileIO(native_table, Options({})), Identifier('default', 'indexed'), native_table)
     predicate = PredicateBuilder(table.fields).greater_than('id', 0)
     native_plan = SimpleNamespace(splits=lambda: [], snapshot_id=lambda: 7, stats=lambda: None)
-    core_scan = Mock()
+    core_scan = Mock(spec=['plan'])
     core_scan.plan.return_value = native_plan
     core_builder = Mock()
     core_builder.with_filter.return_value = core_builder
@@ -91,9 +91,9 @@ with TemporaryDirectory() as directory:
     scan = table.new_read_builder().with_filter(predicate).new_scan()
     plan = scan.plan()
     assert plan is native_plan and plan.snapshot_id() == 7 and plan.splits() == []
-    assert not hasattr(scan, 'file_scanner')
+    assert scan is core_scan and not hasattr(scan, 'file_scanner')
     core_builder.with_filter.assert_called_once_with(predicate)
-    core_scan.plan.assert_called_once_with(all_files=False)
+    core_scan.plan.assert_called_once_with()
 
     # Use the same Core Scan/Plan/Read protocol as the Native search adapters.
     search_plan = SimpleNamespace(snapshot=lambda: None, splits=lambda: [], scalar_prefilter_ranges=lambda: [])

@@ -24,6 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.split_utils import scan_with_stats
 from pypaimon.table.source.split import is_native_split, split_partition
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.table_utils import python_table
@@ -257,4 +258,4 @@ def test_reused_builder_does_not_rebind_an_existing_scan(source):
         second = builder.with_partition_filter({'p': 'b'}).new_scan()
         read = builder.new_read()
         assert sorted(read.to_arrow(first.plan())['id'].to_pylist()) == [1, 3]
-        assert sorted(read.to_arrow(second.scan_with_stats()[0])['id'].to_pylist()) == [2, 4]
+        assert sorted(read.to_arrow(scan_with_stats(second)[0])['id'].to_pylist()) == [2, 4]

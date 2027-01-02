@@ -29,9 +29,10 @@ from pypaimon.tests.table_utils import python_table
 from pypaimon.ray.split_provider import (
     CatalogSplitProvider, PreResolvedSplitProvider)
 from pypaimon.common.read_projection import OutputProjection
-from pypaimon.read.table_read import TableRead
-from pypaimon.read.read_builder import ReadBuilder
-from pypaimon.read.stream_read_builder import StreamReadBuilder
+from pypaimon.execution.python.read.table_read import PythonReader as TableRead
+from pypaimon.execution.native import read as native_read
+from pypaimon.execution.native.read import NativeReadBuilder as ReadBuilder
+from pypaimon.execution.native.read import NativeStreamReadBuilder as StreamReadBuilder
 from pypaimon.schema.data_types import AtomicType, DataField, RowType, field_data_type
 
 
@@ -106,6 +107,7 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
             DataField(0, 'id', AtomicType('INT')),
             DataField(1, 'payload', AtomicType('VARIANT')),
         ]
+        table._read = native_read
         table.new_read_builder.side_effect = lambda: ReadBuilder(table)
         table.options.get.return_value = False
         expressions = {
@@ -116,21 +118,20 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
         stream = StreamReadBuilder(table).with_projection(expressions)
         expected = batch.read_type()
 
-        with patch('pypaimon.read.read_builder.TableRead') as batch_read:
-            batch.new_read()
-        with patch('pypaimon.read.read_builder.TableRead') as stream_read:
-            stream.new_read()
-        self.assertEqual(expected, batch_read.call_args.kwargs['read_type'])
-        self.assertEqual(expected, stream_read.call_args.kwargs['read_type'])
-        stream.new_streaming_scan()
-        self.assertEqual(tuple(expected), table._read.stream_scan.call_args.kwargs['read_type'])
+        for builder in (batch, stream):
+            with patch('pypaimon.execution.native.read.table_read.new_read_builder') as sdk:
+                builder.new_read()
+                sdk.return_value.with_read_type.assert_called_once_with(expected)
+        with patch('pypaimon.execution.native.read.new_read_builder') as create:
+            stream.new_streaming_scan()
+        create.return_value.with_read_type.assert_called_once_with(tuple(expected))
 
         pre_resolved = PreResolvedSplitProvider(table, [], expected)
         self.assertIs(expected, pre_resolved.read_type())
         table.new_read_builder.reset_mock()
         catalog = CatalogSplitProvider('default.t', {}, projection=expressions)
         with patch.object(catalog, '_ensure_table', return_value=table), \
-                patch('pypaimon.read.read_builder.ReadBuilder.new_scan') as scan:
+                patch.object(ReadBuilder, 'new_scan') as scan:
             scan.return_value.plan.return_value.splits.return_value = []
             self.assertEqual(expected, catalog.read_type())
             table.new_read_builder.assert_called_once_with()
@@ -215,6 +216,7 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
         ]
         table.options.get.return_value = False
 
+        table._read = native_read
         table.new_read_builder.side_effect = lambda: ReadBuilder(table)
         for projection, column, sources in (
             ({'x': 'try_variant_get("payload.dot", "$.ratio", "float")'},
@@ -235,16 +237,12 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
                 self.assertIsNone(stream._output_projection.predicate_paths())
                 self.assertEqual(
                     sources, [field.name for field in stream.read_type()])
-                with patch('pypaimon.read.read_builder.TableRead') as read:
-                    batch.new_read()
-                    self.assertNotIn('nested_name_paths', read.call_args.kwargs)
-                    fields = read.call_args.kwargs['read_type']
-                    self.assertIn(column, [field.name for field in fields])
-                with patch('pypaimon.read.read_builder.TableRead') as read:
-                    stream.new_read()
-                    self.assertNotIn('nested_name_paths', read.call_args.kwargs)
-                    fields = read.call_args.kwargs['read_type']
-                    self.assertIn(column, [field.name for field in fields])
+                for builder in (batch, stream):
+                    with patch('pypaimon.execution.native.read.table_read.new_read_builder') as sdk:
+                        builder.new_read()
+                        context = sdk.return_value.new_read.call_args.kwargs['context']
+                        self.assertIn(column, [field.name for field in context.read_type])
+                        self.assertEqual(builder._output_projection, context.output_projection)
 
     def test_mapping_rejects_other_expressions(self):
         table = Mock()
@@ -279,7 +277,7 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
         names = [f.name for f in rb.read_type()]
         self.assertEqual(names, ['val', 'pk'])
         # No nested paths derived; only names are stored.
-        self.assertIsNone(rb._output_name_paths())
+        self.assertIsNone(rb.output_projection().nested_name_paths())
 
     def test_direct_read_elides_identity_but_retains_nested_adapter(self):
         table = python_table(self.table)
@@ -299,7 +297,7 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
     def test_named_ordinary_columns_keep_aliases_without_native_read(self):
         read = python_table(self.table).new_read_builder().with_projection({
             'value': 'val', 'key': 'pk'}).new_read()
-        self.assertEqual(['value', 'key'], read._output_arrow_schema().names)
+        self.assertEqual(['value', 'key'], read._read_options.output_schema().names)
         batch = pa.record_batch([
             pa.array(['x']), pa.array([7], type=pa.int64()),
         ], names=['val', 'pk'])
@@ -346,17 +344,17 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
     def test_dotted_name_resolves_to_nested_path(self):
         rb = self.table.new_read_builder().with_projection(
             ['mv.latest_version', 'pk'])
-        self.assertEqual(rb._output_name_paths(), [['mv', 'latest_version'], ['pk']])
+        self.assertEqual(rb.output_projection().nested_name_paths(), [['mv', 'latest_version'], ['pk']])
         names = [f.name for f in rb.read_type()]
         self.assertEqual(names, ['mv', 'pk'])
         self.assertEqual(['latest_version'], [f.name for f in rb.read_type()[0].type.fields])
-        self.assertEqual(['mv_latest_version', 'pk'], rb.new_read()._output_arrow_schema().names)
+        self.assertEqual(['mv_latest_version', 'pk'], rb.new_read()._read_options.output_schema().names)
 
     def test_dotted_name_unknown_top_silently_skipped(self):
         rb = self.table.new_read_builder().with_projection(
             ['nope.x', 'val'])
         # Only 'val' resolved, with no nested field actually selected.
-        self.assertIsNone(rb._output_name_paths())
+        self.assertIsNone(rb.output_projection().nested_name_paths())
         names = [f.name for f in rb.read_type()]
         self.assertEqual(names, ['val'])
 
@@ -364,7 +362,7 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
         rb = self.table.new_read_builder().with_projection(
             ['mv.no_such_subfield', 'pk'])
         # The bad path drops out, the plain name survives.
-        self.assertIsNone(rb._output_name_paths())
+        self.assertIsNone(rb.output_projection().nested_name_paths())
         names = [f.name for f in rb.read_type()]
         self.assertEqual(names, ['pk'])
 
@@ -374,14 +372,14 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
 
         self.assertEqual(
             [['attrs', 'key.with.dots'], ['attrs', 'other']],
-            rb._output_name_paths(),
+            rb.output_projection().nested_name_paths(),
         )
         self.assertEqual(
             ['attrs_key_with_dots', 'attrs_other'],
-            rb.new_read()._output_arrow_schema().names,
+            rb.new_read()._read_options.output_schema().names,
         )
         self.assertEqual(
-            ['attrs'], [field.name for field in rb.new_scan()._request.read_type])
+            ['attrs'], [field.name for field in rb.read_type()])
 
     def test_dot_does_not_select_map_key(self):
         rb = self.table.new_read_builder().with_projection(
@@ -421,8 +419,8 @@ class StreamReadBuilderNestedProjectionTest(_ReadBuilderTestBase):
             stream._output_projection.predicate_paths(),
         )
         table_read = stream.with_include_row_kind().new_read()
-        self.assertEqual(batch._output_projection, table_read.output_projection)
-        self.assertTrue(table_read.include_row_kind)
+        self.assertEqual(batch._output_projection, table_read._read_options.output_projection)
+        self.assertTrue(table_read._read_options.include_row_kind)
 
         # Exercise the configured scan through its public iterator. Native
         # owns its read type in Rust and does not expose Python scanner fields.

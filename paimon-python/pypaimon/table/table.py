@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from pypaimon.table.source import ReadBuilder
     from pypaimon.common.file_io import FileIO
     from pypaimon.common.identifier import Identifier
-    from pypaimon.read.stream_read_builder import StreamReadBuilder
+    from pypaimon.execution.common.read import StreamReadBuilder
     from pypaimon.schema.data_types import DataField, RowType
     from pypaimon_rust import DataField as RustDataField
     from pypaimon.schema.table_schema import TableSchema
@@ -245,9 +245,7 @@ class Table(ABC):
         """Return a builder for batch scans and reads."""
 
     def new_stream_read_builder(self) -> "StreamReadBuilder":
-        self._require_file_store("stream read")
-        from pypaimon.read.stream_read_builder import StreamReadBuilder
-        return StreamReadBuilder(self)
+        raise self._unsupported("stream read")
 
     def new_batch_write_builder(self) -> "BatchWriteBuilder":
         raise self._unsupported("batch write")

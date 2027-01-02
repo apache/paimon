@@ -28,6 +28,7 @@ import numpy as np
 import pyarrow as pa
 from packaging.version import Version
 
+from pypaimon.common.read_support import managed_arrow_reader
 from pypaimon.catalog.catalog_utils import get_table_if_exists
 from pypaimon.schema.arrow_schema import arrow_schemas_compatible
 from pypaimon.multimodal.arrow_utils import strict_arrow_table
@@ -556,8 +557,8 @@ class PaimonLeRobotWriter:
         sample_indices = _lerobot_stats_functions()[4]
         use_episode_length = _stats_convention() == "0.7"
         stats = None
-        with builder.new_read()._to_managed_arrow_batch_reader(
-                builder.new_scan().plan(), parallelism=1) as reader:
+        with managed_arrow_reader(
+                builder.new_read(), builder.new_scan().plan(), parallelism=1) as reader:
             for batch in reader:
                 for offset in range(0, len(batch), 64):
                     for row in batch.slice(offset, 64).to_pylist():

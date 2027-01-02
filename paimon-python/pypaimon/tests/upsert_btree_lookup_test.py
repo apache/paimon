@@ -30,8 +30,8 @@ from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.execution.python.globalindex.index_freshness import _FileRangeIndex, key_indexes_are_fresh
 from pypaimon.execution.python.read.plan import Plan
 from pypaimon.table.source.split import DataSplit
-from pypaimon.read.table_read import TableRead
-from pypaimon.read.table_scan import TableScan
+from pypaimon.execution.python.read.table_read import PythonReader as TableRead
+from pypaimon.execution.python.read.table_scan import PythonTableScan as TableScan
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.table.row.generic_row import GenericRow

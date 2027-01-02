@@ -31,7 +31,7 @@ from pypaimon.execution.python.common.options import map_storage_layout
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.table.source.split import DataSplit
-from pypaimon.read.table_read import TableRead
+from pypaimon.execution.python.read.table_read import PythonReader
 from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.schema.arrow_schema import normalize_arrow_write_nullability
 from pypaimon.schema.data_types import (
@@ -452,7 +452,7 @@ class PythonTableUpdateByRowId:
         if wanted.intersection(
                 self.table.options.blob_descriptor_fields() | self.table.options.blob_view_fields()):
             read_table = self.table.copy({'blob-as-descriptor': 'true', 'blob-view.resolve.enabled': 'false'})
-        table_read = TableRead(
+        table_read = PythonReader(
             read_table,
             predicate=None,
             read_type=read_fields + [SpecialFields.ROW_ID],

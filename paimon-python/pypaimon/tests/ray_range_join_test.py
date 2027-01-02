@@ -38,8 +38,8 @@ rjmod = importlib.import_module("pypaimon.execution.python.read.range_distributi
 
 
 def _bounds(planner, key):
-    from pypaimon_rust import TableScan as RustTableScan
-    if isinstance(planner, RustTableScan):
+    from pypaimon_rust import TableScan as NativeTableScan
+    if isinstance(planner, NativeTableScan):
         plan = planner.plan()
         return [(s, *(pair or (None, None))) for s, pair in zip(plan.splits(), plan.split_min_max(key))]
     return planner.ranged_splits(key)
@@ -48,7 +48,7 @@ def _bounds(planner, key):
 def _plan_bounds(name, options, projection, key):
     from pypaimon.ray.range_join import _range_scan
     scan, schema_id = _range_scan(CatalogFactory.create(options).get_table(name), projection, None)
-    return _bounds(scan._execution, key), schema_id
+    return _bounds(scan, key), schema_id
 
 
 def test_orc_char_bounds_keep_matching_range():
@@ -117,7 +117,9 @@ class RayRangeJoinTest(unittest.TestCase):
 
         left = scan("default.rj_cut_left", "k")
         right = scan("default.rj_cut_right", "fk")
-        groups = left.group_by_range(right, "k", "fk", 2, 512)
+        from pypaimon.ray.range_join import _group_by_range
+        backend = self.catalog.get_table("default.rj_cut_left")._read
+        groups = _group_by_range(backend, left, right, "k", "fk", 2)
         self.assertEqual([(g.lower, g.upper) for g in groups], [(None, 2), (2, None)])
         for group in groups:
             self.assertEqual((len(group.left), len(group.right)), (1, 1))
@@ -441,7 +443,7 @@ class RayRangeJoinTest(unittest.TestCase):
                 "default.rj_manifest", self.catalog_options, None, "k")
         self.assertEqual([(lo, hi) for _, lo, hi in ranged], [(10, 20)])
 
-        planner = self.catalog.get_table("default.rj_manifest").new_read_builder().new_scan()._execution
+        planner = self.catalog.get_table("default.rj_manifest").new_read_builder().new_scan()
         for _ in range(2):
             bounds = _bounds(planner, "k")
             self.assertEqual([(lo, hi) for _, lo, hi in bounds], [(10, 20)])

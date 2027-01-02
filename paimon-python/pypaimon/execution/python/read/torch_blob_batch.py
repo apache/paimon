@@ -25,7 +25,7 @@ from pypaimon.execution.python.read.reader.format_blob_reader import FormatBlobR
 from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.common.read_support import MAX_TOTAL_BLOB_WORKERS
 from pypaimon.table.source.split import DataSplit
-from pypaimon.read.table_read import TableRead
+from pypaimon.execution.python.read.table_read import PythonReader
 from pypaimon.schema.data_types import ArrayType, AtomicType
 from pypaimon.table.row.blob import Blob
 from pypaimon.table.special_fields import SpecialFields
@@ -129,9 +129,9 @@ def _scalar_rows(dataset, read, splits, files, key):
     from pypaimon.execution.python.read.reader.format_pyarrow_reader import (
         _DecodedRowGroupCache, _FileFormatDatasetCache)
 
-    if len(read.fields) > 8 or any(
+    if len(read.read_type) > 8 or any(
             not isinstance(f.type, AtomicType) or f.type.type not in ('INT', 'BIGINT')
-            for f in read.fields):
+            for f in read.read_type):
         return read.to_arrow(splits, blob_parallelism=dataset._blob_parallelism).to_pylist()
 
     # The range session has already reset inherited state after a fork.
@@ -191,7 +191,7 @@ def try_read_blob_batch(dataset, splits, row_ids):
     read = dataset.table_read
     parallelism = dataset._blob_parallelism
     options = read.table.options
-    fields = read.fields
+    fields = read.read_type
     if (options.query_auth_enabled or options.get(py_options.READ_PARALLELISM) is not None
             or read._execution.output_projection is not None
             or any(not _batch_field_supported(f.type) for f in fields)
@@ -212,7 +212,7 @@ def try_read_blob_batch(dataset, splits, row_ids):
     key = SpecialFields.ROW_ID.name
     if all(field.name != key for field in scalar):
         scalar.append(SpecialFields.ROW_ID)
-    id_read = TableRead(read.table, None, scalar)
+    id_read = PythonReader(read.table, None, scalar)
     # Keep the Python scalar reader responsible for partition values, types
     # and physical row IDs. Neither side needs the other's result to start.
     session = _range_session(dataset)
@@ -245,7 +245,7 @@ def preload_torch_descriptors(dataset, max_bytes):
 
     read = dataset.table_read
     options = read.table.options
-    fields = list(read.fields)
+    fields = list(read.read_type)
     names = [f.name for f in fields]
     blobs = blob_field_indices(fields)
     if (len(blobs) != 1 or len(set(names)) != len(names)
@@ -261,7 +261,7 @@ def preload_torch_descriptors(dataset, max_bytes):
     key = SpecialFields.ROW_ID.name
     if key not in names:
         fields.append(SpecialFields.ROW_ID)
-    descriptors = TableRead(read.table.copy({'blob-as-descriptor': 'true'}), None, fields)
+    descriptors = PythonReader(read.table.copy({'blob-as-descriptor': 'true'}), None, fields)
     paths = {}
     pieces = []
     start = size = 0

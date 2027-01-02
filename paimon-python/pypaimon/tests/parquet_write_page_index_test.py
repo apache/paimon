@@ -67,7 +67,8 @@ def _table(tmp_path, mode, setting, file_format='parquet'):
         primary_keys=['id'] if mode == 'changelog' else []), False)
     table = catalog.get_table('default.data')
     if mode == 'format_table':
-        table = FormatTable(table.file_io, table.identifier, table.table_schema,
+        from pypaimon.tests.table_utils import python_schema
+        table = FormatTable(table.file_io, table.identifier, python_schema(table),
                             str(tmp_path / 'format'), Format.parse(file_format))
     return table
 

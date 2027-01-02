@@ -20,6 +20,7 @@
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pypaimon.common.read_support import managed_arrow_reader
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.read_projection import table_arrow_schema
 
@@ -93,7 +94,7 @@ class _LookupBatch:
         # Only the exact key index selects candidates. Check the residual on data.
         plan = self.scanner.plan(keys)
         left = pa.table({"key": batch[self.source_on], "source_row": pa.array(range(batch.num_rows))})
-        with builder.new_read()._to_managed_arrow_batch_reader(plan) as reader:
+        with managed_arrow_reader(builder.new_read(), plan) as reader:
             for record_batch in reader:
                 lookup = pa.Table.from_batches([record_batch])
                 right = pa.table({"key": lookup[self.lookup_on],

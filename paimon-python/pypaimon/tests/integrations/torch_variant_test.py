@@ -28,9 +28,9 @@ pytest.importorskip('torch')
 from torch.utils.data import DataLoader
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.execution.native.read.table_read import native_read
+from pypaimon.tests.split_utils import observe_reads
 from pypaimon.execution.native.runtime import native_runtime_available
-from pypaimon.read.table_read import TableRead
+from pypaimon_rust import TableRead
 from pypaimon.tests.read import variant_iterator_test
 
 
@@ -124,9 +124,9 @@ def test_streaming_variant_requires_native(variant_builder, row_options, failure
     builder, _ = variant_builder
     splits = builder.new_scan().plan().splits()
     with variant_iterator_test.variant_read_failure(failure):
-        dataset = builder.new_read().to_torch(splits, streaming=True, **row_options)
         message = 'Native setup failed' if failure == 'setup' else 'Unsupported native split'
         with pytest.raises(RuntimeError, match=message):
+            dataset = builder.new_read().to_torch(splits, streaming=True, **row_options)
             list(dataset)
 
 
@@ -169,6 +169,8 @@ def test_streaming_variant_closes_native_streams(variant_builder, row_options, s
     opened, closed = [], []
     failure = OSError('Native stream failed')
 
+    native_read = TableRead._row_batches
+
     def tracked_native(*args, **kwargs):
         batches = native_read(*args, **kwargs)
         token = object()
@@ -185,7 +187,7 @@ def test_streaming_variant_closes_native_streams(variant_builder, row_options, s
                 closed.append(token)
         return tracked_batches()
 
-    with patch('pypaimon.execution.native.read.table_read.native_read', side_effect=tracked_native):
+    with patch.object(TableRead, '_row_batches', new=tracked_native):
         dataset = builder.new_read().to_torch(splits, streaming=True, **row_options)
         rows = iter(dataset)
         try:
@@ -207,21 +209,21 @@ def test_streaming_variant_closes_native_streams(variant_builder, row_options, s
 def _assert_map_indexing(read, splits):
     arrow = read.to_arrow(splits, parallelism=1)
     expected = arrow.to_pylist()
-    lazy = read.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
-    with patch.object(TableRead, 'to_arrow', autospec=True, side_effect=TableRead.to_arrow) as fetch:
+    lazy = read._read_options.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
+    with observe_reads(methods=['to_arrow']) as fetch:
         dataset = read.to_torch(splits, streaming=False, batch_format='row')
         assert len(dataset) == len(expected)
         if lazy:
             assert dataset._data is None and dataset._row_ids is not None
-            if read.predicate is None:
+            if read._read_options.predicate is None:
                 fetch.assert_not_called()
             else:
                 # Only the matching IDs are needed to establish Dataset positions.
                 fetch.assert_called_once()
-                assert [f.name for f in fetch.call_args[0][0].read_type] == ['_ROW_ID']
+                assert [f.name for f in fetch.call_args[0][0]._read_options.read_type] == ['_ROW_ID']
         else:
             assert dataset._row_ids is None
-            assert dataset._data.column_names == [alias for alias, _ in read.output_projection.columns]
+            assert dataset._data.column_names == [alias for alias, _ in read._read_options.output_projection.columns]
             assert dataset._data.schema == arrow.schema
         assert dataset.__getitems__([]) == []
         if expected:
@@ -253,7 +255,7 @@ def test_map_variant_rows(variant_builder):
     builder, _ = variant_builder
     builder.table = builder.table.copy({'read.parallelism': '1'})
     read, splits = builder.new_read(), builder.new_scan().plan().splits()
-    assert read._output_arrow_schema().field('score').type == pa.float32()
+    assert read._read_options.output_schema().field('score').type == pa.float32()
     _assert_rows(_assert_map_indexing(read, splits), _expected_rows())
 
 

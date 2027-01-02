@@ -25,6 +25,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.split_utils import no_replanning
 from pypaimon.tests.split_utils import split_rows
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.common.row_id import capture_row_id_plan
@@ -175,7 +176,7 @@ def test_single_group_uses_the_captured_index(table):
     group = captured.groups()[1]
     with patch.object(table._write, 'create_row_id_plan',
                       side_effect=AssertionError('rebuilt the captured plan')), \
-            patch('pypaimon.read.table_scan.TableScan.plan', side_effect=AssertionError('worker replanned')):
+            no_replanning():
         for worker in (captured.for_group(1), captured.for_groups(1, 2), captured.for_split(group[2])):
             assert worker.snapshot_id() == captured.snapshot_id()
             assert worker.first_row_ids() == [2]
@@ -294,7 +295,7 @@ def test_captured_update_and_delete_keep_snapshot_without_manifest_rescan(table)
     assert captured.first_row_ids() == [0]
     assert [(start, end) for start, end, _ in captured.groups()] == [(0, 1)]
 
-    with patch('pypaimon.read.table_scan.TableScan.plan', side_effect=AssertionError('worker replanned')):
+    with no_replanning():
         updater = table._write.create_row_id_update(table, 'planned', 1, captured)
         updates = updater.update_columns(pa.table({'_ROW_ID': [1], 'v': [9]}), ['v'])
         deletes = table._write.delete_planned_rows(table, captured, [0])
@@ -561,7 +562,7 @@ def test_preplanned_ray_worker_keeps_update_mode_and_task_limit(tmp_path, native
         provider = driver.to_ray(plan)
     factory = cloudpickle.loads(cloudpickle.dumps(provider.reader_factory(1)))
     worker = factory()
-    assert worker.update_read
+    assert worker._read_options.update_read
     assert worker.to_arrow(plan).to_pydict() == {'id': [10], '_ROW_ID': [0]}
     assert driver.limit is None
     assert driver.to_arrow(plan).to_pydict() == {'id': [10, 20], '_ROW_ID': [0, 1]}

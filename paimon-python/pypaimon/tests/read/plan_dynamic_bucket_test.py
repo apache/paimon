@@ -17,6 +17,7 @@
 
 """Real bucket growth and cross-partition updates through native planning."""
 
+from pypaimon.common.read_support import copy_reader
 import json
 from contextlib import ExitStack
 from unittest.mock import patch
@@ -150,7 +151,7 @@ def test_pk_bucket_growth_and_partition_migration(tmp_path, cross_partition):
                 assert all(is_native_split(split)
                            for split in plan.splits())
                 read = builder.new_read()
-                read.include_row_kind = True
+                read = copy_reader(read, include_row_kind=True)
                 with patch(
                         'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                         side_effect=AssertionError(

@@ -105,7 +105,6 @@ class RayIntegrationTest(unittest.TestCase):
         self.assertEqual(list(df['name']), ['a', 'b', 'c'])
 
     def test_to_ray_preserves_row_kind(self):
-        from pypaimon.read.table_read import TableRead
 
         pa_schema = pa.schema([('id', pa.int32()), ('name', pa.string())])
         identifier = self._create_and_populate_table(
@@ -123,7 +122,7 @@ class RayIntegrationTest(unittest.TestCase):
         for include_row_kind in (False, True):
             for name, task_splits, task_predicate in cases:
                 with self.subTest(include_row_kind=include_row_kind, case=name):
-                    read = TableRead(
+                    read = table._read.reader_type(
                         table, task_predicate, rb.read_type(),
                         include_row_kind=include_row_kind)
                     arrow = read.to_arrow(task_splits)

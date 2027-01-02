@@ -30,7 +30,7 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
-from pypaimon.read.table_read import TableRead
+from pypaimon_rust import TableRead
 from pypaimon_rust import TableUpdateByRowId as RustTableUpdateByRowId
 
 

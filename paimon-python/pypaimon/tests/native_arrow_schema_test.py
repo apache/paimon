@@ -202,8 +202,8 @@ def test_default_arrow_read_does_not_convert_python_fields(events, monkeypatch):
     builder = table.new_read_builder()
     plan = builder.new_scan().plan()
     read = pickle.loads(pickle.dumps(builder.new_read()))
-    assert read.read_type is None
-    assert read._output_arrow_schema().names == batch.schema.names
+    assert read._read_options.read_type is None
+    assert read._read_options.output_schema().names == batch.schema.names
     assert read.to_arrow(plan).to_pylist() == batch.to_pylist()
     projected = table.new_read_builder().with_projection(['ts']).with_filter(
         PredicateBuilder(table.fields).equal('ts', 10))

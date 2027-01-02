@@ -23,15 +23,11 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.tests.split_utils import SCAN_PLANS, mock_native_split
+from pypaimon.tests.split_utils import SCAN_PLANS
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.read.scanner.file_scanner import FileScanner
 from pypaimon.utils.range import Range
-
-
-def _empty_scan():
-    from unittest.mock import Mock
-    return Mock(plan=Mock(return_value=_empty_plan()))
+from pypaimon.globalindex.global_index_result import GlobalIndexResult
 
 
 def _empty_plan():
@@ -51,40 +47,28 @@ def table(tmp_path):
 
 
 @pytest.mark.parametrize('plan_scan', SCAN_PLANS)
-@pytest.mark.parametrize('unrestricted_auth', [False, True])
-def test_scan_does_not_construct_python_executors(table, plan_scan, unrestricted_auth):
+def test_scan_does_not_construct_python_executors(table, plan_scan):
     with ExitStack() as stack:
         for target in (
                 'pypaimon.execution.python.read.table_scan.FileScanner',
                 'pypaimon.execution.python.read.table_scan.ManifestListManager',
                 'pypaimon.execution.python.read.scanner.file_scanner.ManifestFileManager'):
             stack.enter_context(patch(target, side_effect=AssertionError(target)))
-        native = stack.enter_context(patch(
-            'pypaimon.execution.native.read.create_scan', return_value=_empty_scan()))
+        stack.enter_context(patch('pypaimon.execution.python.read.table_scan.authorize',
+                                  side_effect=AssertionError('Python authorization ran')))
         scan = table.new_read_builder().new_scan()
-        if unrestricted_auth:
-            scan._query_auth_fn = object()
-            stack.enter_context(patch('pypaimon.execution.python.read.table_scan.authorize', return_value=None))
         scan.with_shard(1, 3).with_row_ranges([Range(1, 4), Range(3, 8)])
         plan = plan_scan(scan)
-    assert plan is native.return_value.plan.return_value
-    assert plan.snapshot_id() == 7
-    assert native.call_args[0][0]._request.row_ranges == ((1, 4), (3, 8))
-    request = native.call_args[0][0]._request
-    assert request.shard == (1, 3)
+    assert plan.splits() == []
 
 
 def test_preparation_failure_does_not_construct_python_scanner(table):
     with patch('pypaimon.execution.python.read.table_scan.FileScanner', wraps=FileScanner) as create, \
-            patch('pypaimon.execution.native.read.create_scan', side_effect=RuntimeError('prepare')):
-        scan = table.new_read_builder().new_scan().with_shard(1, 3).with_row_ranges([Range(1, 4)])
-        create.assert_not_called()
+            patch.object(table, '_native') as native:
+        native.new_read_builder.side_effect = RuntimeError('prepare')
         with pytest.raises(RuntimeError, match='prepare'):
-            scan.plan()
+            table.new_read_builder().new_scan()
         create.assert_not_called()
-        request = scan._request
-        assert request.shard == (1, 3)
-        assert request.row_ranges == ((1, 4),)
 
 
 @pytest.mark.parametrize('plan_scan', SCAN_PLANS)
@@ -97,38 +81,24 @@ def test_timestamp_scan_delegates_snapshot_selection_and_authorization(table, pl
         stack.enter_context(patch(
             'pypaimon.execution.python.read.table_scan.authorize',
             side_effect=AssertionError('Python authorization ran')))
-        native = stack.enter_context(patch(
-            'pypaimon.execution.native.read.create_scan', return_value=_empty_scan()))
-        scan = table.new_read_builder().new_scan()
-        plan = plan_scan(scan)
-    assert plan is native.return_value.plan.return_value
-    assert plan.snapshot_id() == 7
-    native.assert_called_once()
-    assert 'incremental_range' not in native.call_args.kwargs
+        # A filesystem catalog cannot satisfy a REST authorization request.
+        with pytest.raises(NotImplementedError, match='query-auth.enabled'):
+            plan_scan(table.new_read_builder().new_scan())
 
 
-def test_scan_forwards_slice_and_row_ids_to_native(table):
-    scan = table.new_read_builder().new_scan().with_slice(2, 9).with_row_ranges([Range(20, 30)])
-    with patch('pypaimon.execution.native.read.create_scan', return_value=_empty_scan()) as native:
-        scan.plan()
-    request = native.call_args[0][0]._request
-    assert request.row_slice == (2, 9)
-    assert native.call_args[0][0]._request.row_ranges == ((20, 30),)
+def test_scan_forwards_slice_and_row_ids_to_native(tmp_path):
+    from pypaimon.tests.read_execution_protocol_test import _table
+    builder = _table(tmp_path, True, options={
+        'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true'}).new_read_builder()
+    scan = builder.new_scan().with_row_position_slice(1, 3).with_row_ranges([Range(0, 1)])
+    assert builder.new_read().to_arrow(scan.plan()).to_pydict() == {'id': [2]}
 
 
 @pytest.mark.parametrize('end', ['close', 'error'])
-def test_read_never_initializes_or_replays_python_read(table, end):
-    events = []
-    batch = pa.record_batch([pa.array([1], type=pa.int32())], names=['id'])
-
-    def batches():
-        try:
-            yield batch
-            raise OSError('native stream failed')
-        finally:
-            events.append('closed')
-
-    split = mock_native_split()
+def test_read_never_initializes_or_replays_python_read(tmp_path, end):
+    from pypaimon.tests.read_execution_protocol_test import _table
+    builder = _table(tmp_path, True).new_read_builder()
+    plan = builder.new_scan().plan()
     with ExitStack() as stack:
         for target in (
                 'pypaimon.execution.python.read.merge_engine_support.check_supported',
@@ -137,19 +107,13 @@ def test_read_never_initializes_or_replays_python_read(table, end):
                 'pypaimon.execution.python.read.table_read.DataEvolutionSplitRead'):
             stack.enter_context(patch(target, side_effect=AssertionError(target)))
 
-        class Stream:
-            def __arrow_c_stream__(self, requested_schema=None):
-                return pa.RecordBatchReader.from_batches(batch.schema, batches()).__arrow_c_stream__()
-
-        stack.enter_context(patch('pypaimon.execution.native.read.table_read.native_read', return_value=Stream()))
-        reader = table.new_read_builder().new_read().to_arrow_batch_reader([split], parallelism=1)
-        assert reader.read_next_batch().to_pydict() == {'id': [1]}
-        if end == 'close':
-            reader.close()
+        if end == 'error':
+            next(tmp_path.rglob('*.parquet')).unlink()
+            with pytest.raises((ValueError, OSError, RuntimeError), match='parquet'):
+                builder.new_read().to_arrow(plan)
         else:
-            with pytest.raises(OSError, match='native stream failed'):
-                reader.read_next_batch()
-    assert events == ['closed']
+            with builder.new_read().to_arrow_batch_reader(plan) as reader:
+                assert reader.read_next_batch().to_pydict() == {'id': [1, 2, 3]}
 
 
 def test_stream_scan_does_not_construct_python_executors(table):
@@ -196,26 +160,23 @@ def test_setup_failure_does_not_allocate_python_resources(table):
     assert splits
     with patch('pypaimon.execution.python.read.merge_engine_support.check_supported', wraps=check_supported) as check, \
             patch('pypaimon.execution.python.read.table_read.RawFileSplitRead', wraps=RawFileSplitRead) as create, \
-            patch('pypaimon.execution.native.read.table_read.native_read', side_effect=RuntimeError('prepare')):
-        read = read_builder.new_read()
-        check.assert_not_called()
-        create.assert_not_called()
+            patch('pypaimon.execution.native.read.table_read.new_read_builder', side_effect=RuntimeError('prepare')):
         with pytest.raises(RuntimeError, match='prepare'):
-            read.to_arrow(splits, parallelism=1)
+            read_builder.new_read()
         check.assert_not_called()
         create.assert_not_called()
 
 
 @pytest.mark.parametrize('configure', [
     lambda scan: scan.with_shard(1, 1),
-    lambda scan: scan.with_slice(-1, 3),
-    lambda scan: scan.with_shard(0, 2).with_slice(0, 2),
-    lambda scan: scan.with_slice(0, 2).with_shard(0, 2),
+    lambda scan: scan.with_row_position_slice(-1, 3),
+    lambda scan: scan.with_shard(0, 2).with_row_position_slice(0, 2),
+    lambda scan: scan.with_row_position_slice(0, 2).with_shard(0, 2),
     lambda scan: scan.with_chunk_shuffle('seed', 2),
     lambda scan: scan.with_chunk_shuffle(1, 0),
     lambda scan: scan.with_row_ranges(None),
     lambda scan: scan.with_row_ranges([]).with_global_index_result(object()),
-    lambda scan: scan.with_global_index_result(object()).with_row_ranges([]),
+    lambda scan: scan.with_global_index_result(GlobalIndexResult.create_empty()).with_row_ranges([]),
 ])
 def test_public_scan_input_validation_does_not_need_a_python_scanner(table, configure):
     with patch('pypaimon.execution.python.read.table_scan.FileScanner',

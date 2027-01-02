@@ -560,26 +560,12 @@ class FileStoreWrite:
         # Overwrite ignores previous files, like Java's ignorePreviousFiles.
         if self.restore_snapshot_id == 0:
             return {}
-        read_builder = self._sequence_read_table().new_read_builder()
-        predicate_builder = read_builder.new_predicate_builder()
-        sub_predicates = []
-        for key, value in zip(self.table.partition_keys, partition):
-            # Java PartitionPredicate uses IS NULL for null partition values.
-            # Equality to NULL cannot locate the files whose sequence we restore.
-            sub_predicates.append(predicate_builder.is_null(key) if value is None
-                                  else predicate_builder.equal(key, value))
-        partition_filter = predicate_builder.and_predicates(sub_predicates)
-
-        scanner = read_builder.with_filter(partition_filter).new_scan()._execution._file_scanner()
-        # Sequence restoration reads file metadata, not query results. As in
-        # Java's writer scan, include L0 and do not require SELECT or apply row
-        # filters/masks to internal state. Public all-file scans require unrestricted access.
-        scanner.skip_level0 = False
+        from pypaimon.execution.python.write.bucket_metadata import live_bucket_files
 
         max_seq_numbers = {}
         previous = None
         expected = self._runtime_total_buckets.get(partition, self.options.get(CoreOptions.BUCKET))
-        for entry in scanner.plan_files():
+        for entry in live_bucket_files(self._sequence_read_table(), partition):
             # Check the whole partition, skipping postpone and dynamic files, like Java.
             if previous is None and 0 < entry.total_buckets != expected:
                 previous = entry.total_buckets

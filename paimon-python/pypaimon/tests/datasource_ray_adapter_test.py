@@ -22,7 +22,7 @@ import pickle
 import subprocess
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pyarrow as pa
 import pytest
@@ -30,14 +30,16 @@ import pytest
 from pypaimon import Schema
 from pypaimon.ray.datasource import RayDatasource
 from pypaimon.ray.split_provider import CatalogSplitProvider, PreResolvedSplitProvider
-from pypaimon.read.read_builder import ReadBuilder
+from pypaimon.execution.native.read import NativeReadBuilder
 
 
-def _provider():
+def _provider(reader_type=None):
     fields = Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())])).fields
     split = SimpleNamespace(file_size=10, file_paths=['file.parquet'],
                             merged_row_count=lambda: 2)
-    table = SimpleNamespace(is_primary_key_table=False, identifier='default.data')
+    from pypaimon.table.source import ReadBuilder
+    backend = SimpleNamespace(reader_type=reader_type, schema_for_fields=ReadBuilder.schema_for_fields)
+    table = SimpleNamespace(is_primary_key_table=False, identifier='default.data', _read=backend)
     return PreResolvedSplitProvider(table, [split], fields)
 
 
@@ -64,8 +66,8 @@ class _RetainedReader:
 
 
 def _task(reader):
-    task = RayDatasource(_provider()).get_read_tasks(1)[0]
     factory = Mock()
+    task = RayDatasource(_provider(factory)).get_read_tasks(1)[0]
     factory.return_value.to_arrow_batch_reader.return_value = reader
     return task, factory
 
@@ -75,8 +77,7 @@ def test_ray_worker_closes_retained_reader_on_complete(empty):
     batch = pa.record_batch([pa.array([] if empty else [1, 2], pa.int64())], names=['id'])
     reader = _RetainedReader([batch])
     task, factory = _task(reader)
-    with patch('pypaimon.read.table_read.TableRead', factory):
-        blocks = list(task())
+    blocks = list(task())
     assert len(blocks) == 1
     assert blocks[0].to_pydict() == {'id': [] if empty else [1, 2]}
     assert blocks[0].schema == batch.schema
@@ -90,15 +91,14 @@ def test_ray_worker_cancel_closes_retained_reader(close_fails):
     close_error = RuntimeError('reader close failed') if close_fails else None
     reader = _RetainedReader([batch, batch], close_failure=close_error)
     task, factory = _task(reader)
-    with patch('pypaimon.read.table_read.TableRead', factory):
-        output = iter(task())
-        assert next(output).to_pydict() == {'id': [1, 2]}
-        if close_fails:
-            with pytest.raises(RuntimeError) as caught:
-                output.close()
-            assert caught.value is close_error
-        else:
+    output = iter(task())
+    assert next(output).to_pydict() == {'id': [1, 2]}
+    if close_fails:
+        with pytest.raises(RuntimeError) as caught:
             output.close()
+        assert caught.value is close_error
+    else:
+        output.close()
     assert reader.closes == 1
 
 
@@ -108,11 +108,10 @@ def test_ray_worker_read_error_survives_retained_reader_close_error():
     reader = _RetainedReader([batch], failure=error,
                              close_failure=RuntimeError('reader close failed'))
     task, factory = _task(reader)
-    with patch('pypaimon.read.table_read.TableRead', factory):
-        output = iter(task())
-        assert next(output).to_pydict() == {'id': [1, 2]}
-        with pytest.raises(RuntimeError) as caught:
-            next(output)
+    output = iter(task())
+    assert next(output).to_pydict() == {'id': [1, 2]}
+    with pytest.raises(RuntimeError) as caught:
+        next(output)
     assert caught.value is error
     assert reader.closes == 1
 
@@ -121,9 +120,8 @@ def test_ray_worker_cast_error_survives_retained_reader_close_error():
     batch = pa.record_batch([['not an integer']], names=['id'])
     reader = _RetainedReader([batch], close_failure=RuntimeError('reader close failed'))
     task, factory = _task(reader)
-    with patch('pypaimon.read.table_read.TableRead', factory):
-        with pytest.raises(pa.ArrowInvalid, match='not an integer'):
-            list(task())
+    with pytest.raises(pa.ArrowInvalid, match='not an integer'):
+        list(task())
     assert reader.closes == 1
 
 
@@ -216,7 +214,7 @@ assert RayDatasource.__module__ == 'pypaimon.ray.datasource'
 assert CatalogSplitProvider.__module__ == 'pypaimon.ray.split_provider'
 
 import pyarrow as pa
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 from pypaimon import Schema
 
 fields = Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())])).fields
@@ -228,8 +226,8 @@ reader = pa.RecordBatchReader.from_batches(pa.schema([('id', pa.int64())]),
                                          [pa.record_batch([[1, 2]], names=['id'])])
 factory = Mock()
 factory.return_value.to_arrow_batch_reader.return_value = reader
-with patch('pypaimon.read.table_read.TableRead', factory):
-    assert list(tasks[0]())[0].to_pydict() == {'id': [1, 2]}
+table._read = SimpleNamespace(reader_type=factory)
+assert list(tasks[0]())[0].to_pydict() == {'id': [1, 2]}
 assert not any(name.startswith(('pypaimon.execution.python', 'pypaimon.execution.native', 'pypaimon_rust'))
                for name in sys.modules)
 '''
@@ -246,7 +244,7 @@ def test_catalog_provider_pickle_retains_cached_plan_without_selecting_an_execut
     table = SimpleNamespace(identifier='default.data')
     provider._table_cached = table
     provider._splits_cached = []
-    provider._read_builder = ReadBuilder(table).with_read_type([])
+    provider._read_builder = NativeReadBuilder(table).with_read_type([])
     restored = pickle.loads(pickle.dumps(provider))
     assert type(restored) is CatalogSplitProvider
     assert restored.table().identifier == 'default.data'

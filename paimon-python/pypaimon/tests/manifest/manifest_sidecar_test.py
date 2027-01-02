@@ -32,7 +32,7 @@ from unittest.mock import Mock, call, patch
 
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.read.scan_request import ScanRequest
+from pypaimon.execution.python.read.scan_request import ScanRequest
 from pypaimon.common.options.options import Options
 from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
@@ -45,7 +45,7 @@ from pypaimon.execution.python.manifest.manifest_entry import ManifestEntry
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.manifest.avro import MANIFEST_FILE_META_SCHEMA
-from pypaimon.execution.python.read.scanner.file_scanner import FileScanner, PythonScanStats
+from pypaimon.execution.python.read.scanner.file_scanner import FileScanner, ScanStats
 from pypaimon.tests.manifest import manifest_entry_identifier_test as existing
 from pypaimon.schema.schema import Schema
 from pypaimon.table.row.generic_row import GenericRow
@@ -587,7 +587,7 @@ class ManifestSidecarScanTest(existing.ManifestEntryIdentifierTest):
                     self.table.options.set(py_options.MANIFEST_SIDECAR_ENABLED, enabled)
                     scanner = FileScanner(self.table, lambda: ([manifest], None),
                                           partition_predicate=partition_filter)
-                    scanner.scan_stats = PythonScanStats()
+                    scanner.scan_stats = ScanStats()
                     with patch.object(manifest_file_manager, 'read_sidecar',
                                       wraps=read_sidecar) as read_metadata:
                         actual = scanner.read_manifest_entries([manifest], row_ranges=row_ranges)

@@ -113,7 +113,7 @@ def test_iterator_uses_native_read(tmp_path, mode, projection, limit):
 
 
 @pytest.mark.parametrize('method_name', [
-    'to_arrow', 'to_arrow_batch_reader', '_to_managed_arrow_batch_reader',
+    'to_arrow', 'to_arrow_batch_reader',
 ])
 def test_arrow_modes_share_limit_and_materialized_keeps_split_prefix(tmp_path, method_name):
     table, _ = _table(tmp_path)
@@ -182,7 +182,7 @@ class _Batches:
 
 def _batch(read, ids, kinds=None):
     # The SDK stream has already applied the output projection and aliases.
-    schema = _add_row_kind_to_schema(read._output_arrow_schema(), 'rowkind')
+    schema = _add_row_kind_to_schema(read._read_options.output_schema(), 'rowkind')
     return pa.record_batch([
         pa.array(kinds or ['+I'] * len(ids)), pa.array(ids, type=pa.int32())], schema=schema)
 
@@ -201,7 +201,7 @@ def _planned_read(tmp_path, limit=None, projection=None):
 def test_iterator_is_lazy_and_close_stops_native_input(tmp_path, consume, projection):
     read, splits = _planned_read(tmp_path, projection=projection)
     batches = _Batches([_batch(read, [1, 2]), RuntimeError('must not fetch next batch')])
-    with patch('pypaimon.execution.native.read.table_read.native_read', return_value=batches) as prepare, \
+    with patch('pypaimon_rust.TableRead._row_batches', return_value=batches) as prepare, \
             patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                 side_effect=AssertionError('Python fallback')
@@ -215,7 +215,7 @@ def test_iterator_is_lazy_and_close_stops_native_input(tmp_path, consume, projec
         iterator.close()
         assert batches.closed == consume
         assert prepare.call_count == int(consume)
-    assert read.include_row_kind is False
+    assert read._read_options.include_row_kind is False
 
 
 @pytest.mark.parametrize('failure', ['read', 'schema', 'kind'])
@@ -230,7 +230,7 @@ def test_iterator_closes_native_input_on_failure_without_replaying_python(tmp_pa
     else:
         bad = _batch(read, [2], ['invalid'])
     batches = _Batches([_batch(read, [1]), bad])
-    with patch('pypaimon.execution.native.read.table_read.native_read', return_value=batches), \
+    with patch('pypaimon_rust.TableRead._row_batches', return_value=batches), \
             patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                 side_effect=AssertionError('Python replay')
@@ -247,7 +247,7 @@ def test_iterator_delegates_ordered_global_limit_in_one_native_read(tmp_path, pr
     read, splits = _planned_read(tmp_path, limit=3, projection=projection)
     assert len(splits) >= 2
     batches = _Batches([_batch(read, [1, 2]), _batch(read, [3])])
-    with patch('pypaimon.execution.native.read.table_read.native_read', return_value=batches) as native, \
+    with patch('pypaimon_rust.TableRead._row_batches', return_value=batches) as native, \
             patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                 side_effect=AssertionError('Python fallback')
@@ -255,20 +255,15 @@ def test_iterator_delegates_ordered_global_limit_in_one_native_read(tmp_path, pr
         result = _rows(read, splits + splits)
     assert result == [((value,), RowKind.INSERT) for value in [1, 2, 3]]
     native.assert_called_once()
-    config, received = native.call_args.args
-    assert config.table is read.table and received == splits + splits
-    assert config.limit == 3
-    assert native.call_args.kwargs['parallelism'] == 1
-    assert native.call_args.kwargs['ordered'] is True
-    assert config is read and not config.include_row_kind
-    assert native.call_args.kwargs['internal_rows'] is True
+    native.assert_called_once_with(splits + splits, 1)
+    assert not read._read_options.include_row_kind
     assert batches.closed
     assert read.limit == 3
 
 
 def test_iterator_setup_failure_propagates_before_native_rows(tmp_path):
     read, splits = _planned_read(tmp_path)
-    with patch('pypaimon.execution.native.read.table_read.native_read', side_effect=RuntimeError('setup failed')):
+    with patch('pypaimon_rust.TableRead._row_batches', side_effect=RuntimeError('setup failed')):
         with pytest.raises(RuntimeError, match='setup failed'):
             _rows(read, splits)
 
@@ -291,7 +286,7 @@ def test_iterator_preserves_all_row_kinds_and_hides_transport_column(tmp_path, l
     kinds = ['+I', '-U', '+U', '-D']
     count = 4 if limit is None else limit
     batches = _Batches([_batch(read, [1, 2, 3, 4][:count], kinds[:count])])
-    with patch('pypaimon.execution.native.read.table_read.native_read', return_value=batches) as prepare:
+    with patch('pypaimon_rust.TableRead._row_batches', return_value=batches) as prepare:
         rows = _rows(read, splits[:1])
     assert rows == [((i + 1,), RowKind.from_string(kind)) for i, kind in enumerate(kinds[:count])]
     assert prepare.call_count == int(limit != 0)
@@ -560,7 +555,7 @@ def test_iterator_keeps_plan_authorization_across_splits(rest_catalog, mode):
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse()
     read = builder.new_read()
     if mode == 'setup-error':
-        with patch('pypaimon.execution.native.read.table_read.native_read', side_effect=RuntimeError('setup failed')):
+        with patch('pypaimon_rust.TableRead._row_batches', side_effect=RuntimeError('setup failed')):
             with pytest.raises(RuntimeError, match='setup failed'):
                 _rows(read, splits)
         return

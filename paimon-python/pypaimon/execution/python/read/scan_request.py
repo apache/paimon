@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Backend-neutral configuration of a batch scan."""
+"""Python file scanner inputs captured before authorization."""
 
 from dataclasses import dataclass
 from typing import Any, Optional, Tuple, Union
@@ -28,13 +28,12 @@ from pypaimon.schema.data_types import DataField
 
 @dataclass(frozen=True)
 class ScanRequest:
-    """A scan replaces its request on configuration changes. Plans retain their inputs."""
+    """A change to the scan during authorization only affects its next plan."""
 
     read_predicate: Optional[Predicate] = None
     read_limit: Optional[int] = None
-    partition_filter: Optional[Union[Predicate, dict]] = None
+    partition_filter: Optional[Predicate] = None
     read_type: Optional[Tuple[DataField, ...]] = None
-    update_read: bool = False
     shard: Optional[Tuple[int, int]] = None
     row_slice: Optional[Tuple[int, int]] = None
     chunk_shuffle: Optional[Tuple[int, int]] = None

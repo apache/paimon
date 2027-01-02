@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 
 import pyarrow as pa
 
+from pypaimon.common.read_support import managed_arrow_reader
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.common.uri_utils import table_relative_path
@@ -262,8 +263,7 @@ class BlobStore:
         # Non-string keys still need Python's string conversion before limiting.
         if limit is not None and not prefix:
             read_builder = read_builder.with_limit(limit)
-        reader = read_builder.new_read()._to_managed_arrow_batch_reader(
-            read_builder.new_scan().plan())
+        reader = managed_arrow_reader(read_builder.new_read(), read_builder.new_scan().plan())
         objects = []
         try:
             for batch in reader:

@@ -1629,7 +1629,7 @@ class TableWriteTest(unittest.TestCase):
             self.assertEqual({2}, {m.total_buckets for m in python_messages(messages)})
             fixed_commit.commit(messages)
 
-        scanner = PythonTableScan(fixed.new_read_builder().new_scan())._file_scanner()
+        scanner = PythonTableScan(fixed)._file_scanner()
         manifests, _ = scanner.manifest_scanner()
         entries = scanner.manifest_file_manager.read_entries_parallel(
             manifests, drop_stats=False

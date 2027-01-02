@@ -55,6 +55,15 @@ def _range_scan(table, projection, partitions):
     return rb.new_scan(), schema_id
 
 
+def _group_by_range(backend, left_scan, right_scan, left_key, right_key, num_ranges):
+    left = backend.range_input(left_scan, left_key)
+    right = backend.range_input(right_scan, right_key)
+    if not left or not right:
+        return []
+    count = min(_MAX_RANGES, num_ranges or max(len(left), len(right)))
+    return backend.group_by_range(left, right, left_key, right_key, count)
+
+
 def _restrict_to_range(arrow_table, col, lo, hi):
     """Keep rows with ``lo <= col < hi``. Null keys are always dropped (an inner
     join never matches them), which also keeps the result independent of num_ranges."""
@@ -192,7 +201,7 @@ def range_join(
         return _empty()
     if num_ranges is not None and (not isinstance(num_ranges, int) or num_ranges < 1):
         raise ValueError(f"num_ranges must be an int >= 1; got {num_ranges!r}.")
-    groups = left_scan.group_by_range(right_scan, l_range_col, r_range_col, num_ranges, _MAX_RANGES)
+    groups = _group_by_range(ltable._read, left_scan, right_scan, l_range_col, r_range_col, num_ranges)
 
     def _join_range(left_splits, right_splits, lo, hi):
         # No predicate pushdown: the range key may be schema-evolved (e.g. a file stored

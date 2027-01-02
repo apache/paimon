@@ -761,7 +761,7 @@ class ReadBuilderStringFilterTest(unittest.TestCase):
         # TableRead, so a string must be parsed before it is stored.
         table_read = self.table.new_stream_read_builder() \
             .with_filter("age > 18").new_read()
-        self.assertIsInstance(table_read.predicate, Predicate)
+        self.assertIsInstance(table_read._read_options.predicate, Predicate)
 
 
 class ReadBuilderTimestampFilterTest(unittest.TestCase):

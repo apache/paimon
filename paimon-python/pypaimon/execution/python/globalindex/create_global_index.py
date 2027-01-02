@@ -65,7 +65,7 @@ from pypaimon.utils.range import Range
 from pypaimon.execution.common.commit_message import CommitMessage
 
 if TYPE_CHECKING:
-    from pypaimon.read.table_read import TableRead
+    from pypaimon.execution.python.read.table_read import PythonReader
     from pypaimon.schema.data_types import DataField
 
 
@@ -79,7 +79,7 @@ class _IndexBuildContext:
 
     builder: 'PythonGlobalIndexBuilder'
     index_field: 'DataField'
-    table_read: 'TableRead'
+    table_read: 'PythonReader'
     source_meta: bytes
 
 
@@ -222,12 +222,12 @@ class PythonGlobalIndexBuilder:
             if not splits:
                 return []
 
-        from pypaimon.read.table_read import TableRead
+        from pypaimon.execution.python.read.table_read import PythonReader
 
         context = _IndexBuildContext(
             self,
             index_field,
-            TableRead(table=self._table, predicate=None, read_type=[index_field, SpecialFields.ROW_ID]),
+            PythonReader(table=self._table, predicate=None, read_type=[index_field, SpecialFields.ROW_ID]),
             DataEvolutionIndexSourceMeta(snapshot.id, self._table.table_schema.id).serialize(),
         )
         index_paths = IndexPathProvider(self._table)

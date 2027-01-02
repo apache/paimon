@@ -131,7 +131,7 @@ def test_index_field_options_do_not_disable_native_physical_reads(tmp_path, glob
     })
     with patch.object(table, '_native') as native:
         builder = native.new_read_builder.return_value
-        assert table.new_read_builder().new_scan()._execution is builder.new_scan.return_value
+        assert table.new_read_builder().new_scan() is builder.new_scan.return_value
     native.new_read_builder.assert_called_once_with()
 
 

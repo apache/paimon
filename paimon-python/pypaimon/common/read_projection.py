@@ -71,6 +71,48 @@ class OutputProjection(NamedTuple):
         return None if self.named else self.nested_name_paths()
 
 
+def bind_read_type(table, fields, projection):
+    """Keep physical names for planning and express explicit field renames as output aliases."""
+    if fields is None:
+        return None, projection
+    fields = tuple(fields)
+    if not fields:
+        return fields, projection
+    declared = {f.id: f for f in table.fields}
+    sources = {}
+    columns = []
+    for field in fields:
+        physical = declared.get(field.id, field)
+        name = physical.name
+        source = field
+        if name != field.name:
+            # A rename alone can reuse the original field, including an immutable SDK field.
+            if field.to_dict() == dict(physical.to_dict(), name=field.name):
+                source = physical
+            else:
+                source = DataField(field.id, name, field_data_type(field), field.description, field.default_value)
+        if sources.setdefault(field.id, source) != source:
+            raise ValueError("Conflicting read types for field %r" % name)
+        columns.append((field.name, [name]))
+    sources = tuple(sources.values())
+    if sources == fields:
+        return sources, projection
+    if projection is None:
+        return sources, OutputProjection(columns, named=True)
+    # Resolve only the root by field ID. Nested names and MAP keys are literal.
+    roots = {}
+    for alias, (name,) in columns:
+        if roots.setdefault(alias, name) != name:
+            roots[alias] = None
+    bound = []
+    for alias, (root, *tail) in projection.columns:
+        name = roots.get(root, root)
+        if name is None:
+            raise ValueError("Ambiguous source field %r in output projection" % root)
+        bound.append((alias, [name, *tail]))
+    return sources, projection._replace(columns=bound)
+
+
 def project_columns(fields, columns):
     """Bind ordered aliases to source fields while keeping the physical reader type nested."""
     return project_read_type(fields, [path for _, path in columns]), OutputProjection(columns)

@@ -98,7 +98,7 @@ def _plan(table, selection):
     builder.with_filter(builder.new_predicate_builder().equal('p', 'a'))
     scan = builder.new_scan()
     if selection == 'slice':
-        scan.with_slice(2, 7)
+        scan.with_row_position_slice(2, 7)
     else:
         scan.with_shard(1, 3)
     splits = scan.plan().splits()

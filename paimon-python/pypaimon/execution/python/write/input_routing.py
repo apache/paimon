@@ -163,7 +163,7 @@ class PostponeFixedBucketInputRouter(PartitionKeyExtractor):
             )
         self.bucket_keys = table.table_schema.bucket_keys
         self.bucket_key_indices = self._get_field_indices(self.bucket_keys)
-        self._bucket_key_fields = table.table_schema.logical_bucket_key_fields
+        self._bucket_key_fields = [table.field_dict[name] for name in self.bucket_keys]
         self._bucket_plan = bucket_plan
 
     def with_bucket_plan(self, bucket_plan) -> None:

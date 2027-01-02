@@ -37,7 +37,7 @@ from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner i
 from pypaimon.schema.data_types import PyarrowFieldParser, VectorType, field_data_type
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.read.read_builder import ReadBuilder
+from pypaimon.execution.common.read import ReadBuilder
 
 if sys.version_info[:2] == (3, 6):
     from pypaimon.tests.py36.pyarrow_compat import table_sort_by

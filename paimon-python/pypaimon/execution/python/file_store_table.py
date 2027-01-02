@@ -21,8 +21,7 @@ from typing import List, Optional
 from pypaimon.utils import path_options
 from pypaimon.snapshot import time_travel_util
 from pypaimon.execution.python.read.row_id_index import PythonRowIdReadIndex
-from pypaimon.execution.python.read.scan_distribution import normalize_file_slices
-from pypaimon.execution.python.read.split_adapter import read_split, read_splits
+from pypaimon.execution.python.read.split_adapter import read_splits
 from pypaimon.execution.python.catalog_branch_manager import CatalogBranchManager
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
@@ -30,76 +29,11 @@ from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH, Identifier, UNKNOWN_DATABASE
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.options.options import Options
-from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.execution.python.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.execution.common.schema_table import SchemaTable
 from pypaimon.table.table import Table
-
-
-class PythonReadBuilder(ReadBuilder):
-    from pypaimon.execution.python.read import table_read as reader
-    from pypaimon.execution.python.read.table_scan import PythonTableScan as planner
-
-    prepare_read = reader.PythonTableRead
-    torch = reader.PythonTableRead
-    captures_scan_request = False
-    blob_as_descriptor = True
-
-    def _with_row_ids(self, ids):
-        if self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
-            return super()._with_row_ids(ids)
-        # Ordinary Python append readers evaluate row IDs as a residual filter.
-        from pypaimon.common.predicate_builder import PredicateBuilder
-        from pypaimon.table.special_fields import SpecialFields
-        fields = self.table.fields + [SpecialFields.ROW_ID]
-        selection = PredicateBuilder(fields).is_in(SpecialFields.ROW_ID.name, ids.to_pylist())
-        return self.with_filter(PredicateBuilder.and_predicates([self._predicate, selection])
-                                if self._predicate is not None else selection)
-
-    @staticmethod
-    def read_split(table, split):
-        use_ids = (table.options.get(CoreOptions.ROW_TRACKING_ENABLED)
-                   or table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED))
-        return normalize_file_slices(read_split(table, split), use_ids)
-
-    @staticmethod
-    def load_system_table(table, name):
-        return None
-
-    @staticmethod
-    def system_table_type(table):
-        from pypaimon.execution.python.read.system.definitions import SYSTEM_SCHEMAS
-        return SYSTEM_SCHEMAS[table.system_table_name()]
-
-    @staticmethod
-    def read_system_table(read, splits):
-        from pypaimon.execution.python.read.system.reader import read_system_table
-        return read_system_table(read, splits)
-
-    @staticmethod
-    def frame_reader(table, snapshot, columns):
-        from pypaimon.execution.python.read.lerobot import frame_reader
-        return frame_reader(table, snapshot, columns)
-
-    def new_scan(self):
-        from pypaimon.execution.python.read.scan_config import validate_scan_options
-        validate_scan_options(self.table)
-        return super().new_scan()
-
-    @staticmethod
-    def create_scan(scan):
-        from pypaimon.execution.python.read.auth_support import table_query_auth
-        return PythonReadBuilder.planner(scan, table_query_auth(scan.table))
-
-    @staticmethod
-    def stream_scan(table, *, read_type, **options):
-        from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
-        if table.options.get(CoreOptions.SCAN_MODE) == StartupMode.LATEST_DELTA:
-            raise ValueError("scan.mode 'latest-delta' is only supported for batch reads.")
-        # Python authorizes the full column list when no projection was requested.
-        return AsyncStreamingTableScan(table, read_type=table.fields if read_type is None else read_type, **options)
 
 
 class FileStoreTable(SchemaTable):
@@ -419,8 +353,8 @@ class FileStoreTable(SchemaTable):
     def bucket_mode(self) -> BucketMode:
         return BucketMode.from_table(self)
 
-    _read = PythonReadBuilder
-    _data = PythonReadBuilder.reader.PythonTableRead
+    from pypaimon.execution.python.read import builder as _read
+    from pypaimon.execution.python.read.table_read import PythonTableRead as _data
 
     @property
     def _episode_reader(self):
@@ -434,8 +368,11 @@ class FileStoreTable(SchemaTable):
     def _row_id_index(self, splits):
         return PythonRowIdReadIndex(read_splits(self, splits))
 
-    def new_read_builder(self) -> 'ReadBuilder':
-        return self._read(self)
+    def new_read_builder(self):
+        return self._read.PythonReadBuilder(self)
+
+    def new_stream_read_builder(self):
+        return self._read.PythonStreamReadBuilder(self)
 
     @property
     def _search(self):

@@ -141,7 +141,7 @@ def test_transformed_filter_retains_captured_policy(guarded_table, mode):
                   for split in splits]
     with ExitStack() as stack:
         if mode == 'setup-failure':
-            stack.enter_context(patch('pypaimon.execution.native.read.table_read.native_read',
+            stack.enter_context(patch('pypaimon.execution.native.read.table_read.new_read_builder',
                                       side_effect=RuntimeError('setup failed')))
             with pytest.raises(RuntimeError, match='setup failed'):
                 builder.new_read().to_arrow(splits)
